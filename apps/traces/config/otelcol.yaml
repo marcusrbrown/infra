@@ -170,7 +170,7 @@ processors:
       - langfuse.session.id
       - session.id
       - gen_ai.conversation.id
-      # Run identity fields
+      # Run identity fields; workstation traces carry repository too (origin remote's owner/repo, plugins with agent#2422)
       - langfuse.trace.metadata.repository
       - langfuse.trace.metadata.run_id
       - langfuse.trace.metadata.run_attempt
@@ -198,6 +198,9 @@ processors:
       - fro_bot.tool.offered
       - fro_bot.request.kind
       - fro_bot.tool_definitions.count
+      # Trace name (fixed: `fro-bot run` or `opencode session`) and environment label (fixed: `default` or `automation`)
+      - langfuse.trace.name
+      - langfuse.environment
       # Resource attributes; service.version is the sender plugin version
       - sender.group
       - service.name

@@ -180,7 +180,8 @@ processors:
       - error.type
       - exception.type
       - exception.message
-      # Fro Bot Action lifecycle: outcome and reason codes, cache tier, invocation id, agent role, gate decisions.
+      # Fro Bot Action lifecycle: outcome and reason codes, cache tier, invocation id, agent role, gate decisions,
+      # whether delivery activity was seen (`true`, `false` or `unknown`, on the action.main root).
       # Fixed codes and ids only. Refs, logical keys, cache state and exit codes stay Langfuse-only; scrubbed error
       # text reaches Tempo through exception.message.
       - fro_bot.outcome
@@ -190,6 +191,7 @@ processors:
       - fro_bot.agent.role
       - fro_bot.gate
       - fro_bot.result
+      - fro_bot.delivery.activity_seen
       - fro_bot.subagent.session_id
       # Tool-call outcome (success, error, rejected, interrupted) and whether the tool was offered (plugin 0.3.6+)
       # on execute_tool spans; request kind (primary, title, compaction, generate) and tool definition count

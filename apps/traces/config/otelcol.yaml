@@ -198,7 +198,8 @@ processors:
       - fro_bot.tool.offered
       - fro_bot.request.kind
       - fro_bot.tool_definitions.count
-      # Trace name (fixed: `fro-bot run` or `opencode session`) and environment label (fixed: `default` or `automation`)
+      # Trace name (fixed: `fro-bot run` or `opencode session`) and environment label (`automation` on background sessions,
+      # `canary` on the deploy canary; ordinary traces carry none)
       - langfuse.trace.name
       - langfuse.environment
       # Resource attributes; service.version is the sender plugin version

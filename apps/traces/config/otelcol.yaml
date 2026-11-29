@@ -181,7 +181,7 @@ processors:
       - exception.type
       - exception.message
       # Fro Bot Action lifecycle: outcome and reason codes, cache tier, invocation id, agent role, gate decisions,
-      # whether delivery activity was seen (`true`, `false` or `unknown`, on the action.main root).
+      # whether bot-account repository activity was seen during the run (`true`, `false` or `unknown`, on action.main).
       # Fixed codes and ids only. Refs, logical keys, cache state and exit codes stay Langfuse-only; scrubbed error
       # text reaches Tempo through exception.message.
       - fro_bot.outcome

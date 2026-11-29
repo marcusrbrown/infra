@@ -23,6 +23,7 @@ The decision record is `docs/plans/2026-11-20-001-feat-trace-collection-stack-pl
 │   │   └── loss-rules.test.ts   Checks query parity and runs the promtool scenarios
 │   └── grafana/              datasources/ (Tempo, Prometheus) and alerting/ (contact point, policy, alert rules)
 ├── collector/                Builder manifest and Dockerfile for the collector image
+├── topics/                   Tracked Run issues facet prompt for operator setup in Langfuse
 ├── server/provision.ts       Droplet, volume, firewall; exports `checkTracesStorage`, `createRemoteExec`, `Runner`, `RemoteExec`
 └── src/
     ├── deploy.ts             Gated deploy (below). Exports the input lists TRACES_DEPLOY_SECRETS / _VARS / _BUILD_INPUTS

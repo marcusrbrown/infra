@@ -269,6 +269,7 @@ describe('collector Tempo branch', () => {
     'fro_bot.agent.role',
     'fro_bot.gate',
     'fro_bot.result',
+    'fro_bot.delivery.activity_seen',
     'fro_bot.subagent.session_id',
     // Tool-call outcome and whether the tool was offered; request kind and tool definition count
     'fro_bot.tool.outcome',

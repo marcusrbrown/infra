@@ -275,7 +275,7 @@ describe('collector Tempo branch', () => {
     'fro_bot.tool.offered',
     'fro_bot.request.kind',
     'fro_bot.tool_definitions.count',
-    // Trace name (fixed: `fro-bot run` or `opencode session`) and environment label (fixed: `default` or `automation`)
+    // Trace name (`fro-bot run` or `opencode session`) and environment label (`automation` or `canary`; ordinary traces carry none)
     'langfuse.trace.name',
     'langfuse.environment',
     // Resource attributes

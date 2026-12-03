@@ -7,7 +7,9 @@
  * - the Privacy table gives each model's retention, with `*` markers on some retention cells;
  * - the Privacy footnotes qualify models by name: retention periods, permission to train, region limits and
  *   agreement expiry dates;
- * - the "Enable restricted models" bullets give the workspace Global-region requirement and the training opt-in.
+ * - the "Enable restricted models" bullets give the training opt-in. Their Global-region rule, and the footnote
+ *   sentences about where a model is hosted, are read as informational: the workspace Regions setting in the
+ *   OpenCode console enforces hosting region upstream, so they restrict nothing here.
  *
  * It fails closed, and nothing it reads is discarded unaccounted for:
  *
@@ -65,11 +67,6 @@ export interface DocsPrivacyRow {
   /** A footnote or the restricted-models opt-in says the model uses prompts and completions for training. */
   trainingGranted: boolean
   /**
-   * The page requires a workspace region (Global) or names where the model is hosted. The API's `limited_regions`
-   * means something else (countries refused), so the API is silent on this by design.
-   */
-  regionRequirement: boolean
-  /**
    * The page says availability is limited to permitted regions: a footnote, or a usage-limits notice of the form
    * "Not available in <places>." The API's `limited_regions` states the same fact.
    */
@@ -88,7 +85,6 @@ interface Row {
 interface Accumulator {
   row: Row
   trainingGranted: boolean
-  regionRequirement: boolean
   availabilityLimited: boolean
   agreementExpiry: string | null
 }
@@ -363,7 +359,10 @@ const TRAINING_SENTENCES: ReadonlySet<string> = new Set([
   'Free for a limited time in exchange for permission to use your prompts and completions to improve the model.',
   'Free in exchange for permission to use your prompts and completions to train models.',
 ])
+/** Hosting-region sentence. Informational: the workspace Regions setting enforces it upstream. Exact text. */
 const GLOBAL_REGION_SENTENCE = 'Requires **Global** regions in your workspace privacy settings.'
+/** The "Enable restricted models" rule for the Global region. Informational, like `GLOBAL_REGION_SENTENCE`. */
+const GLOBAL_REGION_RULE = 'select **Global** under **Regions**.'
 
 const RETAINED_ABUSE_SENTENCE =
   /^Abuse monitoring logs are generated for all API feature usage and retained for up to (\d+) days\.$/
@@ -423,8 +422,7 @@ function applyFootnotes(lines: readonly string[], accumulators: ReadonlyMap<stri
       } else if (AVAILABILITY_SENTENCE.test(sentence)) {
         for (const target of targets) target.availabilityLimited = true
       } else if (HOSTED_SENTENCE.test(sentence) || sentence === GLOBAL_REGION_SENTENCE) {
-        // Any stated hosting location is a region statement, and gating is the fail-closed direction.
-        for (const target of targets) target.regionRequirement = true
+        // Informational: where a model is hosted is enforced by the workspace Regions setting, not by the proxy.
       } else if (expiry === null) {
         throw new PrivacyTableError(`${quoted(label)}: unmapped footnote sentence ${quoted(sentence)}`)
       } else {
@@ -441,7 +439,7 @@ function applyFootnotes(lines: readonly string[], accumulators: ReadonlyMap<stri
   return orphans
 }
 
-/** The "Enable restricted models" bullets: the Global-region requirement, and which models opt in to training. */
+/** The "Enable restricted models" bullets: the Global-region rule (informational), and which models opt in to training. */
 function applyRestrictedModels(lines: readonly string[], accumulators: ReadonlyMap<string, Accumulator>): void {
   const {bullets, prose} = bulletsOf(
     sectionLines(lines, '### Enable restricted models'),
@@ -453,8 +451,8 @@ function applyRestrictedModels(lines: readonly string[], accumulators: ReadonlyM
   for (const {label, text} of bullets) {
     const targets = resolveLabel(label, accumulators)
     const rule = stripLinks(text).trim()
-    if (rule === 'select **Global** under **Regions**.') {
-      for (const target of targets) target.regionRequirement = true
+    if (rule === GLOBAL_REGION_RULE) {
+      // Informational: the label is still resolved above, so a bullet that names no row throws.
     } else if (rule === 'turn on **Allow paid endpoints that train on request data**.') {
       // A model that needs this opt-in trains on requests; the page has no other training column any more.
       for (const target of targets) target.trainingGranted = true
@@ -637,7 +635,6 @@ export function parsePrivacyDocsWithOrphans(mdx: string): ParsedPrivacyDocs {
     accumulators.set(key, {
       row,
       trainingGranted: false,
-      regionRequirement: false,
       availabilityLimited: false,
       agreementExpiry: null,
     })
@@ -649,24 +646,19 @@ export function parsePrivacyDocsWithOrphans(mdx: string): ParsedPrivacyDocs {
   const orphanFootnotes = applyFootnotes(privacy.slice(end), accumulators)
   applyUsageNotices(lines, accumulators)
 
-  const rows = [...accumulators.values()].map(
-    ({row, trainingGranted, regionRequirement, availabilityLimited, agreementExpiry}) => {
-      // `*` is the zero-retention agreement marker; without its expiry footnote the agreement date is unknown.
-      if (row.marker && agreementExpiry === null) {
-        throw new PrivacyTableError(
-          `Privacy: marker on ${quoted(row.name)} has no agreement footnote that qualifies it`,
-        )
-      }
-      return {
-        name: row.name,
-        retentionDays: row.retentionDays,
-        trainingGranted,
-        regionRequirement,
-        availabilityLimited,
-        agreementExpiry,
-      }
-    },
-  )
+  const rows = [...accumulators.values()].map(({row, trainingGranted, availabilityLimited, agreementExpiry}) => {
+    // `*` is the zero-retention agreement marker; without its expiry footnote the agreement date is unknown.
+    if (row.marker && agreementExpiry === null) {
+      throw new PrivacyTableError(`Privacy: marker on ${quoted(row.name)} has no agreement footnote that qualifies it`)
+    }
+    return {
+      name: row.name,
+      retentionDays: row.retentionDays,
+      trainingGranted,
+      availabilityLimited,
+      agreementExpiry,
+    }
+  })
   return {rows, orphanFootnotes}
 }
 

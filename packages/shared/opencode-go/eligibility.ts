@@ -28,7 +28,7 @@ export const modelEntrySchema = z.strictObject({
   zeroRetention: z.boolean(),
   /** Any "trains on data" / "may use data for training" flag is true. */
   trainsOnData: z.boolean(),
-  /** The model needs a region the default workspace policy does not allow (for example Global). */
+  /** The model is refused in some countries or regions: the API's `limited_regions`, or a docs availability limit. */
   regionGated: z.boolean(),
   /** Last UTC day the data agreement is valid, inclusive; null when the source gives no expiry. */
   agreementExpiry: isoDateSchema.nullable(),

@@ -20,7 +20,6 @@ const rowsByName = (source: string): Map<string, DocsPrivacyRow> =>
 
 const plain = {
   trainingGranted: false,
-  regionRequirement: false,
   availabilityLimited: false,
   agreementExpiry: null,
 } as const
@@ -36,19 +35,17 @@ describe('parsePrivacyDocs on the pinned go.mdx', () => {
   })
 
   test('maps each footnote and marker to the fact it qualifies', () => {
-    // Marker + "valid through" footnote -> expiry; restricted-models bullet -> workspace Global requirement.
+    // Marker + "valid through" footnote -> expiry; the restricted-models Global bullet changes no field.
     expect(rows.get('DeepSeek V4.1 Flash')).toEqual({
       name: 'DeepSeek V4.1 Flash',
       retentionDays: 0,
       ...plain,
-      regionRequirement: true,
       agreementExpiry: '2026-11-30',
     })
     expect(rows.get('DeepSeek V4 Pro')).toEqual({
       name: 'DeepSeek V4 Pro',
       retentionDays: 0,
       ...plain,
-      regionRequirement: true,
       agreementExpiry: '2026-11-30',
     })
     // Retention footnotes agree with the table; none of them gates anything.
@@ -71,13 +68,8 @@ describe('parsePrivacyDocs on the pinned go.mdx', () => {
       ...plain,
       trainingGranted: true,
     })
-    // Hosting + Global sentences.
-    expect(rows.get('LongCat 2.5 Free')).toEqual({
-      name: 'LongCat 2.5 Free',
-      retentionDays: 0,
-      ...plain,
-      regionRequirement: true,
-    })
+    // Hosting + Global sentences are informational: the workspace Regions setting enforces them upstream.
+    expect(rows.get('LongCat 2.5 Free')).toEqual({name: 'LongCat 2.5 Free', retentionDays: 0, ...plain})
     // The usage-limits notice "Not available in <places>." is the page's statement of Beam Free's region limit.
     expect(rows.get('Beam Free')).toEqual({name: 'Beam Free', retentionDays: 30, ...plain, availabilityLimited: true})
     expect(rows.get('Hy4 flash Free')).toEqual({name: 'Hy4 flash Free', retentionDays: 0, ...plain})
@@ -192,7 +184,7 @@ describe('parsePrivacyDocs fails closed', () => {
     ).toThrow(PrivacyTableError)
   })
 
-  test('on a missing restricted-models section, which carries the Global-region rule', () => {
+  test('on a missing restricted-models section, which carries the training opt-in rule', () => {
     expect(() => parsePrivacyDocs(mutate('### Enable restricted models', '### Something else'))).toThrow(
       PrivacyTableError,
     )
@@ -213,7 +205,7 @@ describe('parsePrivacyDocs fails closed', () => {
     ['the colon outside the bold text', '- **DeepSeek V4.1 Flash and V4 Pro**: select **Global** under **Regions**.'],
     ['an asterisk list marker', '* **DeepSeek V4.1 Flash and V4 Pro:** select **Global** under **Regions**.'],
     ['no bold label', '- DeepSeek V4.1 Flash and V4 Pro: select **Global** under **Regions**.'],
-  ])('on a reformatted restricted-models bullet with %s, which would drop a region rule', (_label, bullet) => {
+  ])('on a reformatted restricted-models bullet with %s, which would drop a rule', (_label, bullet) => {
     const original = '- **DeepSeek V4.1 Flash and V4 Pro:** select **Global** under **Regions**.'
     expect(() => parsePrivacyDocs(mutate(original, bullet))).toThrow(PrivacyTableError)
   })
@@ -289,43 +281,40 @@ describe('parsePrivacyDocs on region footnotes', () => {
     expect(mdx.split(LONGCAT_ROW)).toHaveLength(2)
   })
 
-  test('the hosting sentence alone gates its target', () => {
-    expect(longcat(footnoteOnly(HOSTING))).toEqual({
-      name: 'LongCat 2.5 Free',
-      retentionDays: 0,
-      ...plain,
-      regionRequirement: true,
-    })
+  test('the hosting sentence is informational: it changes no field', () => {
+    expect(longcat(footnoteOnly(HOSTING))).toEqual({name: 'LongCat 2.5 Free', retentionDays: 0, ...plain})
   })
 
-  test('the Global sentence alone gates its target', () => {
-    expect(longcat(footnoteOnly(REGION))?.regionRequirement).toBe(true)
+  test('the Global sentence is informational: it changes no field', () => {
+    expect(longcat(footnoteOnly(REGION))).toEqual({name: 'LongCat 2.5 Free', retentionDays: 0, ...plain})
   })
 
-  test('a hosting footnote with no restricted-models bullet is still gated', () => {
+  test('the restricted-models Global bullet is informational, with or without the footnote', () => {
     const withoutBullet = mutate(LONGCAT_RESTRICTED, '')
-    expect(longcat(withoutBullet)?.regionRequirement).toBe(true)
-    // Control: without the bullet and without the region sentences, nothing gates LongCat.
-    const ungated = withoutBullet.replace(
-      LONGCAT_FOOTNOTE,
-      () => '- **LongCat 2.5 Free:** ZDR agreement is renewed monthly.',
-    )
-    expect(longcat(ungated)?.regionRequirement).toBe(false)
-  })
-
-  test('the restricted-models bullet alone gates its target', () => {
+    expect(longcat(withoutBullet)).toEqual({name: 'LongCat 2.5 Free', retentionDays: 0, ...plain})
     const bulletOnly = mdx.replace(LONGCAT_FOOTNOTE, () => '- **LongCat 2.5 Free:** ZDR agreement is renewed monthly.')
-    expect(longcat(bulletOnly)?.regionRequirement).toBe(true)
+    expect(longcat(bulletOnly)).toEqual({name: 'LongCat 2.5 Free', retentionDays: 0, ...plain})
   })
 
   test('a hosting sentence names any place', () => {
-    expect(longcat(footnoteOnly('Hosted in Singapore and Hong Kong.'))?.regionRequirement).toBe(true)
+    expect(longcat(footnoteOnly('Hosted in Singapore and Hong Kong.'))).toEqual({
+      name: 'LongCat 2.5 Free',
+      retentionDays: 0,
+      ...plain,
+    })
   })
 
-  test('an availability sentence is the one the API can confirm, and does not set the docs-only gate', () => {
-    const row = longcat(footnoteOnly(AVAILABILITY))
-    expect(row?.availabilityLimited).toBe(true)
-    expect(row?.regionRequirement).toBe(false)
+  test('an availability sentence still limits its target', () => {
+    expect(longcat(footnoteOnly(AVAILABILITY))).toEqual({
+      name: 'LongCat 2.5 Free',
+      retentionDays: 0,
+      ...plain,
+      availabilityLimited: true,
+    })
+  })
+
+  test('a hosting sentence next to an availability sentence still limits its target', () => {
+    expect(longcat(footnoteOnly(`${HOSTING} ${AVAILABILITY}`))?.availabilityLimited).toBe(true)
   })
 
   test('an unknown sentence next to them still throws the unmapped-sentence error', () => {
@@ -562,10 +551,17 @@ describe('parsePrivacyDocs resolves labels by exact name or a reviewed mapping',
   })
 
   test('with the Hy4 row present the same footnote reaches only that row', () => {
-    const rows = rowsByName(addHy4Footnote(mdx))
-    expect(rows.get('Hy4')?.regionRequirement).toBe(true)
-    expect(rows.get('Hy4 preview')?.regionRequirement).toBe(false)
-    expect(rows.get('Hy4 flash Free')?.regionRequirement).toBe(false)
+    const rows = rowsByName(
+      mdx.replace(
+        '- **Grok 4.7:**',
+        () => `- **Hy4:** Availability is limited to regions permitted by Tencent.\n- **Grok 4.7:**`,
+      ),
+    )
+    expect(rows.get('Hy4')?.availabilityLimited).toBe(true)
+    expect(rows.get('Hy4 preview')?.availabilityLimited).toBe(false)
+    expect(rows.get('Hy4 flash Free')?.availabilityLimited).toBe(false)
+    // A hosting sentence is informational: it parses and changes no row.
+    expect(rowsByName(addHy4Footnote(mdx))).toEqual(rowsByName(mdx))
   })
 
   test('the DeepSeek family label reaches both DeepSeek rows through the reviewed mapping', () => {
@@ -674,7 +670,6 @@ describe('parsePrivacyDocs on per-model usage notices', () => {
   test('the page states Beam Free’s region limit in the "Not available in <places>." form', () => {
     expect(BEAM).toContain('Free for a limited time. Not available in Angola, Belarus')
     expect(beam(mdx)?.availabilityLimited).toBe(true)
-    expect(beam(mdx)?.regionRequirement).toBe(false)
   })
 
   test('with the notice removed the page says nothing about Beam Free’s region', () => {
@@ -1051,7 +1046,7 @@ describe('parsePrivacyDocs resolves a family mapping only where the page uses it
   test('a family member retiring does not block the refresh when no text uses the family label', () => {
     const {beam, flash, pro} = beamAndFlash(retiredAndRewritten())
     expect(pro).toBeUndefined()
-    expect(flash).toMatchObject({agreementExpiry: '2026-11-30', regionRequirement: true})
+    expect(flash).toMatchObject({agreementExpiry: '2026-11-30'})
     expect(beam?.availabilityLimited).toBe(true)
   })
 

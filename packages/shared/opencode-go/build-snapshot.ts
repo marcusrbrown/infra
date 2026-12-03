@@ -11,7 +11,7 @@ export {DOCS_NAME_ALIASES, normalizeModelName}
 /**
  * Build the privacy snapshot from the two sources, with the most restrictive value winning:
  *
- * - the docs page (`console/go.mdx`) has retention days, the agreement expiry and the workspace Global rule;
+ * - the docs page (`console/go.mdx`) has retention days, the agreement expiry and the availability limits;
  * - the live models list has `training`, `zdr` and `limited_regions` for every model.
  *
  * A model is cleared only when neither source objects, and only a model both sources know gets an entry. A model
@@ -32,7 +32,7 @@ export type SnapshotFact = 'zeroRetention' | 'trainsOnData' | 'regionGated'
 /**
  * Where the two sources differ on a fact. `conflict`: both state it and they disagree. `api-only`: the API
  * restricts the model and the page makes no statement about that fact. The snapshot holds the restrictive value
- * either way. Not reported: the docs-only Global rule and agreement expiry, which the API cannot state by design.
+ * either way. Not reported: the agreement expiry, which the API cannot state by design.
  */
 export interface Disagreement {
   id: string
@@ -241,8 +241,9 @@ export function buildSnapshot(
       zeroRetention: model.zdr && docsZeroRetention,
       // Either source granting training use is enough.
       trainsOnData: model.training || row.trainingGranted,
-      // Either source restricting the model's regions is enough.
-      regionGated: model.limitedRegions || row.availabilityLimited || row.regionRequirement,
+      // Either source restricting the model's availability by country or region is enough. Hosting region is not
+      // read here: the workspace Regions setting in the OpenCode console enforces it upstream.
+      regionGated: model.limitedRegions || row.availabilityLimited,
       agreementExpiry: row.agreementExpiry,
     }
     models[id] = entry
@@ -258,7 +259,6 @@ export function buildSnapshot(
       if (row.trainingGranted) report('trainsOnData', 'conflict', 'training: false', 'grants training use')
       else report('trainsOnData', 'api-only', 'training: true', 'no training statement')
     }
-    // `regionRequirement` is not compared: the API's `limited_regions` does not describe workspace regions.
     if (model.limitedRegions !== row.availabilityLimited) {
       if (row.availabilityLimited) {
         report('regionGated', 'conflict', 'limited_regions: false', 'availability limited to permitted regions')

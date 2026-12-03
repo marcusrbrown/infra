@@ -497,6 +497,51 @@ describe('parsePrivacyDocs accounts for every footnote sentence', () => {
   })
 })
 
+describe('parsePrivacyDocs on the Beam Contributor footnote', () => {
+  const kimi = (sentence: string): string => mutate('- **Grok 4.7:**', `- **Kimi K3:** ${sentence}\n- **Grok 4.7:**`)
+  const TRAINING = 'Free in exchange for permission to use your prompts and completions to train models.'
+  const retained = (days: number) =>
+    `Data is retained for ${days} days in accordance with [Reflection's Terms of Service](https://reflection.ai/legal/commercial-terms-of-service).`
+
+  test('the training sentence marks its model as training', () => {
+    expect(rowsByName(kimi(TRAINING)).get('Kimi K3')?.trainingGranted).toBe(true)
+  })
+
+  test('the retention sentence passes when its days match the table', () => {
+    const rows = rowsByName(kimi(`${TRAINING} ${retained(0)}`))
+    expect(rows.get('Kimi K3')).toMatchObject({retentionDays: 0, trainingGranted: true})
+  })
+
+  test('the retention sentence throws when its days differ from the table', () => {
+    expect(() => parsePrivacyDocs(kimi(retained(30)))).toThrow(
+      '"Kimi K3": footnote retention contradicts the table for "Kimi K3"',
+    )
+  })
+
+  test.each([
+    ['a reworded training sentence', 'Free in exchange for permission to use your prompts to train models.'],
+    ['a training sentence with a clause added', `${TRAINING.slice(0, -1)} and to share them.`],
+    [
+      'a retention sentence with a lowercase word in the name',
+      'Data is retained for 0 days in accordance with the Terms.',
+    ],
+    [
+      'a retention sentence with a clause in the name',
+      'Data is retained for 0 days in accordance with Reflection of trains on it.',
+    ],
+    ['a retention sentence with a leading "of"', 'Data is retained for 0 days in accordance with of Service.'],
+    ['a retention sentence with a trailing "of"', 'Data is retained for 0 days in accordance with Terms of.'],
+    ['a retention sentence with another subject', 'Logs are retained for 0 days.'],
+    ['a retention sentence with a wrong verb', 'Data are retained for 0 days.'],
+  ])('a near miss (%s) still throws', (_label, sentence) => {
+    expect(() => parsePrivacyDocs(kimi(sentence))).toThrow(/unmapped footnote sentence/)
+  })
+
+  test('the connector is for the retention sentence only, so a hosting name still takes proper nouns alone', () => {
+    expect(() => parsePrivacyDocs(kimi('Hosted in Republic of Korea.'))).toThrow(/unmapped footnote sentence/)
+  })
+})
+
 describe('parsePrivacyDocs resolves labels by exact name or a reviewed mapping', () => {
   const HY4_ROW = '| Hy4                        | 0 days         |'
   const withoutHy4 = (): string => mutate(`${HY4_ROW}\n`, '')

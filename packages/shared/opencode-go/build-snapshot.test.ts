@@ -87,8 +87,9 @@ describe('buildSnapshot on the pinned page and API response', () => {
     expect(result.excluded).toContainEqual({id: 'beam-free', reason: 'not-zero-retention'})
     expect(result.excluded).toContainEqual({id: 'muse-spark-1.3-contributor', reason: 'trains-on-data'})
     expect(result.excluded).toContainEqual({id: 'iceman-contributor-free', reason: 'trains-on-data'})
+    // The page's Global-region rule and hosting sentences are informational: the workspace Regions setting enforces them.
     for (const id of ['deepseek-v4.1-flash', 'deepseek-v4-pro', 'longcat-2.5-free']) {
-      expect(result.excluded).toContainEqual({id, reason: 'region-gated'})
+      expect(result.eligible).toContain(id)
     }
   })
 
@@ -144,7 +145,6 @@ describe('buildSnapshot combines region with OR', () => {
   test('Beam Free is region-gated by the docs notice and the API together', () => {
     const beam = docs().find(row => row.name === 'Beam Free')
     expect(beam?.availabilityLimited).toBe(true)
-    expect(beam?.regionRequirement).toBe(false)
     expect(entryOf('beam-free')?.regionGated).toBe(true)
   })
 
@@ -157,13 +157,30 @@ describe('buildSnapshot combines region with OR', () => {
   })
 
   test.each([['deepseek-v4.1-flash'], ['deepseek-v4-pro'], ['longcat-2.5-free']])(
-    '%s is region-gated by the docs Global rule alone, while the API says limited_regions false',
+    '%s is not region-gated: the docs Global rule and hosting sentence are informational, and the API says limited_regions false',
     id => {
       const model = live().find(candidate => candidate.id === id)
       expect(model?.limitedRegions).toBe(false)
-      expect(entryOf(id)?.regionGated).toBe(true)
+      expect(entryOf(id)?.regionGated).toBe(false)
     },
   )
+
+  test('a model with a zero-retention row, no training and a hosting sentence is not region-gated', () => {
+    const longcat = entryOf('longcat-2.5-free')
+    expect(longcat).toMatchObject({zeroRetention: true, trainsOnData: false, regionGated: false})
+  })
+
+  test('an API limited_regions true gates a model whose docs row has a hosting sentence', () => {
+    expect(
+      entryOf('longcat-2.5-free', build(docs(), patchLive('longcat-2.5-free', {limitedRegions: true})))?.regionGated,
+    ).toBe(true)
+  })
+
+  test('a docs availability sentence gates a model with a hosting sentence', () => {
+    expect(
+      entryOf('longcat-2.5-free', build(patchDocs('LongCat 2.5 Free', {availabilityLimited: true})))?.regionGated,
+    ).toBe(true)
+  })
 
   test('a docs availability statement gates a model the API calls unrestricted', () => {
     const rows = patchDocs('GLM-5.3', {availabilityLimited: true})
@@ -311,8 +328,8 @@ describe('buildSnapshot joins by normalized name and a reviewed alias', () => {
       expect(ids).toHaveLength(31)
     })
 
-    test('a new unmatched live model and a new Global restriction on an exposed model: the restriction lands', () => {
-      const rows = patchDocs('Kimi K3', {regionRequirement: true})
+    test('a new unmatched live model and a new availability restriction on an exposed model: the restriction lands', () => {
+      const rows = patchDocs('Kimi K3', {availabilityLimited: true})
       const models = [...live(), liveModel('new-model', 'New Model')]
       const result = build(rows, models)
       expect(result.snapshot.models['kimi-k3']?.regionGated).toBe(true)
@@ -414,7 +431,7 @@ describe('buildSnapshot reports where the sources differ', () => {
     ])
   })
 
-  test('the Global workspace rule is docs-only by design and is never reported', () => {
+  test('the Global workspace rule is informational and is never reported', () => {
     const result = build()
     for (const id of ['deepseek-v4.1-flash', 'deepseek-v4-pro', 'longcat-2.5-free']) {
       expect(result.disagreements.filter(d => d.id === id)).toEqual([])

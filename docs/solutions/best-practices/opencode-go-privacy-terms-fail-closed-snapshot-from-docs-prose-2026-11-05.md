@@ -20,7 +20,7 @@ related_components:
 
 ## Context
 
-The cliproxy deploy must expose only OpenCode Go models that keep no data, never train on it and are not region-gated. A model is region-gated when either source says its availability depends on region: countries refused, availability limited to permitted regions, a stated hosting location, or a workspace Global-region requirement. Two upstream sources carry these terms, and neither carries all of them:
+The cliproxy deploy must expose only OpenCode Go models that keep no data, never train on it and are not region-gated. A model is region-gated when either source says its availability depends on region: countries refused or availability limited to permitted regions. Hosting region is enforced by the workspace Regions setting in the OpenCode console, so the page's hosting location and Global-region sentences are informational. Two upstream sources carry these terms, and neither carries all of them:
 
 - **The public Go model list** (`GO_LIVE_MODELS_URL` in `packages/shared/opencode-go/live-models.ts`): per model, a `go` object with three booleans: `training`, `zdr` (zero data retention) and `limited_regions` (some countries are refused).
 - **The docs page** `console/go.mdx` in the upstream repository: a Privacy table, footnotes, "Enable restricted models" bullets and Usage limits notices. It has no model ids.
@@ -42,15 +42,15 @@ const entry = {
   zeroRetention: model.zdr && docsZeroRetention,
   // Either source granting training use is enough.
   trainsOnData: model.training || row.trainingGranted,
-  // Either source restricting the model's regions is enough.
-  regionGated: model.limitedRegions || row.availabilityLimited || row.regionRequirement,
+  // Either source restricting the model's availability is enough.
+  regionGated: model.limitedRegions || row.availabilityLimited,
   agreementExpiry: row.agreementExpiry,
 }
 ```
 
 - **Retention:** `zeroRetention` needs the list's `zdr: true` and a `0 days` row on the page.
-- **Region:** the page supplies two signals. `availabilityLimited` comes from the footnote `Availability is limited to regions permitted by …` and from the usage-limits notice `Not available in <places>.`. `regionRequirement` comes from the workspace Global-region rule and from `Hosted in <place>.`.
-- **Page only:** retention days, the agreement expiry date and the Global-region rule. The list's `limited_regions` is a different fact. A fact only one source can state is not a disagreement; where both state a fact and differ, the PR body lists the model and fact.
+- **Region:** `availabilityLimited` comes from the footnote `Availability is limited to regions permitted by …` and from the usage-limits notice `Not available in <places>.`. `Hosted in <place>.` and the Global-region rule are accepted by exact text and change nothing; reworded text still throws.
+- **Page only:** retention days and the agreement expiry date. The list's `limited_regions` is a different fact. A fact only one source can state is not a disagreement; where both state a fact and differ, the PR body lists the model and fact.
 - **Check the page before calling a fact API-only.** Beam Free's region limit was first treated as API-only, but the page states it in a usage notice. With the list flipped to `limited_regions: false`, the builder wrote `regionGated: false` and reported nothing. The parser now reads the notice.
 - **Join by normalized name** (case, whitespace, hyphens) plus the reviewed `DOCS_NAME_ALIASES` map in `model-names.ts`, never by prefix: `Hy4` is a prefix of `Hy4 preview` and `Hy4 flash Free`.
 

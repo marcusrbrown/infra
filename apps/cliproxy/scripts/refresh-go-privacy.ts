@@ -23,7 +23,7 @@ import {
 } from '@marcusrbrown/infra-shared/opencode-go/parse-privacy-table'
 
 // Refreshes packages/shared/opencode-go/privacy-snapshot.json from two sources: anomalyco/opencode
-// `console/go.mdx` (retention days, agreement expiry, workspace Global rule) and the live Go models list
+// `console/go.mdx` (retention days, agreement expiry, training and availability footnotes) and the live Go models list
 // (`training`, `zdr`, `limited_regions` for every model).
 //
 // It resolves the `dev` head SHA (no token), fetches go.mdx at exactly that SHA and the live models list (no token),
@@ -309,8 +309,9 @@ export function renderPrBody(
   lines.push(
     '',
     'The snapshot takes the more restrictive value of the two sources for every fact. The two lists below are where ' +
-      'the sources differ, so you can check which one is right. The Global-region rule and agreement expiry are ' +
-      'stated on the page only (the API field means something else), so they are never listed here.',
+      'the sources differ, so you can check which one is right. The agreement expiry is stated ' +
+      'on the page only, so it is never listed here. Hosting-region statements on the page are not read as ' +
+      'restrictions: the workspace Regions setting in the OpenCode console enforces them.',
   )
   section(
     'Sources disagree',

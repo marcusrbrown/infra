@@ -202,12 +202,10 @@ describe('classification over the pinned fixtures', () => {
     expect(snapshot.invalid).toEqual([])
   })
 
-  test('the eligible set is non-empty and has no DeepSeek model', () => {
-    expect(result.eligible.length).toBeGreaterThan(0)
-    expect(result.eligible.filter(id => id.startsWith('deepseek'))).toEqual([])
-    for (const id of live.filter(id => id.startsWith('deepseek'))) {
-      expect(result.excluded).toContainEqual({id, reason: 'region-gated'})
-    }
+  test('the DeepSeek models are eligible: the page’s Global-region rule does not gate them', () => {
+    const deepseek = live.filter(id => id.startsWith('deepseek'))
+    expect(deepseek.length).toBeGreaterThan(0)
+    for (const id of deepseek) expect(result.eligible).toContain(id)
   })
 
   test('models that train, retain or are region-gated stay out', () => {
@@ -229,10 +227,10 @@ describe('classification over the pinned fixtures', () => {
     expect(result.eligible).toContain('hy4-flash-free')
   })
 
-  test('beam-free and longcat-2.5-free stay out through their own gates', () => {
+  test('beam-free stays out through its own gate, and longcat-2.5-free (hosting sentence only) is eligible', () => {
     const reasons = new Map(result.excluded.map(e => [e.id, e.reason]))
     expect(reasons.get('beam-free')).toBe('not-zero-retention')
-    expect(reasons.get('longcat-2.5-free')).toBe('region-gated')
+    expect(result.eligible).toContain('longcat-2.5-free')
   })
 
   test.each([

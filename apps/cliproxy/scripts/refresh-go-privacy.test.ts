@@ -596,7 +596,7 @@ describe('refreshGoPrivacy: the PR body reports where the sources differ', () =>
     expect(body.split('\n').filter(line => line.includes('New') || line.includes('# GLM'))).toHaveLength(2)
   })
 
-  it('does not report the docs-only Global rule', async () => {
+  it('does not report the informational Global rule', async () => {
     const h = harness(staleSnapshot().snapshot)
     await run(h)
     const body = readFileSync(h.bodyPath, 'utf8')
@@ -695,7 +695,7 @@ describe('refreshGoPrivacy: a live model with no privacy fields is left out and 
 
     it.each([
       ['not zero retention', 'beam-free'],
-      ['region-gated', 'longcat-2.5-free'],
+      ['region-gated and trains on data', 'muse-spark-1.3-contributor'],
       ['not zero retention (55 days)', 'gemini-4-argon'],
       ['trains on data', 'iceman-contributor-free'],
     ])(
@@ -822,6 +822,11 @@ describe('refreshGoPrivacy: a model one source does not know is left out and rep
     body.data.push({...body.data[0], id, name})
     return JSON.stringify(body)
   }
+  const KIMI_FOOTNOTE = '- **DeepSeek:** ZDR agreement'
+  const withKimiLimit = MDX.replace(
+    KIMI_FOOTNOTE,
+    () => `- **Kimi K3:** Availability is limited to regions permitted by Moonshot.\n${KIMI_FOOTNOTE}`,
+  )
   const KIMI_BULLET = '- **LongCat 2.5 Free:** select'
   const withKimiGlobal = MDX.replace(
     KIMI_BULLET,
@@ -905,10 +910,11 @@ describe('refreshGoPrivacy: a model one source does not know is left out and rep
     expect(body).toContain('### Left out of the snapshot (2)')
   })
 
-  it('a new unmatched model plus a new Global restriction on an exposed model: the restriction reaches the snapshot', async () => {
+  it('a new unmatched model plus a new availability limit on an exposed model: the restriction reaches the snapshot', async () => {
+    expect(withKimiLimit).not.toBe(MDX)
     const committed = tableAt(OLD_SHA)
     expect(committed.models['kimi-k3']?.regionGated).toBe(false)
-    const h = harness(committed, {mdx: withKimiGlobal, live: addLive('new-model', 'New Model')})
+    const h = harness(committed, {mdx: withKimiLimit, live: addLive('new-model', 'New Model')})
     const {lines, done} = runLogged(h)
 
     const result = await done
@@ -922,6 +928,15 @@ describe('refreshGoPrivacy: a model one source does not know is left out and rep
     expect(body).toContain('now zero retention: yes, trains on data: no, region-gated: yes')
     expect(body).toContain('- live model `new-model` named `New Model`: no Privacy row on the page')
     expect(lines).toEqual(['left out: live model `new-model` named `New Model`: no Privacy row on the page'])
+  })
+
+  it('a new Global-region rule on an exposed model is informational: the model stays cleared', async () => {
+    expect(withKimiGlobal).not.toBe(MDX)
+    const committed = tableAt(OLD_SHA)
+    const h = harness(committed, {mdx: withKimiGlobal})
+    await runLogged(h).done
+    const written = JSON.parse(readFileSync(h.snapshotPath, 'utf8')) as PrivacySnapshot
+    expect(written.models['kimi-k3']?.regionGated).toBe(false)
   })
 
   it('still throws when the join is ambiguous, and writes nothing', async () => {

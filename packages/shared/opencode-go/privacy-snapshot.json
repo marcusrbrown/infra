@@ -3,7 +3,7 @@
   "source": {
     "repo": "anomalyco/opencode",
     "path": "services/site/src/docs/content/console/go.mdx",
-    "commit": "673594b7c2f7759916e03995fc6caf5ed77fc451"
+    "commit": "cb0fa62ee47943812be69f186ad52922e2c1d126"
   },
   "models": {
     "beam-contributor": {
@@ -21,13 +21,13 @@
     "deepseek-v4-pro": {
       "zeroRetention": true,
       "trainsOnData": false,
-      "regionGated": true,
+      "regionGated": false,
       "agreementExpiry": "2026-12-31"
     },
     "deepseek-v4.1-flash": {
       "zeroRetention": true,
       "trainsOnData": false,
-      "regionGated": true,
+      "regionGated": false,
       "agreementExpiry": "2026-12-31"
     },
     "gemini-4-argon": {
@@ -43,6 +43,12 @@
       "agreementExpiry": null
     },
     "glm-5.3-flash": {
+      "zeroRetention": true,
+      "trainsOnData": false,
+      "regionGated": false,
+      "agreementExpiry": null
+    },
+    "glm-5.4": {
       "zeroRetention": true,
       "trainsOnData": false,
       "regionGated": false,
@@ -111,7 +117,7 @@
     "longcat-2.5": {
       "zeroRetention": true,
       "trainsOnData": false,
-      "regionGated": true,
+      "regionGated": false,
       "agreementExpiry": null
     },
     "mimo-v2.6-flash": {
@@ -133,6 +139,12 @@
       "agreementExpiry": null
     },
     "minimax-m3.1-flash": {
+      "zeroRetention": true,
+      "trainsOnData": false,
+      "regionGated": false,
+      "agreementExpiry": null
+    },
+    "minimax-m4": {
       "zeroRetention": true,
       "trainsOnData": false,
       "regionGated": false,

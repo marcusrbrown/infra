@@ -16,7 +16,7 @@ services:
       - umami
 
   umami:
-    image: umamisoftware/umami:3.5.0@sha256:0e7895d368e94b1b1dbd45eae4e2fb093ffbabfe498473579da4d7c7f3fe6c6c
+    image: umamisoftware/umami:3.5.1@sha256:d7cede5d0b2385330c6dbd8951b8dff0230b8788aac40e21cf2c41903ee745cd
     restart: unless-stopped
     env_file:
       - path: .env

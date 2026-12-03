@@ -3,12 +3,12 @@
   "source": {
     "repo": "anomalyco/opencode",
     "path": "services/site/src/docs/content/console/go.mdx",
-    "commit": "030291b29556ee6599de3049c146b7c90e751690"
+    "commit": "673594b7c2f7759916e03995fc6caf5ed77fc451"
   },
   "models": {
-    "beam-free": {
+    "beam-contributor": {
       "zeroRetention": false,
-      "trainsOnData": false,
+      "trainsOnData": true,
       "regionGated": true,
       "agreementExpiry": null
     },

@@ -3,7 +3,7 @@
   "source": {
     "repo": "anomalyco/opencode",
     "path": "services/site/src/docs/content/console/go.mdx",
-    "commit": "44344bd22d37da2dd6098e8d4b8b0236a3e143e0"
+    "commit": "030291b29556ee6599de3049c146b7c90e751690"
   },
   "models": {
     "beam-free": {
@@ -78,7 +78,7 @@
       "regionGated": false,
       "agreementExpiry": null
     },
-    "hy4-flash-free": {
+    "hy4-flash": {
       "zeroRetention": true,
       "trainsOnData": false,
       "regionGated": false,
@@ -93,12 +93,6 @@
     "iceman-contributor-free": {
       "zeroRetention": false,
       "trainsOnData": true,
-      "regionGated": false,
-      "agreementExpiry": null
-    },
-    "kimi-k2.7-code": {
-      "zeroRetention": true,
-      "trainsOnData": false,
       "regionGated": false,
       "agreementExpiry": null
     },
@@ -180,7 +174,7 @@
       "regionGated": false,
       "agreementExpiry": null
     },
-    "step-5-preview": {
+    "step-5": {
       "zeroRetention": true,
       "trainsOnData": false,
       "regionGated": false,

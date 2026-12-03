@@ -346,6 +346,11 @@ function parseAgreementDate(raw: string, label: string): string {
 
 /** A proper-noun phrase such as "Anthropic's Data Policies": capitalized words only, so no clause can hide in it. */
 const NAME = String.raw`[A-Z][A-Za-z\d]*(?:['’]s)?(?: [A-Z][A-Za-z\d]*(?:['’]s)?)*`
+/**
+ * A NAME that may join capitalized words with a lowercase "of", as in "Reflection's Terms of Service". The connector
+ * sits between two capitalized words only, so it cannot lead, trail or carry any other lowercase text.
+ */
+const NAME_WITH_OF = String.raw`[A-Z][A-Za-z\d]*(?:['’]s)?(?:(?: of)? [A-Z][A-Za-z\d]*(?:['’]s)?)*`
 
 /** Sentences that change no field. Exact text: reworded text is new text and throws. */
 const INFORMATIONAL_SENTENCES: ReadonlySet<string> = new Set([
@@ -356,13 +361,14 @@ const INFORMATIONAL_SENTENCES: ReadonlySet<string> = new Set([
 const TRAINING_SENTENCES: ReadonlySet<string> = new Set([
   'Heavily discounted token pricing in exchange for permission to use your prompts and completions to train future Meta models.',
   'Free for a limited time in exchange for permission to use your prompts and completions to improve the model.',
+  'Free in exchange for permission to use your prompts and completions to train models.',
 ])
 const GLOBAL_REGION_SENTENCE = 'Requires **Global** regions in your workspace privacy settings.'
 
 const RETAINED_ABUSE_SENTENCE =
   /^Abuse monitoring logs are generated for all API feature usage and retained for up to (\d+) days\.$/
 const RETAINED_REQUESTS_SENTENCE = new RegExp(
-  String.raw`^Requests are retained for (?:up to )?(\d+) days(?: for abuse monitoring)?(?: in accordance with ${NAME})?\.$`,
+  String.raw`^(?:Requests are|Data is) retained for (?:up to )?(\d+) days(?: for abuse monitoring)?(?: in accordance with ${NAME_WITH_OF})?\.$`,
 )
 const AVAILABILITY_SENTENCE = new RegExp(String.raw`^Availability is limited to regions permitted by ${NAME}\.$`)
 const HOSTED_SENTENCE = new RegExp(String.raw`^Hosted in ${NAME}(?: and ${NAME})?\.$`)

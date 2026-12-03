@@ -15,7 +15,7 @@ Agent runs in the operator's own repositories and organisation, and the operator
 
 ## What a trace contains
 
-A trace records one agent run. It holds the prompts, the model output, the tool calls with their inputs and results, and the run identity (the sender group, the repository and the run ID).
+A trace records one agent run. It holds the prompts, the model output, the tool calls with their inputs and results, and the run identity (the sender group, the repository and the run ID). A trace from the operator's workstation has no run ID; its repository is the owner and name of the checkout's `origin` remote.
 
 A trace can therefore contain anything the agent read or produced during the run. That includes source code, and it includes secrets and other people's text if they appeared in a file, a command's output or an issue the agent read. Nothing removes them before storage.
 

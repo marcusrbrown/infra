@@ -710,6 +710,27 @@ describe('repo conventions', () => {
     expect(offenders).toEqual([])
   })
 
+  it('internal workspace dependencies use the `workspace:` protocol', async () => {
+    const manifests = await Promise.all(
+      listPackageJsonFiles().map(async file => ({
+        file: relative(REPO_ROOT, file),
+        json: (await Bun.file(file).json()) as Record<string, unknown>,
+      })),
+    )
+    const internalNames = new Set(manifests.map(({json}) => json.name))
+    const offenders: string[] = []
+    for (const {file, json} of manifests) {
+      for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
+        for (const [name, specifier] of Object.entries((json[field] ?? {}) as Record<string, string>)) {
+          if (internalNames.has(name) && !specifier.startsWith('workspace:')) {
+            offenders.push(`${file}: ${field}.${name} is "${specifier}", expected a "workspace:" specifier`)
+          }
+        }
+      }
+    }
+    expect(offenders).toEqual([])
+  })
+
   it("apps/keeweb/config/config.json has settings.dropboxSecret === ''", async () => {
     const configPath = resolve(REPO_ROOT, 'apps/keeweb/config/config.json')
     const config = (await Bun.file(configPath).json()) as {

@@ -2,6 +2,8 @@ import type {goke} from 'goke'
 
 import {z} from 'zod'
 
+import {getAppLocalDeployCommand, type LocalDeployCommand} from '../../lib/local-deploy'
+
 declare const process: {
   env: Record<string, string | undefined>
   exitCode?: number
@@ -80,6 +82,14 @@ export function getGatewayDeployEnv(): Record<string, string> {
   }
 }
 
+/** `bun --env-file=/dev/null run src/deploy.ts` in `apps/gateway`; a `.env` there never reaches the script (see lib/local-deploy). */
+export function getGatewayLocalDeployCommand(
+  options: {forceRecreate: boolean},
+  appDir = 'apps/gateway',
+): LocalDeployCommand {
+  return getAppLocalDeployCommand(appDir, options.forceRecreate ? ['--force-recreate'] : [])
+}
+
 export function validateGatewayRemotePreconditions(): void {
   if (!Bun.which('gh')) {
     throw new Error('gh CLI is required for remote deploy. Install gh and run `gh auth login`.')
@@ -122,24 +132,19 @@ export function registerGatewayDeploy(cli: CliInstance): void {
     .example('infra gateway deploy --local')
     .action(async options => {
       if (options.local) {
-        const command = [
-          'bun',
-          'run',
-          '--cwd',
-          'apps/gateway',
-          'deploy',
-          ...(options.forceRecreate ? ['--force-recreate'] : []),
-        ]
+        const {argv: command, cwd} = getGatewayLocalDeployCommand({forceRecreate: options.forceRecreate})
 
         if (options.dryRun) {
           console.log('Dry run: local gateway deploy')
           console.log(`- command: ${command.join(' ')}`)
+          console.log(`- cwd: ${cwd}`)
           return
         }
 
         const env = getGatewayDeployEnv()
 
         const child = Bun.spawn(command, {
+          cwd,
           env,
           stdout: 'inherit',
           stderr: 'inherit',

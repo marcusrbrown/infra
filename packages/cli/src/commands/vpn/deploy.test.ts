@@ -1,7 +1,9 @@
+import {readFileSync} from 'node:fs'
 import {resolve} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test'
 
-import {getVpnDeployEnv, validateVpnRemotePreconditions} from './deploy'
+import {RELEASE_INPUT_NAME, runStubDeploy, SENTINEL_NAME} from '../../lib/local-deploy-fixture'
+import {getVpnDeployEnv, getVpnLocalDeployCommand, validateVpnRemotePreconditions} from './deploy'
 
 const cliDir = resolve(import.meta.dir, '../../..')
 
@@ -204,5 +206,49 @@ describe('vpn deploy', () => {
       expect(exitCode).toBe(0)
       expect(stdout).toContain('--force-server-key')
     })
+  })
+})
+
+describe('getVpnLocalDeployCommand', () => {
+  const packageScripts = (
+    JSON.parse(readFileSync(resolve(import.meta.dir, '../../../../..', 'apps/vpn/package.json'), 'utf8')) as {
+      scripts: Record<string, string>
+    }
+  ).scripts
+
+  it('runs the entry point under --env-file=/dev/null from apps/vpn by default', () => {
+    expect(getVpnLocalDeployCommand({forceServerKey: false})).toEqual({
+      argv: [process.execPath, '--env-file=/dev/null', 'run', 'src/deploy.ts'],
+      cwd: 'apps/vpn',
+    })
+  })
+
+  it('runs the same entry point as the package deploy script', () => {
+    expect(packageScripts.deploy).toBe('bun run src/deploy.ts')
+  })
+
+  it('passes --force-server-key after the script name', async () => {
+    const command = getVpnLocalDeployCommand({forceServerKey: true})
+    expect(command.argv).toEqual([
+      process.execPath,
+      '--env-file=/dev/null',
+      'run',
+      'src/deploy.ts',
+      '--force-server-key',
+    ])
+
+    const report = await runStubDeploy(({dir}) => getVpnLocalDeployCommand({forceServerKey: true}, dir), {})
+    expect(report.args).toEqual(['--force-server-key'])
+  })
+
+  it('does not hand a .env in the deploy directory to the deploy script', async () => {
+    const report = await runStubDeploy(({dir}) => getVpnLocalDeployCommand({forceServerKey: false}, dir), {
+      VPN_HOST: 'vpn.example.test',
+    })
+
+    expect(report.exitCode).toBe(0)
+    expect(report.env[SENTINEL_NAME]).toBeUndefined()
+    expect(report.env[RELEASE_INPUT_NAME]).toBeUndefined()
+    expect(report.env.VPN_HOST).toBe('vpn.example.test')
   })
 })

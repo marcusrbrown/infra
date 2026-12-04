@@ -1,8 +1,9 @@
 import type {DeployDeps} from './deploy'
-
 import {describe, expect, it} from 'bun:test'
 
+import {RELEASE_INPUT_NAME, runStubDeploy, SENTINEL_NAME} from '../../lib/local-deploy-fixture'
 import {
+  getLocalDeployCommand,
   getLocalDeployEnv,
   resolveLocalDeployScriptPath,
   TRACES_LOCAL_DEPLOY_ENV,
@@ -203,7 +204,7 @@ describe('tracesDeployAction: --local', () => {
 
     expect(spawned).toEqual([
       {
-        command: ['bun', SCRIPT],
+        command: [process.execPath, '--env-file=/dev/null', SCRIPT],
         env: {
           PATH: '/usr/bin',
           HOME: '/home/op',
@@ -238,7 +239,7 @@ describe('tracesDeployAction: --local', () => {
 
     const output = lines.join('\n')
     expect(spawned).toEqual([])
-    expect(output).toContain(`- command: bun ${SCRIPT}`)
+    expect(output).toContain(`- command: ${process.execPath} --env-file=/dev/null ${SCRIPT}`)
     expect(output).toContain('TRACES_POSTGRES_PASSWORD')
     expect(output).not.toContain('placeholder-password-value')
     expect(output).not.toContain(IMAGE)
@@ -264,5 +265,56 @@ describe('tracesDeployAction: --local', () => {
     const {deps} = makeDeps({}, 3)
 
     await expect(tracesDeployAction({local: true, dryRun: false}, deps)).rejects.toThrow('exit code 3')
+  })
+})
+
+describe('getLocalDeployCommand', () => {
+  it('runs the script by path under --env-file=/dev/null and keeps the working directory', () => {
+    expect(getLocalDeployCommand(SCRIPT)).toEqual([process.execPath, '--env-file=/dev/null', SCRIPT])
+  })
+
+  it('does not hand a .env in the working directory to the deploy script', async () => {
+    const report = await runStubDeploy(
+      ({dir, scriptPath}) => ({argv: getLocalDeployCommand(scriptPath), cwd: dir}),
+      getLocalDeployEnv({
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        SSH_AUTH_SOCK: '/tmp/agent.sock',
+        TRACES_COLLECTOR_IMAGE: IMAGE,
+        TRACES_HOST: 'traces.example.test',
+      }),
+    )
+
+    expect(report.exitCode).toBe(0)
+    expect(report.env[SENTINEL_NAME]).toBeUndefined()
+    expect(report.env[RELEASE_INPUT_NAME]).toBeUndefined()
+    expect(report.env.TRACES_HOST).toBe('traces.example.test')
+  })
+
+  it('runs on the Bun that runs the CLI when another bun is first on PATH', async () => {
+    const report = await runStubDeploy(
+      ({dir, scriptPath}) => ({argv: getLocalDeployCommand(scriptPath), cwd: dir}),
+      {TRACES_HOST: 'traces.example.test'},
+      {fakeBunFirstOnPath: true},
+    )
+
+    expect(report.fakeBunCalled).toBe(false)
+    expect(report.ran).toBe(true)
+    expect(report.env.TRACES_HOST).toBe('traces.example.test')
+  })
+
+  it('leaves a deploy input that is unset out of the child environment instead of forwarding an empty string', async () => {
+    const report = await runStubDeploy(
+      ({dir, scriptPath}) => ({argv: getLocalDeployCommand(scriptPath), cwd: dir}),
+      getLocalDeployEnv({
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        SSH_AUTH_SOCK: '/tmp/agent.sock',
+        TRACES_COLLECTOR_IMAGE: IMAGE,
+      }),
+    )
+
+    expect(report.exitCode).toBe(0)
+    expect('TRACES_LANGFUSE_PUBLIC_KEY' in report.env).toBe(false)
   })
 })

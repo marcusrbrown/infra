@@ -290,7 +290,7 @@ describe('getDashboardLocalDeployCommand', () => {
 
   it('runs the entry point from apps/dashboard by default', () => {
     expect(getDashboardLocalDeployCommand()).toEqual({
-      argv: ['bun', '--no-env-file', 'run', 'src/deploy.ts'],
+      argv: [process.execPath, '--env-file=/dev/null', 'run', 'src/deploy.ts'],
       cwd: 'apps/dashboard',
     })
   })

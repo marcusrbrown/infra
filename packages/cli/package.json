@@ -47,7 +47,7 @@
     "yaml": "2.9.1"
   },
   "engines": {
-    "bun": ">=1.0.0"
+    "bun": ">=1.0.31"
   },
   "publishConfig": {
     "access": "public",

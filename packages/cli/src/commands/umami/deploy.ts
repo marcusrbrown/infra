@@ -2,6 +2,8 @@ import type {goke} from 'goke'
 
 import {z} from 'zod'
 
+import {getAppLocalDeployCommand, type LocalDeployCommand} from '../../lib/local-deploy'
+
 declare const process: {
   env: Record<string, string | undefined>
   exitCode?: number
@@ -45,6 +47,11 @@ export function getUmamiDeployEnv(): Record<string, string> {
   }
 }
 
+/** `bun --no-env-file run src/deploy.ts` in `apps/umami`; a `.env` there never reaches the script (see lib/local-deploy). */
+export function getUmamiLocalDeployCommand(appDir = 'apps/umami'): LocalDeployCommand {
+  return getAppLocalDeployCommand(appDir)
+}
+
 export function validateUmamiRemotePreconditions(): void {
   if (!Bun.which('gh')) {
     throw new Error('gh CLI is required for remote deploy. Install gh and run `gh auth login`.')
@@ -83,17 +90,19 @@ export function registerUmamiDeploy(cli: CliInstance): void {
     .example('infra umami deploy --local')
     .action(async options => {
       if (options.local) {
-        const command = ['bun', 'run', '--cwd', 'apps/umami', 'deploy']
+        const {argv: command, cwd} = getUmamiLocalDeployCommand()
 
         if (options.dryRun) {
           console.log('Dry run: local umami deploy')
           console.log(`- command: ${command.join(' ')}`)
+          console.log(`- cwd: ${cwd}`)
           return
         }
 
         const env = getUmamiDeployEnv()
 
         const child = Bun.spawn(command, {
+          cwd,
           env,
           stdout: 'inherit',
           stderr: 'inherit',

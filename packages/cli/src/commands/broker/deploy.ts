@@ -3,6 +3,7 @@ import type {goke} from 'goke'
 import {existsSync} from 'node:fs'
 import {join} from 'node:path'
 import {z} from 'zod'
+import {getScriptLocalDeployArgv} from '../../lib/local-deploy'
 import {findRepoRoot} from '../../lib/repo-root'
 
 const REPO = 'marcusrbrown/infra'
@@ -13,6 +14,11 @@ type CliInstance = ReturnType<typeof goke>
 
 export function resolveLocalDeployScriptPath(): string {
   return join(findRepoRoot(), 'apps', 'broker', 'src', 'deploy.ts')
+}
+
+/** `bun --no-env-file <script>`: a `.env` in the working directory never reaches the script (see lib/local-deploy). */
+export function getLocalDeployCommand(deployScriptPath: string): string[] {
+  return getScriptLocalDeployArgv(deployScriptPath)
 }
 
 export function getLocalDeployEnv(): Record<string, string> {
@@ -94,7 +100,7 @@ export function registerBrokerDeploy(cli: CliInstance): void {
       if (options.local) {
         const {deployScriptPath} = validateLocalPreconditions()
         const env = getLocalDeployEnv()
-        const command = ['bun', deployScriptPath]
+        const command = getLocalDeployCommand(deployScriptPath)
 
         if (options.dryRun) {
           console.log('Dry run: local broker deploy')

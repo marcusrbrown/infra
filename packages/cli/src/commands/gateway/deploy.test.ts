@@ -1,7 +1,9 @@
+import {readFileSync} from 'node:fs'
 import {resolve} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test'
 
-import {getGatewayDeployEnv, validateGatewayRemotePreconditions} from './deploy'
+import {RELEASE_INPUT_NAME, runStubDeploy, SENTINEL_NAME} from '../../lib/local-deploy-fixture'
+import {getGatewayDeployEnv, getGatewayLocalDeployCommand, validateGatewayRemotePreconditions} from './deploy'
 
 const cliDir = resolve(import.meta.dir, '../../..')
 
@@ -531,5 +533,43 @@ describe('gateway deploy', () => {
       expect(exitCode).toBe(0)
       expect(stdout).toContain('--force-recreate')
     })
+  })
+})
+
+describe('getGatewayLocalDeployCommand', () => {
+  const packageScripts = (
+    JSON.parse(readFileSync(resolve(import.meta.dir, '../../../../..', 'apps/gateway/package.json'), 'utf8')) as {
+      scripts: Record<string, string>
+    }
+  ).scripts
+
+  it('runs the entry point under --no-env-file from apps/gateway by default', () => {
+    expect(getGatewayLocalDeployCommand({forceRecreate: false})).toEqual({
+      argv: ['bun', '--no-env-file', 'run', 'src/deploy.ts'],
+      cwd: 'apps/gateway',
+    })
+  })
+
+  it('runs the same entry point as the package deploy script', () => {
+    expect(packageScripts.deploy).toBe('bun run src/deploy.ts')
+  })
+
+  it('passes --force-recreate after the script name', async () => {
+    const command = getGatewayLocalDeployCommand({forceRecreate: true})
+    expect(command.argv).toEqual(['bun', '--no-env-file', 'run', 'src/deploy.ts', '--force-recreate'])
+
+    const report = await runStubDeploy(({dir}) => getGatewayLocalDeployCommand({forceRecreate: true}, dir), {})
+    expect(report.args).toEqual(['--force-recreate'])
+  })
+
+  it('does not hand a .env in the deploy directory to the deploy script', async () => {
+    const report = await runStubDeploy(({dir}) => getGatewayLocalDeployCommand({forceRecreate: false}, dir), {
+      GATEWAY_HOST: 'gateway.example.test',
+    })
+
+    expect(report.exitCode).toBe(0)
+    expect(report.env[SENTINEL_NAME]).toBeUndefined()
+    expect(report.env[RELEASE_INPUT_NAME]).toBeUndefined()
+    expect(report.env.GATEWAY_HOST).toBe('gateway.example.test')
   })
 })

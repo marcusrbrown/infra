@@ -3,6 +3,7 @@ import type {goke} from 'goke'
 import {existsSync} from 'node:fs'
 import {join} from 'node:path'
 import {z} from 'zod'
+import {getScriptLocalDeployArgv} from '../../lib/local-deploy'
 import {findRepoRoot} from '../../lib/repo-root'
 
 declare const process: {
@@ -85,6 +86,11 @@ export function resolveLocalDeployScriptPath(repoRoot: string): string {
   return join(repoRoot, 'apps', 'traces', 'src', 'deploy.ts')
 }
 
+/** `bun --no-env-file <script>`: a `.env` in the working directory never reaches the script (see lib/local-deploy). */
+export function getLocalDeployCommand(deployScriptPath: string): string[] {
+  return getScriptLocalDeployArgv(deployScriptPath)
+}
+
 /**
  * The environment a local deploy runs with: the process basics, an SSH context, and every deploy input that is set.
  * Nothing else crosses: no sender token, no snapshot token, no account-wide DigitalOcean token.
@@ -144,7 +150,7 @@ export async function tracesDeployAction(options: DeployOptions, deps: DeployDep
     }
 
     const env = getLocalDeployEnv(deps.env)
-    const command = ['bun', deployScriptPath]
+    const command = getLocalDeployCommand(deployScriptPath)
 
     if (options.dryRun) {
       deps.log('Dry run: local traces deploy')

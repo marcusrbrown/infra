@@ -1,7 +1,13 @@
 import {resolve} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test'
 
-import {getLocalDeployEnv, resolveLocalDeployScriptPath, validateRemotePreconditions} from './deploy'
+import {RELEASE_INPUT_NAME, runStubDeploy, SENTINEL_NAME} from '../../lib/local-deploy-fixture'
+import {
+  getLocalDeployCommand,
+  getLocalDeployEnv,
+  resolveLocalDeployScriptPath,
+  validateRemotePreconditions,
+} from './deploy'
 
 const cliDir = resolve(import.meta.dir, '../../..')
 
@@ -216,5 +222,42 @@ describe('cliproxy deploy', () => {
 
       expect(exitCode).not.toBe(0)
     })
+  })
+})
+
+describe('getLocalDeployCommand', () => {
+  it('runs the script by path under --no-env-file and keeps the working directory', () => {
+    expect(getLocalDeployCommand('/work/infra/apps/cliproxy/src/deploy.ts', {forceConfig: false})).toEqual([
+      'bun',
+      '--no-env-file',
+      '/work/infra/apps/cliproxy/src/deploy.ts',
+    ])
+  })
+
+  it('passes --force-config after the script path', async () => {
+    expect(getLocalDeployCommand('/script.ts', {forceConfig: true})).toEqual([
+      'bun',
+      '--no-env-file',
+      '/script.ts',
+      '--force-config',
+    ])
+
+    const report = await runStubDeploy(
+      ({dir, scriptPath}) => ({argv: getLocalDeployCommand(scriptPath, {forceConfig: true}), cwd: dir}),
+      {},
+    )
+    expect(report.args).toEqual(['--force-config'])
+  })
+
+  it('does not hand a .env in the working directory to the deploy script', async () => {
+    const report = await runStubDeploy(
+      ({dir, scriptPath}) => ({argv: getLocalDeployCommand(scriptPath, {forceConfig: false}), cwd: dir}),
+      {CLIPROXY_DOMAIN: 'cliproxy.example.test'},
+    )
+
+    expect(report.exitCode).toBe(0)
+    expect(report.env[SENTINEL_NAME]).toBeUndefined()
+    expect(report.env[RELEASE_INPUT_NAME]).toBeUndefined()
+    expect(report.env.CLIPROXY_DOMAIN).toBe('cliproxy.example.test')
   })
 })

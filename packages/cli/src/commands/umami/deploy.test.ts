@@ -1,7 +1,9 @@
+import {readFileSync} from 'node:fs'
 import {resolve} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
-import {getUmamiDeployEnv, validateUmamiRemotePreconditions} from './deploy'
+import {RELEASE_INPUT_NAME, runStubDeploy, SENTINEL_NAME} from '../../lib/local-deploy-fixture'
+import {getUmamiDeployEnv, getUmamiLocalDeployCommand, validateUmamiRemotePreconditions} from './deploy'
 
 const repoRoot = resolve(import.meta.dir, '../../../../..')
 
@@ -198,5 +200,35 @@ describe('deploy command', () => {
     expect(exitCode).toBe(0)
     expect(stdout).toContain('Dry run')
     expect(stdout).toContain('apps/umami')
+  })
+})
+
+describe('getUmamiLocalDeployCommand', () => {
+  const packageScripts = (
+    JSON.parse(readFileSync(resolve(import.meta.dir, '../../../../..', 'apps/umami/package.json'), 'utf8')) as {
+      scripts: Record<string, string>
+    }
+  ).scripts
+
+  it('runs the entry point under --no-env-file from apps/umami by default', () => {
+    expect(getUmamiLocalDeployCommand()).toEqual({
+      argv: ['bun', '--no-env-file', 'run', 'src/deploy.ts'],
+      cwd: 'apps/umami',
+    })
+  })
+
+  it('runs the same entry point as the package deploy script', () => {
+    expect(packageScripts.deploy).toBe('bun run src/deploy.ts')
+  })
+
+  it('does not hand a .env in the deploy directory to the deploy script', async () => {
+    const report = await runStubDeploy(({dir}) => getUmamiLocalDeployCommand(dir), {
+      UMAMI_DOMAIN: 'umami.example.test',
+    })
+
+    expect(report.exitCode).toBe(0)
+    expect(report.env[SENTINEL_NAME]).toBeUndefined()
+    expect(report.env[RELEASE_INPUT_NAME]).toBeUndefined()
+    expect(report.env.UMAMI_DOMAIN).toBe('umami.example.test')
   })
 })

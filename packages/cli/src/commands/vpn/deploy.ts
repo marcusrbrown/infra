@@ -2,6 +2,8 @@ import type {goke} from 'goke'
 
 import {z} from 'zod'
 
+import {getAppLocalDeployCommand, type LocalDeployCommand} from '../../lib/local-deploy'
+
 declare const process: {
   env: Record<string, string | undefined>
   exitCode?: number
@@ -38,6 +40,11 @@ export function getVpnDeployEnv(): Record<string, string> {
     SSH_AUTH_SOCK: sshAuthSock,
     VPN_HOST: process.env.VPN_HOST ?? '',
   }
+}
+
+/** `bun --no-env-file run src/deploy.ts` in `apps/vpn`; a `.env` there never reaches the script (see lib/local-deploy). */
+export function getVpnLocalDeployCommand(options: {forceServerKey: boolean}, appDir = 'apps/vpn'): LocalDeployCommand {
+  return getAppLocalDeployCommand(appDir, options.forceServerKey ? ['--force-server-key'] : [])
 }
 
 export function validateVpnRemotePreconditions(): void {
@@ -87,24 +94,19 @@ export function registerVpnDeploy(cli: CliInstance): void {
     .example('infra vpn deploy --local')
     .action(async options => {
       if (options.local) {
-        const command = [
-          'bun',
-          'run',
-          '--cwd',
-          'apps/vpn',
-          'deploy',
-          ...(options.forceServerKey ? ['--force-server-key'] : []),
-        ]
+        const {argv: command, cwd} = getVpnLocalDeployCommand({forceServerKey: options.forceServerKey})
 
         if (options.dryRun) {
           console.log('Dry run: local vpn deploy')
           console.log(`- command: ${command.join(' ')}`)
+          console.log(`- cwd: ${cwd}`)
           return
         }
 
         const env = getVpnDeployEnv()
 
         const child = Bun.spawn(command, {
+          cwd,
           env,
           stdout: 'inherit',
           stderr: 'inherit',

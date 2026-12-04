@@ -583,6 +583,41 @@ describe('repo conventions', () => {
     expect(workflows.length).toBeGreaterThan(0)
   })
 
+  it('every create-github-app-token step sets at least one permission- input to read or write', async () => {
+    const violations: Violation[] = []
+    for (const file of listWorkflowFiles('.yaml')) {
+      const parsed = parseYaml(await Bun.file(file).text(), {merge: true}) as {
+        jobs?: Record<string, {steps?: {name?: string; uses?: string; with?: Record<string, unknown>}[]}>
+      }
+      for (const [jobId, job] of Object.entries(parsed.jobs ?? {})) {
+        for (const step of job.steps ?? []) {
+          if (!step.uses?.startsWith('actions/create-github-app-token@')) continue
+          const scoped = Object.entries(step.with ?? {}).some(
+            ([key, value]) => key.startsWith('permission-') && (value === 'read' || value === 'write'),
+          )
+          if (!scoped) {
+            violations.push({
+              file: relative(REPO_ROOT, file),
+              detail: `job '${jobId}' step '${step.name ?? step.uses}' mints an unscoped App token`,
+            })
+          }
+        }
+      }
+    }
+    expect(violations).toEqual([])
+  })
+
+  it('release App token carries contents and pull-requests write only', async () => {
+    const parsed = parseYaml(await Bun.file(resolve(REPO_ROOT, '.github/workflows/release.yaml')).text()) as {
+      jobs?: {release?: {steps?: {id?: string; with?: Record<string, unknown>}[]}}
+    }
+    const step = parsed.jobs?.release?.steps?.find(s => s.id === 'get-app-token')
+    const permissions = Object.fromEntries(
+      Object.entries(step?.with ?? {}).filter(([key]) => key.startsWith('permission-')),
+    )
+    expect(permissions).toEqual({'permission-contents': 'write', 'permission-pull-requests': 'write'})
+  })
+
   it('release workflow uses tokenless npm trusted publishing', async () => {
     const text = await Bun.file(resolve(REPO_ROOT, '.github/workflows/release.yaml')).text()
     const parsed = parseYaml(text) as {
@@ -2895,6 +2930,62 @@ describe('deploy-dashboard.yaml: dispatch/call inputs and job structure', () => 
     const getTokenStep = steps.find(s => s.name === 'Get app token')
     expect(getTokenStep).toBeDefined()
     expect(getTokenStep?.if).toBeUndefined()
+  })
+
+  it('always-run app token is read-only and the checkout does not persist it', async () => {
+    const text = await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()
+    const parsed = parseYaml(text) as {
+      jobs?: {'deploy-dashboard'?: {steps?: {name?: string; uses?: string; with?: Record<string, unknown>}[]}}
+    }
+    const steps = parsed.jobs?.['deploy-dashboard']?.steps ?? []
+    const tokenStep = steps.find(s => s.name === 'Get app token')
+    const checkout = steps.find(s => s.uses?.startsWith('actions/checkout@'))
+    const permissions = Object.fromEntries(
+      Object.entries(tokenStep?.with ?? {}).filter(([key]) => key.startsWith('permission-')),
+    )
+    expect(permissions).toEqual({'permission-contents': 'read'})
+    expect(checkout?.with?.['persist-credentials']).toBe(false)
+  })
+
+  it('write-capable app token is minted only for the audit PR step, with contents and pull-requests write', async () => {
+    const text = await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()
+    const parsed = parseYaml(text) as {
+      jobs?: {
+        'deploy-dashboard'?: {
+          steps?: {
+            name?: string
+            id?: string
+            if?: string
+            env?: Record<string, string>
+            with?: Record<string, unknown>
+          }[]
+        }
+      }
+    }
+    const steps = parsed.jobs?.['deploy-dashboard']?.steps ?? []
+    const mintIndex = steps.findIndex(s => s.id === 'get-audit-app-token')
+    const auditIndex = steps.findIndex(s => s.name === 'Open audit PR for compose pin')
+    const permissions = Object.fromEntries(
+      Object.entries(steps[mintIndex]?.with ?? {}).filter(([key]) => key.startsWith('permission-')),
+    )
+    expect(mintIndex).toBeGreaterThan(-1)
+    expect(auditIndex).toBe(mintIndex + 1)
+    expect(steps[mintIndex]?.if).toBe("inputs.version != ''")
+    expect(steps[auditIndex]?.if).toBe("inputs.version != ''")
+    expect(permissions).toEqual({'permission-contents': 'write', 'permission-pull-requests': 'write'})
+    expect(steps[auditIndex]?.env?.GH_TOKEN).toBe('${' + '{ steps.get-audit-app-token.outputs.token }}')
+  })
+
+  it('audit PR step passes the token to git through step-scoped env config, not git config', async () => {
+    const text = await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()
+    const auditStepIdx = text.indexOf('Open audit PR')
+    expect(auditStepIdx).toBeGreaterThan(-1)
+    const afterAudit = text.slice(auditStepIdx)
+    expect(afterAudit).not.toMatch(/git config[^\n]*extraheader/i)
+    expect(afterAudit).toContain('export GIT_CONFIG_COUNT=1')
+    expect(afterAudit).toContain('export GIT_CONFIG_KEY_0=http.https://github.com/.extraheader')
+    expect(afterAudit).toContain('export GIT_CONFIG_VALUE_0=')
+    expect(afterAudit).toContain('::add-mask::')
   })
 
   it('has top-level permissions: contents: read (project convention — no GITHUB_TOKEN write)', async () => {

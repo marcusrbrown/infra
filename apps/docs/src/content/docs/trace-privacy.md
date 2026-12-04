@@ -11,7 +11,7 @@ This is a single-operator deployment. The person who runs the stack and the pers
 
 ## Who sends traces
 
-Agent runs in the operator's own repositories and organisation, and the operator's own workstation. Each of those three senders has its own group, and a group can send traces only once it holds its own token. Tokens are issued only to these groups. Nobody else is given a token.
+Agent runs in the operator's own repositories, in repositories of the organisations the operator's Fro Bot account administers (`fro-bot` and `bfra-me`), and on the operator's own workstation. There are three sender groups: `marcusrbrown`, `fro-bot` and `workstation`. Four `bfra-me` repositories (`.github`, `ha-addon-repository`, `renovate-action` and `works`) send under the `fro-bot` group. They share one token, which is separate from the token of the other `fro-bot` senders. A group can send traces only once it holds a token. Tokens are issued only to these senders. Nobody else is given a token.
 
 ## What a trace contains
 

@@ -547,11 +547,12 @@ env:
          TRACES_REDIS_PASSWORD, TRACES_MINIO_PASSWORD,
          TRACES_NEXTAUTH_SECRET, TRACES_SALT, TRACES_ENCRYPTION_KEY,
          TRACES_GRAFANA_ADMIN_PASSWORD, TRACES_GRAFANA_SECRET_KEY,
-         TRACES_LANGFUSE_USER_EMAIL, and TRACES_LANGFUSE_USER_PASSWORD
-         configured. TRACES_LANGFUSE_PUBLIC_KEY and
-         TRACES_LANGFUSE_SECRET_KEY (the collector's Application-role
-         key) are set by the operator after the first deploy; report them
-         missing only as a warning. TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY
+         TRACES_DISCORD_WEBHOOK_URL, TRACES_LANGFUSE_USER_EMAIL, and
+         TRACES_LANGFUSE_USER_PASSWORD configured.
+         TRACES_LANGFUSE_PUBLIC_KEY and TRACES_LANGFUSE_SECRET_KEY (the
+         collector's Application-role key) are set by the operator after
+         the first deploy; report them missing only as a warning.
+         TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY
          and TRACES_LANGFUSE_BOOTSTRAP_SECRET_KEY must be ABSENT after
          bootstrap: their presence is a finding. TRACES_DOMAIN and
          TRACES_INGEST_OPEN are repository variables, and

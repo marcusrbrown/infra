@@ -59,7 +59,7 @@ on:
     types: [opened, synchronize, reopened]
 ```
 
-- The job's `if:` at `.github/workflows/renovate-changesets.yaml:16-19` still requires a same-repository head (`head.repo.fork == false`), a PR author equal to the actor, and an actor of `renovate[bot]` or `mrbro-bot[bot]`.
+- The job's `if:` at `.github/workflows/renovate-changesets.yaml:16-19` still requires a head repository that is not a fork (`head.repo.fork == false`), which for this non-fork repository means the PR comes from the repository itself. It also requires a PR author equal to the actor, and an actor of `renovate[bot]` or `mrbro-bot[bot]`.
 - The App token step at `.github/workflows/renovate-changesets.yaml:21-28` still reads `secrets.APPLICATION_ID` and `secrets.APPLICATION_PRIVATE_KEY`. Same-repository `pull_request` runs receive repository secrets; fork runs do not.
 
 Verification:

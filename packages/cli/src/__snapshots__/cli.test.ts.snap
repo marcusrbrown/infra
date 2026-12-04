@@ -106,7 +106,7 @@ Commands:
 
   broker status                                  Show operational health of the credential broker.
     --url [url]                                  Base URL for broker health checks. Falls back to BROKER_DOMAIN, BROKER_HOST, or https://broker.fro.bot.
-    --key [key]                                  Environment variable name holding the broker host. Falls back to BROKER_DOMAIN when omitted.
+    --key [key]                                  Environment variable name holding the broker host. Defaults to BROKER_HOST; falls back to BROKER_DOMAIN, then BROKER_HOST, when that variable is unset.
     --verbose                                    Enable verbose output for all commands
 
   broker deploy                                  Deploy the credential broker. Default mode triggers the GitHub Deploy Broker workflow, while --local runs apps/broker/src/deploy.ts directly with Bun.
@@ -117,7 +117,7 @@ Commands:
     --tail [n]                                   Number of log lines to tail. (default: 100)
     --service [service]                          Docker Compose service name to stream logs from. (default: broker)
     --allow-ci                                   Allow log streaming in CI environments. Logs may contain sensitive broker data. (default: false)
-    --key [key]                                  Environment variable name holding the SSH host. Falls back to BROKER_HOST when omitted.
+    --key [key]                                  Environment variable name holding the SSH host. Defaults to BROKER_HOST; falls back to BROKER_DOMAIN when that variable is unset.
 
   gateway status                                 Show operational health of the gateway deployment via docker compose ps.
     --key [key]                                  Environment variable name holding the SSH host. Falls back to GATEWAY_HOST when omitted.

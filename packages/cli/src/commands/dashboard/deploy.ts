@@ -69,6 +69,28 @@ function formatArgv(argv: string[]): string {
 
 // ─── Env helpers ─────────────────────────────────────────────────────────────
 
+/**
+ * The names a local deploy forwards to `apps/dashboard/src/deploy.ts`, besides PATH, HOME and SSH_AUTH_SOCK: the
+ * `dashboard` Environment secrets and variables the workflow's Deploy step passes. Only names that are set cross.
+ * Deliberately absent: `DEPLOY_VERSION` and `DEPLOY_DIGEST` (release inputs are remote-only; `--local` rejects them, so
+ * an ambient value must not turn a local deploy into a versioned one) and every unrelated ambient variable.
+ * `deploy.test.ts` checks this list against the names `apps/dashboard/src/deploy.ts` reads.
+ */
+export const DASHBOARD_LOCAL_DEPLOY_ENV = [
+  'DASHBOARD_SSH_KEY',
+  'DASHBOARD_DOMAIN',
+  'DASHBOARD_GITHUB_APP_ID',
+  'DASHBOARD_GITHUB_APP_KEY',
+  'DASHBOARD_FRO_BOT_APP_ID',
+  'DASHBOARD_FRO_BOT_APP_KEY',
+  'DASHBOARD_OAUTH_CLIENT_ID',
+  'DASHBOARD_OAUTH_CLIENT_SECRET',
+  'DASHBOARD_OPERATOR_LOGIN',
+  'DASHBOARD_COOKIE_KEY',
+  'DASHBOARD_OPERATOR_PUSH_ENABLED',
+  'GATEWAY_VPC_IP',
+] as const
+
 export function getDashboardDeployEnv(): Record<string, string> {
   const path = process.env.PATH
   const home = process.env.HOME
@@ -89,17 +111,31 @@ export function getDashboardDeployEnv(): Record<string, string> {
     )
   }
 
-  // Spread all of process.env so DASHBOARD_* vars (GITHUB_APP_ID, OAUTH_CLIENT_ID, etc.)
-  // are forwarded to the spawned deploy.ts process. validateEnv in deploy.ts requires
-  // all DASHBOARD_* credential vars to be present — a selective subset would cause it to fail.
-  // Filter out undefined values (Record<string, string> does not allow undefined).
-  const fullEnv: Record<string, string> = {}
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v !== undefined) {
-      fullEnv[k] = v
+  // Forward only names that are set: validateEnv in deploy.ts treats an empty string as set-but-invalid for the
+  // required credentials, and uses presence to pick the SSH context.
+  const forwarded: Record<string, string> = {}
+  for (const name of DASHBOARD_LOCAL_DEPLOY_ENV) {
+    const value = process.env[name]
+    if (value !== undefined) {
+      forwarded[name] = value
     }
   }
-  return fullEnv
+
+  return {
+    PATH: path,
+    HOME: home,
+    ...(sshAuthSock ? {SSH_AUTH_SOCK: sshAuthSock} : {}),
+    ...forwarded,
+  }
+}
+
+/**
+ * The command and working directory of a local deploy. The entry point runs directly under `--no-env-file`: Bun loads
+ * `.env` from its working directory, and a nested `bun run <script>` would do so again in the child, so a `.env`
+ * (including a `DEPLOY_VERSION`) would reach the deploy script past the allowlist in `getDashboardDeployEnv`.
+ */
+export function getDashboardLocalDeployCommand(appDir = 'apps/dashboard'): {argv: string[]; cwd: string} {
+  return {argv: ['bun', '--no-env-file', 'run', 'src/deploy.ts'], cwd: appDir}
 }
 
 export function validateDashboardRemotePreconditions(): void {
@@ -164,17 +200,19 @@ export function registerDashboardDeploy(cli: CliInstance): void {
       validateReleaseFlags({imageVersion: options.imageVersion, digest: options.digest, local: options.local})
 
       if (options.local) {
-        const command = ['bun', 'run', '--cwd', 'apps/dashboard', 'deploy']
+        const {argv: command, cwd} = getDashboardLocalDeployCommand()
 
         if (options.dryRun) {
           console.log('Dry run: local dashboard deploy')
           console.log(`- command: ${command.join(' ')}`)
+          console.log(`- cwd: ${cwd}`)
           return
         }
 
         const env = getDashboardDeployEnv()
 
         const child = Bun.spawn(command, {
+          cwd,
           env,
           stdout: 'inherit',
           stderr: 'inherit',

@@ -112,7 +112,11 @@ export function registerBrokerLogs(cli: ReturnType<typeof goke>): void {
     )
     .option(
       '--key [key]',
-      z.string().describe('Environment variable name holding the SSH host. Falls back to BROKER_HOST when omitted.'),
+      z
+        .string()
+        .describe(
+          'Environment variable name holding the SSH host. Defaults to BROKER_HOST; falls back to BROKER_DOMAIN when that variable is unset.',
+        ),
     )
     .action(async options => {
       const hostEnvKey = options.key ?? 'BROKER_HOST'

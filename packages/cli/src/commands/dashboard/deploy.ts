@@ -129,6 +129,15 @@ export function getDashboardDeployEnv(): Record<string, string> {
   }
 }
 
+/**
+ * The command and working directory of a local deploy. The entry point runs directly under `--no-env-file`: Bun loads
+ * `.env` from its working directory, and a nested `bun run <script>` would do so again in the child, so a `.env`
+ * (including a `DEPLOY_VERSION`) would reach the deploy script past the allowlist in `getDashboardDeployEnv`.
+ */
+export function getDashboardLocalDeployCommand(appDir = 'apps/dashboard'): {argv: string[]; cwd: string} {
+  return {argv: ['bun', '--no-env-file', 'run', 'src/deploy.ts'], cwd: appDir}
+}
+
 export function validateDashboardRemotePreconditions(): void {
   if (!Bun.which('gh')) {
     throw new Error('gh CLI is required for remote deploy. Install gh and run `gh auth login`.')
@@ -191,17 +200,19 @@ export function registerDashboardDeploy(cli: CliInstance): void {
       validateReleaseFlags({imageVersion: options.imageVersion, digest: options.digest, local: options.local})
 
       if (options.local) {
-        const command = ['bun', 'run', '--cwd', 'apps/dashboard', 'deploy']
+        const {argv: command, cwd} = getDashboardLocalDeployCommand()
 
         if (options.dryRun) {
           console.log('Dry run: local dashboard deploy')
           console.log(`- command: ${command.join(' ')}`)
+          console.log(`- cwd: ${cwd}`)
           return
         }
 
         const env = getDashboardDeployEnv()
 
         const child = Bun.spawn(command, {
+          cwd,
           env,
           stdout: 'inherit',
           stderr: 'inherit',

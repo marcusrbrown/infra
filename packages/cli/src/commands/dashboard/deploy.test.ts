@@ -1,8 +1,14 @@
-import {readFileSync} from 'node:fs'
-import {resolve} from 'node:path'
+import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join, resolve} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
-import {DASHBOARD_LOCAL_DEPLOY_ENV, getDashboardDeployEnv, validateDashboardRemotePreconditions} from './deploy'
+import {
+  DASHBOARD_LOCAL_DEPLOY_ENV,
+  getDashboardDeployEnv,
+  getDashboardLocalDeployCommand,
+  validateDashboardRemotePreconditions,
+} from './deploy'
 
 const repoRoot = resolve(import.meta.dir, '../../../../..')
 
@@ -244,6 +250,49 @@ describe('DASHBOARD_LOCAL_DEPLOY_ENV', () => {
     for (const name of DASHBOARD_LOCAL_DEPLOY_ENV) {
       expect(name).not.toMatch(/DIGITALOCEAN|^GITHUB_TOKEN$/)
     }
+  })
+})
+
+// ─── getDashboardLocalDeployCommand ───────────────────────────────────────────
+
+describe('getDashboardLocalDeployCommand', () => {
+  it('does not hand a .env in the deploy directory to the deploy script', async () => {
+    const appDir = mkdtempSync(join(tmpdir(), 'dashboard-local-deploy-'))
+    try {
+      mkdirSync(join(appDir, 'src'))
+      writeFileSync(
+        join(appDir, 'src', 'deploy.ts'),
+        'console.log(JSON.stringify({sentinel: process.env.SENTINEL ?? null, version: process.env.DEPLOY_VERSION ?? null, domain: process.env.DASHBOARD_DOMAIN ?? null}))\n',
+      )
+      writeFileSync(join(appDir, '.env'), 'SENTINEL=leaked\nDEPLOY_VERSION=2026.06.50\n')
+      // The package script the old command ran, so the same fixture exercises both commands.
+      writeFileSync(join(appDir, 'package.json'), JSON.stringify({scripts: {deploy: 'bun run src/deploy.ts'}}))
+
+      const {argv, cwd} = getDashboardLocalDeployCommand(appDir)
+      const proc = Bun.spawn(argv, {
+        cwd,
+        env: {PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', DASHBOARD_DOMAIN: 'dashboard.example.test'},
+        stdout: 'pipe',
+        stderr: 'pipe',
+      })
+      const [stdout, , exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ])
+
+      expect(exitCode).toBe(0)
+      expect(JSON.parse(stdout)).toEqual({sentinel: null, version: null, domain: 'dashboard.example.test'})
+    } finally {
+      rmSync(appDir, {recursive: true, force: true})
+    }
+  })
+
+  it('runs the entry point from apps/dashboard by default', () => {
+    expect(getDashboardLocalDeployCommand()).toEqual({
+      argv: ['bun', '--no-env-file', 'run', 'src/deploy.ts'],
+      cwd: 'apps/dashboard',
+    })
   })
 })
 

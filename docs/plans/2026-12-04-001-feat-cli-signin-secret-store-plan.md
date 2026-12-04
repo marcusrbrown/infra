@@ -10,7 +10,7 @@ origin: docs/brainstorms/2026-12-04-cli-signin-secret-store-requirements.md
 
 ## Overview
 
-Replace the repo-root `.env` with a self-hosted OpenBao store, with Dex in the same compose stack for GitHub sign-in. The `infra` CLI gets two access tiers. A read-only status tier serves the operator, local agents and `infra mcp` with no prompt. An operator session covers everything else. It is issued after GitHub sign-in and a phone TOTP code, held in the Keychain, and released by a local helper only after Touch ID. Commands fetch only their declared secrets and reach hosts with short-lived SSH certificates. A disposable proof of concept gates all of it.
+Replace the repo-root `.env` with a self-hosted OpenBao store, with Dex in the same compose stack for GitHub sign-in. The `infra` CLI gets two access tiers. A read-only status tier serves the operator, local agents and `infra mcp` with no prompt. An operator session covers everything else. It is issued after GitHub sign-in and a phone TOTP code, held in the Keychain, and released by a local helper only after Touch ID. Commands fetch only their declared secrets and reach hosts with short-lived SSH certificates. A disposable proof of concept gated all of it and passed.
 
 ## Problem Frame
 
@@ -145,10 +145,15 @@ See origin. In short: 78 keys live in one `.env` that Bun loads into every Bun p
 
 ## Key Technical Decisions
 
-- **OpenBao with Dex in one compose stack** on its own droplet, with Caddy for TLS. OpenBao has no browser GitHub flow, and its GitHub plugin takes a token from disk, which R3 forbids. The CLI drives OpenBao's OIDC login (`auth_url`, a loopback callback, then `callback`). Dex federates GitHub and always shows its approval screen (`skipApprovalScreen: false`). The OIDC role binds to Dex's connector ID plus the operator's numeric GitHub ID. OpenBao login MFA (TOTP) is enforced on the OIDC mount, so the operator token is issued only after OIDC and TOTP both succeed. (see origin: Key Decisions)
+- **OpenBao with Dex in one compose stack** on its own droplet, with Caddy for TLS. OpenBao has no browser GitHub flow, and its GitHub plugin takes a token from disk, which R3 forbids. The CLI drives OpenBao's OIDC login (`auth_url`, a loopback callback, then `callback`). Dex federates GitHub and always shows its approval screen (`skipApprovalScreen: false`, with Dex sessions off).
+  - Dex sessions stay off. With sessions on, Dex remembers consent per client and scopes and stops showing the screen.
+  - Dex stores no GitHub refresh token unless `offline_access` is requested, which OpenBao never does.
+  - With the `federated:id` scope, Dex carries the numeric GitHub ID as `federated_claims.user_id`. The OIDC role sets `user_claim: /federated_claims/user_id` with `user_claim_json_pointer: true`. It binds to Dex's connector ID plus the operator's numeric GitHub ID through `bound_claims` keyed by JSON pointer (`/federated_claims/connector_id` and `/federated_claims/user_id`).
+  - OpenBao login MFA (TOTP) is enforced on the OIDC mount, so the operator token is issued only after OIDC and TOTP both succeed. The CLI completes the login in two phases: the callback returns an MFA requirement and no token, then `sys/mfa/validate` with the code returns the token. A TOTP code is single use within its 30-second window. (see origin: Key Decisions)
 - **Two token tiers, both OpenBao service tokens.**
   - The operator token comes from OIDC login plus TOTP login MFA, with a short TTL and explicit max TTL. Its policy allows declared secret reads, the non-secret host config at `config/hosts`, `ssh/sign/operator`, `sys/audit-hash`, the admin paths the CLI's vault commands need, and status-token management.
-  - The status token is issued per consumer by a privileged command, with a 90-day explicit max TTL and no renewal.
+  - The status token is issued per consumer by a privileged command, with a 90-day lifetime and no renewal.
+    - A role's `token_explicit_max_ttl` is enforced but never stamped on the token, and a non-renewable token otherwise lives only for the default 768h. The CLI sends `ttl` and `explicit_max_ttl` of 90 days itself, and the server config raises `max_lease_ttl` above its 768h default (8760h).
     - It can `update` `ssh/sign/status`, with the `critical_options`, `extensions`, `valid_principals`, `ttl` and `key_id` parameters denied.
     - It can `read` `config/hosts`, which holds host addresses and no secret. It reads nothing else.
     - It is issued with `no_default_policy`.
@@ -157,11 +162,12 @@ See origin. In short: 78 keys live in one `.env` that Bun loads into every Bun p
   - Biometric keychain items need a signed app with a provisioning profile, which a bunx-installed CLI can't ship.
   - Instead, a small Swift helper ships as source in the CLI package. `infra` compiles it on first use with the Xcode Command Line Tools, ad-hoc signs it, and caches it under `~/.local/share/infra/` keyed by a source hash.
   - The helper owns a legacy-keychain generic-password item whose ACL trusts only the helper binary. Any other reader triggers the system keychain dialog.
-  - On each request the helper runs `LAContext.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics)` with a reason naming the command and target, then writes the token to its stdout pipe for that one invocation. It refuses when no GUI session or sensor is available.
+  - With ad-hoc signing the ACL identity is the build's cdhash, and a different build can't read, replace or delete the old item. So the item name includes the build hash, and a rebuilt helper starts with no session and the operator logs in again. Orphaned items hold only tokens that expire within the max TTL. Clearing the old item at login is not an option, because the new build can't delete it.
+  - On each request the helper runs `LAContext.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics)` with a reason naming the command and target, then writes the token to its stdout pipe for that one invocation. It refuses when no sensor is available, when the screen is locked, and when the caller's security session lacks graphic access (`SessionGetInfo`, `sessionHasGraphicAccess`; not the console Aqua session). A plain no-GUI check does not detect an SSH session into the Mac, and that session can raise a prompt on the local screen. `SSH_CONNECTION` is an extra signal only.
   - `infra login` asks the helper for a Touch ID confirmation, which releases nothing, before it starts the flow, and Dex always shows its approval screen. Both are supported-path checks. They run on the client, so neither proves to OpenBao that a person was present.
   - The factor the issuer verifies is TOTP. OpenBao login MFA (TOTP) is enforced on the OIDC operator login, and the code comes from the operator's phone. The operator holds the seed in the phone authenticator and the offline kit, never on the workstation or in the store's KV. OpenBao keeps its own copy in internal storage, so it is also in Raft and volume snapshots. Even in a browser already signed in to GitHub, an agent cannot get a token without the code.
   - The R8/R9 guarantee rests on TOTP for login and on Touch ID for releasing the session.
-  - The Touch ID path guards the supported CLI. A same-user process can still ask the helper and show a misleading reason, so the operator approves only prompts he started. Typing the phone code for a login he did not start is the same misuse. Code running as the operator can also use an approved command's temp key and SSH control socket while the command runs. These limits are documented as the operator constraint. The proof of concept verifies the prompt from an OpenCode-launched shell and that a direct `security find-generic-password` does not return the value silently.
+  - The Touch ID path guards the supported CLI. A same-user process can still ask the helper and show a misleading reason, so the operator approves only prompts he started. Typing the phone code for a login he did not start is the same misuse. Code running as the operator can also use an approved command's temp key and SSH control socket while the command runs. These limits are documented as the operator constraint. The proof of concept verified the prompt from an OpenCode-launched shell, and that a direct `security find-generic-password` raises the Keychain dialog and returns nothing when denied.
 - **Status tier is status SSH plus public probes.**
   - Each host gets an `infra-status` account. Its `AuthorizedPrincipalsFile` accepts only the `infra-status` principal.
   - sshd matches the account (`Match User infra-status`) with `ForceCommand` to a root-owned status script, `DisableForwarding yes` (TCP, agent, X11 and Unix-socket forwarding) and `PermitTTY no`. The restriction holds whatever the certificate contains.
@@ -169,8 +175,10 @@ See origin. In short: 78 keys live in one `.env` that Bun loads into every Bun p
   - CLIProxyAPI management and model checks need real keys. In the status tier they report `unknown` with a remediation, and they run in full only in the operator tier. The MCP tool `cliproxy models` stays and returns `unknown` with remediation in the status tier, with no prompt.
   - Logs, open, backup and restore commands run in the operator tier.
 - **Certificates.**
-  - Ed25519 keys are generated per command. The private key exists only as a temp file in a 0700 per-run directory, removed on exit. The SSH ControlPath socket lives in the same directory. Status and operator never share a master.
-  - Both roles have a 5-minute `ttl` and `max_ttl`.
+  - Ed25519 keys are generated per command. The private key exists only as a temp file in a 0700 per-run directory, removed on exit. The SSH ControlPath socket lives in the same directory, whose path stays under macOS's 104-byte Unix-socket limit. Status and operator never share a master.
+  - Both roles have a 5-minute `ttl` and `max_ttl`. Certificates are valid for 5m30s, because OpenBao back-dates the start by 30 seconds (`not_before_duration`).
+  - Key IDs and the operator token's display name (`oidc-<id>`) contain the numeric GitHub ID, so every host's sshd log carries it. The ID is a public identifier, and that is accepted.
+  - An expired certificate is refused, but ssh falls back to any static key still authorized for the login user. Expiry takes effect only once cutover removes those keys (Unit 9).
   - The operator role allows only the host's existing login user (`root`, or `ubuntu` on the VPN box), and the extensions `permit-pty` and `permit-port-forwarding`, which `traces open` needs.
   - The status role allows one principal, `infra-status`, and no extensions.
 - **Host cutover, one host at a time.**
@@ -178,12 +186,12 @@ See origin. In short: 78 keys live in one `.env` that Bun loads into every Bun p
   - Flip that host's flag, then verify a fresh operator-cert login, a status-cert login and a status-cert refusal of any other command.
   - Rotate that host's CI deploy key: new keypair, `gh secret set` on the same name, and the new public key added to `authorized_keys`.
   - Verify the next CI deploy and a local `--local` deploy of that app, which connects with the operator certificate.
-  - Only then remove the old public key and delete the workstation copy.
+  - Only then remove the old public key and the workstation's other static keys, including the key DigitalOcean injected at droplet create, and delete the workstation copies.
   - The rotation changes host deploy key values, not secret names or workflows. It is a deliberate exception to R21 (see Scope Boundaries).
   - The vault host trusts its own CA like every other host. Break-glass SSH to it uses the kit key.
-  - New droplets get CA trust through cloud-init `user_data` at create time. The DigitalOcean-registered key remains as the provider-level recovery path.
+  - New droplets get CA trust through cloud-init `user_data` at create time. The DigitalOcean-registered key stays registered with the provider and is on a new droplet only until its cutover removes it from `authorized_keys`. The provider console is the recovery path.
 - **Unseal: a single Shamir share** kept in the offline kit. `infra vault unseal` takes it at a hidden prompt. A sealed store raises an alert through the existing deploy-health and daily-report path.
-- **Audit:** a file audit device on the store's volume, rotated, and included in volume snapshots. If audit is unwritable, OpenBao blocks requests. That is accepted, and it surfaces as `unknown` or failure with remediation.
+- **Audit:** a file audit device on the store's volume, rotated, and included in volume snapshots. OpenBao 2.7.3 can't create an audit device through the API (`unsafe_allow_api_audit_creation` is off), so the device is a declarative `audit` stanza in the server config, and Unit 4 verifies it. If audit is unwritable, OpenBao blocks requests. That is accepted, and it surfaces as `unknown` or failure with remediation.
   - `infra auth reads <accessor>` runs in the operator tier. It computes the hash with `sys/audit-hash`, then searches the audit files on the vault host over an operator-certificate SSH session.
   - It reports `partial` when rotated files or records after a restored snapshot are missing.
   - When the result is partial, rotation after a compromise stays conservative: rotate everything the token's policy could read.
@@ -191,15 +199,20 @@ See origin. In short: 78 keys live in one `.env` that Bun loads into every Bun p
   - A systemd timer on the vault host writes a Raft snapshot to the volume, then writes a non-secret freshness marker holding the time of the last successful snapshot. It uses a token that lives only on that host, with a policy that allows only the snapshot endpoint.
   - The scheduled workflow `vault-backup.yaml` only takes the DigitalOcean volume snapshot, with a snapshot-scoped token secret (`VAULT_SNAPSHOT_DO_TOKEN`, mirroring `TRACES_SNAPSHOT_DO_TOKEN`).
   - Caddy serves the marker at a fixed public path. The public status probe and the daily report alert when it is older than the threshold or missing, so a stopped timer alerts even when the volume snapshot succeeds. `vault status` shows the age.
-  - Restore is rehearsed once against a fresh droplet using only the offline kit.
+  - Restore is rehearsed once against a fresh droplet using only the offline kit. The restore procedure:
+    - Look the snapshot ID up by name and refuse an empty ID. An empty `--snapshot` silently creates a blank volume.
+    - Verify the restored volume's filesystem UUID matches the source before starting any service.
+    - Unseal with the kit share. Tokens revoked after the snapshot return after a restore, so the procedure ends with revoke-all from a fresh operator login (a TOTP login, or a recovered root token when no authenticator entry is left).
 - **Secret layout:** one KV v2 mount, with paths per app and secret named as in today's `.env`. Host addresses (`GATEWAY_HOST`, `VPN_HOST`, `UMAMI_DOMAIN` and the like) live at the non-secret path `config/hosts`, which the status token may read. The VPN address is never written to a tracked file. Commands and scripts declare the paths they read.
   - A single resolver selects its source explicitly. In GitHub Actions (`GITHUB_ACTIONS=true`) it uses the Actions-injected env, as today. Locally it reads the store with the operator token. It never falls back from one to the other.
   - It hands values to a child process by explicit env map with `--no-env-file`.
 - **Bootstrap:**
   - The store is provisioned with the DigitalOcean token from the offline kit (during migration, from the current `.env`).
-  - `bao operator init` runs over SSH on the host, against loopback, before the firewall opens 443. It produces the share and root token. A failed or unexpected init means rebuild the droplet, never trust it.
-  - The root token configures auth, policies, roles and audit through a declarative apply, and is then revoked.
+  - `bao operator init` runs over SSH on the host, against loopback, before the DigitalOcean firewall opens 443. It produces the share and root token. A failed or unexpected init means rebuild the droplet, never trust it.
+  - The 443 gate is the DigitalOcean firewall plus a compose profile that starts Caddy only after init. UFW can't hold 443 closed, because Docker-published ports bypass it, and Caddy can't get a certificate while 443 is closed.
+  - The root token configures auth, policies, roles and KV through a declarative apply (the audit device is in the server config), and is then revoked.
   - Later configuration changes run under the operator policy's admin paths.
+  - A root token can be recovered from the unseal share alone, with no other token. On OpenBao 2.6+, `bao operator generate-root` uses the authenticated `sys/generate-root-token` API and returns 403 without a token, and the unauthenticated legacy `sys/generate-root/*` is disabled by default. Recovery adds a temporary loopback listener with `disable_unauthed_generate_root_endpoints = false`, restarts OpenBao and re-unseals, then calls legacy `sys/generate-root/attempt` and `update` and unauthenticated `sys/decode-token`. It then removes the listener and restarts. The runbook (Unit 5) carries the steps.
 
 ## Open Questions
 
@@ -207,16 +220,17 @@ See origin. In short: 78 keys live in one `.env` that Bun loads into every Bun p
 
 - Sign-in path: OpenBao OIDC plus co-located Dex, confirmed by the operator.
 - Unseal model: one Shamir share, manual unseal through `infra vault unseal`.
-- Touch ID mechanism: a locally built, ad-hoc signed Swift helper that owns a legacy-keychain item. The proof of concept verifies it.
+- Touch ID mechanism: a locally built, ad-hoc signed Swift helper that owns a legacy-keychain item. The proof of concept verified it.
 - `infra mcp` status token: delivered by `infra auth status-token issue --consumer mcp` to a 0600 file under `~/.config/infra/`. The MCP server reads that file. Rotation issues the new token, verifies it, then revokes the old one.
 - CLIProxyAPI checks under the status tier: reported as `unknown`.
+- OIDC claim binding for Dex's nested federated claims: `user_claim: /federated_claims/user_id` with `user_claim_json_pointer: true`, and `bound_claims` keyed by JSON pointer on `connector_id` and `user_id`, with the `federated:id` scope. Verified against a real token in Unit 2.
+- Login MFA flow: the callback returns an MFA requirement, then the CLI calls `sys/mfa/validate`. OpenBao 2.7.3 also accepts the `X-Vault-MFA` header.
+- Droplet footprint: peak OpenBao RSS was 136 MiB, and the whole stack stayed under 25% of 2 GiB. A 1 GiB droplet is likely sufficient. Unit 3a chooses the size.
 
 ### Deferred to Implementation
 
-- Operator token TTL values: starting points are 1 hour with an 8 hour max. Tune after the proof of concept. The status token is fixed at a 90-day explicit max TTL, not renewable.
-- Droplet size: start at 2 vCPU and 2 GB, then measure under login, snapshot and restart during the proof of concept.
-- OIDC `bound_claims` syntax for Dex's nested federated claims. Verify against a real token in the proof of concept.
-- Whether the Swift helper builds cleanly under the installed CLT on every target Mac.
+- Operator token TTL values: starting points are 1 hour with an 8 hour max. The proof of concept ran these values. Tune them in use. The status token is fixed at 90 days, set by the CLI at issue, and not renewable.
+- Whether the Swift helper builds cleanly under the installed CLT on every target Mac. It built and ran on macOS 15.7.9 with `swiftc` 6.2.4.
 
 ## High-Level Technical Design
 
@@ -281,9 +295,9 @@ sequenceDiagram
 
 ### Phase B: Proof of concept (gate)
 
-- [ ] **Unit 2: Disposable proof of concept and go/no-go record**
+- [x] **Unit 2: Disposable proof of concept and go/no-go record**
 
-**Goal:** Prove every R1 check on a throwaway droplet before anything real moves. Record the result.
+**Goal:** Prove every R1 check on a throwaway droplet before anything real moves. Record the result in `docs/solutions/integration-issues/openbao-dex-signin-poc-2026-12.md`. Done: GO on OpenBao 2.7.3 with Dex v2.46.1, and no Infisical fallback was needed.
 
 **Requirements:** R1, R2.
 
@@ -326,11 +340,11 @@ sequenceDiagram
 
 **Requirements:** R16, R18.
 
-**Dependencies:** Unit 2 passed.
+**Dependencies:** Unit 2 (done, GO).
 
 **Files:**
-- Create: `apps/vault/{package.json,AGENTS.md,README.md,docker-compose.yaml,config/*}`
-- Create: `apps/vault/server/provision.ts` and its test. This covers the droplet, volume, firewall (22 restricted, 443 opened only after init), DNS, sshd hardening drop-in, host-key pinning and the init step.
+- Create: `apps/vault/{package.json,AGENTS.md,README.md,docker-compose.yaml,config/*}`. `config/` includes the OpenBao server config, which declares the `audit` file device and sets `max_lease_ttl = "8760h"`.
+- Create: `apps/vault/server/provision.ts` and its test. This covers the droplet, volume, DigitalOcean cloud firewall (22 restricted, 443 opened only after init), DNS, sshd hardening drop-in, host-key pinning and the init step. UFW does not gate 443, because Docker-published ports bypass UFW.
 - Create: `apps/vault/src/deploy.ts` and its test, with an exported deploy input list.
 - Create: `.github/workflows/deploy-vault.yaml`.
 - Modify: `.github/workflows/deploy.yaml`, the root `package.json` (`provision:vault`, `deploy:vault`), `.github/known_hosts`, `packages/cli/src/resources/known_hosts`, and `.github/renovate.json5` (image pins).
@@ -339,8 +353,12 @@ sequenceDiagram
 - Create: a changeset for the CLI.
 
 **Approach:**
-- The compose stack is OpenBao (Raft on the volume), Dex (SQLite on the volume) and Caddy, with digest-pinned images.
-- Provision runs `bao operator init` over SSH on the host, against loopback, before the firewall opens 443. It prints the share and root token once to the operator's terminal, for the offline kit. Neither is logged or written to a file. Only then does provision open 443.
+- The compose stack is OpenBao, Dex (SQLite) and Caddy, with digest-pinned images (digests in the Unit 2 solution doc).
+  - The volume holds only the service data directories, bind-mounted: OpenBao Raft and audit, Dex, and Caddy.
+  - Docker engine state (data-root, images, container metadata) stays on the droplet's root disk. With data-root on the volume, a restore brings back container metadata without the images, and compose fails on a new droplet until the restored state directories are moved aside.
+  - Caddy sits in a compose profile that starts only after init.
+  - The size comes from the Unit 2 footprint, and 1 GiB is likely enough.
+- Provision runs `bao operator init` over SSH on the host, against loopback, before the firewall opens 443. It prints the share and root token once to the operator's terminal, for the offline kit. Neither is logged or written to a file. Only then does provision open 443 in the cloud firewall and start the Caddy profile.
 - A failed or unexpected init (an SSH failure, an already-initialized store, or a share count other than one) aborts before 443 opens. The answer is to rebuild the droplet, never to trust it.
 - Deploy never overwrites store data and never needs the root token.
 - `vault status` reports reachability, sealed or unsealed, and audit writable. Snapshot age is added in Unit 5.
@@ -353,12 +371,13 @@ sequenceDiagram
 - `apps/traces/server/provision.ts`, `apps/traces/src/deploy.ts`, `packages/cli/src/commands/traces/status.ts`, `traces/reader-backend.ts` `promptHidden`.
 
 **Test scenarios:**
-- Happy path: provision creates the droplet, volume and firewall, runs init over loopback SSH, then opens 443 and pins host keys, using one multiplexed SSH session.
+- Happy path: provision creates the droplet, volume and firewall, runs init over loopback SSH, then opens 443 in the cloud firewall, starts the Caddy profile and pins host keys, using one multiplexed SSH session.
 - Error path: a failed, repeated or unexpected init leaves 443 closed and tells the operator to rebuild.
 - Error path: a probe whose remote output is inconclusive fails closed, naming the path and exit code.
 - Happy path: `vault status` maps sealed, unsealed, unreachable and audit-blocked to distinct observations.
 - Error path: `vault unseal` without a TTY and without stdin refuses. The share never appears in argv or output.
 - Integration: the conventions tests pass with the new app in the notify and MCP lists.
+- Edge case: the compose file bind-mounts only the service data directories from the volume, and nothing relocates Docker's data-root onto it.
 
 **Verification:**
 - `bun run provision:vault` then `deploy:vault` produce a reachable, sealed store, and `infra vault status` reports it.
@@ -411,18 +430,19 @@ sequenceDiagram
 - The first run uses the init root token, entered at a hidden prompt, then revokes it.
 - Later runs use the operator session, which goes through Touch ID.
 - Configured items:
-  - OIDC mount and role, bound to the Dex connector plus the numeric GitHub ID, with a loopback redirect URI;
+  - OIDC mount and role, with `user_claim: /federated_claims/user_id` and `user_claim_json_pointer: true`, the `federated:id` scope, and `bound_claims` keyed by JSON pointer on the Dex connector ID and the numeric GitHub ID, with a loopback redirect URI;
   - a TOTP login MFA method, enforced on the OIDC mount for the operator role;
   - operator, status and snapshot policies;
   - `ssh` mount, CA, and the `operator` and `status` roles;
-  - a file audit device;
+  - verification that the declared file audit device exists. OpenBao 2.7.3 can't create one over the API, and Unit 3a declares it in the server config;
   - KV v2, with the non-secret host config at `config/hosts`.
 - The `status` role allows one principal, `infra-status`, with a 5-minute `ttl` and `max_ttl` and no extensions.
+- The status token role's `token_explicit_max_ttl` is a ceiling only. It is enforced but never stamped on the token, so the issuing command (Unit 7) sets the lifetime.
 - The `operator` role allows only the host's existing login user, with a 5-minute `ttl` and `max_ttl`, and the extensions `permit-pty` and `permit-port-forwarding`.
 - The status policy allows `update` on `ssh/sign/status` and `read` on `config/hosts`. It denies the `critical_options`, `extensions`, `valid_principals`, `ttl` and `key_id` parameters.
 - The snapshot policy allows only the Raft snapshot endpoint.
 - The operator policy covers declared secret reads, `config/hosts`, `ssh/sign/operator`, `sys/audit-hash`, status-token management, snapshot-token issue, and the admin paths the vault commands need.
-- `dex.yaml` sets `skipApprovalScreen: false`, so every login shows Dex's approval screen.
+- `dex.yaml` sets `skipApprovalScreen: false`, so every login shows Dex's approval screen. Dex sessions stay off (`DEX_SESSIONS_ENABLED` unset), because with sessions on Dex remembers consent per client and scopes and stops showing the screen.
 - The first run also enrols the operator's TOTP before the root token is revoked, because a login needs MFA and enrolment cannot wait for one. It creates the operator's entity and alias, generates the seed, and shows it once at the terminal for the phone authenticator and the offline kit. The seed is never logged, written to a file or stored in KV.
 - Status tokens are issued by operator command, so the login MFA enforcement does not touch them.
 
@@ -431,10 +451,11 @@ sequenceDiagram
 **Test scenarios:**
 - Happy path: the apply is idempotent, so a second run makes no writes.
 - Error path: if the status policy file loses any of its `denied_parameters`, a conventions-style test fails.
-- Error path: a conventions-style test fails if `dex.yaml` skips the approval screen.
+- Error path: a conventions-style test fails if `dex.yaml` skips the approval screen or Dex sessions are enabled, or if the OIDC role's scopes include `offline_access`.
+- Error path: the apply's verification fails when the declared audit device is missing.
 - Error path: a test fails if the OIDC mount has no login MFA enforcement, or the enforcement targets another mount.
 - Edge case: an OIDC role without a GitHub-ID binding is rejected by the apply.
-- Integration: against a local compose store started from the `apps/vault` compose, a status token can't sign with `critical_options`, `extensions`, `valid_principals`, `ttl` or `key_id` set, can't read any KV path except `config/hosts`, and gets a certificate with principal `infra-status`, 5-minute validity and no extensions.
+- Integration: against a local compose store started from the `apps/vault` compose, a status token can't sign with `critical_options`, `extensions`, `valid_principals`, `ttl` or `key_id` set, can't read any KV path except `config/hosts`, and gets a certificate with principal `infra-status`, 5m30s validity (5 minutes plus the 30-second back-date) and no extensions.
 - Integration: a snapshot token can read the Raft snapshot endpoint and nothing else.
 
 **Verification:**
@@ -454,7 +475,7 @@ sequenceDiagram
 - Create: `.github/workflows/vault-backup.yaml`, which only takes the DigitalOcean volume snapshot, using the snapshot-scoped repository secret `VAULT_SNAPSHOT_DO_TOKEN` (mirroring `TRACES_SNAPSHOT_DO_TOKEN`).
 - Modify: `packages/cli/src/commands/vault/status.ts` and its test, to show the snapshot age from the marker.
 - Modify: the deploy-health and daily report checks, and root `AGENTS.md` notes for `VAULT_SNAPSHOT_DO_TOKEN`.
-- Create: `docs/runbooks/vault.md`, covering the offline kit contents, unseal, restore, TOTP enrolment and lost-phone recovery, CA rotation, revoke-all, snapshot token reissue and emergency containment of unexpired certificates.
+- Create: `docs/runbooks/vault.md`, covering the offline kit contents, unseal, restore, root recovery from the unseal share, TOTP enrolment and lost-phone recovery, CA rotation, revoke-all, snapshot token reissue and emergency containment of unexpired certificates and open SSH masters (kill the sshd session on the host).
 - Create: a changeset for the CLI.
 
 **Approach:**
@@ -462,15 +483,28 @@ sequenceDiagram
 - The marker is a non-secret file holding the time of the last successful Raft snapshot and nothing else. A failed snapshot leaves the old marker in place.
 - The workflow runs after the timer's window and holds no OpenBao credential.
 - The public status probe (Unit 3b) and the daily report read the marker and alert when it is older than the threshold (starting point 36 hours) or missing. A stopped timer alerts even when the volume snapshot succeeds.
-- The kit holds the store host SSH key, the DigitalOcean token, the unseal share, the Dex GitHub OAuth app secret, the operator's TOTP seed and the snapshot locations. It is encrypted offline and never readable by `infra`.
-- The operator enrols TOTP in Unit 4's first run. The seed goes to the phone authenticator and the offline kit. If the phone is lost, the runbook covers two recoveries: import the kit seed into a new authenticator, or unseal with the share, generate a root token, re-enrol, then revoke the root token.
-- After a restore, revoke every token minted before the restore, reissue the host snapshot token, and verify a TOTP login, signing and audit before opening the store.
+- The kit holds the store host SSH key, the DigitalOcean token, the unseal share, the Dex GitHub OAuth app secret, the OpenBao-to-Dex OIDC client secret (needed to log in after a restore), the operator's TOTP seed and the snapshot locations. It is encrypted offline and never readable by `infra`.
+- The operator enrols TOTP in Unit 4's first run. The seed goes to the phone authenticator and the offline kit. The runbook covers two separate lost-phone cases:
+  - Device replacement: import the kit seed into a new authenticator. Nothing else changes.
+  - Suspected exposure of the seed: rotate the TOTP seed, then run revoke-all. Older snapshots still hold the retired seed, so a restore from one is followed by another rotation.
+  - With no usable seed at all, recover a root token from the unseal share (next bullet), re-enrol, then revoke the root token.
+- Root recovery from the unseal share alone, on OpenBao 2.6+. `bao operator generate-root` returns 403 without a token, and the legacy unauthenticated `sys/generate-root/*` is off by default. The runbook steps are:
+  1. Add a temporary loopback listener with `disable_unauthed_generate_root_endpoints = false`.
+  2. Restart OpenBao and re-unseal.
+  3. Call legacy `sys/generate-root/attempt` and `update`, then unauthenticated `sys/decode-token`.
+  4. Remove the listener and restart.
+- Restore procedure:
+  1. Look the snapshot ID up by name and refuse an empty ID, because an empty `--snapshot` silently creates a blank volume.
+  2. Verify the restored volume's filesystem UUID matches the source before starting any service.
+  3. Unseal with the kit share. The seed travels in Raft, so the existing authenticator entry works. Log in with TOTP, or recover a root token when no entry is left.
+  4. Revoke every token minted before the restore with revoke-all, because tokens revoked after the snapshot return after a restore. Reissue the host snapshot token.
+  5. Verify a TOTP login, signing and audit before opening the store.
 
 **Test scenarios:**
 - Happy path: the service writes the marker only after the snapshot succeeds, and a failed snapshot leaves the old marker.
 - Error path: a marker older than the threshold raises the daily report alert even though the volume snapshot step succeeded. A missing marker raises it too.
 - Happy path: `vault status` shows the snapshot age from the marker, including while the store is sealed.
-- Test expectation: workflow logic is covered by conventions tests (SHA pins, permissions parity, and no OpenBao or deploy credential among the workflow's inputs). The restore is proven by a rehearsal recorded in the runbook, which includes a TOTP login.
+- Test expectation: workflow logic is covered by conventions tests (SHA pins, permissions parity, and no OpenBao or deploy credential among the workflow's inputs). The restore is proven by a rehearsal recorded in the runbook, which includes a TOTP login and ends with revoke-all.
 
 **Verification:**
 - A rehearsed restore onto a fresh droplet, using only the kit, reaches a working login with a TOTP code, signing and audit.
@@ -483,7 +517,7 @@ sequenceDiagram
 
 **Requirements:** R5, R8, R9.
 
-**Dependencies:** Unit 2 confirms the mechanism.
+**Dependencies:** Unit 2 (done) confirmed the mechanism.
 
 **Files:**
 - Create: `packages/cli/native/touchid-helper/main.swift`
@@ -495,14 +529,17 @@ sequenceDiagram
 **Approach:**
 - The helper has four verbs: store, release, confirm and clear. Release and confirm always run the Touch ID policy with a reason naming the command and target. Confirm releases nothing; `infra login` uses it before any session exists.
 - The token moves only over stdin and stdout pipes.
-- No password fallback in v1. With no GUI session, no sensor, or the screen locked, the helper refuses.
+- No password fallback in v1. The helper refuses with no sensor, a locked screen, or a caller whose security session lacks graphic access (`SessionGetInfo` / `sessionHasGraphicAccess`), and exits `no-gui-session` with no prompt shown. An SSH session into the Mac is such a caller. `SSH_CONNECTION` is an extra signal only.
+- The Keychain item name includes the helper's build hash. A rebuilt helper can't read, replace or delete the previous build's item, so it starts with no session and the operator logs in again.
 - The CLI never caches the token beyond the one command.
 
 **Test scenarios:**
 - Happy path: with an injected helper spawn, release returns the token only when the helper reports success, and confirm returns no secret.
 - Error path: denied, cancelled, no sensor or no GUI each produce a distinct refusal, and the command stops before any network call.
-- Edge case: a helper source-hash mismatch triggers a rebuild, and a failed build gives a clear message about the Command Line Tools.
-- Integration (manual, recorded in Unit 2): an agent shell triggers the prompt, and a direct keychain read does not return the value silently.
+- Edge case: a helper source-hash mismatch triggers a rebuild, the rebuilt helper uses a new item name and never touches the old item, and a failed build gives a clear message about the Command Line Tools.
+- Error path: a caller without graphic access exits `no-gui-session`, shows no prompt and makes no network call.
+- Integration (manual, recorded in the Unit 6 PR): an SSH session into the Mac exits `no-gui-session` with no Touch ID prompt on the local screen. In the proof of concept, the prototype's plain no-GUI check let an SSH session raise a prompt.
+- Integration (manual, recorded in the Unit 2 solution doc and rechecked for the shipped helper): an agent shell triggers the prompt, and a direct keychain read does not return the value silently.
 
 **Verification:**
 - No code path obtains the operator token without the helper's release verb.
@@ -524,11 +561,11 @@ sequenceDiagram
 
 **Approach:**
 - `login` first asks the helper to confirm the operator is present (Touch ID, reason `infra login`), before it requests `auth_url`. It then opens the browser, serves a one-shot loopback callback, and completes `callback`. Dex always shows its approval screen, so the login also needs a click in the operator's browser.
-- OpenBao then answers with an MFA requirement. `login` prompts for the TOTP code at a hidden prompt, completes the MFA step, and only then stores the token through the helper. No code means no token. A failed re-login keeps the old session.
+- OpenBao then answers with an MFA requirement. `login` prompts for the TOTP code at a hidden prompt, completes the MFA step with `sys/mfa/validate`, and only then stores the token through the helper. No code means no token. A code is single use within its 30-second window, so a retry after a rejected or already used code waits for the next step. A failed re-login keeps the old session.
 - `logout` revokes the token itself and clears it locally. It reports "cleared locally" separately when the store is unreachable.
-- `revoke-all` revokes the OIDC mount prefix and every status-token accessor.
+- `revoke-all` sweeps the other token accessors first (every status token, and any other token the caller can list, including a recovered root token). It then revokes `sys/leases/revoke-prefix/auth/oidc`, which needs sudo and kills the caller's own token last.
 - `status-token issue|list|revoke` follows the traces reader lifecycle.
-  - Issue needs the operator tier. It sets a 90-day explicit max TTL, and the token is not renewable.
+  - Issue needs the operator tier. It sends `ttl` and `explicit_max_ttl` of 90 days itself, because a role's `token_explicit_max_ttl` is never stamped on the token, and the token is not renewable.
   - The token file holds the token plus its issue and expiry times.
   - List never prints a token. It shows each token's age and expiry.
   - Rotation is an operator action: issue the new token, verify it, then revoke the old one.
@@ -560,8 +597,9 @@ sequenceDiagram
 - Error path: a callback state mismatch, a wrong GitHub account (403 from the role), or a browser cancel leaves no new session and keeps the old one.
 - Error path: an expired session makes a privileged command stop with `infra login` guidance, and nothing is replayed.
 - Edge case: `logout` while the store is unreachable clears locally and says remote revocation did not happen.
-- Happy path: revoke-all followed by a status read and a privileged read from a stubbed store both fail.
-- Happy path: status-token issue sets a 90-day explicit max TTL with no renewal, and `list` shows age and expiry and never contains a token string.
+- Happy path: revoke-all revokes the other accessors, then the OIDC prefix, then the caller's own token last. A status read and a privileged read from a stubbed store both fail afterwards.
+- Error path: a TOTP code already used in the same 30-second window is refused, no token is issued, and the old session stays.
+- Happy path: status-token issue sends `ttl` and `explicit_max_ttl` of 90 days with no renewal, and `list` shows age and expiry and never contains a token string.
 - Happy path: status-token rotation verifies the new token, then revokes the old one.
 - Edge case: a status token with 14 days or less left yields the expiry warning, and one with more yields none.
 - Happy path: the status token reads `config/hosts` and no other path.
@@ -596,7 +634,7 @@ sequenceDiagram
 - The identity seam gets a certificate path: sign a per-command ed25519 key, then pass `-i key -o CertificateFile=cert -o IdentitiesOnly=yes`.
 - Status commands connect as `infra-status` and parse the status script's fixed output.
 - Logs, open, backup, restore and deploy commands run in the operator tier and use the operator certificate.
-- The private key is a temp file in a 0700 per-run directory, removed on exit. The SSH ControlPath socket lives in the same directory, and each command closes its master on exit. Status and operator never share a master.
+- The private key is a temp file in a 0700 per-run directory, removed on exit. The SSH ControlPath socket lives in the same directory, and each command closes its master on exit. The directory path stays short, because macOS limits Unix-socket paths to 104 bytes. Status and operator never share a master.
 - A host whose flag is off keeps its static-key path. The flag is per host. A host's flag flips in Unit 9, as part of that host's cutover.
 - The MCP launch gets `--no-env-file` in this unit. A host whose flag is still off reports `unknown` with remediation through MCP until Unit 9 cuts it over.
 - The MCP tool `cliproxy models` stays in the allowlist. In the status tier it returns `unknown` with remediation and no prompt. It runs in full only in the operator tier.
@@ -613,6 +651,7 @@ sequenceDiagram
 - Integration (disposable host): a certificate with no restrictions in it, principal `infra-status`, still runs only the status script and gets no pty and no agent, X11, Unix-socket or TCP forwarding, because sshd enforces it.
 - Edge case: a host with its flag off uses the static-key path, and a host with its flag on never reads a static key.
 - Edge case: a temporary key, certificate and socket directory are removed after both success and failure.
+- Edge case: the ControlPath is under 104 bytes, including under a long `$TMPDIR`.
 
 **Verification:**
 - No status path can reach a secret or an operator certificate, and `infra mcp` works with no `.env`.
@@ -639,9 +678,9 @@ sequenceDiagram
   2. Flip that host's flag, so its callers, including that app's local deploy entrypoint, use certificates. Verify a fresh operator login, a status login, and that the status login refuses any other command.
   3. Rotate the CI deploy key: new keypair, `gh secret set` on the same name, and the new public key added to `authorized_keys` beside the old one.
   4. Verify the next CI deploy and a successful local `--local` deploy of that app.
-  5. Only then remove the old public key and delete the workstation copy.
+  5. Only then remove the old public key and the workstation's other static keys, including the key DigitalOcean injected at droplet create, from the login user's `authorized_keys`, and delete the workstation copies. This is what makes certificate expiry effective. An expired certificate is refused, but while a static key stays authorized, ssh silently falls back to it.
 - The status script is root-owned and not writable by `infra-status`.
-- The vault host trusts its own CA like every other host. Its kit key stays in `authorized_keys` as the break-glass path, and only the CI deploy key rotates.
+- The vault host trusts its own CA like every other host. Its kit key stays in `authorized_keys` as the break-glass path, and only the CI deploy key rotates. On the vault host the kit key and the CI deploy key are the only static keys left. Every other host keeps only the CI deploy key. None is on the workstation.
 - The VPN box keeps its pinned host key and the `ubuntu` login.
 - After the last host, delete the per-host flag and the static-key code path that picks a workstation key, in `packages/cli/src/lib/ssh-identity.ts` and `packages/shared/server/droplet-helpers.ts`. Two static-key uses stay: the Actions-injected deploy key that CI deploys connect with, and the provider-registered key that provisioning uses on a new droplet.
 
@@ -650,6 +689,7 @@ sequenceDiagram
 - Error path: an inconclusive remote probe fails closed, using the sentinel pattern.
 - Integration (per host, recorded): an operator cert logs in, a status cert runs only the status script, and both a CI deploy with the rotated key and a local `--local` deploy with an operator cert succeed before the old public key is removed.
 - Integration (per host, recorded): the status account refuses agent, X11, Unix-socket and TCP forwarding and a PTY, whatever the certificate carries.
+- Integration (per host, recorded): after step 5, a certificate used past its expiry is refused and ssh does not fall back to a workstation static key.
 - Integration (vault host, recorded): `infra auth reads` finds a known read over an operator-cert session, and the kit key still logs in.
 
 **Verification:**
@@ -703,7 +743,7 @@ sequenceDiagram
   - Audit-blocked requests surface as store failures.
   - A lost phone blocks new operator logins until TOTP is re-enrolled. The status tier and unexpired sessions keep working.
 - **State lifecycle risks:**
-  - Restored snapshots resurrect revoked tokens, so a restore revokes all pre-restore tokens and reissues the snapshot token on the vault host.
+  - Restored snapshots resurrect revoked tokens, so a restore ends with revoke-all and reissues the snapshot token on the vault host.
   - Unexpired certificates and live SSH masters outlive revocation. TTLs are short, and the runbook covers emergency containment.
   - A status token expires after 90 days and is not renewable. `status` warns 14 days before expiry, and the operator rotates it.
 - **API surface parity:** the published CLI gains the `auth` and `vault` command groups. MCP gains `vault status` only.
@@ -718,16 +758,18 @@ sequenceDiagram
 
 | Risk | Mitigation |
 | --- | --- |
-| The Touch ID helper can't keep the keychain item away from other same-user readers | Proven or disproven in Unit 2. If it fails, escalate before Unit 6. |
+| The Touch ID helper can't keep the keychain item away from other same-user readers | Unit 2 showed a direct `security` read raises the Keychain dialog and returns nothing when denied. The residual exposure is the operator approving a prompt he did not start. |
+| An SSH session into the Mac raises a Touch ID prompt on the local screen | The helper refuses without graphic access (Unit 6), with an SSH-session test. It is fail-safe either way, because nothing releases without a touch at the sensor. |
 | Host lockout during CA cutover | One host at a time with existing keys kept until verified, an `sshd -t` gate, and DigitalOcean console or Lightsail access as recovery |
 | Store or GitHub outage blocks privileged work | Offline kit recovery path. Status tier and public probes still report. |
 | Sealed after an unattended reboot | Sealed alert through the deploy-health and daily report path, and `infra vault unseal` |
-| OpenBao lacks login MFA at the pinned version | Go/no-go check in Unit 2. Stop and return the decision to the operator. |
-| Phone lost, so no TOTP code | Import the kit seed into a new authenticator, or unseal, generate a root token and re-enrol. The status tier and existing sessions keep working until they expire. |
+| OpenBao lacks login MFA at the pinned version | Login MFA is enforced and verified on 2.7.3 (Unit 2). The Unit 4 apply test fails if enforcement is missing, and a version bump re-runs the sign-in checks. |
+| Phone lost, so no TOTP code | Device replacement imports the kit seed into a new authenticator. Suspected exposure rotates the seed and runs revoke-all, and older snapshots still hold the retired seed. With no seed available, recover a root token from the unseal share and re-enrol. The status tier and existing sessions keep working until they expire. |
 | CI deploy key rotation breaks a deploy | The new public key is added beside the old one, and the old one is removed only after the next CI deploy passes |
 | CI runs the store path, or a workstation runs the Actions path | The resolver selects its source from `GITHUB_ACTIONS` and never falls back. Both paths have tests. |
 | Stale Raft snapshot after a stopped timer | The timer's freshness marker is served publicly and read by the status probe and the daily report. A stopped timer alerts even when volume snapshots succeed. |
-| Dex datastore holds GitHub refresh tokens | Kept on the store volume, covered by snapshots, and documented in the runbook |
+| Dex stores a GitHub token | Dex stores no GitHub refresh token unless `offline_access` is requested, which OpenBao never does. The Unit 4 test fails if the role's scopes include it. |
+| The numeric GitHub ID appears in every host's sshd log through certificate key IDs and token display names | The ID is a public identifier. Accepted. |
 | Same-user code approving a misleading prompt, approving a login the operator did not start (including typing the phone code), or using the temp key and SSH socket during an approved command | Declined — not established at the current pin as a control; documented operator constraint |
 
 ## Documentation / Operational Notes

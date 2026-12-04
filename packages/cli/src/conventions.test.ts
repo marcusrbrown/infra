@@ -583,7 +583,7 @@ describe('repo conventions', () => {
     expect(workflows.length).toBeGreaterThan(0)
   })
 
-  it('every create-github-app-token step sets at least one permission- input', async () => {
+  it('every create-github-app-token step sets at least one permission- input to read or write', async () => {
     const violations: Violation[] = []
     for (const file of listWorkflowFiles('.yaml')) {
       const parsed = parseYaml(await Bun.file(file).text(), {merge: true}) as {
@@ -592,7 +592,10 @@ describe('repo conventions', () => {
       for (const [jobId, job] of Object.entries(parsed.jobs ?? {})) {
         for (const step of job.steps ?? []) {
           if (!step.uses?.startsWith('actions/create-github-app-token@')) continue
-          if (!Object.keys(step.with ?? {}).some(key => key.startsWith('permission-'))) {
+          const scoped = Object.entries(step.with ?? {}).some(
+            ([key, value]) => key.startsWith('permission-') && (value === 'read' || value === 'write'),
+          )
+          if (!scoped) {
             violations.push({
               file: relative(REPO_ROOT, file),
               detail: `job '${jobId}' step '${step.name ?? step.uses}' mints an unscoped App token`,
@@ -2950,6 +2953,18 @@ describe('deploy-dashboard.yaml: dispatch/call inputs and job structure', () => 
     expect(steps[auditIndex]?.if).toBe("inputs.version != ''")
     expect(permissions).toEqual({'permission-contents': 'write', 'permission-pull-requests': 'write'})
     expect(steps[auditIndex]?.env?.GH_TOKEN).toBe('${' + '{ steps.get-audit-app-token.outputs.token }}')
+  })
+
+  it('audit PR step passes the token to git through step-scoped env config, not git config', async () => {
+    const text = await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()
+    const auditStepIdx = text.indexOf('Open audit PR')
+    expect(auditStepIdx).toBeGreaterThan(-1)
+    const afterAudit = text.slice(auditStepIdx)
+    expect(afterAudit).not.toMatch(/git config[^\n]*extraheader/i)
+    expect(afterAudit).toContain('export GIT_CONFIG_COUNT=1')
+    expect(afterAudit).toContain('export GIT_CONFIG_KEY_0=http.https://github.com/.extraheader')
+    expect(afterAudit).toContain('export GIT_CONFIG_VALUE_0=')
+    expect(afterAudit).toContain('::add-mask::')
   })
 
   it('has top-level permissions: contents: read (project convention — no GITHUB_TOKEN write)', async () => {

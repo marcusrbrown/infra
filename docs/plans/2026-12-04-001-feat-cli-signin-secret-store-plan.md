@@ -154,6 +154,7 @@ See origin. In short: 78 keys live in one `.env` that Bun loads into every Bun p
   - The operator token comes from OIDC login plus TOTP login MFA, with a short TTL and explicit max TTL. Its policy allows declared secret reads, the non-secret host config at `config/hosts`, `ssh/sign/operator`, `sys/audit-hash`, the admin paths the CLI's vault commands need, and status-token management.
   - The status token is issued per consumer by a privileged command, with a 90-day lifetime and no renewal.
     - A role's `token_explicit_max_ttl` is enforced but never stamped on the token, and a non-renewable token otherwise lives only for the default 768h. The CLI sends `ttl` and `explicit_max_ttl` of 90 days itself, and the server config raises `max_lease_ttl` above its 768h default (8760h).
+    - Tokens are child tokens by default, and revoking a parent revokes its children. So status tokens are issued through the scoped `status` token role with `orphan: true` and `renewable: false`, and the snapshot token through its own orphan role. Logout or expiry of the issuing operator token then leaves the status token alive, and revocation is explicit, by accessor.
     - It can `update` `ssh/sign/status`, with the `critical_options`, `extensions`, `valid_principals`, `ttl` and `key_id` parameters denied.
     - It can `read` `config/hosts`, which holds host addresses and no secret. It reads nothing else.
     - It is issued with `no_default_policy`.
@@ -203,6 +204,7 @@ See origin. In short: 78 keys live in one `.env` that Bun loads into every Bun p
     - Look the snapshot ID up by name and refuse an empty ID. An empty `--snapshot` silently creates a blank volume.
     - Verify the restored volume's filesystem UUID matches the source before starting any service.
     - Unseal with the kit share. Tokens revoked after the snapshot return after a restore, so the procedure ends with revoke-all from a fresh operator login (a TOTP login, or a recovered root token when no authenticator entry is left).
+    - A recovered root token retires itself. Revoke-all's accessor sweep skips the caller, and revoking the `auth/oidc` prefix does not cover a root token. Once recovery work is complete, the recovered root token revokes itself (`auth/token/revoke-self`), and a follow-up request with it must return 403 before ingress (443) reopens.
 - **Secret layout:** one KV v2 mount, with paths per app and secret named as in today's `.env`. Host addresses (`GATEWAY_HOST`, `VPN_HOST`, `UMAMI_DOMAIN` and the like) live at the non-secret path `config/hosts`, which the status token may read. The VPN address is never written to a tracked file. Commands and scripts declare the paths they read.
   - A single resolver selects its source explicitly. In GitHub Actions (`GITHUB_ACTIONS=true`) it uses the Actions-injected env, as today. Locally it reads the store with the operator token. It never falls back from one to the other.
   - It hands values to a child process by explicit env map with `--no-env-file`.
@@ -297,14 +299,14 @@ sequenceDiagram
 
 - [x] **Unit 2: Disposable proof of concept and go/no-go record**
 
-**Goal:** Prove every R1 check on a throwaway droplet before anything real moves. Record the result in `docs/solutions/integration-issues/openbao-dex-signin-poc-2026-12.md`. Done: GO on OpenBao 2.7.3 with Dex v2.46.1, and no Infisical fallback was needed.
+**Goal:** Prove every R1 check on a throwaway droplet before anything real moves. Record the result in `docs/solutions/best-practices/openbao-dex-signin-poc-2026-12-04.md`. Done: GO on OpenBao 2.7.3 with Dex v2.46.1, and no Infisical fallback was needed.
 
 **Requirements:** R1, R2.
 
 **Dependencies:** None.
 
 **Files:**
-- Create: `docs/solutions/integration-issues/openbao-dex-signin-poc-2026-12.md` (results, measured footprint, exact `bound_claims`, helper behaviour)
+- Create: `docs/solutions/best-practices/openbao-dex-signin-poc-2026-12-04.md` (results, measured footprint, exact `bound_claims`, helper behaviour)
 - Create: scratch compose, config and helper prototype under the proof-of-concept branch only. These are not merged.
 
 **Approach:**
@@ -437,7 +439,7 @@ sequenceDiagram
   - verification that the declared file audit device exists. OpenBao 2.7.3 can't create one over the API, and Unit 3a declares it in the server config;
   - KV v2, with the non-secret host config at `config/hosts`.
 - The `status` role allows one principal, `infra-status`, with a 5-minute `ttl` and `max_ttl` and no extensions.
-- The status token role's `token_explicit_max_ttl` is a ceiling only. It is enforced but never stamped on the token, so the issuing command (Unit 7) sets the lifetime.
+- The status token role's `token_explicit_max_ttl` is a ceiling only. It is enforced but never stamped on the token, so the issuing command (Unit 7) sets the lifetime. The `status` and snapshot token roles set `orphan: true` and `renewable: false`.
 - The `operator` role allows only the host's existing login user, with a 5-minute `ttl` and `max_ttl`, and the extensions `permit-pty` and `permit-port-forwarding`.
 - The status policy allows `update` on `ssh/sign/status` and `read` on `config/hosts`. It denies the `critical_options`, `extensions`, `valid_principals`, `ttl` and `key_id` parameters.
 - The snapshot policy allows only the Raft snapshot endpoint.
@@ -487,7 +489,7 @@ sequenceDiagram
 - The operator enrols TOTP in Unit 4's first run. The seed goes to the phone authenticator and the offline kit. The runbook covers two separate lost-phone cases:
   - Device replacement: import the kit seed into a new authenticator. Nothing else changes.
   - Suspected exposure of the seed: rotate the TOTP seed, then run revoke-all. Older snapshots still hold the retired seed, so a restore from one is followed by another rotation.
-  - With no usable seed at all, recover a root token from the unseal share (next bullet), re-enrol, then revoke the root token.
+  - With no usable seed at all, recover a root token from the unseal share (next bullet), re-enrol, then have the recovered root token revoke itself (`auth/token/revoke-self`) and confirm a follow-up request with it returns 403.
 - Root recovery from the unseal share alone, on OpenBao 2.6+. `bao operator generate-root` returns 403 without a token, and the legacy unauthenticated `sys/generate-root/*` is off by default. The runbook steps are:
   1. Add a temporary loopback listener with `disable_unauthed_generate_root_endpoints = false`.
   2. Restart OpenBao and re-unseal.
@@ -497,14 +499,16 @@ sequenceDiagram
   1. Look the snapshot ID up by name and refuse an empty ID, because an empty `--snapshot` silently creates a blank volume.
   2. Verify the restored volume's filesystem UUID matches the source before starting any service.
   3. Unseal with the kit share. The seed travels in Raft, so the existing authenticator entry works. Log in with TOTP, or recover a root token when no entry is left.
-  4. Revoke every token minted before the restore with revoke-all, because tokens revoked after the snapshot return after a restore. Reissue the host snapshot token.
-  5. Verify a TOTP login, signing and audit before opening the store.
+  4. If a root token was recovered, finish the recovery work, then have the recovered root token revoke itself (`auth/token/revoke-self`). A follow-up request with it must return 403. Revoke-all can't do this: its accessor sweep skips the caller, and revoking the `auth/oidc` prefix does not cover a root token.
+  5. Revoke every token minted before the restore with revoke-all, because tokens revoked after the snapshot return after a restore. Reissue the host snapshot token.
+  6. Verify a TOTP login, signing and audit before opening the store. Ingress (443) stays closed until steps 4 to 6 pass.
 
 **Test scenarios:**
 - Happy path: the service writes the marker only after the snapshot succeeds, and a failed snapshot leaves the old marker.
 - Error path: a marker older than the threshold raises the daily report alert even though the volume snapshot step succeeded. A missing marker raises it too.
 - Happy path: `vault status` shows the snapshot age from the marker, including while the store is sealed.
 - Test expectation: workflow logic is covered by conventions tests (SHA pins, permissions parity, and no OpenBao or deploy credential among the workflow's inputs). The restore is proven by a rehearsal recorded in the runbook, which includes a TOTP login and ends with revoke-all.
+- Integration (rehearsal): run the no-authenticator branch, recovering a root token from the unseal share alone. The recovered root token revokes itself, and a follow-up request with it returns 403 before ingress reopens.
 
 **Verification:**
 - A rehearsed restore onto a fresh droplet, using only the kit, reaches a working login with a TOTP code, signing and audit.
@@ -563,9 +567,10 @@ sequenceDiagram
 - `login` first asks the helper to confirm the operator is present (Touch ID, reason `infra login`), before it requests `auth_url`. It then opens the browser, serves a one-shot loopback callback, and completes `callback`. Dex always shows its approval screen, so the login also needs a click in the operator's browser.
 - OpenBao then answers with an MFA requirement. `login` prompts for the TOTP code at a hidden prompt, completes the MFA step with `sys/mfa/validate`, and only then stores the token through the helper. No code means no token. A code is single use within its 30-second window, so a retry after a rejected or already used code waits for the next step. A failed re-login keeps the old session.
 - `logout` revokes the token itself and clears it locally. It reports "cleared locally" separately when the store is unreachable.
-- `revoke-all` sweeps the other token accessors first (every status token, and any other token the caller can list, including a recovered root token). It then revokes `sys/leases/revoke-prefix/auth/oidc`, which needs sudo and kills the caller's own token last.
+- `revoke-all` sweeps the other token accessors first (every status token, and any other token the caller can list), skipping its own. It then revokes `sys/leases/revoke-prefix/auth/oidc`, which needs sudo and kills the caller's own token last. A recovered root token is not part of this: it revokes itself (Unit 5).
 - `status-token issue|list|revoke` follows the traces reader lifecycle.
   - Issue needs the operator tier. It sends `ttl` and `explicit_max_ttl` of 90 days itself, because a role's `token_explicit_max_ttl` is never stamped on the token, and the token is not renewable.
+  - Issue goes through the scoped `status` token role, which sets `orphan: true`, so the status token is not a child of the issuing operator token and survives that token's logout or expiry. Revocation stays explicit, by accessor.
   - The token file holds the token plus its issue and expiry times.
   - List never prints a token. It shows each token's age and expiry.
   - Rotation is an operator action: issue the new token, verify it, then revoke the old one.
@@ -601,6 +606,7 @@ sequenceDiagram
 - Error path: a TOTP code already used in the same 30-second window is refused, no token is issued, and the old session stays.
 - Happy path: status-token issue sends `ttl` and `explicit_max_ttl` of 90 days with no renewal, and `list` shows age and expiry and never contains a token string.
 - Happy path: status-token rotation verifies the new token, then revokes the old one.
+- Integration (real OpenBao, a local compose store): a status token still signs after its issuing operator token is revoked or logs out, and stops signing after explicit revocation or revoke-all.
 - Edge case: a status token with 14 days or less left yields the expiry warning, and one with more yields none.
 - Happy path: the status token reads `config/hosts` and no other path.
 - Happy path: `reads` returns the audited paths for a known accessor and reports the search as complete only when no audit file is missing.

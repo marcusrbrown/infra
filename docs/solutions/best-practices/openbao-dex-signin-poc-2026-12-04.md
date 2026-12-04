@@ -1,8 +1,8 @@
 ---
 title: "OpenBao and Dex sign-in proof of concept: go/no-go record for the CLI secret store"
 date: 2026-12-04
-category: integration-issues
-module: apps/vault
+category: best-practices
+module: infra
 problem_type: tooling_decision
 component: authentication
 severity: high
@@ -71,7 +71,7 @@ Results are redacted. Each ID matches the PoC runbook.
 | D3 | Wrong TOTP code | pass | An all-zero code returned 403 `failed to satisfy enforcement ... MFA credentials not supplied or incorrect`; no token. |
 | D4 | No token without the code (go/no-go) | pass | After a Dex grant click in a signed-in browser, the probe stopped at "MFA required, no token". In the audit log, none of the 9 callback responses carried a token accessor. Tokens appeared only on `sys/mfa/validate` with a correct code (3 successes, 1 denial for the wrong code). The probe callback has no validate. A human click stands in for automation; the server sees the same request. |
 | D5 | Script-started login needs a click | pass | A login started by a script waited at the browser step for over 60 s with no progress until interrupted. |
-| D6 | Operator certificate | pass | Principal `root` only, no critical options, extensions `permit-port-forwarding` and `permit-pty`, window 5m30s. Login ran as root on a PTY; a local forward returned an SSH banner; sshd logged the accepted certificate with its key ID. After expiry sshd logged `Certificate invalid: expired` and refused it. |
+| D6 | Operator certificate | pass | Principal `root` only, no critical options, extensions `permit-port-forwarding` and `permit-pty`, window 5m30s. Login ran as root on a PTY; a local forward returned an SSH banner; sshd logged the accepted certificate with its key ID. After expiry sshd logged `Certificate invalid: expired` and rejected the certificate, but the overall login still succeeded through fallback to the operator's static key, which DigitalOcean had injected into root's `authorized_keys`. This proves certificate expiry, not that the host refuses access. The cutover must prove the latter (finding 6). |
 | D7 | Status certificate | pass | Principal `infra-status`, no extensions, no critical options, 5m30s, same restrictions as C1. Overrides of `critical_options`, `extensions`, `valid_principals`, `ttl` and `key_id` all returned 403. `config/hosts` read 200. `poc/canary`, `lookup-self`, Raft snapshot and `ssh/sign/operator` returned 403. |
 | D8 | Touch ID helper (macOS 15.7.9, ad-hoc signed) | pass, one finding | All from an OpenCode-launched shell. T1 release touched: exit 0, value on stdout, no newline. T2a cancel: exit 11, no stdout. T2b unenrolled finger: exit 10, no stdout. T5a confirm approved: exit 0, no stdout. T5b confirm cancelled: exit 11. T6 `security find-generic-password -w` raised a Keychain dialog for `security`; Deny returned exit 128 and no value. T3 locked screen: exit 14 `screen-locked`, no value, no prompt left waiting. T4 is a finding (below). |
 | D9 | Reboot and unseal | pass | Reachable over HTTPS and sealed in about 30 s; containers restarted by Docker; Caddy reused its certificate (0 issuances); one Shamir share unsealed; the pre-reboot operator token still resolved; the audit log continued across the reboot. |
@@ -121,9 +121,9 @@ The status policy lets a status token `update` `ssh/sign/status` and `read` `con
    3. Call legacy `sys/generate-root/attempt` and `update`, then the unauthenticated `sys/decode-token`.
    4. Remove the listener and restart.
 
-   The PoC ran this path and revoke-all then killed the recovered root token.
+   The PoC ran this path. The recovered root token was then revoked by a separate operator token's revoke-all. A recovered root token revoking itself (`auth/token/revoke-self`) was not exercised, and it is the only way to retire it when no operator token exists.
 3. **Docker data-root on the volume does not restore.** The PoC put Docker's data-root on the volume. The volume carries container metadata while images and root filesystems live in containerd's store on the droplet's root disk. On a new droplet, compose failed with `No such container` until the restored state directories were moved aside. Production keeps Docker engine state on the root disk and bind-mounts only the service data directories (OpenBao Raft and audit, Dex, Caddy) from the volume.
-4. **Revoked tokens come back after a restore.** A token revoked after the snapshot was alive again after the restore. Revoke-all with a fresh operator token (sweep the other accessors, then `sys/leases/revoke-prefix/auth/oidc`) returned 403 for the probe token and the recovered root token. Every restore ends with revoke-all.
+4. **Revoked tokens come back after a restore.** A token revoked after the snapshot was alive again after the restore. Revoke-all with a fresh operator token (sweep the other accessors, then `sys/leases/revoke-prefix/auth/oidc`) returned 403 for the probe token and the recovered root token, because the sweep covered the root token's accessor. The sweep skips the caller, and the OIDC prefix does not cover a root token. Every restore ends with revoke-all. When the restore had to recover a root token because no authenticator entry was left, the recovered root token revokes itself once recovery is done, and a follow-up request with it must return 403 before 443 reopens.
 5. **Open masters outlive revocation.** Revocation stops new signing at once. Certificates already signed live out their 5m30s window, and an open ControlMaster kept working after the window ended. Containment for a master is to kill the sshd session on the host.
 6. **Static root keys mask certificate expiry.** The expired certificate was refused (`Certificate invalid: expired`), but ssh fell back to the operator's static key that DigitalOcean injected into root's `authorized_keys`, so the login still succeeded. Removing those static keys at cutover is what makes expiry matter.
 7. **An empty snapshot ID silently creates a blank volume.** `doctl compute volume snapshot ... --format ID --no-header` printed nothing, so `volume create --snapshot ""` made a blank volume. The wait loop's `grep -q ""` matched at once and cloud-init formatted the blank volume. It was caught by comparing the restored filesystem UUID and creation time. Look the snapshot ID up by name, refuse an empty ID, and verify the UUID before starting services.
@@ -159,5 +159,7 @@ These sit in the PoC kit, which is not merged. They are recorded so the producti
 - The lockout after 5 failed MFA attempts was not recorded.
 - Dex sessions on, and the Dex datastore's contents with `offline_access` requested, were not inspected live.
 - One target droplet served as the host. The VPN box's `ubuntu` login, the other host types' status scripts and a non-root operator principal were not tried.
+- Status and snapshot tokens are issued through token roles that set `orphan: true`, `renewable: false` and, for status, `token_explicit_max_ttl: 2160h`. A status token's survival after its issuing operator token is revoked or expires was not exercised.
+- A recovered root token revoking itself, with a 403 on the follow-up request, was not exercised.
 - The phone-loss path that imports the kit seed into a new authenticator was not rehearsed. The unseal-share recovery in finding 2 was.
 - The store host's SSH key was accepted on first use. Production pins it from the provider console.

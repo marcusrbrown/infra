@@ -35,6 +35,8 @@ A collector on one DigitalOcean droplet accepts OTLP traces from three sender gr
 | `https://traces.fro.bot/agent/langfuse/*`       | read access to Langfuse, for agents |
 | `https://traces.fro.bot/agent/grafana/*`        | read access to Tempo and Prometheus |
 
+The `fro-bot` group also covers four `bfra-me` repositories (`.github`, `ha-addon-repository`, `renovate-action` and `works`). They send to the same route with their own token, delivered as a `bfra-me` organisation secret ([Issue a token](#issue-a-token)).
+
 Every other path answers 404. An ingest path answers 404 when the route is `off`, 503 when it is `held` (senders retry) and 401 to a request with no token when it is `open`. [Ingest](#ingest-hold-open-status) covers the states. The two agent routes do not depend on the ingest state: they answer 401 to a request with no reader token in every state. [Agent read access](#agent-read-access) covers them.
 
 Langfuse and Grafana have no hostname. Both are reached through an SSH tunnel (Prometheus has no UI path at all: it is queried through Grafana):
@@ -325,6 +327,14 @@ A sender token is a bearer credential. It exists on the host in one file per gro
    ```
 
    `--repo` repeats. `--org ORG --org-repo NAME` (repeatable) sets an organisation secret visible to the named repositories only. The secret is `TRACES_INGEST_TOKEN` unless `--secret-name` says otherwise. The command sets it through `gh secret set` on stdin and never prints the token. It needs a `gh` login that can write secrets on those repositories.
+
+   The four `bfra-me` repositories send under the `fro-bot` group. They share one token of their own, separate from the token of the other `fro-bot` senders, so a revoke by its fingerprint stops them alone. The token goes to the organisation secret `FRO_BOT_TRACE_TOKEN`, visible to those four repositories only. The `fro-bot` account administers the `bfra-me` organisation, so run the command with that account's `gh` login:
+
+   ```bash
+   bunx @marcusrbrown/infra traces sender add fro-bot --secret-name FRO_BOT_TRACE_TOKEN --org bfra-me --org-repo .github --org-repo ha-addon-repository --org-repo renovate-action --org-repo works
+   ```
+
+   Note the fingerprint it prints for this token. `sender list` shows it under `fro-bot`, and `sender revoke fro-bot <fingerprint>` removes this token only ([Revoke](#revoke)). Revocation does not touch the organisation secret: delete it, or replace it, yourself.
 
 2. For `workstation`, the token is printed once to the terminal:
 

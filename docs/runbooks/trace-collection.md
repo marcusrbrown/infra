@@ -350,9 +350,9 @@ If the host did not confirm the write, the token may or may not be in the file a
 
 ### Rotate
 
-A group that already has a token accepts both until the old one is revoked. Run `add`, switch the sender, then revoke the old token.
+A group that already has a token accepts every token until it is revoked. A group can serve several senders with separate tokens, so only revoke a token the new one replaces. To replace one, run `add`, switch its senders, then revoke the old token.
 
-Before you revoke, inventory the repositories configured to use the sender group, and confirm or rotate each secret individually. A secret's `updated_at` is only a clue to which repositories hold a token. `add` prints every older fingerprint in the group, not only the one it replaces, so treat that list as candidates. Verify that each sender has switched and is delivering (no `undelivered` or `dropped` lines in its log) before you revoke. A token revoked while a repository still holds it strands that sender, and nothing on the stack alerts; see the 401 note under [Checking health](#checking-health).
+Before you revoke, inventory the repositories configured to use the sender group, and confirm or rotate each secret individually. A secret's `updated_at` is only a clue to which repositories hold a token. `add` lists every other fingerprint in the group, not only the one it replaces, and does not say which to revoke, so treat that list as candidates. Verify that each sender has switched and is delivering (no `undelivered` or `dropped` lines in its log) before you revoke. A token revoked while a repository still holds it strands that sender, and nothing on the stack alerts; see the 401 note under [Checking health](#checking-health).
 
 ### List
 

@@ -27,7 +27,7 @@ The deploy workflow runs `build-images` to push the `gateway` and `workspace` im
 
 ### CI: build-images job
 
-Runs on `ubuntu-latest` with `packages: write` permission (job-scoped only; the deploy job is package-read-only). Steps:
+Runs on `ubuntu-latest` with job-scoped `packages: write` permission. Steps:
 
 1. Reads the pinned `ref` from `apps/gateway/upstream.json`.
 2. Checks out `fro-bot/agent` at that ref.
@@ -285,7 +285,7 @@ Both packages are **public**. The upstream Dockerfiles were audited before first
 
 Tags (`:<ref>`) are pushed for human readability. The deploy pins and verifies by **digest** (`@sha256:<digest>`), not by tag — GHCR tags are mutable, so tag-based verification would be circular. Digest pull is immutable and makes the running-image check a true identity assertion.
 
-The `build-images` CI job holds `packages: write` permission (job-scoped only). The `deploy-gateway` job is package-read-only.
+The `build-images` CI job holds job-scoped `packages: write`; `scan-images` holds `packages: read`. The gated `deploy-gateway` job inherits `contents: read` without package permissions; the droplet pulls the deployed images.
 
 ## BREAK-GLASS RUNBOOK
 

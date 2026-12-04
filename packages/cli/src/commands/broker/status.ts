@@ -118,7 +118,9 @@ export function registerBrokerStatus(cli: ReturnType<typeof goke>): void {
       '--key [key]',
       z
         .string()
-        .describe('Environment variable name holding the broker host. Falls back to BROKER_DOMAIN when omitted.'),
+        .describe(
+          'Environment variable name holding the broker host. Defaults to BROKER_HOST; falls back to BROKER_DOMAIN, then BROKER_HOST, when that variable is unset.',
+        ),
     )
     .option('--verbose', 'Enable verbose output for all commands')
     .action(brokerStatusAction)

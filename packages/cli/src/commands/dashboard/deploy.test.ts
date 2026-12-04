@@ -1,7 +1,8 @@
+import {readFileSync} from 'node:fs'
 import {resolve} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
-import {getDashboardDeployEnv, validateDashboardRemotePreconditions} from './deploy'
+import {DASHBOARD_LOCAL_DEPLOY_ENV, getDashboardDeployEnv, validateDashboardRemotePreconditions} from './deploy'
 
 const repoRoot = resolve(import.meta.dir, '../../../../..')
 
@@ -19,6 +20,12 @@ const envKeys = [
   'DASHBOARD_OAUTH_CLIENT_SECRET',
   'DASHBOARD_OPERATOR_LOGIN',
   'DASHBOARD_COOKIE_KEY',
+  'DASHBOARD_OPERATOR_PUSH_ENABLED',
+  'GATEWAY_VPC_IP',
+  'DEPLOY_VERSION',
+  'DEPLOY_DIGEST',
+  'DIGITALOCEAN_ACCESS_TOKEN',
+  'GITHUB_TOKEN',
 ] as const
 
 type ManagedEnvKey = (typeof envKeys)[number]
@@ -37,7 +44,10 @@ function restoreManagedEnv(): void {
 }
 
 function setManagedEnv(overrides: Partial<Record<ManagedEnvKey, string | undefined>>): void {
-  restoreManagedEnv()
+  // Start from a clean slate so an operator's ambient DASHBOARD_* variables cannot leak into assertions.
+  for (const key of envKeys) {
+    delete process.env[key]
+  }
   for (const [key, value] of Object.entries(overrides)) {
     if (value === undefined) {
       delete process.env[key as ManagedEnvKey]
@@ -128,7 +138,7 @@ describe('getDashboardDeployEnv', () => {
     expect('SSH_AUTH_SOCK' in env).toBe(false)
   })
 
-  it('forwards all DASHBOARD_* vars from process.env (not a selective subset)', () => {
+  it('forwards every named deploy input that is set', () => {
     setManagedEnv({
       PATH: '/usr/bin:/bin',
       HOME: '/home/user',
@@ -142,11 +152,12 @@ describe('getDashboardDeployEnv', () => {
       DASHBOARD_OAUTH_CLIENT_SECRET: 'oauthsecret',
       DASHBOARD_OPERATOR_LOGIN: 'marcusrbrown',
       DASHBOARD_COOKIE_KEY: 'cookiekey',
+      DASHBOARD_OPERATOR_PUSH_ENABLED: 'true',
+      GATEWAY_VPC_IP: '10.116.0.2',
     })
 
     const env = getDashboardDeployEnv()
 
-    // All DASHBOARD_* vars must be present in the returned env
     expect(env.DASHBOARD_DOMAIN).toBe('dashboard.fro.bot')
     expect(env.DASHBOARD_GITHUB_APP_ID).toBe('123456')
     expect(env.DASHBOARD_FRO_BOT_APP_ID).toBe('654321')
@@ -155,6 +166,84 @@ describe('getDashboardDeployEnv', () => {
     expect(env.DASHBOARD_OAUTH_CLIENT_SECRET).toBe('oauthsecret')
     expect(env.DASHBOARD_OPERATOR_LOGIN).toBe('marcusrbrown')
     expect(env.DASHBOARD_COOKIE_KEY).toBe('cookiekey')
+    expect(env.DASHBOARD_OPERATOR_PUSH_ENABLED).toBe('true')
+    expect(env.GATEWAY_VPC_IP).toBe('10.116.0.2')
+  })
+
+  it('omits deploy inputs that are not set instead of forwarding empty strings', () => {
+    setManagedEnv({
+      PATH: '/usr/bin:/bin',
+      HOME: '/home/user',
+      SSH_AUTH_SOCK: '/tmp/ssh-agent.sock',
+      DASHBOARD_DOMAIN: 'dashboard.fro.bot',
+    })
+
+    const env = getDashboardDeployEnv()
+
+    expect(Object.keys(env).toSorted()).toEqual(['DASHBOARD_DOMAIN', 'HOME', 'PATH', 'SSH_AUTH_SOCK'])
+  })
+
+  it('does not forward unrelated ambient variables or release inputs', () => {
+    setManagedEnv({
+      PATH: '/usr/bin:/bin',
+      HOME: '/home/user',
+      SSH_AUTH_SOCK: '/tmp/ssh-agent.sock',
+      DASHBOARD_DOMAIN: 'dashboard.fro.bot',
+      DIGITALOCEAN_ACCESS_TOKEN: 'do-token',
+      GITHUB_TOKEN: 'gh-token',
+      DEPLOY_VERSION: '2026.06.50',
+      DEPLOY_DIGEST: `sha256:${'a'.repeat(64)}`,
+    })
+
+    const env = getDashboardDeployEnv()
+
+    expect(env.PATH).toBe('/usr/bin:/bin')
+    expect(env.HOME).toBe('/home/user')
+    expect(env.SSH_AUTH_SOCK).toBe('/tmp/ssh-agent.sock')
+    expect(env.DASHBOARD_DOMAIN).toBe('dashboard.fro.bot')
+    for (const name of ['DIGITALOCEAN_ACCESS_TOKEN', 'GITHUB_TOKEN', 'DEPLOY_VERSION', 'DEPLOY_DIGEST']) {
+      expect(name in env).toBe(false)
+    }
+  })
+})
+
+// ─── DASHBOARD_LOCAL_DEPLOY_ENV ───────────────────────────────────────────────
+
+describe('DASHBOARD_LOCAL_DEPLOY_ENV', () => {
+  // `packages/` never imports `apps/`, so the list is pinned to the deploy script's source instead.
+  const deploySource = readFileSync(resolve(repoRoot, 'apps/dashboard/src/deploy.ts'), 'utf8')
+  const workflowSource = readFileSync(resolve(repoRoot, '.github/workflows/deploy-dashboard.yaml'), 'utf8')
+  const basics = ['PATH', 'HOME', 'SSH_AUTH_SOCK']
+  const remoteOnly = ['DEPLOY_VERSION', 'DEPLOY_DIGEST']
+
+  it('covers every variable apps/dashboard/src/deploy.ts reads, except the remote-only release inputs', () => {
+    const read = new Set([...deploySource.matchAll(/\benv\.([A-Z][A-Z0-9_]*)\b/g)].map(match => match[1] as string))
+
+    expect(read.size).toBeGreaterThan(10)
+    const covered = new Set<string>([...basics, ...remoteOnly, ...DASHBOARD_LOCAL_DEPLOY_ENV])
+    expect([...read].filter(name => !covered.has(name))).toEqual([])
+  })
+
+  it('forwards no name the deploy script does not read', () => {
+    for (const name of DASHBOARD_LOCAL_DEPLOY_ENV) {
+      expect(deploySource).toContain(`env.${name}`)
+    }
+  })
+
+  it('matches the inputs of the workflow Deploy step', () => {
+    const step = workflowSource.split('      - name: Deploy\n')[1]?.split('        run:')[0] ?? ''
+    const inputs = [...step.matchAll(/^ {10}([A-Z][A-Z0-9_]*):/gm)].map(match => match[1] as string)
+
+    expect(inputs.length).toBeGreaterThan(10)
+    expect(inputs.filter(name => !remoteOnly.includes(name)).toSorted()).toEqual(
+      [...DASHBOARD_LOCAL_DEPLOY_ENV].toSorted(),
+    )
+  })
+
+  it('never carries an unrelated token', () => {
+    for (const name of DASHBOARD_LOCAL_DEPLOY_ENV) {
+      expect(name).not.toMatch(/DIGITALOCEAN|^GITHUB_TOKEN$/)
+    }
   })
 })
 

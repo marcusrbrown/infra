@@ -543,9 +543,9 @@ describe('getGatewayLocalDeployCommand', () => {
     }
   ).scripts
 
-  it('runs the entry point under --no-env-file from apps/gateway by default', () => {
+  it('runs the entry point under --env-file=/dev/null from apps/gateway by default', () => {
     expect(getGatewayLocalDeployCommand({forceRecreate: false})).toEqual({
-      argv: ['bun', '--no-env-file', 'run', 'src/deploy.ts'],
+      argv: ['bun', '--env-file=/dev/null', 'run', 'src/deploy.ts'],
       cwd: 'apps/gateway',
     })
   })
@@ -556,7 +556,7 @@ describe('getGatewayLocalDeployCommand', () => {
 
   it('passes --force-recreate after the script name', async () => {
     const command = getGatewayLocalDeployCommand({forceRecreate: true})
-    expect(command.argv).toEqual(['bun', '--no-env-file', 'run', 'src/deploy.ts', '--force-recreate'])
+    expect(command.argv).toEqual(['bun', '--env-file=/dev/null', 'run', 'src/deploy.ts', '--force-recreate'])
 
     const report = await runStubDeploy(({dir}) => getGatewayLocalDeployCommand({forceRecreate: true}, dir), {})
     expect(report.args).toEqual(['--force-recreate'])

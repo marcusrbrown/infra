@@ -2,6 +2,8 @@ import type {goke} from 'goke'
 
 import {z} from 'zod'
 
+import {getAppLocalDeployCommand, type LocalDeployCommand} from '../../lib/local-deploy'
+
 declare const process: {
   env: Record<string, string | undefined>
   exitCode?: number
@@ -130,12 +132,13 @@ export function getDashboardDeployEnv(): Record<string, string> {
 }
 
 /**
- * The command and working directory of a local deploy. The entry point runs directly under `--no-env-file`: Bun loads
- * `.env` from its working directory, and a nested `bun run <script>` would do so again in the child, so a `.env`
- * (including a `DEPLOY_VERSION`) would reach the deploy script past the allowlist in `getDashboardDeployEnv`.
+ * The command and working directory of a local deploy. The entry point runs directly under an empty `--env-file`: Bun
+ * loads `.env` from its working directory, and a nested `bun run <script>` would do so again in the child, so a `.env`
+ * (including a `DEPLOY_VERSION`) would reach the deploy script past the allowlist in `getDashboardDeployEnv`. See
+ * `lib/local-deploy` for why the flag is not `--no-env-file`.
  */
-export function getDashboardLocalDeployCommand(appDir = 'apps/dashboard'): {argv: string[]; cwd: string} {
-  return {argv: ['bun', '--no-env-file', 'run', 'src/deploy.ts'], cwd: appDir}
+export function getDashboardLocalDeployCommand(appDir = 'apps/dashboard'): LocalDeployCommand {
+  return getAppLocalDeployCommand(appDir)
 }
 
 export function validateDashboardRemotePreconditions(): void {

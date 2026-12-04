@@ -17,11 +17,12 @@ export interface StubDeployLayout {
 }
 
 export const SENTINEL_NAME = 'SENTINEL'
+export const LOCAL_SENTINEL_NAME = 'SENTINEL_LOCAL'
 export const RELEASE_INPUT_NAME = 'DEPLOY_VERSION'
 
 /**
  * Run a command built by the code under test against a stub deploy script in a temp directory. The directory also holds
- * a `.env` with `SENTINEL` and `DEPLOY_VERSION`, and the package script the old commands ran, so the same fixture
+ * a `.env` with `SENTINEL` and `DEPLOY_VERSION`, a `.env.local` with `SENTINEL_LOCAL`, and the package script the old commands ran, so the same fixture
  * exercises the old and the new command. The child gets only PATH, HOME and `allowlisted`, as a real local deploy does.
  */
 export async function runStubDeploy(
@@ -34,6 +35,7 @@ export async function runStubDeploy(
     mkdirSync(join(dir, 'src'))
     writeFileSync(scriptPath, 'console.log(JSON.stringify({env: process.env, args: process.argv.slice(2)}))\n')
     writeFileSync(join(dir, '.env'), `${SENTINEL_NAME}=leaked\n${RELEASE_INPUT_NAME}=2026.06.50\n`)
+    writeFileSync(join(dir, '.env.local'), `${LOCAL_SENTINEL_NAME}=leaked\n`)
     writeFileSync(join(dir, 'package.json'), JSON.stringify({scripts: {deploy: 'bun run src/deploy.ts'}}))
 
     const {argv, cwd} = build({dir, scriptPath})

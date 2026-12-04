@@ -16,7 +16,7 @@ export function resolveLocalDeployScriptPath(): string {
   return join(findRepoRoot(), 'apps', 'broker', 'src', 'deploy.ts')
 }
 
-/** `bun --no-env-file <script>`: a `.env` in the working directory never reaches the script (see lib/local-deploy). */
+/** `bun --env-file=/dev/null <script>`: a `.env` in the working directory never reaches the script (see lib/local-deploy). */
 export function getLocalDeployCommand(deployScriptPath: string): string[] {
   return getScriptLocalDeployArgv(deployScriptPath)
 }

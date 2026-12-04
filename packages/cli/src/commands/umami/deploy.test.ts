@@ -200,6 +200,8 @@ describe('deploy command', () => {
     expect(exitCode).toBe(0)
     expect(stdout).toContain('Dry run')
     expect(stdout).toContain('apps/umami')
+    expect(stdout).toContain('--env-file=/dev/null')
+    expect(stdout).not.toContain('--no-env-file')
   })
 })
 
@@ -210,9 +212,9 @@ describe('getUmamiLocalDeployCommand', () => {
     }
   ).scripts
 
-  it('runs the entry point under --no-env-file from apps/umami by default', () => {
+  it('runs the entry point under --env-file=/dev/null from apps/umami by default', () => {
     expect(getUmamiLocalDeployCommand()).toEqual({
-      argv: ['bun', '--no-env-file', 'run', 'src/deploy.ts'],
+      argv: ['bun', '--env-file=/dev/null', 'run', 'src/deploy.ts'],
       cwd: 'apps/umami',
     })
   })

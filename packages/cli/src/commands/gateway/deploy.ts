@@ -82,7 +82,7 @@ export function getGatewayDeployEnv(): Record<string, string> {
   }
 }
 
-/** `bun --no-env-file run src/deploy.ts` in `apps/gateway`; a `.env` there never reaches the script (see lib/local-deploy). */
+/** `bun --env-file=/dev/null run src/deploy.ts` in `apps/gateway`; a `.env` there never reaches the script (see lib/local-deploy). */
 export function getGatewayLocalDeployCommand(
   options: {forceRecreate: boolean},
   appDir = 'apps/gateway',

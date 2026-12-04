@@ -204,7 +204,7 @@ describe('tracesDeployAction: --local', () => {
 
     expect(spawned).toEqual([
       {
-        command: ['bun', '--no-env-file', SCRIPT],
+        command: ['bun', '--env-file=/dev/null', SCRIPT],
         env: {
           PATH: '/usr/bin',
           HOME: '/home/op',
@@ -239,7 +239,7 @@ describe('tracesDeployAction: --local', () => {
 
     const output = lines.join('\n')
     expect(spawned).toEqual([])
-    expect(output).toContain(`- command: bun --no-env-file ${SCRIPT}`)
+    expect(output).toContain(`- command: bun --env-file=/dev/null ${SCRIPT}`)
     expect(output).toContain('TRACES_POSTGRES_PASSWORD')
     expect(output).not.toContain('placeholder-password-value')
     expect(output).not.toContain(IMAGE)
@@ -269,8 +269,8 @@ describe('tracesDeployAction: --local', () => {
 })
 
 describe('getLocalDeployCommand', () => {
-  it('runs the script by path under --no-env-file and keeps the working directory', () => {
-    expect(getLocalDeployCommand(SCRIPT)).toEqual(['bun', '--no-env-file', SCRIPT])
+  it('runs the script by path under --env-file=/dev/null and keeps the working directory', () => {
+    expect(getLocalDeployCommand(SCRIPT)).toEqual(['bun', '--env-file=/dev/null', SCRIPT])
   })
 
   it('does not hand a .env in the working directory to the deploy script', async () => {

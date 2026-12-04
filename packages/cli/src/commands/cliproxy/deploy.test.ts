@@ -203,6 +203,8 @@ describe('cliproxy deploy', () => {
       expect(stdout).toContain('Dry run: local CLIProxyAPI deploy')
       expect(stdout).toContain(deployScriptPath)
       expect(stdout).toContain('CLIPROXY_DOMAIN=')
+      expect(stdout).toContain('--env-file=/dev/null')
+      expect(stdout).not.toContain('--no-env-file')
     })
 
     it('reports whether the OpenCode Go keys are set without printing them', async () => {
@@ -226,10 +228,10 @@ describe('cliproxy deploy', () => {
 })
 
 describe('getLocalDeployCommand', () => {
-  it('runs the script by path under --no-env-file and keeps the working directory', () => {
+  it('runs the script by path under --env-file=/dev/null and keeps the working directory', () => {
     expect(getLocalDeployCommand('/work/infra/apps/cliproxy/src/deploy.ts', {forceConfig: false})).toEqual([
       'bun',
-      '--no-env-file',
+      '--env-file=/dev/null',
       '/work/infra/apps/cliproxy/src/deploy.ts',
     ])
   })
@@ -237,7 +239,7 @@ describe('getLocalDeployCommand', () => {
   it('passes --force-config after the script path', async () => {
     expect(getLocalDeployCommand('/script.ts', {forceConfig: true})).toEqual([
       'bun',
-      '--no-env-file',
+      '--env-file=/dev/null',
       '/script.ts',
       '--force-config',
     ])

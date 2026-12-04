@@ -42,7 +42,7 @@ export function getVpnDeployEnv(): Record<string, string> {
   }
 }
 
-/** `bun --no-env-file run src/deploy.ts` in `apps/vpn`; a `.env` there never reaches the script (see lib/local-deploy). */
+/** `bun --env-file=/dev/null run src/deploy.ts` in `apps/vpn`; a `.env` there never reaches the script (see lib/local-deploy). */
 export function getVpnLocalDeployCommand(options: {forceServerKey: boolean}, appDir = 'apps/vpn'): LocalDeployCommand {
   return getAppLocalDeployCommand(appDir, options.forceServerKey ? ['--force-server-key'] : [])
 }

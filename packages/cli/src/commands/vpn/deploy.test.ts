@@ -216,9 +216,9 @@ describe('getVpnLocalDeployCommand', () => {
     }
   ).scripts
 
-  it('runs the entry point under --no-env-file from apps/vpn by default', () => {
+  it('runs the entry point under --env-file=/dev/null from apps/vpn by default', () => {
     expect(getVpnLocalDeployCommand({forceServerKey: false})).toEqual({
-      argv: ['bun', '--no-env-file', 'run', 'src/deploy.ts'],
+      argv: ['bun', '--env-file=/dev/null', 'run', 'src/deploy.ts'],
       cwd: 'apps/vpn',
     })
   })
@@ -229,7 +229,7 @@ describe('getVpnLocalDeployCommand', () => {
 
   it('passes --force-server-key after the script name', async () => {
     const command = getVpnLocalDeployCommand({forceServerKey: true})
-    expect(command.argv).toEqual(['bun', '--no-env-file', 'run', 'src/deploy.ts', '--force-server-key'])
+    expect(command.argv).toEqual(['bun', '--env-file=/dev/null', 'run', 'src/deploy.ts', '--force-server-key'])
 
     const report = await runStubDeploy(({dir}) => getVpnLocalDeployCommand({forceServerKey: true}, dir), {})
     expect(report.args).toEqual(['--force-server-key'])

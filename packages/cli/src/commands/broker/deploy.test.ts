@@ -188,6 +188,8 @@ describe('broker deploy', () => {
       expect(stdout).toContain('Dry run: local broker deploy')
       expect(stdout).toContain(deployScriptPath)
       expect(stdout).toContain('BROKER_DOMAIN=')
+      expect(stdout).toContain('--env-file=/dev/null')
+      expect(stdout).not.toContain('--no-env-file')
     })
 
     it('prints the remote dry-run plan', async () => {
@@ -208,10 +210,10 @@ describe('broker deploy', () => {
 })
 
 describe('getLocalDeployCommand', () => {
-  it('runs the script by path under --no-env-file and keeps the working directory', () => {
+  it('runs the script by path under --env-file=/dev/null and keeps the working directory', () => {
     expect(getLocalDeployCommand('/work/infra/apps/broker/src/deploy.ts')).toEqual([
       'bun',
-      '--no-env-file',
+      '--env-file=/dev/null',
       '/work/infra/apps/broker/src/deploy.ts',
     ])
   })

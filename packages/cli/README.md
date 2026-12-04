@@ -4,7 +4,7 @@
 
 Infrastructure management CLI — deploy automation, health checks, and MCP bridge.
 
-> **Requires [Bun](https://bun.sh)** — this package ships TypeScript source with a `#!/usr/bin/env bun` shebang.
+> **Requires [Bun](https://bun.sh) 1.0.31 or later** — this package ships TypeScript source with a `#!/usr/bin/env bun` shebang.
 
 ## Install
 

@@ -16,7 +16,7 @@ export function resolveLocalDeployScriptPath(): string {
   return join(findRepoRoot(), 'apps', 'cliproxy', 'src', 'deploy.ts')
 }
 
-/** `bun --no-env-file <script>`: a `.env` in the working directory never reaches the script (see lib/local-deploy). */
+/** `bun --env-file=/dev/null <script>`: a `.env` in the working directory never reaches the script (see lib/local-deploy). */
 export function getLocalDeployCommand(deployScriptPath: string, options: {forceConfig: boolean}): string[] {
   return getScriptLocalDeployArgv(deployScriptPath, options.forceConfig ? ['--force-config'] : [])
 }

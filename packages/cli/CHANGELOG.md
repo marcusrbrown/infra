@@ -1,5 +1,11 @@
 # @marcusrbrown/infra
 
+## 0.30.11
+
+### Patch Changes
+
+- `traces sender add` no longer tells you to revoke every other token in the group: it lists their fingerprints, says they stay valid, and asks you to revoke only the one the new token replaces. ([#2209](https://github.com/marcusrbrown/infra/pull/2209))
+
 ## 0.30.10
 
 ### Patch Changes

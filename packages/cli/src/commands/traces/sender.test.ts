@@ -1343,15 +1343,35 @@ describe('traces sender add', () => {
   })
 
   describe('rotation', () => {
-    it('names the existing fingerprints and the revoke command when the group already had a token', async () => {
+    it('names the existing fingerprint and says it stays valid when the group already had a token', async () => {
       const world = createWorld({files: {marcusrbrown: oldLine(OLD_A)}})
       const result = await run(world, ctx => tracesSenderAddAction('marcusrbrown', github(), ctx, makeDeps(world)), {
         secrets: [NEXT_TOKEN, OLD_A],
       })
       expect(result.exit).toBeNull()
-      expect(result.stdout).toContain(`traces sender revoke marcusrbrown ${sha12(OLD_A)}`)
+      expect(result.stdout).toContain(`marcusrbrown also has 1 other token (${sha12(OLD_A)}). It stays valid.`)
+      expect(result.stdout).toContain('traces sender revoke marcusrbrown <fingerprint>')
+      expect(result.stdout).not.toContain('revoke each')
+      expect(result.stdout).not.toContain('both are accepted')
+      expect(result.stdout).not.toContain(`traces sender revoke marcusrbrown ${sha12(OLD_A)}`)
       // Two tokens overlap in one file until the old one is revoked.
       expect(world.file('marcusrbrown')).toBe(oldLine(OLD_A) + formatTokenLine(NEXT_TOKEN, NEXT_FINGERPRINT, CREATED))
+    })
+
+    it('names every existing fingerprint without telling the operator to revoke each when the group had two', async () => {
+      const world = createWorld({files: {'fro-bot': oldLine(OLD_A) + oldLine(OLD_B)}})
+      const result = await run(world, ctx => tracesSenderAddAction('fro-bot', github(), ctx, makeDeps(world)), {
+        secrets: [NEXT_TOKEN, OLD_A, OLD_B],
+      })
+      expect(result.exit).toBeNull()
+      expect(result.stdout).toContain(
+        `fro-bot also has 2 other tokens (${sha12(OLD_A)}, ${sha12(OLD_B)}). They stay valid.`,
+      )
+      expect(result.stdout).toContain('traces sender revoke fro-bot <fingerprint>')
+      expect(result.stdout).not.toContain('revoke each')
+      expect(result.stdout).not.toContain('both are accepted')
+      expect(result.stdout).not.toContain(`traces sender revoke fro-bot ${sha12(OLD_A)}`)
+      expect(result.stdout).not.toContain(`traces sender revoke fro-bot ${sha12(OLD_B)}`)
     })
 
     it('adds to a deny-all group: keeps the void line, proves the new token, and has no old token to revoke', async () => {
@@ -1364,7 +1384,7 @@ describe('traces sender add', () => {
       expect(world.file('marcusrbrown')).toBe(deny + formatTokenLine(NEXT_TOKEN, NEXT_FINGERPRINT, CREATED))
       expect(world.ghCalls()).toHaveLength(1)
       // The void line is not a token the operator holds: nothing to rotate, nothing to revoke.
-      expect(result.stdout).not.toContain('already had')
+      expect(result.stdout).not.toContain('other token')
       expect(result.stdout).not.toContain('traces sender revoke')
     })
 

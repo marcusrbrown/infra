@@ -594,10 +594,12 @@ async function addFlow(
   if (!delivered) return false
 
   if (existing.entries.length > 0) {
+    // A group can serve several senders with separate tokens, so an existing token is not necessarily one to replace.
+    const count = existing.entries.length
+    const fingerprints = existing.entries.map(entry => entry.fingerprint).join(', ')
     out.log(
-      `${group} already had ${existing.entries.length} token${existing.entries.length === 1 ? '' : 's'}; both are accepted until you revoke the old one. After the sender uses the new token, revoke each of these:`,
+      `${group} also has ${count} other token${count === 1 ? '' : 's'} (${fingerprints}). ${count === 1 ? 'It stays' : 'They stay'} valid. If this token replaces ${count === 1 ? 'it' : 'one of them'} for the same senders, revoke the old one once the senders use the new token: infra traces sender revoke ${group} <fingerprint>.`,
     )
-    for (const entry of existing.entries) out.log(`  infra traces sender revoke ${group} ${entry.fingerprint}`)
   }
   return true
 }

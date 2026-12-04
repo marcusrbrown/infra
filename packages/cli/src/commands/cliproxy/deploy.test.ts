@@ -230,7 +230,7 @@ describe('cliproxy deploy', () => {
 describe('getLocalDeployCommand', () => {
   it('runs the script by path under --env-file=/dev/null and keeps the working directory', () => {
     expect(getLocalDeployCommand('/work/infra/apps/cliproxy/src/deploy.ts', {forceConfig: false})).toEqual([
-      'bun',
+      process.execPath,
       '--env-file=/dev/null',
       '/work/infra/apps/cliproxy/src/deploy.ts',
     ])
@@ -238,7 +238,7 @@ describe('getLocalDeployCommand', () => {
 
   it('passes --force-config after the script path', async () => {
     expect(getLocalDeployCommand('/script.ts', {forceConfig: true})).toEqual([
-      'bun',
+      process.execPath,
       '--env-file=/dev/null',
       '/script.ts',
       '--force-config',

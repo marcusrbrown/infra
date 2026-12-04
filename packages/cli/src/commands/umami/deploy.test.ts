@@ -214,7 +214,7 @@ describe('getUmamiLocalDeployCommand', () => {
 
   it('runs the entry point under --env-file=/dev/null from apps/umami by default', () => {
     expect(getUmamiLocalDeployCommand()).toEqual({
-      argv: ['bun', '--env-file=/dev/null', 'run', 'src/deploy.ts'],
+      argv: [process.execPath, '--env-file=/dev/null', 'run', 'src/deploy.ts'],
       cwd: 'apps/umami',
     })
   })

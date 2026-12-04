@@ -1,6 +1,6 @@
 import {describe, expect, it} from 'bun:test'
 
-import {EMPTY_ENV_FILE_FLAG, getAppLocalDeployCommand, getScriptLocalDeployArgv} from './local-deploy'
+import {EMPTY_ENV_FILE_FLAG, getAppLocalDeployCommand, getBunExecutable, getScriptLocalDeployArgv} from './local-deploy'
 import {LOCAL_SENTINEL_NAME, RELEASE_INPUT_NAME, runStubDeploy, SENTINEL_NAME} from './local-deploy-fixture'
 
 describe('the flag that keeps .env out', () => {
@@ -19,10 +19,65 @@ describe('the flag that keeps .env out', () => {
   })
 })
 
+describe('the Bun that runs the deploy script', () => {
+  it('is the Bun that runs the CLI, not the first bun on PATH', () => {
+    expect(getBunExecutable()).toBe(process.execPath)
+    expect(getAppLocalDeployCommand('apps/example').argv[0]).toBe(process.execPath)
+    expect(getScriptLocalDeployArgv('/script.ts')[0]).toBe(process.execPath)
+  })
+
+  it('can be overridden for a test', () => {
+    expect(getAppLocalDeployCommand('apps/example', [], '/opt/bun/bin/bun').argv[0]).toBe('/opt/bun/bin/bun')
+    expect(getScriptLocalDeployArgv('/script.ts', [], '/opt/bun/bin/bun')[0]).toBe('/opt/bun/bin/bun')
+  })
+
+  // Mixed versions: an older Bun, here a fake that exits 0 without running anything, comes first on PATH.
+  it('runs the app-directory command on the current Bun when another bun is first on PATH', async () => {
+    const report = await runStubDeploy(
+      ({dir}) => getAppLocalDeployCommand(dir, ['--force']),
+      {EXAMPLE_INPUT: 'kept'},
+      {
+        fakeBunFirstOnPath: true,
+      },
+    )
+
+    expect(report.fakeBunCalled).toBe(false)
+    expect(report.ran).toBe(true)
+    expect(report.args).toEqual(['--force'])
+    expect(report.env.EXAMPLE_INPUT).toBe('kept')
+    expect(report.env[SENTINEL_NAME]).toBeUndefined()
+  })
+
+  it('runs the script-path command on the current Bun when another bun is first on PATH', async () => {
+    const report = await runStubDeploy(
+      ({dir, scriptPath}) => ({argv: getScriptLocalDeployArgv(scriptPath), cwd: dir}),
+      {EXAMPLE_INPUT: 'kept'},
+      {fakeBunFirstOnPath: true},
+    )
+
+    expect(report.fakeBunCalled).toBe(false)
+    expect(report.ran).toBe(true)
+    expect(report.env[SENTINEL_NAME]).toBeUndefined()
+  })
+
+  // Guards the fixture: a command that says plain `bun` is taken over by the fake, runs nothing, and still exits 0.
+  it('detects a command that resolves bun from PATH', async () => {
+    const report = await runStubDeploy(
+      ({dir, scriptPath}) => ({argv: ['bun', EMPTY_ENV_FILE_FLAG, scriptPath], cwd: dir}),
+      {},
+      {fakeBunFirstOnPath: true},
+    )
+
+    expect(report.fakeBunCalled).toBe(true)
+    expect(report.ran).toBe(false)
+    expect(report.exitCode).toBe(0)
+  })
+})
+
 describe('getAppLocalDeployCommand', () => {
   it('runs the entry point under --env-file=/dev/null from the app directory', () => {
     expect(getAppLocalDeployCommand('apps/example')).toEqual({
-      argv: ['bun', '--env-file=/dev/null', 'run', 'src/deploy.ts'],
+      argv: [process.execPath, '--env-file=/dev/null', 'run', 'src/deploy.ts'],
       cwd: 'apps/example',
     })
   })
@@ -55,7 +110,7 @@ describe('getAppLocalDeployCommand', () => {
 describe('getScriptLocalDeployArgv', () => {
   it('runs the script by path under --env-file=/dev/null', () => {
     expect(getScriptLocalDeployArgv('/repo/apps/example/src/deploy.ts', ['--force'])).toEqual([
-      'bun',
+      process.execPath,
       '--env-file=/dev/null',
       '/repo/apps/example/src/deploy.ts',
       '--force',

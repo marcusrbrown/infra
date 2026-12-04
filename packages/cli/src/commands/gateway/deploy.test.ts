@@ -545,7 +545,7 @@ describe('getGatewayLocalDeployCommand', () => {
 
   it('runs the entry point under --env-file=/dev/null from apps/gateway by default', () => {
     expect(getGatewayLocalDeployCommand({forceRecreate: false})).toEqual({
-      argv: ['bun', '--env-file=/dev/null', 'run', 'src/deploy.ts'],
+      argv: [process.execPath, '--env-file=/dev/null', 'run', 'src/deploy.ts'],
       cwd: 'apps/gateway',
     })
   })
@@ -556,10 +556,22 @@ describe('getGatewayLocalDeployCommand', () => {
 
   it('passes --force-recreate after the script name', async () => {
     const command = getGatewayLocalDeployCommand({forceRecreate: true})
-    expect(command.argv).toEqual(['bun', '--env-file=/dev/null', 'run', 'src/deploy.ts', '--force-recreate'])
+    expect(command.argv).toEqual([process.execPath, '--env-file=/dev/null', 'run', 'src/deploy.ts', '--force-recreate'])
 
     const report = await runStubDeploy(({dir}) => getGatewayLocalDeployCommand({forceRecreate: true}, dir), {})
     expect(report.args).toEqual(['--force-recreate'])
+  })
+
+  it('runs on the Bun that runs the CLI when another bun is first on PATH', async () => {
+    const report = await runStubDeploy(
+      ({dir}) => getGatewayLocalDeployCommand({forceRecreate: false}, dir),
+      {GATEWAY_HOST: 'gateway.example.test'},
+      {fakeBunFirstOnPath: true},
+    )
+
+    expect(report.fakeBunCalled).toBe(false)
+    expect(report.ran).toBe(true)
+    expect(report.env.GATEWAY_HOST).toBe('gateway.example.test')
   })
 
   it('does not hand a .env in the deploy directory to the deploy script', async () => {

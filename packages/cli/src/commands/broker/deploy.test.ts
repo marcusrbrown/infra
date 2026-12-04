@@ -212,7 +212,7 @@ describe('broker deploy', () => {
 describe('getLocalDeployCommand', () => {
   it('runs the script by path under --env-file=/dev/null and keeps the working directory', () => {
     expect(getLocalDeployCommand('/work/infra/apps/broker/src/deploy.ts')).toEqual([
-      'bun',
+      process.execPath,
       '--env-file=/dev/null',
       '/work/infra/apps/broker/src/deploy.ts',
     ])

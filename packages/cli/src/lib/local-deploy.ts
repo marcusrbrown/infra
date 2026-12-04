@@ -13,6 +13,16 @@
  */
 export const EMPTY_ENV_FILE_FLAG = '--env-file=/dev/null'
 
+/**
+ * The Bun that runs the CLI, not the first `bun` on PATH. The two can differ (a project pin, a stale install, a shim
+ * ahead of the one `bunx` started), and a `bun` older than 1.0.12 rejects `--env-file`, prints its help and exits 0
+ * without running the deploy. The bundle always runs under Bun (its shebang is `#!/usr/bin/env bun` and it does not
+ * start under Node), so `process.execPath` is a Bun binary that passed the `engines.bun` floor.
+ */
+export function getBunExecutable(): string {
+  return process.execPath
+}
+
 export interface LocalDeployCommand {
   argv: string[]
   cwd: string
@@ -23,14 +33,22 @@ export interface LocalDeployCommand {
  * script's own `bun run` would load `apps/<app>/.env` again. `deploy.test.ts` of each app pins `src/deploy.ts` to the
  * package's `deploy` script.
  */
-export function getAppLocalDeployCommand(appDir: string, args: readonly string[] = []): LocalDeployCommand {
-  return {argv: ['bun', EMPTY_ENV_FILE_FLAG, 'run', 'src/deploy.ts', ...args], cwd: appDir}
+export function getAppLocalDeployCommand(
+  appDir: string,
+  args: readonly string[] = [],
+  bun: string = getBunExecutable(),
+): LocalDeployCommand {
+  return {argv: [bun, EMPTY_ENV_FILE_FLAG, 'run', 'src/deploy.ts', ...args], cwd: appDir}
 }
 
 /**
  * Run a deploy script by absolute path and keep the caller's working directory. For the apps whose script resolves its
  * own files from `import.meta.dir`.
  */
-export function getScriptLocalDeployArgv(deployScriptPath: string, args: readonly string[] = []): string[] {
-  return ['bun', EMPTY_ENV_FILE_FLAG, deployScriptPath, ...args]
+export function getScriptLocalDeployArgv(
+  deployScriptPath: string,
+  args: readonly string[] = [],
+  bun: string = getBunExecutable(),
+): string[] {
+  return [bun, EMPTY_ENV_FILE_FLAG, deployScriptPath, ...args]
 }

@@ -204,7 +204,7 @@ describe('tracesDeployAction: --local', () => {
 
     expect(spawned).toEqual([
       {
-        command: ['bun', '--env-file=/dev/null', SCRIPT],
+        command: [process.execPath, '--env-file=/dev/null', SCRIPT],
         env: {
           PATH: '/usr/bin',
           HOME: '/home/op',
@@ -239,7 +239,7 @@ describe('tracesDeployAction: --local', () => {
 
     const output = lines.join('\n')
     expect(spawned).toEqual([])
-    expect(output).toContain(`- command: bun --env-file=/dev/null ${SCRIPT}`)
+    expect(output).toContain(`- command: ${process.execPath} --env-file=/dev/null ${SCRIPT}`)
     expect(output).toContain('TRACES_POSTGRES_PASSWORD')
     expect(output).not.toContain('placeholder-password-value')
     expect(output).not.toContain(IMAGE)
@@ -270,7 +270,7 @@ describe('tracesDeployAction: --local', () => {
 
 describe('getLocalDeployCommand', () => {
   it('runs the script by path under --env-file=/dev/null and keeps the working directory', () => {
-    expect(getLocalDeployCommand(SCRIPT)).toEqual(['bun', '--env-file=/dev/null', SCRIPT])
+    expect(getLocalDeployCommand(SCRIPT)).toEqual([process.execPath, '--env-file=/dev/null', SCRIPT])
   })
 
   it('does not hand a .env in the working directory to the deploy script', async () => {
@@ -288,6 +288,18 @@ describe('getLocalDeployCommand', () => {
     expect(report.exitCode).toBe(0)
     expect(report.env[SENTINEL_NAME]).toBeUndefined()
     expect(report.env[RELEASE_INPUT_NAME]).toBeUndefined()
+    expect(report.env.TRACES_HOST).toBe('traces.example.test')
+  })
+
+  it('runs on the Bun that runs the CLI when another bun is first on PATH', async () => {
+    const report = await runStubDeploy(
+      ({dir, scriptPath}) => ({argv: getLocalDeployCommand(scriptPath), cwd: dir}),
+      {TRACES_HOST: 'traces.example.test'},
+      {fakeBunFirstOnPath: true},
+    )
+
+    expect(report.fakeBunCalled).toBe(false)
+    expect(report.ran).toBe(true)
     expect(report.env.TRACES_HOST).toBe('traces.example.test')
   })
 

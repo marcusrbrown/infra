@@ -224,10 +224,12 @@ jobs:
         with:
           app-id: ${{ secrets.APPLICATION_ID }}
           private-key: ${{ secrets.APPLICATION_PRIVATE_KEY }}
+          permission-contents: read
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           token: ${{ steps.get-app-token.outputs.token }}
 
       - name: Setup Bun
@@ -290,12 +292,22 @@ jobs:
           DEPLOY_DIGEST: ${{ inputs.digest }}
         run: bun run --cwd apps/dashboard deploy
 
+      - name: Get audit PR app token
+        id: get-audit-app-token
+        if: inputs.version != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.APPLICATION_ID }}
+          private-key: ${{ secrets.APPLICATION_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Open audit PR for compose pin
         if: inputs.version != ''
         env:
-          GH_TOKEN: ${{ steps.get-app-token.outputs.token }}
+          GH_TOKEN: ${{ steps.get-audit-app-token.outputs.token }}
           INPUT_VERSION: ${{ inputs.version }}
-          GIT_USER_NAME: ${{ format('{0}[bot]', steps.get-app-token.outputs.app-slug) }}
+          GIT_USER_NAME: ${{ format('{0}[bot]', steps.get-audit-app-token.outputs.app-slug) }}
         run: |
           version="${INPUT_VERSION}"
           compose_file="apps/dashboard/docker-compose.yaml"
@@ -329,6 +341,10 @@ jobs:
           USER_ID=$(gh api "/users/${GIT_USER_NAME}" --jq .id)
           git config user.name "${GIT_USER_NAME}"
           git config user.email "${USER_ID}+${GIT_USER_NAME}@users.noreply.github.com"
+
+          auth_value="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
+          echo "::add-mask::${auth_value}"
+          git config http.https://github.com/.extraheader "AUTHORIZATION: basic ${auth_value}"
 
           git fetch origin main
           if git ls-remote --exit-code --heads origin "${branch}" >/dev/null 2>&1; then

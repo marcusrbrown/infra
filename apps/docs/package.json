@@ -15,7 +15,7 @@
   "dependencies": {
     "@astrojs/starlight": "0.43.2",
     "@marcusrbrown/infra-shared": "workspace:*",
-    "astro": "7.4.13"
+    "astro": "7.4.14"
   },
   "devDependencies": {
     "github-slugger": "2.0.0"

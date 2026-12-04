@@ -1,7 +1,7 @@
 ---
 title: "OpenCode Go privacy terms: a fail-closed snapshot built from two sources, a review PR and fixture-pinned tests"
 date: 2026-11-05
-last_updated: 2026-11-26
+last_updated: 2026-12-03
 module: packages/shared/opencode-go
 problem_type: architecture_pattern
 component: tooling
@@ -59,6 +59,7 @@ const entry = {
 A row, column, marker, footnote sentence, label or rule the parser cannot map throws `PrivacyTableError`. A format change upstream stops the refresh instead of marking a model safe by accident.
 
 - **Whole sentences and names.** A footnote sentence must match one known form from its first character to its last. A "starts with" or "contains" branch discards the rest of the sentence: `Requests are retained for 0 days, and permission to use your prompts … is granted.` read as plain retention. A label resolves by exact normalized name or a reviewed group, never by prefix or suffix. The one exception is a footnote whose whole label is a single name that is no row and no reviewed group. The parser returns it unread as an orphan footnote, and `buildSnapshot` accepts it only when the label exactly names a live model (the join's own name match, including its reviewed aliases) that no Privacy row claims. The footnote's text must also name no Privacy-table model, family label or alias, by the same check as unstructured prose, because the orphan text is never read as a rule and a restriction on a row would otherwise be dropped. That model is left out and reported as `footnote only, no Privacy row`; a footnote never adds a model, and never relaxes one. Any other such label throws the same `does not name a model` error: a name that is no live model, a label for a model that has a row, or a list (`A / B`, `A and B`) in which any name fails. The restricted-models bullets and usage notices have no such exception.
+- **Extending a sentence form.** When the page adds a sentence, add it as exact text to its set (`TRAINING_SENTENCES`, `INFORMATIONAL_SENTENCES`) or widen one regex by a bounded piece. `NAME_WITH_OF` (`packages/shared/opencode-go/parse-privacy-table.ts:349`) allows a lowercase ` of` only between two capitalized words, for names such as "Reflection's Terms of Service". Only the retention sentence uses it; the hosting and availability sentences keep the strict `NAME`, and retention days are still checked against the table row.
 - **Unstructured prose.** Prose that names a Privacy-table model, in the restricted-models section or before the table, throws. Prose that restricts a model without naming it cannot be detected.
 - **Bullets are strict.** `bulletsOf` requires this exact shape for every list item it sees:
 
@@ -100,6 +101,8 @@ A reviewed mapping such as `DeepSeek` to several Privacy rows is resolved only w
 - **A person reviews term changes.** The workflow opens or updates one PR and auto-merge stays off. The two upstream sources are the evidence, not the parsed JSON, and the more restrictive value wins.
 - **Production stays behind the deploy gate.** Merging triggers the gated cliproxy deploy, and a model the PR adds is exposed only after that deploy is approved. The refresh never deploys.
 
+- **Probe each model a refresh enables.** The deploy and `cliproxy status` send one request, to a single probe model (`glm-5.3` by default). After the gated deploy, send one `max_tokens: 1` request per newly enabled model. A manual request to the Go route must carry the `x-opencode-session` header, or Go answers 400 `MissingSessionID`. The header is covered in the session-header doc listed under Related.
+
 Mechanics: [`.github/workflows/opencode-go-privacy.yaml`](../../../.github/workflows/opencode-go-privacy.yaml) and [Snapshot refresh PR review](../../runbooks/cliproxy-opencode-go.md#snapshot-refresh-pr-review).
 
 ### An open restricting PR is an exposure window
@@ -114,9 +117,10 @@ When the notice links the PR, look it up by same-repository head. `gh pr list --
 - Parser failure cases are built by mutating the fixture. The `mutate` helper asserts the replaced text occurs exactly once, so a drifted fixture fails loudly instead of silently testing nothing.
 - Tests on the committed files assert invariants only: the snapshot passes the schema, records a 40-hex source commit and leaves at least one model eligible, and re-serializes to identical bytes. The settings test requires that `settings.json` parses whether Go is enabled or disabled, so an emergency-disable PR cannot fail CI by flipping `enabled`.
 
-## Evidence: the snapshot went stale twice in ten days
+## Evidence: the snapshot went stale three times in a month
 
 - **2026-11-10 to 11-12:** the scheduled refresh failed on an unmapped footnote (fixed by #1901).
+- **2026-12-02 to 12-03:** a new Beam Contributor footnote ("Free in exchange for permission to use your prompts and completions to train models. Data is retained for 30 days in accordance with Reflection's Terms of Service.") failed both sentences (#2182). #2189 added the training sentence and the `Data is … NAME_WITH_OF` retention form. No exposure followed: the footnote added a restriction to a model that was not in the snapshot.
 - **2026-11-17 to 11-19:** on 11-17 upstream removed the page's Endpoints table and its training column, then changed Gemini 4 Argon from 0 to 55 days retention. The scheduled refresh failed from 11-17 to 11-19 (`Endpoints: no table found`, #1973), so the committed snapshot still marked Argon zero-retention and the proxy kept offering it.
 - **Exposure:** the proxy offered Argon for about 41 hours after the upstream page said 55 days. #1976 marked Argon not zero-retention; containment took effect at the gated deploy that followed, not at the merge.
 - **Not established:** whether any request used Argon in that window. The proxy's container log does not record model names, and the container was recreated later that day. The authoritative record is the provider's usage view for the account.
@@ -154,3 +158,4 @@ When the notice links the PR, look it up by same-repository head. `gh pr list --
 - `docs/solutions/best-practices/upstream-data-file-download-not-checkout-bun-test-discovery-2026-11-04.md` — the same download-one-file-not-checkout approach.
 - `apps/cliproxy/AGENTS.md` — "OPENCODE GO UPSTREAM".
 - #2085 — the refresh PR that restricted two models and sat unnoticed. #2099 — the restriction notice.
+- #2182, #2189 — the Beam Contributor footnote failure and its parser fix. #2192 — hosting-region statements became informational, so only country and availability limits gate.

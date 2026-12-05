@@ -1171,6 +1171,20 @@ describe('per-app invariants', () => {
     expect(afterDeployStep).toContain('GATEWAY_VPC_IP')
     expect(afterDeployStep).toContain('DASHBOARD_VPC_IP')
   })
+
+  it('deploy-gateway.yaml build-images checkouts do not persist credentials', async () => {
+    const text = await Bun.file(resolve(REPO_ROOT, '.github/workflows/deploy-gateway.yaml')).text()
+    const parsed = parseYaml(text) as {
+      jobs?: {'build-images'?: {steps?: {uses?: string; with?: Record<string, unknown>}[]}}
+    }
+    const checkouts = (parsed.jobs?.['build-images']?.steps ?? []).filter(step =>
+      step.uses?.startsWith('actions/checkout'),
+    )
+    expect(checkouts).toHaveLength(2)
+    for (const checkout of checkouts) {
+      expect(checkout.with?.['persist-credentials']).toBe(false)
+    }
+  })
 })
 
 // ─── SSH multiplexing: file-level check ───────────────────────────────────────
@@ -3062,13 +3076,15 @@ describe('deploy-dashboard.yaml: pre-gate staleness precheck in validate-inputs'
     expect(parsed.jobs?.['validate-inputs']?.environment).toBeUndefined()
   })
 
-  it('validate-inputs job grants exactly contents: read, actions: read', async () => {
+  it('validate-inputs job grants exactly actions: read (no checkout, no contents call)', async () => {
     const text = await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()
-    const parsed = parseYaml(text) as {jobs?: {'validate-inputs'?: {permissions?: unknown}}}
-    expect(parsed.jobs?.['validate-inputs']?.permissions).toEqual({
-      contents: 'read',
-      actions: 'read',
-    })
+    const parsed = parseYaml(text) as {
+      jobs?: {'validate-inputs'?: {permissions?: unknown; steps?: {uses?: string}[]}}
+    }
+    expect(parsed.jobs?.['validate-inputs']?.permissions).toEqual({actions: 'read'})
+    // Dropping contents: read is only safe while the job never checks out the repo.
+    const steps = parsed.jobs?.['validate-inputs']?.steps ?? []
+    expect(steps.some(step => step.uses?.startsWith('actions/checkout'))).toBe(false)
   })
 
   it('validate-inputs staleness guard body is byte-identical to the deploy-dashboard guard', async () => {

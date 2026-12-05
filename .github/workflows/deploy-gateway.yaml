@@ -103,6 +103,8 @@ jobs:
     steps:
       - name: Checkout infra
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Read upstream ref
         id: upstream
@@ -114,6 +116,7 @@ jobs:
           repository: fro-bot/agent
           ref: ${{ steps.upstream.outputs.ref }}
           path: upstream-agent
+          persist-credentials: false
 
       # The workspace image runs OpenCode V2 only, and its Dockerfile refuses any OPENCODE_VERSION
       # other than the upstream pin. Read the version from the checked-out upstream pin so it can

@@ -6,9 +6,10 @@ import type {BaoApi} from '../configure'
 //   VAULT_RECORD_ADDR=http://127.0.0.1:8200 VAULT_RECORD_ROOT_TOKEN=... VAULT_RECORD_HOST=vault.example.test \
 //     bun --env-file=/dev/null apps/vault/src/__fixtures__/record-openbao.ts
 //
-// The store must be fresh (initialised, unsealed, nothing configured) and on loopback. It records five runs through the
+// The store must be fresh (initialised, unsealed, nothing configured) and on loopback. It records six runs through the
 // real code path: the first root run, a second run with an operator token, a root run on an already configured store (a
-// recovered root token: no new seed), `--reenrol` (destroy, then a new seed), and the separate root revocation. Every exchange is written with its method, path, status and body, after `scrub`: tokens,
+// recovered root token: no new seed), `--reenrol` (destroy, then a new seed), the separate root revocation, and its rerun
+// with the same token (already revoked). Every exchange is written with its method, path, status and body, after `scrub`: tokens,
 // accessors, the OIDC client secret, the TOTP seed and the barcode never reach a file. The request bodies are not kept.
 import {mkdirSync, writeFileSync} from 'node:fs'
 import {join} from 'node:path'
@@ -88,19 +89,23 @@ async function main(): Promise<void> {
     reenrol: boolean
     token: () => Promise<string>
   }
+  let revoked: Promise<string> | undefined
+  const revokedToken = (): Promise<string> => (revoked ??= child(['root']))
   const runs: Run[] = [
     {name: 'first-root-run', kind: 'root', action: 'apply', reenrol: false, token: () => child(['root'])},
     {name: 'operator-run', kind: 'operator', action: 'apply', reenrol: false, token: () => child(['operator'])},
     {name: 'recovered-root-run', kind: 'root', action: 'apply', reenrol: false, token: () => child(['root'])},
     {name: 'reenrol-run', kind: 'root', action: 'apply', reenrol: true, token: () => child(['root'])},
-    {name: 'revoke-root-run', kind: 'root', action: 'revoke-root', reenrol: false, token: () => child(['root'])},
+    {name: 'revoke-root-run', kind: 'root', action: 'revoke-root', reenrol: false, token: revokedToken},
+    // The same token again: a rerun after an unknown outcome finds it already revoked.
+    {name: 'revoke-root-rerun', kind: 'root', action: 'revoke-root', reenrol: false, token: revokedToken},
   ]
   for (const run of runs) {
     const exchanges: Exchange[] = []
     const api = recording(createBaoApi({origin: addr, token: await run.token()}), exchanges)
     let writes: string[] = []
     if (run.action === 'revoke-root') {
-      await revokeRootToken(api, () => {}, host)
+      await revokeRootToken(api, () => {})
     } else {
       const result = await applyConfiguration(
         config,

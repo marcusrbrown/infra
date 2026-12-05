@@ -27,7 +27,14 @@ export interface RecordedRequest {
 
 const SECRET_SEED = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
 
-const RECORDINGS = ['first-root-run', 'operator-run', 'recovered-root-run', 'reenrol-run', 'revoke-root-run'] as const
+const RECORDINGS = [
+  'first-root-run',
+  'operator-run',
+  'recovered-root-run',
+  'reenrol-run',
+  'revoke-root-run',
+  'revoke-root-rerun',
+] as const
 
 const normalise = (path: string): string => path.replace(/^(identity\/mfa\/method\/totp)\/[\da-f-]{36}$/, '$1/:id')
 

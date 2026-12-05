@@ -105,11 +105,23 @@ describe('the apply, replayed against a recorded OpenBao 2.7.3', () => {
     expect(shown).toEqual([RECORDED_SEED])
   })
 
+  it('a rerun with the already revoked token: one lookup, a 403, "already revoked", and no revoke request', async () => {
+    const recorded = await recording('revoke-root-rerun')
+    const {api, consumed} = replay(recorded.exchanges)
+    const log: string[] = []
+    await revokeRootToken(api, line => log.push(line))
+    expect(consumed()).toBe(1)
+    expect(recorded.exchanges.map(exchange => `${exchange.method} ${exchange.path} ${exchange.status}`)).toEqual([
+      'GET auth/token/lookup-self 403',
+    ])
+    expect(log).toEqual(['  the root token is already revoked (HTTP 403)'])
+  })
+
   it('the separate root revocation: lookup, revoke-self (204), then a 403 with the same token, and nothing else', async () => {
     const recorded = await recording('revoke-root-run')
     const {api, consumed} = replay(recorded.exchanges)
     const log: string[] = []
-    await revokeRootToken(api, line => log.push(line), recorded.host)
+    await revokeRootToken(api, line => log.push(line))
     expect(consumed()).toBe(3)
     expect(recorded.exchanges.map(exchange => `${exchange.method} ${exchange.path} ${exchange.status}`)).toEqual([
       'GET auth/token/lookup-self 200',

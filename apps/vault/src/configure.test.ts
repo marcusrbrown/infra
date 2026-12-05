@@ -314,7 +314,7 @@ describe('revokeRootToken: the separate step', () => {
     const fake = new FakeOpenBao()
     fake.issue('root')
     const log: string[] = []
-    return {fake, log, run: () => revokeRootToken(fake.api, line => log.push(line), 'vault.example.test')}
+    return {fake, log, run: () => revokeRootToken(fake.api, line => log.push(line))}
   }
 
   it('looks the token up, revokes it with revoke-self, and confirms a 403 with the same token, doing nothing else', async () => {
@@ -330,24 +330,66 @@ describe('revokeRootToken: the separate step', () => {
     expect(fake.writes).toEqual([])
   })
 
-  it('refuses a token that is not a root token, and sends no revoke', async () => {
+  it('refuses a token that is not a root token, says it is valid but not root, and sends no revoke', async () => {
     const {fake, run} = rootStore()
     fake.issue('operator')
-    await expect(run()).rejects.toThrow(/not a root token/)
+    const error = await run().catch((error_: unknown) => error_)
+    expect(error).not.toBeInstanceOf(RevokeOutcomeUnknownError)
+    expect((error as Error).message).toMatch(/valid but is not a root token/)
     expect(fake.requests.some(request => request.path === 'auth/token/revoke-self')).toBe(false)
     expect(fake.tokenRevoked).toBe(false)
   })
 
-  it('says the token is unchanged, and still valid, when it fails before the revoke is sent', async () => {
-    const {fake, run} = rootStore()
-    fake.fail.set('GET auth/token/lookup-self', 500)
-    const error = await run().catch((error_: unknown) => error_)
-    expect(error).not.toBeInstanceOf(RevokeOutcomeUnknownError)
-    expect((error as Error).message).toMatch(/still valid/)
-    expect(fake.requests.some(request => request.path === 'auth/token/revoke-self')).toBe(false)
+  it('says "already revoked" and sends no revoke when the lookup is a 403', async () => {
+    const {fake, log, run} = rootStore()
+    fake.tokenRevoked = true
+    await run()
+    expect(log).toEqual(['  the root token is already revoked (HTTP 403)'])
+    expect(fake.requests.map(request => `${request.method} ${request.path}`)).toEqual(['GET auth/token/lookup-self'])
   })
 
-  it('reports an unknown state, not "still valid", when the revoke response is lost', async () => {
+  it('a retry after a lost revoke response finds the token already revoked, exits quietly, and sends no revoke', async () => {
+    const {fake, log, run} = rootStore()
+    fake.loseResponse.add('POST auth/token/revoke-self')
+    await expect(run()).rejects.toBeInstanceOf(RevokeOutcomeUnknownError)
+    expect(fake.tokenRevoked).toBe(true)
+    fake.loseResponse.clear()
+    fake.requests.length = 0
+    log.length = 0
+    await run()
+    expect(log.join('\n')).toContain('the root token is already revoked (HTTP 403)')
+    expect(fake.requests.map(request => `${request.method} ${request.path}`)).toEqual(['GET auth/token/lookup-self'])
+  })
+
+  it('a retry after a lost revoke response that was NOT applied completes the revoke and confirms the 403', async () => {
+    const {fake, log, run} = rootStore()
+    fake.fail.set('POST auth/token/revoke-self', 502)
+    await expect(run()).rejects.toBeInstanceOf(RevokeOutcomeUnknownError)
+    expect(fake.tokenRevoked).toBe(false)
+    fake.fail.clear()
+    log.length = 0
+    await run()
+    expect(fake.tokenRevoked).toBe(true)
+    expect(log.join('\n')).toContain('the root token is revoked: a follow-up request with it got HTTP 403')
+  })
+
+  it('reports an unknown state, exit class 3, when the lookup is lost or answers neither 200 nor 403, and sends no revoke', async () => {
+    for (const arrange of [
+      (fake: FakeOpenBao) => fake.loseResponse.add('GET auth/token/lookup-self'),
+      (fake: FakeOpenBao) => fake.fail.set('GET auth/token/lookup-self', 500),
+      (fake: FakeOpenBao) => fake.fail.set('GET auth/token/lookup-self', 502),
+    ]) {
+      const {fake, run} = rootStore()
+      arrange(fake)
+      const error = await run().catch((error_: unknown) => error_)
+      expect(error).toBeInstanceOf(RevokeOutcomeUnknownError)
+      expect((error as Error).message).toMatch(/unknown/i)
+      expect((error as Error).message).not.toMatch(/still valid/i)
+      expect(fake.requests.some(request => request.path === 'auth/token/revoke-self')).toBe(false)
+    }
+  })
+
+  it('reports an unknown state, not "still valid", when the revoke response is lost, and says to run it again', async () => {
     const {fake, run} = rootStore()
     fake.loseResponse.add('POST auth/token/revoke-self')
     const error = await run().catch((error_: unknown) => error_)
@@ -355,9 +397,38 @@ describe('revokeRootToken: the separate step', () => {
     const message = (error as Error).message
     expect(message).toMatch(/unknown/i)
     expect(message).not.toMatch(/still valid/i)
-    expect(message).toContain('https://vault.example.test/v1/auth/token/lookup-self')
-    expect(message).toContain('X-Vault-Token')
-    expect(message).toMatch(/403/)
+    expect(message).toContain('infra vault configure --revoke-root')
+    expect(message).toMatch(/already revoked/)
+  })
+
+  it('puts no token on a command line in any revoke outcome: no curl, no header, no token variable, no token', async () => {
+    const outputs: string[] = []
+    const arrangements: ((fake: FakeOpenBao) => void)[] = [
+      () => {},
+      fake => fake.issue('operator'),
+      fake => {
+        fake.tokenRevoked = true
+      },
+      fake => fake.loseResponse.add('GET auth/token/lookup-self'),
+      fake => fake.fail.set('GET auth/token/lookup-self', 500),
+      fake => fake.loseResponse.add('POST auth/token/revoke-self'),
+      fake => fake.fail.set('POST auth/token/revoke-self', 500),
+      fake => fake.loseResponse.add('LIST sys/policies/acl'),
+      fake => fake.fail.set('LIST sys/policies/acl', 502),
+      fake => {
+        fake.revokeIsIneffective = true
+      },
+    ]
+    for (const arrange of arrangements) {
+      const {fake, log, run} = rootStore()
+      arrange(fake)
+      const error = await run().catch((error_: unknown) => error_)
+      outputs.push(...log, error instanceof Error ? error.message : '')
+    }
+    const text = outputs.join('\n')
+    expect(text.length).toBeGreaterThan(200)
+    expect(text).not.toMatch(/curl|X-Vault-Token|BAO_TOKEN|VAULT_TOKEN|\$TOKEN|<the root token>|bao token|--token\b/i)
+    expect(text).not.toMatch(/\bs\.[\w-]{16,}/)
   })
 
   it('reports an unknown state when the revoke request fails with a status', async () => {
@@ -386,7 +457,7 @@ describe('revokeRootToken: the separate step', () => {
     fake.revokeIsIneffective = true
     const error = await run().catch((error_: unknown) => error_)
     expect((error as Error).message).toMatch(/did not take effect/)
-    expect((error as Error).message).not.toMatch(/still valid/i)
+    expect((error as Error).message).toContain('infra vault configure --revoke-root')
   })
 
   it('is not left holding anything secret in its messages: the server error text never reaches them', async () => {
@@ -935,6 +1006,8 @@ describe('runConfigure: the entry point the CLI spawns', () => {
       env?: Record<string, string>
       stderrIsTty?: boolean
       fake?: FakeOpenBao
+      /** Do not issue a fresh token: the store keeps the state an earlier run left (a token already revoked). */
+      keepState?: boolean
     } = {},
   ) {
     const fake = options.fake ?? new FakeOpenBao()
@@ -952,7 +1025,7 @@ describe('runConfigure: the entry point the CLI spawns', () => {
       createApi: (origin, token) => {
         origins.push(origin)
         tokens.push(token)
-        fake.issue(token === TOKEN ? 'root' : 'operator')
+        if (options.keepState !== true) fake.issue(token === TOKEN ? 'root' : 'operator')
         return fake.api
       },
     })
@@ -1066,7 +1139,7 @@ describe('runConfigure: the entry point the CLI spawns', () => {
     expect(h.secret).toEqual([])
   })
 
-  it('--revoke-root exits 3, with the unknown state and a way to check it, when the revoke response is lost', async () => {
+  it('--revoke-root exits 3, with the unknown state and the instruction to run it again, when the revoke response is lost', async () => {
     const fake = new FakeOpenBao()
     fake.loseResponse.add('POST auth/token/revoke-self')
     const h = main({fake, argv: ['--token-kind', 'root', '--revoke-root'], stderrIsTty: false})
@@ -1074,16 +1147,41 @@ describe('runConfigure: the entry point the CLI spawns', () => {
     const text = h.out.join('\n')
     expect(text).toMatch(/unknown/i)
     expect(text).not.toMatch(/still valid/i)
-    expect(text).toContain('https://vault.example.test/v1/auth/token/lookup-self')
+    expect(text).toContain('infra vault configure --revoke-root')
+    expect(text).not.toMatch(/curl|X-Vault-Token/i)
     for (const value of [TOKEN, OIDC_SECRET]) expect(text).not.toContain(value)
   })
 
-  it('--revoke-root exits 1, and says the token is unchanged, when it fails before the revoke is sent', async () => {
+  it('--revoke-root run again after that lost response says the root token is already revoked and exits 0, with no revoke sent', async () => {
+    const fake = new FakeOpenBao()
+    fake.loseResponse.add('POST auth/token/revoke-self')
+    expect(await main({fake, argv: ['--token-kind', 'root', '--revoke-root'], stderrIsTty: false}).run).toBe(3)
+    fake.loseResponse.clear()
+    fake.requests.length = 0
+    const again = main({fake, keepState: true, argv: ['--token-kind', 'root', '--revoke-root'], stderrIsTty: false})
+    expect(await again.run).toBe(0)
+    expect(again.out.join('\n')).toContain('the root token is already revoked (HTTP 403)')
+    expect(fake.requests.map(request => `${request.method} ${request.path}`)).toEqual(['GET auth/token/lookup-self'])
+  })
+
+  it('--revoke-root exits 3 when the lookup fails with a server error, and sends no revoke', async () => {
     const fake = new FakeOpenBao()
     fake.fail.set('GET auth/token/lookup-self', 500)
     const h = main({fake, argv: ['--token-kind', 'root', '--revoke-root'], stderrIsTty: false})
+    expect(await h.run).toBe(3)
+    expect(h.out.join('\n')).toMatch(/unknown/i)
+    expect(h.out.join('\n')).not.toMatch(/still valid|curl|X-Vault-Token/i)
+    expect(fake.requests.some(request => request.path === 'auth/token/revoke-self')).toBe(false)
+  })
+
+  it('--revoke-root exits 1, with its own line that the token is valid but not root, for a token that is not root', async () => {
+    const h = main({
+      argv: ['--token-kind', 'root', '--revoke-root'],
+      stdin: 'operator-token-placeholder-0000\n',
+      stderrIsTty: false,
+    })
     expect(await h.run).toBe(1)
-    expect(h.out.join('\n')).toMatch(/still valid/)
+    expect(h.out.join('\n')).toMatch(/valid but is not a root token/)
   })
 
   it('refuses --revoke-root with an operator token kind, with --reenrol and with --rotate-oidc-secret', async () => {

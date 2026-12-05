@@ -284,3 +284,31 @@ describe('hosts.json', () => {
     expect((await readJson('hosts.json')).VAULT_HOST).toBe('vault.fro.bot')
   })
 })
+
+describe('operator-facing text', () => {
+  const root = new URL('../../..', import.meta.url)
+  const text = (path: string): Promise<string> => Bun.file(new URL(path, root)).text()
+
+  it('never tells the operator to put a token on a command line: no curl with a token header, no token variable, no bao -token', async () => {
+    const files = [
+      'apps/vault/AGENTS.md',
+      'apps/vault/README.md',
+      'packages/cli/src/__snapshots__/cli.test.ts.snap',
+      'packages/cli/src/commands/vault/configure.ts',
+      'apps/vault/src/configure.ts',
+      '.changeset/vault-store-configuration.md',
+    ]
+    for (const file of files) {
+      const body = await text(file)
+      // The request header the client itself sets is code, not an instruction: only an instruction to the operator counts.
+      const instructions = body
+        .split('\n')
+        .filter(line => !/headers:\s*\{'X-Vault-Token'/.test(line))
+        .join('\n')
+      expect(instructions, file).not.toMatch(/curl[^\n]*X-Vault-Token|X-Vault-Token:\s*\$|<the root token>|\$TOKEN\b/)
+      expect(instructions, file).not.toMatch(
+        /\bbao\s+token\s+revoke|BAO_TOKEN=|VAULT_TOKEN=|-header\s+["']?X-Vault-Token/i,
+      )
+    }
+  })
+})

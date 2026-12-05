@@ -115,12 +115,22 @@ describe('the stand-in answers like the recorded OpenBao 2.7.3', () => {
     expectSameAnswers(await applyOn(fake, 'root', true), (await recording('reenrol-run')).exchanges)
   })
 
+  it('on a rerun of the root revocation with the same, already revoked, token', async () => {
+    const fake = new FakeOpenBao()
+    await applyOn(fake, 'root')
+    fake.issue('root')
+    await revokeRootToken(fake.api, () => {})
+    const {api, seen} = watched(fake)
+    await revokeRootToken(api, () => {})
+    expectSameAnswers(seen, (await recording('revoke-root-rerun')).exchanges)
+  })
+
   it('on the separate root revocation', async () => {
     const fake = new FakeOpenBao()
     await applyOn(fake, 'root')
     const {api, seen} = watched(fake)
     fake.issue('root')
-    await revokeRootToken(api, () => {}, 'vault.localtest.example')
+    await revokeRootToken(api, () => {})
     expectSameAnswers(seen, (await recording('revoke-root-run')).exchanges)
   })
 })

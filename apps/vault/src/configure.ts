@@ -727,34 +727,46 @@ export async function applyConfiguration(
  */
 export class RevokeOutcomeUnknownError extends Error {}
 
-/**
- * Revokes the root token the API holds, and confirms a 403 with the same token. It looks the token up first (a token
- * that is not root is left alone), sends `revoke-self`, then asks for something with the token: only a 403 proves it.
- * It writes no configuration. A failure before the revoke is sent leaves the token as it was; after it, the state is
- * unknown and the message says how to check.
- */
-export async function revokeRootToken(api: BaoApi, log: (line: string) => void, host: string): Promise<void> {
-  const check = `Check it: curl -s -o /dev/null -w '%{http_code}\\n' -H "X-Vault-Token: $TOKEN" https://${host}/v1/auth/token/lookup-self (403 means revoked; 200 means it works and must be revoked again with \`infra vault configure --revoke-root\`).`
+/** What every unknown outcome tells the operator: a rerun is the recovery path, and it never needs the token on a command line. */
+const REVOKE_RERUN =
+  'Run `infra vault configure --revoke-root` again: it reports "already revoked" or completes the revoke.'
 
+/**
+ * Revokes the root token the API holds, and confirms a 403 with the same token. It is safe to run again, which is the
+ * recovery path when an outcome is unknown. Each outcome prints, or throws, its own definitive line:
+ *
+ * - the lookup is a 403: "the root token is already revoked (HTTP 403)". Nothing is sent, and it returns normally.
+ * - the lookup is a 200 for a root token: `revoke-self`, then a 403 with the same token ("the root token is revoked").
+ * - the lookup is a 200 for a token that is not root: an `Error`, "valid but is not a root token", nothing changed.
+ * - anything else (the lookup lost or any other status; `revoke-self` lost or refused; the follow-up lost, a 200 or any
+ *   other status): a `RevokeOutcomeUnknownError`, which says the state is unknown and to run it again. A follow-up 200
+ *   says the revoke did not take effect, because that one is known: the token still works.
+ *
+ * No message tells the operator to put a token on a command line, and none carries the server's own text.
+ */
+export async function revokeRootToken(api: BaoApi, log: (line: string) => void): Promise<void> {
   let self: BaoReply
   try {
     self = await api('GET', 'auth/token/lookup-self')
   } catch {
-    throw new Error(
-      'Could not reach the store. Nothing was sent that changes the token, which is unchanged and still valid.',
+    throw new RevokeOutcomeUnknownError(
+      `GET auth/token/lookup-self: the request failed, so the root token's state is unknown. Nothing was sent that changes it. ${REVOKE_RERUN}`,
     )
   }
   if (self.status === 403) {
-    throw new Error('The store refused the token (HTTP 403): it may already be revoked. Nothing was changed.')
+    log('  the root token is already revoked (HTTP 403)')
+    return
   }
   if (self.status !== 200) {
-    throw new Error(
-      `GET auth/token/lookup-self -> HTTP ${self.status}. Nothing was sent that changes the token, which is unchanged and still valid.`,
+    throw new RevokeOutcomeUnknownError(
+      `GET auth/token/lookup-self -> HTTP ${self.status}. The root token's state is unknown. Nothing was sent that changes it. ${REVOKE_RERUN}`,
     )
   }
   const policies = dataOf(self)?.policies
   if (!Array.isArray(policies) || !policies.includes('root')) {
-    throw new Error('The token is not a root token, so it was not revoked. Nothing was changed.')
+    throw new Error(
+      'The token is valid but is not a root token, so it was not revoked. Nothing was changed. Run this with the root token.',
+    )
   }
 
   let revoked: BaoReply
@@ -762,12 +774,12 @@ export async function revokeRootToken(api: BaoApi, log: (line: string) => void, 
     revoked = await api('POST', 'auth/token/revoke-self')
   } catch {
     throw new RevokeOutcomeUnknownError(
-      `POST auth/token/revoke-self: the revoke request was sent and its response was lost. The root token's state is unknown. ${check}`,
+      `POST auth/token/revoke-self: the revoke request was sent and its response was lost. The root token's state is unknown. ${REVOKE_RERUN}`,
     )
   }
   if (revoked.status !== 200 && revoked.status !== 204) {
     throw new RevokeOutcomeUnknownError(
-      `POST auth/token/revoke-self -> HTTP ${revoked.status}. The revoke request was sent and the root token's state is unknown. The server's own text is not shown. ${check}`,
+      `POST auth/token/revoke-self -> HTTP ${revoked.status}. The revoke request was sent and the root token's state is unknown. The server's own text is not shown. ${REVOKE_RERUN}`,
     )
   }
 
@@ -776,7 +788,7 @@ export async function revokeRootToken(api: BaoApi, log: (line: string) => void, 
     after = await api('LIST', 'sys/policies/acl')
   } catch {
     throw new RevokeOutcomeUnknownError(
-      `The revoke was accepted, but the follow-up request with the token failed, so its state is unknown. ${check}`,
+      `The revoke was accepted, but the follow-up request with the token failed, so its state is unknown. ${REVOKE_RERUN}`,
     )
   }
   if (after.status === 403) {
@@ -785,11 +797,11 @@ export async function revokeRootToken(api: BaoApi, log: (line: string) => void, 
   }
   if (after.status === 200) {
     throw new RevokeOutcomeUnknownError(
-      `The revoke did not take effect: a request with the root token succeeded (HTTP 200) after revoke-self. Revoke it again with \`infra vault configure --revoke-root\`, by accessor if that fails. ${check}`,
+      `The revoke did not take effect: a request with the root token succeeded (HTTP 200) after revoke-self, so it still works. ${REVOKE_RERUN}`,
     )
   }
   throw new RevokeOutcomeUnknownError(
-    `The revoke was accepted, but a follow-up request with the token got HTTP ${after.status}, not 403, so its state is unknown. ${check}`,
+    `The revoke was accepted, but a follow-up request with the token got HTTP ${after.status}, not 403, so its state is unknown. ${REVOKE_RERUN}`,
   )
 }
 
@@ -898,7 +910,7 @@ export async function runConfigure(deps: RunDeps): Promise<number> {
     const api = (deps.createApi ?? ((url, secret) => createBaoApi({origin: url, token: secret})))(origin, token)
     const host = new URL(origin).hostname
     if (parsed.revokeRoot) {
-      await revokeRootToken(api, line => deps.write(line), host)
+      await revokeRootToken(api, line => deps.write(line))
       return 0
     }
     const config = loadConfiguration(deps.configDir)

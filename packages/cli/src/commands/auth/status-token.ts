@@ -1,0 +1,384 @@
+import type {goke} from 'goke'
+import type {ActionCtx} from '../../lib/action-ctx'
+import type {ClientDeps, StoreSession} from '../../lib/vault/client'
+
+import {existsSync, readdirSync, rmSync} from 'node:fs'
+import {homedir} from 'node:os'
+import {dirname, join} from 'node:path'
+import {z} from 'zod'
+
+import {createSessionStore} from '../../lib/auth/session-store'
+import {describeReply, openSession} from '../../lib/vault/client'
+import {HOSTS_PATH, KV_MOUNT} from '../../lib/vault/secrets'
+import {
+  DEFAULT_CONSUMER,
+  isConsumerName,
+  peekAccessor,
+  STATUS_TOKEN_DAYS,
+  statusTokenPath,
+  writeStatusToken,
+} from '../../lib/vault/status-token-file'
+
+/**
+ * `infra auth status-token issue | list | revoke`: the read-only tier's long-lived token.
+ *
+ * - Issue goes through the scoped `status` token role, which is orphan and non-renewable, so the token outlives the
+ *   operator session that made it and is ended only by accessor. A role's `token_explicit_max_ttl` is a ceiling and is
+ *   never stamped on a token, so this command sends `ttl` and `explicit_max_ttl` of 90 days itself and refuses an
+ *   answer whose lifetime is shorter.
+ * - The token is written once to a 0600 file and never printed. `list` shows accessors, ages and expiries only.
+ * - Rotation (`--replace`) issues the new token, proves it reads `config/hosts`, writes it, and only then revokes the old
+ *   one, so a failed rotation leaves the working token in place.
+ */
+
+const LIFETIME_HOURS = STATUS_TOKEN_DAYS * 24
+const LIFETIME = `${LIFETIME_HOURS}h`
+const MIN_LIFETIME_SECONDS = (STATUS_TOKEN_DAYS - 1) * 86_400
+const DAY_MS = 86_400_000
+const FILE_NAME = /^status-token-[a-z][a-z\d-]{0,30}\.json$/
+
+export type StatusTokenDeps = ClientDeps
+
+export interface Failure {
+  ok: false
+  message: string
+}
+
+function homeOf(deps: StatusTokenDeps): string {
+  return deps.home ?? homedir()
+}
+
+function nowOf(deps: StatusTokenDeps): Date {
+  return (deps.now ?? (() => new Date()))()
+}
+
+/** An operator session for a lifecycle command, or the failure to show. */
+async function operatorSession(
+  deps: StatusTokenDeps,
+  command: string,
+  target?: string,
+): Promise<{ok: true; session: StoreSession} | Failure> {
+  const opened = await openSession(
+    {tier: 'operator', command, ...(target === undefined ? {} : {target})},
+    {...deps, session: deps.session ?? createSessionStore()},
+  )
+  if (!opened.ok) return {ok: false, message: opened.message}
+  if (opened.session.kind !== 'store') {
+    return {ok: false, message: `\`infra ${command}\` is an operator command and does not run in GitHub Actions.`}
+  }
+  return {ok: true, session: opened.session}
+}
+
+const isOk = (status: number): boolean => status === 200 || status === 204
+
+// ─── issue ────────────────────────────────────────────────────────────────────
+
+export interface IssueOptions {
+  consumer?: string | undefined
+  replace?: boolean | undefined
+}
+
+export type IssueResult = {ok: true; lines: string[]} | Failure
+
+export async function runStatusTokenIssue(options: IssueOptions, deps: StatusTokenDeps = {}): Promise<IssueResult> {
+  const consumer = options.consumer ?? DEFAULT_CONSUMER
+  if (!isConsumerName(consumer)) {
+    return {
+      ok: false,
+      message:
+        'The consumer name is lower-case letters, digits and hyphens, starting with a letter (31 characters at most).',
+    }
+  }
+  const path = statusTokenPath(homeOf(deps), consumer)
+  const replace = options.replace === true
+  if (existsSync(path) && !replace) {
+    return {
+      ok: false,
+      message: `${path} already exists. Pass --replace to rotate it: the new token is issued and proven first, and the old one is revoked after.`,
+    }
+  }
+  const previousAccessor = replace ? peekAccessor(path) : undefined
+
+  const opened = await operatorSession(deps, 'auth status-token issue', consumer)
+  if (!opened.ok) return opened
+  const {api, bind} = opened.session
+
+  const created = await api('POST', 'auth/token/create/status', {
+    policies: ['status'],
+    ttl: LIFETIME,
+    explicit_max_ttl: LIFETIME,
+    renewable: false,
+    no_default_policy: true,
+    display_name: `status-${consumer}`,
+    meta: {consumer},
+  })
+  if (created.kind !== 'reply' || created.status !== 200) {
+    return {ok: false, message: `${describeReply(created, 'operator', 'issue a status token')} Nothing was written.`}
+  }
+  const auth = (created.body as {auth?: {client_token?: unknown; accessor?: unknown; lease_duration?: unknown}} | null)
+    ?.auth
+  if (typeof auth?.client_token !== 'string' || typeof auth.accessor !== 'string') {
+    return {ok: false, message: 'The store answered the issue request without a token. Nothing was written.'}
+  }
+  const {accessor} = auth
+  const revokeNew = () => api('POST', 'auth/token/revoke-accessor', {accessor})
+
+  if (typeof auth.lease_duration !== 'number' || auth.lease_duration < MIN_LIFETIME_SECONDS) {
+    await revokeNew()
+    return {
+      ok: false,
+      message: `The new token's lifetime is not about ${STATUS_TOKEN_DAYS} days, so the store did not stamp the requested TTL. The token was revoked and nothing was written.`,
+    }
+  }
+
+  // The status policy has no `lookup-self`, so the proof is the one read it does allow.
+  const proof = await bind(auth.client_token)('GET', `${KV_MOUNT}/data/${HOSTS_PATH}`)
+  if (proof.kind !== 'reply' || (proof.status !== 200 && proof.status !== 404)) {
+    await revokeNew()
+    return {
+      ok: false,
+      message:
+        'The new token did not verify (it could not read config/hosts). It was revoked, and the existing file, if any, is unchanged.',
+    }
+  }
+
+  const now = nowOf(deps)
+  writeStatusToken(
+    path,
+    {
+      version: 1,
+      consumer,
+      accessor,
+      token: auth.client_token,
+      issuedAt: now.toISOString(),
+      expiresAt: new Date(now.getTime() + auth.lease_duration * 1000).toISOString(),
+    },
+    {replace},
+  )
+
+  const lines = [
+    `Issued a status token for ${consumer}.`,
+    `  accessor: ${accessor}`,
+    `  expires:  ${new Date(now.getTime() + auth.lease_duration * 1000).toISOString()} (not renewable)`,
+    `  file:     ${path} (0600). The token is in that file only and is never printed.`,
+  ]
+  if (previousAccessor !== undefined && previousAccessor !== accessor) {
+    const old = await api('POST', 'auth/token/revoke-accessor', {accessor: previousAccessor})
+    if (old.kind === 'reply' && (isOk(old.status) || old.status === 400 || old.status === 404)) {
+      lines.push(`Revoked the previous token (accessor ${previousAccessor}).`)
+    } else {
+      lines.push(
+        `WARNING: the previous token (accessor ${previousAccessor}) could not be revoked. Run \`infra auth status-token revoke ${previousAccessor}\`.`,
+      )
+    }
+  }
+  return {ok: true, lines}
+}
+
+// ─── list ─────────────────────────────────────────────────────────────────────
+
+export interface ListOptions {
+  json?: boolean | undefined
+}
+
+export interface TokenRow {
+  accessor: string
+  consumer: string | null
+  issuedAt: string | null
+  expiresAt: string | null
+  ageDays: number | null
+  daysLeft: number | null
+}
+
+export type ListResult = {ok: true; lines: string[]; rows: TokenRow[]} | Failure
+
+function isoOf(value: unknown): string | null {
+  if (typeof value === 'number' && value > 0) return new Date(value * 1000).toISOString()
+  if (typeof value === 'string' && !Number.isNaN(Date.parse(value))) return new Date(value).toISOString()
+  return null
+}
+
+export async function runStatusTokenList(options: ListOptions, deps: StatusTokenDeps = {}): Promise<ListResult> {
+  const opened = await operatorSession(deps, 'auth status-token list')
+  if (!opened.ok) return opened
+  const {api} = opened.session
+
+  const listed = await api('LIST', 'auth/token/accessors')
+  const keys =
+    listed.kind === 'reply' && listed.status === 200
+      ? (listed.body as {data?: {keys?: unknown}} | null)?.data?.keys
+      : undefined
+  if (!Array.isArray(keys)) return {ok: false, message: describeReply(listed, 'operator', 'list the token accessors')}
+
+  const now = nowOf(deps).getTime()
+  const rows: TokenRow[] = []
+  for (const accessor of keys) {
+    if (typeof accessor !== 'string') continue
+    const looked = await api('POST', 'auth/token/lookup-accessor', {accessor})
+    if (looked.kind !== 'reply' || looked.status !== 200) continue
+    const data = (
+      looked.body as {
+        data?: {policies?: unknown; meta?: {consumer?: unknown} | null; creation_time?: unknown; expire_time?: unknown}
+      } | null
+    )?.data
+    const policies = Array.isArray(data?.policies) ? data.policies : []
+    if (!policies.includes('status') || policies.includes('operator')) continue
+    const issuedAt = isoOf(data?.creation_time)
+    const expiresAt = isoOf(data?.expire_time)
+    rows.push({
+      accessor,
+      consumer: typeof data?.meta?.consumer === 'string' ? data.meta.consumer : null,
+      issuedAt,
+      expiresAt,
+      ageDays: issuedAt === null ? null : Math.floor((now - Date.parse(issuedAt)) / DAY_MS),
+      daysLeft: expiresAt === null ? null : Math.floor((Date.parse(expiresAt) - now) / DAY_MS),
+    })
+  }
+
+  if (options.json === true) return {ok: true, rows, lines: [JSON.stringify({tokens: rows}, undefined, 2)]}
+  if (rows.length === 0) return {ok: true, rows, lines: ['No status tokens.']}
+  const lines = rows.map(
+    row =>
+      `${row.accessor}  consumer=${row.consumer ?? '-'}  age=${row.ageDays === null ? '?' : `${row.ageDays} days`}  expires=${row.expiresAt ?? '?'}${row.daysLeft === null ? '' : ` (${row.daysLeft} days left)`}`,
+  )
+  return {
+    ok: true,
+    rows,
+    lines: [...lines, 'Tokens are never shown. Revoke one with `infra auth status-token revoke <accessor>`.'],
+  }
+}
+
+// ─── revoke ───────────────────────────────────────────────────────────────────
+
+export interface RevokeOptions {
+  accessor?: string | undefined
+  consumer?: string | undefined
+}
+
+export type RevokeResult = {ok: true; lines: string[]} | Failure
+
+/** Every local status token file that records this accessor. */
+function localFilesFor(home: string, accessor: string): string[] {
+  const directory = dirname(statusTokenPath(home, DEFAULT_CONSUMER))
+  if (!existsSync(directory)) return []
+  return readdirSync(directory)
+    .filter(name => FILE_NAME.test(name))
+    .map(name => join(directory, name))
+    .filter(file => peekAccessor(file) === accessor)
+}
+
+export async function runStatusTokenRevoke(options: RevokeOptions, deps: StatusTokenDeps = {}): Promise<RevokeResult> {
+  if ((options.accessor === undefined) === (options.consumer === undefined)) {
+    return {ok: false, message: 'Give either an accessor or --consumer, not both and not neither.'}
+  }
+  const home = homeOf(deps)
+  let accessor = options.accessor
+  if (options.consumer !== undefined) {
+    if (!isConsumerName(options.consumer)) return {ok: false, message: 'That is not a consumer name.'}
+    accessor = peekAccessor(statusTokenPath(home, options.consumer))
+    if (accessor === undefined) {
+      return {
+        ok: false,
+        message: `No status token file for ${options.consumer} on this machine. Pass the accessor from \`infra auth status-token list\`.`,
+      }
+    }
+  }
+  if (accessor === undefined || !/^[\w-]{1,128}$/.test(accessor)) {
+    return {ok: false, message: 'That is not an accessor.'}
+  }
+
+  const opened = await operatorSession(deps, 'auth status-token revoke', accessor)
+  if (!opened.ok) return opened
+  const {api} = opened.session
+
+  const lines: string[] = []
+  const looked = await api('POST', 'auth/token/lookup-accessor', {accessor})
+  if (looked.kind === 'reply' && looked.status === 200) {
+    const policies = (looked.body as {data?: {policies?: unknown}} | null)?.data?.policies
+    if (!Array.isArray(policies) || !policies.includes('status') || policies.includes('operator')) {
+      return {
+        ok: false,
+        message: `That accessor is not a status token, so this command will not revoke it. Nothing was changed.`,
+      }
+    }
+    const revoked = await api('POST', 'auth/token/revoke-accessor', {accessor})
+    if (revoked.kind !== 'reply' || !isOk(revoked.status)) {
+      return {ok: false, message: `${describeReply(revoked, 'operator', 'revoke the token')} The local file was kept.`}
+    }
+    lines.push(`Revoked the status token with accessor ${accessor}.`)
+  } else if (looked.kind === 'reply' && (looked.status === 400 || looked.status === 404)) {
+    lines.push(`The store no longer knows accessor ${accessor}: it has already been revoked or has expired.`)
+  } else {
+    return {ok: false, message: `${describeReply(looked, 'operator', 'look up the token')} Nothing was changed.`}
+  }
+
+  for (const file of localFilesFor(home, accessor)) {
+    rmSync(file)
+    lines.push(`Removed ${file}.`)
+  }
+  return {ok: true, lines}
+}
+
+// ─── actions and registration ─────────────────────────────────────────────────
+
+function report(ctx: ActionCtx, result: {ok: true; lines: string[]} | Failure): void {
+  if (!result.ok) {
+    ctx.console.error(result.message)
+    ctx.process.exit(1)
+    return
+  }
+  for (const line of result.lines) ctx.console.log(line)
+}
+
+export async function statusTokenIssueAction(
+  options: IssueOptions,
+  ctx: ActionCtx,
+  deps: StatusTokenDeps = {},
+): Promise<void> {
+  report(ctx, await runStatusTokenIssue(options, deps))
+}
+
+export async function statusTokenListAction(
+  options: ListOptions,
+  ctx: ActionCtx,
+  deps: StatusTokenDeps = {},
+): Promise<void> {
+  report(ctx, await runStatusTokenList(options, deps))
+}
+
+export async function statusTokenRevokeAction(
+  options: RevokeOptions,
+  ctx: ActionCtx,
+  deps: StatusTokenDeps = {},
+): Promise<void> {
+  report(ctx, await runStatusTokenRevoke(options, deps))
+}
+
+export function registerStatusToken(cli: ReturnType<typeof goke>): void {
+  cli
+    .command(
+      'auth status-token issue',
+      `Issue a read-only status token for a consumer and write it to ~/.config/infra/status-token-<consumer>.json (0600). It lives ${STATUS_TOKEN_DAYS} days, is not renewable, and survives the end of your session. It is never printed. Needs the operator session (Touch ID). With --replace: issue, prove, write, then revoke the old token.`,
+    )
+    .option('--consumer [name]', z.string().describe(`Who reads the token: workstation (default) or mcp. Lower-case.`))
+    .option('--replace', 'Rotate an existing token file: the old token is revoked only after the new one is proven.')
+    .example('infra auth status-token issue')
+    .example('infra auth status-token issue --consumer mcp --replace')
+    .action((options, ctx) => statusTokenIssueAction({consumer: options.consumer, replace: options.replace}, ctx))
+
+  cli
+    .command(
+      'auth status-token list',
+      'List status tokens in the store: accessor, consumer, age and expiry. Never a token. Needs the operator session (Touch ID).',
+    )
+    .option('--json', 'Output one JSON object: tokens (accessor, consumer, issuedAt, expiresAt, ageDays, daysLeft).')
+    .action((options, ctx) => statusTokenListAction({json: options.json}, ctx))
+
+  cli
+    .command(
+      'auth status-token revoke [accessor]',
+      'Revoke one status token by accessor, or by --consumer using the accessor in its local file. Refuses an accessor that is not a status token. Removes the local file that records it.',
+    )
+    .option('--consumer [name]', z.string().describe("Revoke the token recorded in this consumer's local file."))
+    .action((accessor, options, ctx) => statusTokenRevokeAction({accessor, consumer: options.consumer}, ctx))
+}

@@ -85,6 +85,12 @@
         "@marcusrbrown/infra-shared": "workspace:*",
       },
     },
+    "apps/vault": {
+      "name": "@marcusrbrown/infra-vault",
+      "dependencies": {
+        "@marcusrbrown/infra-shared": "workspace:*",
+      },
+    },
     "apps/vpn": {
       "name": "@marcusrbrown/infra-vpn",
       "dependencies": {
@@ -440,6 +446,8 @@
     "@marcusrbrown/infra-traces": ["@marcusrbrown/infra-traces@workspace:apps/traces"],
 
     "@marcusrbrown/infra-umami": ["@marcusrbrown/infra-umami@workspace:apps/umami"],
+
+    "@marcusrbrown/infra-vault": ["@marcusrbrown/infra-vault@workspace:apps/vault"],
 
     "@marcusrbrown/infra-vpn": ["@marcusrbrown/infra-vpn@workspace:apps/vpn"],
 

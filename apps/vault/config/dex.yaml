@@ -1,0 +1,48 @@
+# Dex v2.46.1: GitHub sign-in for OpenBao's OIDC login. No secret value lives in this file.
+#
+# The image entrypoint renders this file with gomplate before Dex reads it, which is why the issuer and the connector
+# redirect are templated. Everything else uses Dex's own env expansion ($VAR in connector config, secretEnv on the
+# static client).
+
+issuer: '{{ getenv "DEX_ISSUER" | required "DEX_ISSUER is required" }}'
+
+storage:
+  type: sqlite3
+  config:
+    file: /var/dex/dex.db
+
+web:
+  http: 0.0.0.0:5556
+
+oauth2:
+  # Never skip the approval page. With sessions off (the default; they need DEX_SESSIONS_ENABLED=true) Dex stores no
+  # consent, so the page appears on every login, not only the first. A login a script starts without the operator
+  # therefore waits for a click.
+  skipApprovalScreen: false
+  responseTypes: [code]
+
+logger:
+  level: info
+  format: json
+
+connectors:
+  - type: github
+    id: github
+    name: GitHub
+    config:
+      clientID: $GITHUB_CLIENT_ID
+      clientSecret: $GITHUB_CLIENT_SECRET
+      redirectURI: '{{ getenv "DEX_ISSUER" }}/callback'
+      # No orgs, no teams, no loadAllGroups: the connector asks GitHub for `user:email` only (that scope is hard-coded in
+      # Dex and cannot be lowered) and never for `read:org`. The ID the store binds to is the numeric GitHub user ID,
+      # which Dex carries as federated_claims.user_id when the `federated:id` scope is requested, not the login name.
+      useLoginAsID: false
+
+staticClients:
+  # The single client. OpenBao is the only relying party, and its CLI-driven login redirects to the loopback listener
+  # that `infra login` opens, so this is the only redirect URI.
+  - id: openbao
+    name: OpenBao
+    secretEnv: OPENBAO_OIDC_CLIENT_SECRET
+    redirectURIs:
+      - http://localhost:8250/oidc/callback

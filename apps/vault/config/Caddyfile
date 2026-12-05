@@ -1,0 +1,18 @@
+{
+	# Only 443 is open at the cloud firewall, so the certificate comes from the TLS-ALPN challenge.
+	auto_https disable_redirects
+}
+
+{$VAULT_HOST} {
+	handle /dex/* {
+		reverse_proxy dex:5556
+	}
+
+	handle /v1/* {
+		reverse_proxy openbao:8200
+	}
+
+	handle {
+		respond "not found" 404
+	}
+}

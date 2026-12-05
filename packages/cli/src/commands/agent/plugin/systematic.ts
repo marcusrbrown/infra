@@ -563,7 +563,7 @@ function describeOutcome(outcome: RepoOutcome): string {
 
 const WIRING_STATE_ORDER = ['wired', 'missing', 'other-value', 'intentionally-separate', 'unknown'] as const
 
-function describeWiring(wiring: WiringResult): string[] {
+export function describeWiring(wiring: WiringResult): string[] {
   if (wiring.kind === 'failed') return [`  wiring: unknown (${wiring.reason})`]
 
   const {report} = wiring

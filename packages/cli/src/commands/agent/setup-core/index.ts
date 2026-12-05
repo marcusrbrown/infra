@@ -3,10 +3,26 @@
 import type {goke} from 'goke'
 
 import type {ActionCtx} from '../../../lib/action-ctx'
+import type {RepoResult, SystematicSyncDeps} from '../plugin/systematic'
+import type {ProfileErrorDetail} from '../plugin/systematic-profile'
 
-import {cancel, confirm, intro, log, note, outro, select, text} from '@clack/prompts'
+import {cancel, confirm, intro, isCancel, log, note, outro, select, text} from '@clack/prompts'
 import {z} from 'zod'
 
+import {
+  describeWiring,
+  resolveTargets,
+  runSystematicSync,
+  SYSTEMATIC_VARIABLE_NAME,
+  SystematicSyncAbort,
+} from '../plugin/systematic'
+import {
+  DEFAULT_PROVIDER_ALLOWLIST,
+  describeProfileError,
+  listProfileNames,
+  loadUserConfig,
+  SystematicProfileError,
+} from '../plugin/systematic-profile'
 import {
   applyGhValue,
   assertGhAuthenticated,
@@ -66,6 +82,8 @@ interface SetupPlan {
   keyName?: string
   createKey: boolean
   template: HarnessTemplate
+  /** Providers the interactive wizard is installing (OpenCode harness only). */
+  providers?: ProviderId[]
 }
 
 // Internal: test-only DI surface. Not part of the published API.
@@ -93,7 +111,14 @@ export interface RunSetupDeps {
     outro: typeof outro
     promptForProviders?: typeof promptForProviders
     promptForModel?: typeof promptForModel
+    /**
+     * The Systematic profile picker. Interactive `agent setup` offers a profile only when this is
+     * supplied; the real prompts always supply it.
+     */
+    promptForProfile?: typeof promptForProfile
   }
+  /** Seams for the Systematic profile offer; the `gh` seams above are shared with it. */
+  systematic?: Pick<SystematicSyncDeps, 'runGh' | 'checkWiring' | 'fetch' | 'repoRoot' | 'readText'>
   smoke?: {
     runSmokeTest: typeof runSmokeTest
   }
@@ -302,7 +327,258 @@ async function buildInteractivePlan(
     keyName,
     createKey,
     template: getHarnessTemplate(harness, {keyValue, baseUrl, genericSecretNames, providers, model}),
+    ...(providers === undefined ? {} : {providers}),
   }
+}
+
+// ─── Systematic profile offer ────────────────────────────────────────────────
+//
+// Interactive `agent setup` (OpenCode harness) can publish a Systematic routing profile as the
+// repository's FRO_BOT_SYSTEMATIC_CONFIG variable. The work is `agent plugin systematic`'s: setup
+// asks it for a plan (validation, variable diff, wiring report) before the confirmation prompt and
+// for the write after credentials and FRO_BOT_MODEL are in place. The mapping file is read, never
+// written: a profile that differs from it is a one-off the next fleet sync undoes.
+
+export type ProfileChoice = {kind: 'profile'; name: string} | {kind: 'skip'} | {kind: 'cancel'}
+
+export interface ProfilePickerRequest {
+  repo: string
+  /** Profiles defined in the operator's user config. Empty when none can be offered: only skip and cancel remain. */
+  profiles: readonly string[]
+  /** The profile the committed mapping assigns to this repository, when the user config defines it. */
+  preselect?: string
+  /** What the operator needs to know: why nothing can be offered, or what looks off. */
+  notice?: string
+}
+
+const PROFILE_VALUE_PREFIX = 'profile:'
+
+export async function promptForProfile(request: ProfilePickerRequest): Promise<ProfileChoice> {
+  if (request.notice !== undefined) log.warn(request.notice)
+
+  const chosen = await select<string>({
+    message: `Publish a Systematic routing profile to ${request.repo}?`,
+    options: [
+      ...request.profiles.map(name => ({
+        value: `${PROFILE_VALUE_PREFIX}${name}`,
+        label: name,
+        ...(name === request.preselect ? {hint: 'mapped for this repository'} : {}),
+      })),
+      {value: 'skip', label: 'Skip', hint: `credential-only setup; ${SYSTEMATIC_VARIABLE_NAME} is left untouched`},
+      {value: 'cancel', label: 'Cancel', hint: 'exit before any change'},
+    ],
+    // Enter on an unmapped repository must not publish a profile by accident.
+    initialValue: request.preselect === undefined ? 'skip' : `${PROFILE_VALUE_PREFIX}${request.preselect}`,
+  })
+
+  if (isCancel(chosen) || chosen === 'cancel') return {kind: 'cancel'}
+  if (chosen.startsWith(PROFILE_VALUE_PREFIX)) return {kind: 'profile', name: chosen.slice(PROFILE_VALUE_PREFIX.length)}
+  return {kind: 'skip'}
+}
+
+type ProfileChange = 'create' | 'update' | 'unchanged'
+
+type ProfileOffer =
+  | {kind: 'none'}
+  | {kind: 'skip'}
+  | {kind: 'publish'; profile: string; mapped?: string; change: ProfileChange; entry: RepoResult}
+
+interface ProfileOfferContext {
+  repo: string
+  providers: readonly ProviderId[]
+  pick: typeof promptForProfile
+  sync: SystematicSyncDeps
+}
+
+function describeProfileUnavailable(detail: ProfileErrorDetail, repo: string): string {
+  // The sync command's wording points at its own flags; setup has none of them.
+  switch (detail.kind) {
+    case 'config-not-found':
+      return `No Systematic user config found (searched ${detail.searched.join(', ')}), so there is no profile to publish.`
+    case 'schema-unavailable':
+      return (
+        `Unable to load the Systematic config schema from ${detail.source}: ${detail.message}. ` +
+        `Profiles are never published unvalidated. Publish one later with 'infra agent plugin systematic --repo ${repo} --profile NAME' (add --schema-file to work offline).`
+      )
+    default:
+      return describeProfileError(detail)
+  }
+}
+
+/** The profile the committed mapping assigns to `repo`, or undefined when there is none to find. */
+async function lookupMappedProfile(repo: string, sync: SystematicSyncDeps): Promise<string | undefined> {
+  try {
+    const [target] = await resolveTargets({repo: [repo]}, sync)
+    return target?.profile
+  } catch (error) {
+    // No mapping file from here (published bundle, other checkout) or the repo is not in it: nothing to preselect.
+    if (error instanceof SystematicSyncAbort) return undefined
+    throw error
+  }
+}
+
+function toProfileChange(entry: RepoResult): ProfileChange | undefined {
+  switch (entry.outcome.kind) {
+    case 'created':
+      return 'create'
+    case 'updated':
+      return 'update'
+    case 'unchanged':
+      return 'unchanged'
+    case 'failed':
+    case 'skipped':
+      return undefined
+  }
+}
+
+function describeProfileOutcomeProblem(entry: RepoResult): string {
+  const reason = entry.outcome.kind === 'failed' || entry.outcome.kind === 'skipped' ? entry.outcome.reason : ''
+  return `Cannot check ${SYSTEMATIC_VARIABLE_NAME} on ${entry.repo}: ${reason}. The profile cannot be published from this run.`
+}
+
+/**
+ * Pick, validate and diff a profile. Returns `skip` when the operator skips or nothing can be
+ * published and they choose to continue; exits on cancel; throws, before any write, when the
+ * chosen profile does not validate for the providers setup is installing.
+ */
+async function offerSystematicProfile({repo, providers, pick, sync}: ProfileOfferContext): Promise<ProfileOffer> {
+  const notices: string[] = []
+  let profiles: string[] = []
+
+  try {
+    const loaded = await loadUserConfig(sync.readText === undefined ? {} : {readText: sync.readText})
+    profiles = listProfileNames(loaded.config)
+    if (profiles.length === 0) notices.push(`${loaded.path} defines no profiles, so there is no profile to publish.`)
+  } catch (error) {
+    if (!(error instanceof SystematicProfileError)) throw error
+    notices.push(describeProfileUnavailable(error.detail, repo))
+  }
+
+  const mapped = await lookupMappedProfile(repo, sync)
+  const preselect = mapped !== undefined && profiles.includes(mapped) ? mapped : undefined
+  if (mapped !== undefined && preselect === undefined && profiles.length > 0) {
+    notices.push(`The mapping assigns "${mapped}" to ${repo}, but your Systematic user config does not define it.`)
+  }
+
+  const choice = await pick({
+    repo,
+    profiles,
+    ...(preselect === undefined ? {} : {preselect}),
+    ...(notices.length === 0 ? {} : {notice: notices.join('\n')}),
+  })
+  if (choice.kind === 'cancel') cancelAndExit('No changes applied.')
+  if (choice.kind === 'skip') return {kind: 'skip'}
+
+  const unavailable = async (notice: string): Promise<ProfileOffer> => {
+    // Fail closed: with no way to validate or diff, the only choices left are skip and cancel.
+    const fallback = await pick({repo, profiles: [], notice})
+    if (fallback.kind === 'cancel') cancelAndExit('No changes applied.')
+    return {kind: 'skip'}
+  }
+
+  // The schema is fetched here, and only here: it is needed once a profile is chosen.
+  let result: Awaited<ReturnType<typeof runSystematicSync>>
+  try {
+    result = await runSystematicSync(
+      {repo: [repo], profile: choice.name, providers: providers.join(','), plan: true},
+      sync,
+    )
+  } catch (error) {
+    if (error instanceof SystematicProfileError) return unavailable(describeProfileUnavailable(error.detail, repo))
+    if (error instanceof SystematicSyncAbort) {
+      throw new TypeError(
+        `${error.message}\nSetup is installing: ${providers.join(', ')}. Nothing was written. ` +
+          `Choose another profile, install the provider the profile needs, or skip the profile.`,
+      )
+    }
+    throw error
+  }
+
+  const entry = result.repos[0]
+  if (entry === undefined) throw new Error(`The Systematic profile check returned no result for ${repo}.`)
+  const change = toProfileChange(entry)
+  if (change === undefined) return unavailable(describeProfileOutcomeProblem(entry))
+
+  return {kind: 'publish', profile: choice.name, change, entry, ...(mapped === undefined ? {} : {mapped})}
+}
+
+function describeProfileChange(change: ProfileChange): string {
+  switch (change) {
+    case 'create':
+      return 'will be created'
+    case 'update':
+      return 'will be updated'
+    case 'unchanged':
+      return 'already current, no write'
+  }
+}
+
+/** Lines for the setup plan: the variable diff and the wiring status. */
+function profileSummaryLines(offer: ProfileOffer): string[] {
+  switch (offer.kind) {
+    case 'none':
+      return []
+    case 'skip':
+      return [`- variable ${SYSTEMATIC_VARIABLE_NAME}: skipped (left untouched)`]
+    case 'publish':
+      return [
+        `- variable ${SYSTEMATIC_VARIABLE_NAME} (profile "${offer.profile}" ${describeProfileChange(offer.change)})`,
+        ...describeWiring(offer.entry.wiring),
+      ]
+  }
+}
+
+type ProfileWrite = {ok: true; change: ProfileChange} | {ok: false; reason: string}
+
+/** Write the variable and read it back, through the sync command. Never throws. */
+async function publishSystematicProfile(
+  offer: Extract<ProfileOffer, {kind: 'publish'}>,
+  {repo, providers, sync}: Pick<ProfileOfferContext, 'repo' | 'providers' | 'sync'>,
+): Promise<ProfileWrite> {
+  if (offer.change === 'unchanged') return {ok: true, change: 'unchanged'}
+
+  try {
+    const result = await runSystematicSync(
+      {repo: [repo], profile: offer.profile, providers: providers.join(',')},
+      // The plan already reported wiring; the write does not repeat the workflow fetches.
+      {
+        ...sync,
+        checkWiring: async wiringRepo => ({repo: wiringRepo, listing: {kind: 'listed'}, workflows: [], repoNotes: []}),
+      },
+    )
+    const outcome = result.repos[0]?.outcome
+    switch (outcome?.kind) {
+      case 'created':
+        return {ok: true, change: 'create'}
+      case 'updated':
+        return {ok: true, change: 'update'}
+      case 'unchanged':
+        return {ok: true, change: 'unchanged'}
+      case 'failed':
+      case 'skipped':
+        return {ok: false, reason: outcome.reason}
+      case undefined:
+        return {ok: false, reason: 'the sync returned no result'}
+    }
+  } catch (error) {
+    return {ok: false, reason: extractErrorMessage(error)}
+  }
+}
+
+function buildProfilePartialFailure(
+  repo: string,
+  profile: string,
+  providers: readonly ProviderId[],
+  reason: string,
+): Error {
+  // The sync command's default allowlist is anthropic,openai; name the installed providers when that would reject the profile.
+  const needsProviders = providers.some(provider => !DEFAULT_PROVIDER_ALLOWLIST.includes(provider))
+  const providersFlag = needsProviders ? ` --providers ${providers.join(',')}` : ''
+  return new Error(
+    `Setup partially succeeded for ${repo}: the credentials and FRO_BOT_MODEL were written and kept (no key rollback), ` +
+      `but ${SYSTEMATIC_VARIABLE_NAME} was not published: ${reason}\n` +
+      `Retry it with: infra agent plugin systematic --repo ${repo} --profile ${profile}${providersFlag}`,
+  )
 }
 
 /**
@@ -386,6 +662,7 @@ const realPrompts: Required<RunSetupDeps>['prompts'] = {
   outro,
   promptForProviders,
   promptForModel,
+  promptForProfile,
 }
 
 const realSmoke: Required<RunSetupDeps>['smoke'] = {
@@ -488,6 +765,40 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
       log.info('Using the provided API key value directly. No new CLIProxyAPI key will be created.')
     }
 
+    // Systematic routing profile: interactive `agent setup` with the OpenCode harness only. Everything
+    // here is read-only; the variable is written after the credentials (see below). `cliproxy setup`
+    // shares this core and never offers it.
+    const profileContext =
+      interactive &&
+      commandLabel === 'agent setup' &&
+      plan.harness === 'opencode' &&
+      plan.providers !== undefined &&
+      prompts.promptForProfile !== undefined
+        ? {
+            repo: plan.repo,
+            providers: plan.providers,
+            pick: prompts.promptForProfile,
+            sync: {
+              ...deps.systematic,
+              applyGhValue: gh.applyGhValue,
+              assertGhAuthenticated: gh.assertGhAuthenticated,
+              assertRepoAccess: gh.assertRepoAccess,
+            } satisfies SystematicSyncDeps,
+          }
+        : undefined
+    const profileOffer: ProfileOffer = profileContext ? await offerSystematicProfile(profileContext) : {kind: 'none'}
+
+    if (
+      profileOffer.kind === 'publish' &&
+      profileOffer.mapped !== undefined &&
+      profileOffer.mapped !== profileOffer.profile
+    ) {
+      log.warn(
+        `Profile "${profileOffer.profile}" differs from the profile mapped to ${plan.repo} ("${profileOffer.mapped}"). ` +
+          `This is a one-off: the next 'infra agent plugin systematic' fleet sync restores "${profileOffer.mapped}". Setup never edits the mapping.`,
+      )
+    }
+
     if (interactive) {
       prompts.note(
         [
@@ -497,6 +808,7 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
           plan.createKey ? `New key name: ${plan.keyName}` : 'Using existing key value',
           'GitHub values to write:',
           formatTemplateSummary(plan.template),
+          ...profileSummaryLines(profileOffer),
         ].join('\n'),
         'Setup summary',
       )
@@ -681,6 +993,20 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
         }
       }
       throw mutationError
+    }
+
+    // The profile is written only after the credentials and FRO_BOT_MODEL are in place, and outside the
+    // rollback above: a failed profile write must never delete a key whose secrets are already written.
+    if (profileOffer.kind === 'publish' && profileContext !== undefined) {
+      const written = await publishSystematicProfile(profileOffer, profileContext)
+      if (!written.ok) {
+        throw buildProfilePartialFailure(plan.repo, profileOffer.profile, profileContext.providers, written.reason)
+      }
+      log.success(
+        written.change === 'unchanged'
+          ? `${SYSTEMATIC_VARIABLE_NAME} on ${plan.repo} already carries profile "${profileOffer.profile}".`
+          : `Published Systematic profile "${profileOffer.profile}" to ${SYSTEMATIC_VARIABLE_NAME} on ${plan.repo} (${written.change === 'create' ? 'created' : 'updated'}).`,
+      )
     }
 
     if (interactive) {

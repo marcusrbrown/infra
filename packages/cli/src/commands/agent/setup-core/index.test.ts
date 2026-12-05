@@ -1,0 +1,653 @@
+/// <reference types="bun" />
+
+import type {SpinnerResult} from '@clack/prompts'
+
+import type {ProfileChoice, ProfilePickerRequest, RunSetupDeps} from './index'
+import type {ClackCancel} from './prompts'
+import type {SystematicWiringReport} from './workflow-analyzer'
+
+import {join} from 'node:path'
+
+import {log} from '@clack/prompts'
+import {afterEach, beforeAll, beforeEach, describe, expect, it, mock, spyOn} from 'bun:test'
+
+import {SYSTEMATIC_VARIABLE_NAME} from '../plugin/systematic'
+import {runSetupCommand} from './index'
+
+// The `agent setup` Systematic profile offer. Nothing here touches the network, the real `gh`, the
+// operator's config or a terminal: every boundary is a seam in `deps`, the user config and mapping
+// are served by a fake `readText`, and the schema is the vendored copy used by the plugin tests.
+const SCHEMA_FILE = join(import.meta.dir, '..', 'plugin', '__fixtures__', 'systematic-config.schema.json')
+
+const MIXED_BODY = {
+  categories: {review: {model: 'openai/gpt-test-1', variant: 'high'}},
+  agents: {
+    'correctness-reviewer': {model: 'openai/gpt-test-1', opencode: {model: 'openai/gpt-test-1'}},
+    explorer: {model: 'anthropic/claude-test-1'},
+  },
+}
+const OTHER_BODY = {agents: {fixer: {model: 'anthropic/claude-other-1'}}}
+const GO_BODY = {agents: {explorer: {model: 'opencode-go/glm-test-1'}}}
+
+// JSONC on purpose: the operator's file has comments and trailing commas.
+const USER_CONFIG_TEXT = `// operator config
+${JSON.stringify({disabled_skills: ['ce:plan'], profiles: {mixed: MIXED_BODY, other: OTHER_BODY, gogo: GO_BODY}}, null, 2).replace(/\n\}$/, ',\n}')}
+`
+
+function payloadJson(name: string, body: unknown): string {
+  return JSON.stringify({profile: name, profiles: {[name]: body}})
+}
+const MIXED_JSON = payloadJson('mixed', MIXED_BODY)
+const OTHER_JSON = payloadJson('other', OTHER_BODY)
+
+const REPO = 'owner/repo'
+const MAPPING_FILE = 'systematic-profiles.json'
+
+let schemaText: string
+
+beforeAll(async () => {
+  schemaText = await Bun.file(SCHEMA_FILE).text()
+  expect(schemaText.length).toBeGreaterThan(1000)
+})
+
+// ─── Fakes ────────────────────────────────────────────────────────────────────
+
+interface Write {
+  kind: string
+  name: string
+  value: string
+}
+
+interface World {
+  /** Every secret and variable write, in order. */
+  writes: Write[]
+  /** Current value of FRO_BOT_SYSTEMATIC_CONFIG on the repository; absent = not set. */
+  variable: string | undefined
+  /** Value the readback returns instead of what was written. */
+  corruptReadback: string | undefined
+  /** Make the profile variable write fail with this reason. */
+  failProfileWrite: string | undefined
+  /** User config file text; `undefined` = no file. */
+  userConfig: string | undefined
+  /** Mapping file text; `undefined` = no file. */
+  mapping: string | undefined
+  /** Make the schema fetch fail. */
+  schemaFetchFails: boolean
+  wiring: SystematicWiringReport
+  /** Answers for the profile picker, one per call. */
+  picks: ProfileChoice[]
+  pickRequests: ProfilePickerRequest[]
+  notes: string[]
+  warnings: string[]
+  /** Answers for `promptValue`, one per call; `true` once exhausted. */
+  answers: (string | boolean)[]
+  deletedKeys: string[]
+  createdKeys: string[]
+  ghCalls: string[][]
+}
+
+function emptyWiring(repo: string): SystematicWiringReport {
+  return {repo, listing: {kind: 'listed'}, workflows: [], repoNotes: []}
+}
+
+function makeSpinner(): SpinnerResult {
+  return {
+    message: () => {},
+    start: () => {},
+    stop: () => {},
+    cancel: () => {},
+    error: () => {},
+    clear: () => {},
+    isCancelled: false,
+  }
+}
+
+function makeWorld(overrides: Partial<World> = {}): World {
+  return {
+    writes: [],
+    variable: undefined,
+    corruptReadback: undefined,
+    failProfileWrite: undefined,
+    userConfig: USER_CONFIG_TEXT,
+    mapping: JSON.stringify({[REPO]: 'mixed'}),
+    schemaFetchFails: false,
+    wiring: emptyWiring(REPO),
+    picks: [],
+    pickRequests: [],
+    notes: [],
+    warnings: [],
+    answers: [],
+    deletedKeys: [],
+    createdKeys: [],
+    ghCalls: [],
+    ...overrides,
+  }
+}
+
+function makeDeps(
+  world: World,
+  providers: ('anthropic' | 'openai' | 'opencode-go')[] = ['anthropic', 'openai'],
+  overrides: RunSetupDeps = {},
+): RunSetupDeps {
+  let listCalls = 0
+  const names = (kind: string) => world.writes.filter(write => write.kind === kind).map(write => write.name)
+
+  return {
+    interactive: true,
+    baseUrl: 'https://cliproxy.fro.bot',
+    commandLabel: 'agent setup',
+    resolveManagementKey: () => 'mgmt-test-key',
+    gh: {
+      assertGhInstalled: mock(async () => {}),
+      assertGhAuthenticated: mock(async () => {}),
+      assertRepoAccess: mock(async () => {}),
+      listExistingGhNames: mock(async (_repo: string, kind: 'secret' | 'variable') => {
+        listCalls += 1
+        // The first two calls are the pre-write collision check; later ones are the readback.
+        return listCalls <= 2 ? [] : names(kind)
+      }),
+      createManagementApiKey: mock(async (_baseUrl: string, _mgmtKey: string, keyValue: string) => {
+        world.createdKeys.push(keyValue)
+      }),
+      deleteManagementApiKey: mock(async (_baseUrl: string, _mgmtKey: string, keyValue: string) => {
+        world.deletedKeys.push(keyValue)
+      }),
+      applyGhValue: mock(async (kind: 'secret' | 'variable', name: string, _repo: string, value: string) => {
+        if (name === SYSTEMATIC_VARIABLE_NAME && world.failProfileWrite !== undefined) {
+          throw new Error(world.failProfileWrite)
+        }
+        world.writes.push({kind, name, value})
+        if (name === SYSTEMATIC_VARIABLE_NAME) world.variable = world.corruptReadback ?? value
+      }),
+      withGhRetry: async <T>(_label: string, fn: (spinner: SpinnerResult) => Promise<T>): Promise<T> =>
+        fn(makeSpinner()),
+    },
+    prompts: {
+      promptValue: async <T>(_prompt: Promise<T | ClackCancel>): Promise<T> => (world.answers.shift() ?? true) as T,
+      confirm: () => Promise.resolve(true) as Promise<boolean | ClackCancel>,
+      intro: () => {},
+      note: (message?: string) => {
+        world.notes.push(message ?? '')
+      },
+      outro: () => {},
+      promptForProviders: async () => providers,
+      promptForModel: async () => (providers.length === 1 ? `${providers[0]}/model-test-1` : 'openai/gpt-5.4-mini'),
+      promptForProfile: async (request: ProfilePickerRequest): Promise<ProfileChoice> => {
+        world.pickRequests.push(request)
+        const choice = world.picks.shift()
+        if (choice === undefined) throw new Error('the profile picker was called more often than the test expects')
+        return choice
+      },
+    },
+    smoke: {runSmokeTest: async () => ({kind: 'pass' as const, message: 'ok', runUrl: 'https://example.com/run/1'})},
+    validation: {
+      assertProxyReachable: async () => {},
+      assertProxyKeyWorks: async () => {},
+      verifyModelsAvailable: async () => {},
+    },
+    workflow: {checkFroBotWorkflow: async () => ({kind: 'analyzed' as const, stepsWithGaps: []})},
+    systematic: {
+      runGh: mock(async (args: string[]) => {
+        world.ghCalls.push(args)
+        if (args[0] !== 'variable' || args[1] !== 'list')
+          return {stdout: '', stderr: 'unexpected gh command', exitCode: 1}
+        const entries = [{name: 'FRO_BOT_MODEL', value: 'anthropic/claude-test-1'}]
+        if (world.variable !== undefined) entries.push({name: SYSTEMATIC_VARIABLE_NAME, value: world.variable})
+        return {stdout: JSON.stringify(entries), stderr: '', exitCode: 0}
+      }),
+      checkWiring: mock(async () => world.wiring),
+      fetch: async () => {
+        if (world.schemaFetchFails) throw new Error('network unreachable')
+        return new Response(schemaText)
+      },
+      repoRoot: () => '/checkout',
+      readText: async (path: string) => {
+        if (path.endsWith(MAPPING_FILE)) return world.mapping
+        if (path.endsWith('systematic.jsonc')) return world.userConfig
+        return undefined
+      },
+    },
+    ...overrides,
+  }
+}
+
+const OPTIONS = {key: 'sk-test-key', repo: REPO, harness: 'opencode' as const}
+
+const writtenNames = (world: World) => world.writes.map(write => write.name)
+const profileWrites = (world: World) => world.writes.filter(write => write.name === SYSTEMATIC_VARIABLE_NAME)
+const summary = (world: World) => world.notes.join('\n')
+
+let warnSpy: ReturnType<typeof spyOn<typeof log, 'warn'>>
+let exitSpy: ReturnType<typeof spyOn<typeof process, 'exit'>>
+
+beforeEach(() => {
+  warnSpy = spyOn(log, 'warn').mockImplementation(() => {})
+  // cancelAndExit calls the global process.exit; make it unwind instead of ending the test run.
+  exitSpy = spyOn(process, 'exit').mockImplementation(((code?: number) => {
+    throw new Error(`process.exit(${code ?? 0})`)
+  }) as typeof process.exit)
+})
+
+afterEach(() => {
+  warnSpy.mockRestore()
+  exitSpy.mockRestore()
+})
+
+const warnings = () => warnSpy.mock.calls.map(call => String(call[0]))
+
+// ─── The offer ────────────────────────────────────────────────────────────────
+
+describe('agent setup: Systematic profile offer', () => {
+  it('writes credentials, FRO_BOT_MODEL, then the mapped profile, in that order', async () => {
+    const world = makeWorld({
+      picks: [{kind: 'profile', name: 'mixed'}],
+      wiring: {
+        repo: REPO,
+        listing: {kind: 'listed'},
+        workflows: [
+          {
+            kind: 'analyzed',
+            path: '.github/workflows/fro-bot.yaml',
+            steps: [
+              {
+                workflow: '.github/workflows/fro-bot.yaml',
+                job: 'agent',
+                stepOrdinal: 1,
+                uses: 'fro-bot/agent@v0.36.0',
+                wiring: {state: 'missing'},
+                notes: [],
+              },
+            ],
+          },
+        ],
+        repoNotes: [],
+      },
+    })
+
+    await runSetupCommand(OPTIONS, makeDeps(world))
+
+    expect(writtenNames(world)).toEqual([
+      'OPENCODE_AUTH_JSON',
+      'OPENCODE_CONFIG',
+      'FRO_BOT_MODEL',
+      SYSTEMATIC_VARIABLE_NAME,
+    ])
+    expect(profileWrites(world)[0]).toEqual({kind: 'variable', name: SYSTEMATIC_VARIABLE_NAME, value: MIXED_JSON})
+    expect(world.variable).toBe(MIXED_JSON)
+
+    // The mapped profile is preselected; the picker lists the local profiles.
+    expect(world.pickRequests).toHaveLength(1)
+    expect(world.pickRequests[0]).toMatchObject({repo: REPO, profiles: ['gogo', 'mixed', 'other'], preselect: 'mixed'})
+
+    // The plan shows the variable diff and the wiring status before anything is confirmed.
+    expect(summary(world)).toContain(`- variable ${SYSTEMATIC_VARIABLE_NAME} (profile "mixed" will be created)`)
+    expect(summary(world)).toContain('wiring: 1 missing')
+    expect(warnings().some(message => message.includes('one-off'))).toBe(false)
+  })
+
+  it('lists local profiles without a preselection for an unmapped repository', async () => {
+    const world = makeWorld({
+      mapping: JSON.stringify({'someone/else': 'mixed'}),
+      picks: [{kind: 'profile', name: 'other'}],
+    })
+
+    await runSetupCommand(OPTIONS, makeDeps(world))
+
+    expect(world.pickRequests[0]?.profiles).toEqual(['gogo', 'mixed', 'other'])
+    expect(world.pickRequests[0]?.preselect).toBeUndefined()
+    expect(profileWrites(world)[0]?.value).toBe(OTHER_JSON)
+    // Nothing is mapped, so there is nothing a fleet sync would restore.
+    expect(warnings().some(message => message.includes('one-off'))).toBe(false)
+  })
+
+  it('lists local profiles without a preselection when no mapping file is found', async () => {
+    const world = makeWorld({mapping: undefined, picks: [{kind: 'profile', name: 'mixed'}]})
+
+    await runSetupCommand(OPTIONS, makeDeps(world))
+
+    expect(world.pickRequests[0]?.profiles).toEqual(['gogo', 'mixed', 'other'])
+    expect(world.pickRequests[0]?.preselect).toBeUndefined()
+    expect(profileWrites(world)).toHaveLength(1)
+  })
+
+  it('does not look for a mapping outside a source checkout', async () => {
+    const world = makeWorld({picks: [{kind: 'profile', name: 'mixed'}]})
+    const deps = makeDeps(world)
+    deps.systematic = {
+      ...deps.systematic,
+      repoRoot: () => {
+        throw new Error('not a checkout')
+      },
+    }
+
+    await runSetupCommand(OPTIONS, deps)
+
+    expect(world.pickRequests[0]?.preselect).toBeUndefined()
+    expect(profileWrites(world)).toHaveLength(1)
+  })
+
+  it('warns that a profile differing from the mapping is a one-off the next fleet sync undoes', async () => {
+    const world = makeWorld({picks: [{kind: 'profile', name: 'other'}]})
+
+    await runSetupCommand(OPTIONS, makeDeps(world))
+
+    const warning = warnings().find(message => message.includes('one-off'))
+    expect(warning).toContain('"other" differs from the profile mapped to owner/repo ("mixed")')
+    expect(warning).toContain('restores "mixed"')
+    expect(warning).toContain('never edits the mapping')
+    expect(profileWrites(world)[0]?.value).toBe(OTHER_JSON)
+  })
+
+  it('shows an update when the variable already holds another profile', async () => {
+    const world = makeWorld({variable: OTHER_JSON, picks: [{kind: 'profile', name: 'mixed'}]})
+
+    await runSetupCommand(OPTIONS, makeDeps(world))
+
+    expect(summary(world)).toContain('(profile "mixed" will be updated)')
+    expect(world.variable).toBe(MIXED_JSON)
+  })
+
+  it('leaves a current variable alone', async () => {
+    const world = makeWorld({variable: MIXED_JSON, picks: [{kind: 'profile', name: 'mixed'}]})
+
+    await runSetupCommand(OPTIONS, makeDeps(world))
+
+    expect(summary(world)).toContain('already current, no write')
+    expect(profileWrites(world)).toHaveLength(0)
+    expect(writtenNames(world)).toEqual(['OPENCODE_AUTH_JSON', 'OPENCODE_CONFIG', 'FRO_BOT_MODEL'])
+  })
+
+  it('skip writes the credentials and leaves an existing variable untouched', async () => {
+    const world = makeWorld({variable: OTHER_JSON, picks: [{kind: 'skip'}]})
+
+    await runSetupCommand(OPTIONS, makeDeps(world))
+
+    expect(writtenNames(world)).toEqual(['OPENCODE_AUTH_JSON', 'OPENCODE_CONFIG', 'FRO_BOT_MODEL'])
+    expect(world.variable).toBe(OTHER_JSON)
+    expect(summary(world)).toContain(`${SYSTEMATIC_VARIABLE_NAME}: skipped (left untouched)`)
+    // Skipping never reaches the schema, the repository or the workflows.
+    expect(world.ghCalls).toEqual([])
+  })
+
+  it('cancel exits before any write', async () => {
+    const world = makeWorld({picks: [{kind: 'cancel'}]})
+    const deps = makeDeps(world)
+
+    await expect(runSetupCommand(OPTIONS, deps)).rejects.toThrow('process.exit(0)')
+
+    expect(world.writes).toEqual([])
+    expect(deps.gh?.listExistingGhNames).not.toHaveBeenCalled()
+    expect(world.createdKeys).toEqual([])
+    expect(world.notes).toEqual([])
+  })
+})
+
+// ─── Validation against the providers setup installs ──────────────────────────
+
+describe('agent setup: profile validation', () => {
+  it('stops before any write when the profile needs a provider setup is not installing', async () => {
+    const world = makeWorld({picks: [{kind: 'profile', name: 'mixed'}]})
+    const deps = makeDeps(world, ['anthropic'])
+
+    const error = await runSetupCommand(OPTIONS, deps).then(
+      () => undefined,
+      (error_: unknown) => error_,
+    )
+
+    expect(error).toBeInstanceOf(Error)
+    const message = (error as Error).message
+    // The offending agents and fields are named, and so is the provider.
+    expect(message).toContain('categories.review.model')
+    expect(message).toContain('agents.correctness-reviewer.model')
+    expect(message).toContain('agents.correctness-reviewer.opencode.model')
+    expect(message).toContain('provider "openai"')
+    expect(message).toContain('Setup is installing: anthropic')
+    expect(message).not.toContain('agents.explorer')
+    expect(world.writes).toEqual([])
+    expect(deps.gh?.listExistingGhNames).not.toHaveBeenCalled()
+    // No confirmation was offered for a plan that cannot be carried out.
+    expect(world.notes).toEqual([])
+  })
+
+  it('accepts an anthropic-only profile for an anthropic-only setup', async () => {
+    const world = makeWorld({mapping: undefined, picks: [{kind: 'profile', name: 'other'}]})
+
+    await runSetupCommand(OPTIONS, makeDeps(world, ['anthropic']))
+
+    expect(profileWrites(world)[0]?.value).toBe(OTHER_JSON)
+  })
+
+  it('validates against the installed providers, so opencode-go is accepted only when installed', async () => {
+    const accepted = makeWorld({mapping: undefined, picks: [{kind: 'profile', name: 'gogo'}]})
+    await runSetupCommand(OPTIONS, makeDeps(accepted, ['anthropic', 'opencode-go']))
+    expect(profileWrites(accepted)).toHaveLength(1)
+
+    const rejected = makeWorld({mapping: undefined, picks: [{kind: 'profile', name: 'gogo'}]})
+    await expect(runSetupCommand(OPTIONS, makeDeps(rejected, ['anthropic', 'openai']))).rejects.toThrow(
+      'agents.explorer.model',
+    )
+    expect(rejected.writes).toEqual([])
+  })
+})
+
+// ─── Failure after the credentials ────────────────────────────────────────────
+
+describe('agent setup: profile write failure', () => {
+  it('reports partial success with a recovery command, keeps the credentials and rolls no key back', async () => {
+    const world = makeWorld({
+      picks: [{kind: 'profile', name: 'mixed'}],
+      failProfileWrite: 'gh variable set failed: HTTP 502',
+    })
+    const deps = makeDeps(world)
+
+    const error = await runSetupCommand(OPTIONS, deps).then(
+      () => undefined,
+      (error_: unknown) => error_,
+    )
+
+    // Nonzero exit: the failure is thrown, and the CLI's top-level handler exits 1 on a throw.
+    expect(error).toBeInstanceOf(Error)
+    const message = (error as Error).message
+    expect(message).toContain('Setup partially succeeded for owner/repo')
+    expect(message).toContain('credentials and FRO_BOT_MODEL were written and kept (no key rollback)')
+    expect(message).toContain('HTTP 502')
+    expect(message).toContain('infra agent plugin systematic --repo owner/repo --profile mixed')
+    expect(message).not.toContain('--providers')
+    expect(writtenNames(world)).toEqual(['OPENCODE_AUTH_JSON', 'OPENCODE_CONFIG', 'FRO_BOT_MODEL'])
+    expect(world.deletedKeys).toEqual([])
+  })
+
+  it('names the installed providers in the recovery command when the default allowlist would reject the profile', async () => {
+    const world = makeWorld({
+      mapping: undefined,
+      picks: [{kind: 'profile', name: 'gogo'}],
+      failProfileWrite: 'boom',
+    })
+
+    await expect(runSetupCommand(OPTIONS, makeDeps(world, ['anthropic', 'opencode-go']))).rejects.toThrow(
+      'infra agent plugin systematic --repo owner/repo --profile gogo --providers anthropic,opencode-go',
+    )
+  })
+
+  it('treats a readback that differs from the written value as a failed profile write', async () => {
+    const world = makeWorld({picks: [{kind: 'profile', name: 'mixed'}], corruptReadback: '{"profile":"tampered"}'})
+
+    await expect(runSetupCommand(OPTIONS, makeDeps(world))).rejects.toThrow('readback differs from the value written')
+    expect(writtenNames(world)).toContain('FRO_BOT_MODEL')
+    expect(world.deletedKeys).toEqual([])
+  })
+
+  it('does not delete a key this run created when only the profile write fails', async () => {
+    // No --key: setup mints a key (the key-name prompt answer is the first promptValue call).
+    const world = makeWorld({
+      picks: [{kind: 'profile', name: 'mixed'}],
+      failProfileWrite: 'boom',
+      answers: ['ci-key'],
+    })
+
+    await expect(runSetupCommand({repo: REPO, harness: 'opencode'}, makeDeps(world))).rejects.toThrow(
+      'Setup partially succeeded',
+    )
+
+    expect(world.createdKeys).toHaveLength(1)
+    expect(world.deletedKeys).toEqual([])
+    expect(writtenNames(world)).toEqual(['OPENCODE_AUTH_JSON', 'OPENCODE_CONFIG', 'FRO_BOT_MODEL'])
+  })
+})
+
+// ─── Unavailable: fail closed ─────────────────────────────────────────────────
+
+describe('agent setup: profile offer unavailable', () => {
+  it('explains a missing user config and offers credential-only setup', async () => {
+    const world = makeWorld({userConfig: undefined, picks: [{kind: 'skip'}]})
+
+    await runSetupCommand(OPTIONS, makeDeps(world))
+
+    expect(world.pickRequests).toHaveLength(1)
+    expect(world.pickRequests[0]?.profiles).toEqual([])
+    expect(world.pickRequests[0]?.notice).toContain('No Systematic user config found')
+    expect(world.pickRequests[0]?.preselect).toBeUndefined()
+    expect(writtenNames(world)).toEqual(['OPENCODE_AUTH_JSON', 'OPENCODE_CONFIG', 'FRO_BOT_MODEL'])
+  })
+
+  it('explains an unreadable user config and offers credential-only setup', async () => {
+    const world = makeWorld({userConfig: '{ not json', picks: [{kind: 'skip'}]})
+
+    await runSetupCommand(OPTIONS, makeDeps(world))
+
+    expect(world.pickRequests[0]?.profiles).toEqual([])
+    expect(world.pickRequests[0]?.notice).toContain('is invalid')
+    expect(profileWrites(world)).toHaveLength(0)
+    expect(writtenNames(world)).toContain('FRO_BOT_MODEL')
+  })
+
+  it('cancel on the credential-only offer exits before any write', async () => {
+    const world = makeWorld({userConfig: undefined, picks: [{kind: 'cancel'}]})
+
+    await expect(runSetupCommand(OPTIONS, makeDeps(world))).rejects.toThrow('process.exit(0)')
+    expect(world.writes).toEqual([])
+  })
+
+  it('says so when the schema cannot be fetched and offers only skip or cancel', async () => {
+    const world = makeWorld({schemaFetchFails: true, picks: [{kind: 'profile', name: 'mixed'}, {kind: 'skip'}]})
+
+    await runSetupCommand(OPTIONS, makeDeps(world))
+
+    expect(world.pickRequests).toHaveLength(2)
+    // First the normal offer, then skip/cancel only.
+    expect(world.pickRequests[0]?.profiles).toEqual(['gogo', 'mixed', 'other'])
+    expect(world.pickRequests[1]?.profiles).toEqual([])
+    expect(world.pickRequests[1]?.notice).toContain('Unable to load the Systematic config schema')
+    expect(world.pickRequests[1]?.notice).toContain('never published unvalidated')
+    expect(profileWrites(world)).toHaveLength(0)
+    expect(writtenNames(world)).toContain('FRO_BOT_MODEL')
+  })
+
+  it('cancel after a schema failure exits before any write', async () => {
+    const world = makeWorld({schemaFetchFails: true, picks: [{kind: 'profile', name: 'mixed'}, {kind: 'cancel'}]})
+
+    await expect(runSetupCommand(OPTIONS, makeDeps(world))).rejects.toThrow('process.exit(0)')
+    expect(world.writes).toEqual([])
+  })
+
+  it('offers skip or cancel when the current variable cannot be read', async () => {
+    const world = makeWorld({picks: [{kind: 'profile', name: 'mixed'}, {kind: 'skip'}]})
+    const deps = makeDeps(world)
+    deps.systematic = {
+      ...deps.systematic,
+      runGh: async () => ({stdout: '', stderr: 'HTTP 502: Bad Gateway', exitCode: 1}),
+    }
+
+    await runSetupCommand(OPTIONS, deps)
+
+    expect(world.pickRequests[1]?.notice).toContain(`Cannot check ${SYSTEMATIC_VARIABLE_NAME}`)
+    expect(world.pickRequests[1]?.notice).toContain('HTTP 502')
+    expect(profileWrites(world)).toHaveLength(0)
+  })
+
+  it('notes a mapped profile the user config does not define', async () => {
+    const world = makeWorld({mapping: JSON.stringify({[REPO]: 'missing'}), picks: [{kind: 'skip'}]})
+
+    await runSetupCommand(OPTIONS, makeDeps(world))
+
+    expect(world.pickRequests[0]?.preselect).toBeUndefined()
+    expect(world.pickRequests[0]?.notice).toContain('assigns "missing" to owner/repo')
+  })
+})
+
+// ─── Not offered ──────────────────────────────────────────────────────────────
+
+describe('agent setup: the offer is interactive agent setup with OpenCode only', () => {
+  it('does not offer a profile in non-interactive setup', async () => {
+    const world = makeWorld()
+
+    await runSetupCommand({...OPTIONS, force: true}, makeDeps(world, ['anthropic'], {interactive: false}))
+
+    expect(world.pickRequests).toEqual([])
+    expect(world.ghCalls).toEqual([])
+    expect(writtenNames(world)).toEqual(['OPENCODE_AUTH_JSON', 'OPENCODE_CONFIG', 'FRO_BOT_MODEL'])
+  })
+
+  it('does not offer a profile from cliproxy setup, even when interactive', async () => {
+    const world = makeWorld()
+
+    await runSetupCommand(OPTIONS, makeDeps(world, ['anthropic', 'openai'], {commandLabel: 'cliproxy setup'}))
+
+    expect(world.pickRequests).toEqual([])
+    expect(world.ghCalls).toEqual([])
+    expect(writtenNames(world)).toEqual(['OPENCODE_AUTH_JSON', 'OPENCODE_CONFIG', 'FRO_BOT_MODEL'])
+  })
+
+  it('does not offer a profile when no commandLabel is given (the cliproxy default)', async () => {
+    const world = makeWorld()
+    const {commandLabel: _label, ...deps} = makeDeps(world)
+
+    await runSetupCommand(OPTIONS, deps)
+
+    expect(world.pickRequests).toEqual([])
+  })
+
+  it('does not offer a profile for other harnesses', async () => {
+    const world = makeWorld()
+
+    await runSetupCommand({...OPTIONS, harness: 'claude-code'}, makeDeps(world))
+
+    expect(world.pickRequests).toEqual([])
+    expect(profileWrites(world)).toHaveLength(0)
+  })
+
+  it('does not offer a profile when the prompts supply no picker', async () => {
+    const world = makeWorld()
+    const deps = makeDeps(world)
+    if (deps.prompts === undefined) throw new Error('expected prompts')
+    const {promptForProfile: _picker, ...prompts} = deps.prompts
+
+    await runSetupCommand(OPTIONS, {...deps, prompts})
+
+    expect(world.pickRequests).toEqual([])
+    expect(world.ghCalls).toEqual([])
+  })
+
+  it('--dry-run stays offline and prompt-free', async () => {
+    const world = makeWorld()
+    const deps = makeDeps(world)
+    const logs: unknown[][] = []
+
+    await runSetupCommand(
+      {dryRun: true},
+      {
+        ...deps,
+        ctx: {
+          console: {log: (...args: unknown[]) => logs.push(args), error: () => {}},
+          process: {stdout: {write: () => {}}, stderr: {write: () => {}}, exit: () => undefined as never},
+        },
+      },
+    )
+
+    expect(world.pickRequests).toEqual([])
+    expect(world.ghCalls).toEqual([])
+    expect(world.writes).toEqual([])
+    expect(deps.gh?.assertGhInstalled).not.toHaveBeenCalled()
+    expect(String(logs[0]?.[0])).toContain('Dry run: agent setup')
+  })
+})

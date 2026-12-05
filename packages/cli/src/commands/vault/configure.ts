@@ -178,7 +178,7 @@ export async function vaultConfigureAction(options: ConfigureOptions, deps: Conf
   if (options.reenrol && !options.root) {
     throw new Error('--reenrol needs --root: only the root token may destroy a TOTP secret.')
   }
-  const host = resolveVaultHost(deps.env)
+  resolveVaultHost(deps.env)
   let scriptPath: string
   try {
     scriptPath = resolveConfigureScriptPath(deps.repoRoot())
@@ -216,31 +216,24 @@ export async function vaultConfigureAction(options: ConfigureOptions, deps: Conf
   // On success the child has already said, as its last lines, that a root run leaves the root token valid.
   if (exitCode === 0) return
 
+  // The script prints its own definitive line for every outcome, and the terminal shows it. This says nothing about the
+  // state of the token beyond that: the exit code alone does not prove "still valid", "revoked" or anything else.
   if (options.revokeRoot) {
-    // Exit 1 is a failure before any revoke request was sent. Exit 3, a signal (above 128) or anything unexpected may
-    // come after it, so the root token's state is not known and must not be called valid.
-    if (exitCode === 1) {
+    if (exitCode === EXIT_REVOKE_UNKNOWN) {
       throw new Error(
-        `vault configure --revoke-root failed (exit code 1). No revoke request was sent, so the root token is unchanged and still valid: see the message above, fix the cause and run it again.`,
+        `vault configure --revoke-root: exit code ${exitCode}, the outcome is unknown, as the message above says. Run \`infra vault configure --revoke-root\` again: it reports "already revoked" or completes the revoke.`,
       )
     }
-    throw new Error(unknownRevokeMessage(exitCode, host))
+    if (exitCode !== 1) {
+      // A signal (above 128) or a crash can come after the revoke request was sent: no line from the script says what happened.
+      throw new Error(
+        `vault configure --revoke-root ended unexpectedly (exit code ${exitCode}) without a final answer, so the root token's state is unknown. Run \`infra vault configure --revoke-root\` again: it reports "already revoked" or completes the revoke.`,
+      )
+    }
   }
   throw new Error(
-    `vault configure failed with exit code ${exitCode}. ${
-      options.root
-        ? 'The root token is unchanged and still valid (a root run never revokes it). Fix the cause and run it again.'
-        : 'Fix the cause and run it again.'
-    }`,
+    `vault configure${options.revokeRoot ? ' --revoke-root' : ''} failed (exit code ${exitCode}): see the message above, fix the cause and run it again.`,
   )
-}
-
-function unknownRevokeMessage(exitCode: number, host: string): string {
-  const why =
-    exitCode === EXIT_REVOKE_UNKNOWN
-      ? 'The revoke request was sent and its outcome could not be confirmed.'
-      : `The command ended unexpectedly (exit code ${exitCode}), possibly after the revoke request was sent.`
-  return String.raw`vault configure --revoke-root: the root token's state is unknown. ${why} Check it with a request that uses it, for example: curl -s -o /dev/null -w '%{http_code}\n' -H "X-Vault-Token: <the root token>" https://${host}/v1/auth/token/lookup-self (403 means it is revoked; 200 means it works, and --revoke-root must be run again).`
 }
 
 export function registerVaultConfigure(cli: ReturnType<typeof goke>): void {
@@ -264,7 +257,7 @@ export function registerVaultConfigure(cli: ReturnType<typeof goke>): void {
         .boolean()
         .default(false)
         .describe(
-          'Read the root token at a hidden prompt, revoke it (revoke-self) and confirm a 403. Does nothing else, and needs no --root beside it. If the outcome cannot be confirmed it says the state is unknown and how to check.',
+          'Read the root token at a hidden prompt, revoke it (revoke-self) and confirm a 403. Does nothing else, and needs no --root beside it. It is safe to run again: if an earlier outcome was unknown, a rerun says the token is already revoked (HTTP 403) or completes the revoke.',
         ),
     )
     .option(

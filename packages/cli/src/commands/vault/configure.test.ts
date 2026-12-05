@@ -241,9 +241,9 @@ describe('vaultConfigureAction --root: the first run', () => {
     const {deps} = makeDeps({}, 1)
     const error = await vaultConfigureAction(options({root: true}), deps).catch((error_: unknown) => error_)
     expect((error as Error).message).toContain('exit code 1')
-    // A root run never revokes: the token is untouched, and the message says so, with no claim that it was revoked.
-    expect((error as Error).message).toMatch(/root token is (unchanged|still valid)/)
-    expect((error as Error).message).not.toMatch(/is revoked only after/)
+    // The CLI states no diagnosis of the token: the script has printed its own definitive line above.
+    expect((error as Error).message).toContain('see the message above')
+    expect((error as Error).message).not.toMatch(/valid|unchanged|revoked only after/i)
     expect((error as Error).message).not.toContain(ROOT_TOKEN)
   })
 
@@ -301,36 +301,72 @@ describe('vaultConfigureAction --revoke-root', () => {
     }
   })
 
-  it('on a child that exits 1 (failed before any revoke was sent) says the token is unchanged and still valid', async () => {
+  it("on exit 1 passes the script's own line through and states nothing about the token", async () => {
     const {deps} = makeDeps({}, 1)
     const error = await vaultConfigureAction(options({root: true, revokeRoot: true}), deps).catch(
       (error_: unknown) => error_,
     )
-    expect((error as Error).message).toMatch(/no revoke request was sent/i)
-    expect((error as Error).message).toMatch(/still valid/)
+    expect((error as Error).message).toContain('exit code 1')
+    expect((error as Error).message).toContain('see the message above')
+    expect((error as Error).message).not.toMatch(/still valid|unchanged|revoked/i)
   })
 
-  it('on exit 3 (revoke sent, outcome unknown) reports an unknown state and how to check, never "still valid"', async () => {
+  it('never prints "still valid" on any failing exit, whatever the script reported (a 403 included), in any mode', async () => {
+    const messages: string[] = []
+    for (const code of [1, 2, 3, 4, 137]) {
+      for (const flags of [{root: true}, {root: true, revokeRoot: true}, {root: true, reenrol: true}]) {
+        const {deps} = makeDeps({}, code)
+        const error = await vaultConfigureAction(options(flags), deps).catch((error_: unknown) => error_)
+        messages.push((error as Error).message)
+      }
+      const {deps} = makeDeps(
+        {tokenSources: {operator: async () => ({ok: true, token: 'operator-token-placeholder-0000'})}},
+        code,
+      )
+      messages.push(((await vaultConfigureAction(options(), deps).catch((error_: unknown) => error_)) as Error).message)
+    }
+    for (const message of messages) expect(message, message).not.toMatch(/still valid/i)
+  })
+
+  it('on exit 3 (the script reported an unknown outcome) says to run it again, and nothing about how to check by hand', async () => {
     const {deps} = makeDeps({}, 3)
     const error = await vaultConfigureAction(options({root: true, revokeRoot: true}), deps).catch(
       (error_: unknown) => error_,
     )
     const message = (error as Error).message
-    expect(message).toMatch(/unknown/i)
-    expect(message).not.toMatch(/still valid/i)
-    expect(message).toContain('lookup-self')
-    expect(message).toContain('X-Vault-Token')
-    expect(message).toContain('vault.example.test')
+    expect(message).toContain('exit code 3')
+    expect(message).toContain('infra vault configure --revoke-root')
+    expect(message).toMatch(/already revoked/)
+    expect(message).not.toMatch(/still valid|curl|X-Vault-Token|lookup-self/i)
     expect(message).not.toContain(ROOT_TOKEN)
   })
 
-  it('treats a child killed by a signal (exit above 128) as unknown too: the revoke may have been sent', async () => {
+  it('treats a child killed by a signal (exit above 128) as unknown: it may have ended after the revoke was sent', async () => {
     const {deps} = makeDeps({}, 137)
     const error = await vaultConfigureAction(options({root: true, revokeRoot: true}), deps).catch(
       (error_: unknown) => error_,
     )
     expect((error as Error).message).toMatch(/unknown/i)
-    expect((error as Error).message).not.toMatch(/still valid/i)
+    expect((error as Error).message).toContain('infra vault configure --revoke-root')
+    expect((error as Error).message).not.toMatch(/still valid|curl|X-Vault-Token/i)
+  })
+
+  it('puts no token on a command line, and no curl or header, in any output of the revoke path', async () => {
+    const outputs: string[] = []
+    for (const code of [0, 1, 3, 137]) {
+      const {deps, lines} = makeDeps({}, code)
+      const error = await vaultConfigureAction(options({root: true, revokeRoot: true}), deps).catch(
+        (error_: unknown) => error_,
+      )
+      outputs.push(...lines, error instanceof Error ? error.message : '')
+    }
+    const dry = makeDeps()
+    await vaultConfigureAction(options({root: true, revokeRoot: true, dryRun: true}), dry.deps)
+    outputs.push(...dry.lines)
+    const text = outputs.join('\n')
+    expect(text.length).toBeGreaterThan(100)
+    expect(text).not.toMatch(/curl|X-Vault-Token|BAO_TOKEN|VAULT_TOKEN|\$TOKEN|<the root token>|bao token/i)
+    expect(text).not.toContain(ROOT_TOKEN)
   })
 
   it('a dry run names the revocation and asks for nothing', async () => {
@@ -466,6 +502,7 @@ describe('the source CLI from a checkout (smoke)', () => {
     expect(stdout).toContain('--revoke-root')
     expect(stdout).toContain('--reenrol')
     expect(stdout).not.toMatch(/then revoke the root token\./)
+    expect(stdout).not.toMatch(/curl|X-Vault-Token/i)
   })
 })
 

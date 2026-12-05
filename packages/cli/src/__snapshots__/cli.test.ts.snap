@@ -48,6 +48,7 @@ Commands:
     --schema-file [path]                         Local copy of Systematic's config JSON Schema, for offline use. Validation cannot be skipped.
     --plan                                       Validate and report what would change without writing.
     --dry-run                                    Alias for --plan.
+    --json                                       Print one JSON object ({"version": 1, "mode", "repos": [{repo, profile, outcome, wiring}]}) on stdout instead of the text report. Errors go to stderr; exit codes are unchanged.
 
   cliproxy status                                Show operational health of CLIProxyAPI and its management endpoints.
     --url [url]                                  Base URL for CLIProxyAPI health checks. Falls back to CLIPROXY_URL or https://cliproxy.fro.bot.

@@ -784,6 +784,162 @@ describe('agentPluginSystematicAction', () => {
   })
 })
 
+function parseStdout(captured: {stdout: string[]}): Record<string, unknown> {
+  expect(captured.stdout).toHaveLength(1)
+  const parsed: unknown = JSON.parse(captured.stdout[0] ?? '')
+  if (typeof parsed !== 'object' || parsed === null) throw new Error('expected a JSON object')
+  return parsed as Record<string, unknown>
+}
+
+describe('agentPluginSystematicAction --json', () => {
+  const analyzed = (repo: string): SystematicWiringReport => ({
+    repo,
+    listing: {kind: 'listed'},
+    workflows: [
+      {
+        kind: 'analyzed',
+        path: '.github/workflows/fro-bot.yaml',
+        steps: [
+          {
+            workflow: '.github/workflows/fro-bot.yaml',
+            job: 'fro-bot',
+            stepOrdinal: 1,
+            stepName: 'Run Fro Bot',
+            uses: './.github/actions/fro-bot-agent',
+            composite: '.github/actions/fro-bot-agent/action.yml',
+            compositeStep: {ordinal: 1, name: 'Run the agent'},
+            wiring: {state: 'missing'},
+            notes: [{kind: 'pin-unverified', pin: 'abc1234'}],
+          },
+        ],
+      },
+    ],
+    repoNotes: [{kind: 'project-profile', path: '.systematic.jsonc'}],
+  })
+
+  it('prints one JSON object for a plan, with outcome, profile and wiring, and nothing else on stdout', async () => {
+    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
+    const fake = createFake({'acme/two': OTHER_JSON})
+    fake.wiring.set('acme/one', analyzed('acme/one'))
+    const {ctx, captured} = createCapturedCtx()
+
+    await agentPluginSystematicAction(baseOptions(map, {plan: true, json: true}), ctx, depsFor(fake))
+
+    const json = parseStdout(captured)
+    expect(json).toEqual({
+      version: 1,
+      mode: 'plan',
+      repos: [
+        {
+          repo: 'acme/one',
+          profile: 'mixed',
+          outcome: {kind: 'created', applied: false},
+          wiring: {
+            kind: 'checked',
+            summary: {wired: 0, missing: 1, 'other-value': 0, 'intentionally-separate': 0, unknown: 0},
+            report: analyzed('acme/one'),
+          },
+        },
+        {
+          repo: 'acme/two',
+          profile: 'mixed',
+          outcome: {kind: 'updated', applied: false},
+          wiring: {
+            kind: 'checked',
+            summary: {wired: 0, missing: 0, 'other-value': 0, 'intentionally-separate': 0, unknown: 0},
+            report: {repo: 'acme/two', listing: {kind: 'listed'}, workflows: [], repoNotes: []},
+          },
+        },
+      ],
+    })
+    expect(captured.stderr).toEqual([])
+    expect(captured.exit).toBeNull()
+    expect(fake.sets).toEqual([])
+  })
+
+  it('reports an applied write and an unchanged repository in apply mode', async () => {
+    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
+    const fake = createFake({'acme/two': MIXED_JSON})
+    const {ctx, captured} = createCapturedCtx()
+
+    await agentPluginSystematicAction(baseOptions(map, {json: true}), ctx, depsFor(fake))
+
+    const json = parseStdout(captured)
+    expect(json.mode).toBe('apply')
+    expect((json.repos as {outcome: unknown}[]).map(entry => entry.outcome)).toEqual([
+      {kind: 'created', applied: true},
+      {kind: 'unchanged'},
+    ])
+    expect(captured.exit).toBeNull()
+  })
+
+  it('keeps the failure in the JSON, writes the count to stderr and exits 1 when a write fails', async () => {
+    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
+    const fake = createFake()
+    fake.failSet.set('acme/two', 'HTTP 403')
+    const {ctx, captured} = createCapturedCtx()
+
+    await expect(
+      agentPluginSystematicAction(baseOptions(map, {json: true}), ctx, depsFor(fake)),
+    ).rejects.toBeInstanceOf(MockProcessExit)
+
+    const json = parseStdout(captured)
+    const repos = json.repos as {outcome: Record<string, unknown>}[]
+    expect(repos[0]?.outcome).toEqual({kind: 'created', applied: true})
+    expect(repos[1]?.outcome.kind).toBe('failed')
+    expect(String(repos[1]?.outcome.reason)).toContain('HTTP 403')
+    expect(captured.exit).toEqual({code: 1})
+    expect(captured.stderr.join('\n')).toContain('1 repository failed.')
+  })
+
+  it('exits 1 for a skipped repository, with its reason in the JSON', async () => {
+    const map = await writeMap({'acme/one': 'mixed'})
+    const fake = createFake()
+    fake.noAccess.set('acme/one', 'Unable to access acme/one.')
+    const {ctx, captured} = createCapturedCtx()
+
+    await expect(
+      agentPluginSystematicAction(baseOptions(map, {plan: true, json: true}), ctx, depsFor(fake)),
+    ).rejects.toBeInstanceOf(MockProcessExit)
+
+    const repos = parseStdout(captured).repos as {outcome: unknown}[]
+    expect(repos[0]?.outcome).toEqual({kind: 'skipped', reason: 'Unable to access acme/one.'})
+    expect(captured.exit).toEqual({code: 1})
+  })
+
+  it('records a wiring check that failed as a failed wiring entry', async () => {
+    const map = await writeMap({'acme/one': 'mixed'})
+    const fake = createFake()
+    const deps = {
+      ...depsFor(fake),
+      checkWiring: async (): Promise<SystematicWiringReport> => {
+        throw new Error('gh CLI not found')
+      },
+    }
+    const {ctx, captured} = createCapturedCtx()
+
+    await agentPluginSystematicAction(baseOptions(map, {plan: true, json: true}), ctx, deps)
+
+    const repos = parseStdout(captured).repos as {wiring: unknown}[]
+    expect(repos[0]?.wiring).toEqual({kind: 'failed', reason: 'gh CLI not found'})
+  })
+
+  it('prints nothing on stdout when the run aborts, and still exits 1', async () => {
+    const map = await writeMap({'acme/one': 'nope'})
+    const fake = createFake()
+    const {ctx, captured} = createCapturedCtx()
+
+    await expect(
+      agentPluginSystematicAction(baseOptions(map, {json: true}), ctx, depsFor(fake)),
+    ).rejects.toBeInstanceOf(MockProcessExit)
+
+    expect(captured.stdout).toEqual([])
+    expect(captured.stderr.join('\n')).toContain('Profile "nope" not found')
+    expect(captured.exit).toEqual({code: 1})
+    expect(fake.sets).toEqual([])
+  })
+})
+
 // ─── CLI parsing ──────────────────────────────────────────────────────────────
 
 // These tests drive the registered goke command with real argv, so flag parsing (`--repo` repeats and
@@ -1033,6 +1189,23 @@ describe('agent plugin systematic (goke command)', () => {
     )
     expect(run.exitCode).toBeNull()
     expect(run.listed.toSorted()).toEqual([...committed.values()].map(entry => entry.repo).toSorted())
+  })
+
+  it('prints exactly one JSON document with --json, and none of the text report', async () => {
+    const flags = await offlineFlags(FLEET)
+
+    const run = await runCli([...flags, '--repo', 'acme/one', '--plan', '--json'])
+
+    expect(run.exitCode).toBeNull()
+    const json: unknown = JSON.parse(run.stdout)
+    expect(json).toMatchObject({
+      version: 1,
+      mode: 'plan',
+      repos: [{repo: 'acme/one', profile: 'mixed', outcome: {kind: 'created', applied: false}}],
+    })
+    expect(json).not.toHaveProperty('payloads')
+    expect(run.stdout).not.toContain('Plan only')
+    expect(run.sets).toEqual([])
   })
 
   it('syncs the whole mapping when --repo is omitted in apply mode', async () => {

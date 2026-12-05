@@ -93,6 +93,38 @@ Providers default to `anthropic` and `openai`, the providers Fro Bot's CI auth c
 
 **Run one sync at a time.** GitHub variables have no lock or compare-and-swap, so concurrent runs against the same repository resolve last-write-wins.
 
+### Machine-readable output
+
+`--json` prints one JSON object on stdout in place of the text report, for agents and scripts. It works with `--plan` and with a real sync:
+
+```bash
+bun packages/cli/src/cli.ts agent plugin systematic --plan --json
+```
+
+```json
+{
+  "version": 1,
+  "mode": "plan",
+  "repos": [
+    {
+      "repo": "OWNER/REPO",
+      "profile": "mixed",
+      "outcome": {"kind": "updated", "applied": false},
+      "wiring": {
+        "kind": "checked",
+        "summary": {"wired": 1, "missing": 0, "other-value": 0, "intentionally-separate": 0, "unknown": 0},
+        "report": {"repo": "OWNER/REPO", "listing": {"kind": "listed"}, "workflows": [], "repoNotes": []}
+      }
+    }
+  ]
+}
+```
+
+- `outcome.kind` is `unchanged`, `created`, `updated`, `failed` or `skipped`. `created` and `updated` carry `applied` (`false` in plan mode) and an optional `note`; `failed` and `skipped` carry `reason`, and `failed` may add `outcomeUnknown: true` when a write may have landed.
+- `wiring.kind` is `checked` (with the per-workflow, per-step `report` and a `summary` of counts by state) or `failed` (with `reason`).
+- `version` changes only when a field is renamed, retyped or removed.
+- Stdout holds the JSON and nothing else. A run that stops before any write (a bad flag, a profile that does not validate) prints its message on stderr, prints nothing on stdout and exits `1`. The exit code follows the same rules as the text report, so a failed or skipped repository still exits `1` after the JSON is printed.
+
 ---
 
 ## Wiring a repository
@@ -171,6 +203,7 @@ Non-interactive setup, `--dry-run` and `cliproxy setup` do not offer the picker.
 | Command | Purpose |
 | --- | --- |
 | `bun packages/cli/src/cli.ts agent plugin systematic --plan` | Validate and report drift and wiring without writing |
+| `bun packages/cli/src/cli.ts agent plugin systematic --plan --json` | The same plan as one JSON object on stdout |
 | `bun packages/cli/src/cli.ts agent plugin systematic` | Sync every repository in the mapping |
 | `bun packages/cli/src/cli.ts agent plugin systematic --repo OWNER/REPO --profile NAME` | Publish a profile to one repository, mapped or not |
 | `bunx @marcusrbrown/infra agent setup` | Configure model credentials; offers the profile interactively |

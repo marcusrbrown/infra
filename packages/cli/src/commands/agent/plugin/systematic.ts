@@ -6,6 +6,7 @@ import type {ActionCtx} from '../../../lib/action-ctx'
 import type {CommandResult} from '../setup-core/gh'
 import type {SystematicWiringReport} from '../setup-core/workflow-analyzer'
 import type {FetchLike, PreparedProfilePayload, ProfileSchema} from './systematic-profile'
+import type {StepVersionCheck} from './systematic-version-check'
 
 import {z} from 'zod'
 
@@ -24,6 +25,12 @@ import {
   prepareProfilePayload,
   SystematicProfileError,
 } from './systematic-profile'
+import {
+  createVersionChecker,
+  describeRejectedStep,
+  describeVersionChecks,
+  rejectedChecks,
+} from './systematic-version-check'
 
 /**
  * `agent plugin systematic`: publish a named Systematic routing profile from the operator's user
@@ -34,6 +41,9 @@ import {
  *     per repository check access, read the current value and diff it. No writes. Any validation
  *     failure ends the run here, before the first write.
  *   - apply (skipped with `--plan`): set the variable for each changed repository and read it back.
+ *
+ * Each repository's pinned `fro-bot/agent` is also checked: the Systematic it loads must parse the
+ * payload (`systematic-version-check.ts`). A plan warns; an apply fails the repository before its write.
  *
  * The payload is routing only and holds no secrets, so it is passed to `gh variable set --body`
  * like infra's other variables. The command never edits a target repository's workflows; wiring
@@ -106,6 +116,8 @@ export interface RepoResult {
   profile: string
   outcome: RepoOutcome
   wiring: WiringResult
+  /** One entry per agent step that would receive the profile; empty when none, or the wiring is unknown. */
+  versionCheck: readonly StepVersionCheck[]
 }
 
 export interface SystematicSyncResult {
@@ -449,6 +461,7 @@ export async function runSystematicSync(
 ): Promise<SystematicSyncResult> {
   const plan = Boolean(options.plan || options.dryRun)
   const gh = deps.runGh ?? runGh
+  const versions = createVersionChecker(gh)
 
   // Usage and validation first: every check here is offline, so a bad flag, a missing target or
   // a profile that does not validate stops the run before the first `gh` call.
@@ -465,14 +478,34 @@ export async function runSystematicSync(
       prepareRepo(target, desired, gh, deps),
       checkWiringSafely(target.repo, deps),
     ])
-    return {repo, wiring}
+    // A repository that was skipped or failed to list never gets a write, so its pins are not worth the reads.
+    const checkable = repo.kind === 'write' || (repo.kind === 'done' && repo.outcome.kind === 'unchanged')
+    const versionCheck =
+      wiring.kind === 'checked' && checkable ? await versions.checkSteps(wiring.report, desired.payload) : []
+    return {repo, wiring, versionCheck}
   })
 
   const repos: RepoResult[] = []
-  for (const {repo, wiring} of prepared) {
+  for (const {repo, wiring, versionCheck} of prepared) {
     const {target} = repo
+    // A rejected step fails an apply before any write. An unchanged repository fails too: its variable
+    // is right, but its pinned agent still cannot load it. A plan only warns (the report lines).
+    const rejected = rejectedChecks(versionCheck)
+    const blocked = plan || rejected.length === 0 ? undefined : rejected.map(describeRejectedStep).join(' ')
     if (repo.kind === 'done') {
-      repos.push({repo: target.repo, profile: target.profile, outcome: repo.outcome, wiring})
+      const outcome: RepoOutcome =
+        blocked !== undefined && repo.outcome.kind === 'unchanged' ? {kind: 'failed', reason: blocked} : repo.outcome
+      repos.push({repo: target.repo, profile: target.profile, outcome, wiring, versionCheck})
+      continue
+    }
+    if (blocked !== undefined) {
+      repos.push({
+        repo: target.repo,
+        profile: target.profile,
+        outcome: {kind: 'failed', reason: `not written: ${blocked}`},
+        wiring,
+        versionCheck,
+      })
       continue
     }
     const outcome: RepoOutcome = plan
@@ -480,7 +513,7 @@ export async function runSystematicSync(
         ? {kind: 'created', applied: false}
         : {kind: 'updated', applied: false, ...(repo.note === undefined ? {} : {note: repo.note})}
       : await applyRepo(repo, gh, deps)
-    repos.push({repo: target.repo, profile: target.profile, outcome, wiring})
+    repos.push({repo: target.repo, profile: target.profile, outcome, wiring, versionCheck})
   }
 
   return {mode: plan ? 'plan' : 'apply', repos, payloads}
@@ -576,7 +609,13 @@ type JsonWiring =
 export interface SystematicSyncJson {
   version: typeof SYNC_JSON_VERSION
   mode: SystematicSyncResult['mode']
-  repos: readonly {repo: string; profile: string; outcome: RepoOutcome; wiring: JsonWiring}[]
+  repos: readonly {
+    repo: string
+    profile: string
+    outcome: RepoOutcome
+    wiring: JsonWiring
+    versionCheck: readonly StepVersionCheck[]
+  }[]
 }
 
 /**
@@ -591,6 +630,7 @@ export function formatSyncJson(result: SystematicSyncResult): SystematicSyncJson
       repo: entry.repo,
       profile: entry.profile,
       outcome: entry.outcome,
+      versionCheck: entry.versionCheck,
       wiring:
         entry.wiring.kind === 'checked'
           ? {kind: 'checked', summary: summarizeSystematicWiring(entry.wiring.report), report: entry.wiring.report}
@@ -606,7 +646,7 @@ export function formatSyncReport(result: SystematicSyncResult): string[] {
 
   for (const entry of result.repos) {
     lines.push(`${entry.repo}  profile=${entry.profile}  ${describeOutcome(entry.outcome)}`)
-    lines.push(...describeWiring(entry.wiring))
+    lines.push(...describeWiring(entry.wiring), ...describeVersionChecks(entry.versionCheck))
   }
 
   const planned = result.mode === 'plan'
@@ -670,7 +710,7 @@ export function registerAgentPluginSystematic(cli: ReturnType<typeof goke>): voi
   cli
     .command(
       'agent plugin systematic',
-      `Publish a Systematic routing profile from your user config as each named repository's ${SYSTEMATIC_VARIABLE_NAME} variable. Requires --repo and --profile. Validates every payload before the first write and reports whether each fro-bot/agent step passes the variable. Run one at a time.`,
+      `Publish a Systematic routing profile from your user config as each named repository's ${SYSTEMATIC_VARIABLE_NAME} variable. Requires --repo and --profile. Validates every payload before the first write, reports whether each fro-bot/agent step passes the variable, and checks the profile against the Systematic version each step's pinned agent loads (a plan warns; an apply fails the repository before its write). Run one at a time.`,
     )
     .option(
       // `<repo>`, not `[repo]`: goke reads a bare `[value]` flag as omitted, which would hide a --repo given without a value.
@@ -704,7 +744,7 @@ export function registerAgentPluginSystematic(cli: ReturnType<typeof goke>): voi
         .boolean()
         .optional()
         .describe(
-          'Print one JSON object ({"version": 1, "mode", "repos": [{repo, profile, outcome, wiring}]}) on stdout instead of the text report. Errors go to stderr; exit codes are unchanged.',
+          'Print one JSON object ({"version": 1, "mode", "repos": [{repo, profile, outcome, wiring, versionCheck}]}) on stdout instead of the text report. Errors go to stderr; exit codes are unchanged.',
         ),
     )
     .example('# Show what publishing a profile would change')

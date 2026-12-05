@@ -899,6 +899,8 @@ ${withLines}`
       expect(step).toMatchObject({uses: './', stepName: 'Run Fro Bot', wiring: {state: 'wired'}})
       expect(step.composite).toBeUndefined()
       expect(step.notes).toEqual([])
+      // Its own action names no fro-bot/agent release.
+      expect(step.agentRef).toBeUndefined()
     })
 
     it('reports a missing step, with a local-action note, when the step does not pass the input', async () => {
@@ -934,6 +936,11 @@ ${WIRING_LINE}`
         [2, 'fro-bot/agent@f69d2efdd346531825749faea71d2462c01ef263', 'wired'],
       ])
       expect(summarizeSystematicWiring(report)).toMatchObject({wired: 2, missing: 0})
+      // Only the pinned step has an agent ref; the own action has none to resolve.
+      expect(workflow.steps.map(step => step.agentRef)).toEqual([
+        undefined,
+        {pin: 'f69d2efdd346531825749faea71d2462c01ef263', version: 'v0.161.1'},
+      ])
     })
 
     it('does not treat a root action that does not declare the input as an agent step', async () => {
@@ -1250,6 +1257,33 @@ jobs:
 
       expect(report.listing).toEqual({kind: 'unreachable', reason: 'gh CLI not found'})
     })
+  })
+
+  describe('the agent ref', () => {
+    const SHA = 'f69d2efdd346531825749faea71d2462c01ef263'
+
+    it.each([
+      // [uses ref as written, trailing comment, expected agentRef]
+      ['v0.161.1', '', {pin: 'v0.161.1', version: 'v0.161.1'}],
+      ['v0.161.1-rc.1', '', {pin: 'v0.161.1-rc.1', version: 'v0.161.1-rc.1'}],
+      ['release/v0.161.1', '', {pin: 'release/v0.161.1'}],
+      ['main', '', {pin: 'main'}],
+      [SHA, ' # v0.161.1', {pin: SHA, version: 'v0.161.1'}],
+      [SHA, ' # v0.161.1 (stale?)', {pin: SHA, version: 'v0.161.1'}],
+      [SHA, ' # v0.161.1-rc.1', {pin: SHA, version: 'v0.161.1-rc.1'}],
+      [SHA, ' # latest', {pin: SHA}],
+      [SHA, '', {pin: SHA}],
+    ])(
+      'keeps the pin exactly as written and labels it only when it names a release: %s%s',
+      async (pin, comment, expected) => {
+        const content = DIRECT_WITH_INPUT.replace('fro-bot/agent@v0.161.1', `fro-bot/agent@${pin}${comment}`)
+        const gh = createFakeGh({'.github/workflows/fro-bot.yaml': content})
+
+        const report = await checkSystematicWiring('o/r', {runGh: gh.runGh})
+
+        expect(onlyStep(report).agentRef).toEqual(expected)
+      },
+    )
   })
 
   describe('notes', () => {

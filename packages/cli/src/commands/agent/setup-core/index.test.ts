@@ -12,7 +12,7 @@ import {log} from '@clack/prompts'
 import {afterEach, beforeAll, beforeEach, describe, expect, it, mock, spyOn} from 'bun:test'
 
 import {SYSTEMATIC_VARIABLE_NAME} from '../plugin/systematic'
-import {runSetupCommand} from './index'
+import {promptForProfile, runSetupCommand} from './index'
 
 // The `agent setup` Systematic profile offer. Nothing here touches the network, the real `gh`, the
 // operator's config or a terminal: every boundary is a seam in `deps`, the user config
@@ -76,6 +76,12 @@ interface World {
   /** Make the schema fetch fail. */
   schemaFetchFails: boolean
   wiring: SystematicWiringReport
+  /** Agent ref → text of `constants.ts` there, for the version check; a missing ref is a 404. */
+  agentConstants: Record<string, string>
+  /** Systematic version → its config schema text, for the version check; a missing version is a 404. */
+  systematicSchemas: Record<string, string>
+  /** Run the real `promptForProfile` instead of answering from `picks`. */
+  realPicker: boolean
   /** Answers for the profile picker, one per call. */
   picks: ProfileChoice[]
   pickRequests: ProfilePickerRequest[]
@@ -116,6 +122,9 @@ function makeWorld(overrides: Partial<World> = {}): World {
     userConfig: USER_CONFIG_TEXT,
     schemaFetchFails: false,
     wiring: emptyWiring(REPO),
+    agentConstants: {},
+    systematicSchemas: {},
+    realPicker: false,
     picks: [],
     pickRequests: [],
     notes: [],
@@ -126,6 +135,24 @@ function makeWorld(overrides: Partial<World> = {}): World {
     ghCalls: [],
     ...overrides,
   }
+}
+
+const NOT_FOUND = {stdout: '', stderr: 'gh: Not Found (HTTP 404)', exitCode: 1}
+
+/** The two GitHub reads of the version check: the agent's constants file at a ref, Systematic's schema at a tag. */
+function readVersionCheckFile(world: World, args: string[]) {
+  const endpoint = args.find(arg => arg.startsWith('/repos/')) ?? ''
+  const constants = /^\/repos\/fro-bot\/agent\/contents\/.*\/constants\.ts\?ref=(.+)$/.exec(endpoint)
+  if (constants?.[1] !== undefined) {
+    const text = world.agentConstants[decodeURIComponent(constants[1])]
+    return text === undefined ? NOT_FOUND : {stdout: text, stderr: '', exitCode: 0}
+  }
+  const schema = /^\/repos\/marcusrbrown\/systematic\/contents\/.*\?ref=v(.+)$/.exec(endpoint)
+  if (schema?.[1] !== undefined) {
+    const text = world.systematicSchemas[decodeURIComponent(schema[1])]
+    return text === undefined ? NOT_FOUND : {stdout: text, stderr: '', exitCode: 0}
+  }
+  return {stdout: '', stderr: `unexpected gh call ${endpoint}`, exitCode: 1}
 }
 
 function makeDeps(
@@ -180,6 +207,7 @@ function makeDeps(
       promptForModel: async () => (providers.length === 1 ? `${providers[0]}/model-test-1` : 'openai/gpt-5.4-mini'),
       promptForProfile: async (request: ProfilePickerRequest): Promise<ProfileChoice> => {
         world.pickRequests.push(request)
+        if (world.realPicker) return promptForProfile(request)
         const choice = world.picks.shift()
         if (choice === undefined) throw new Error('the profile picker was called more often than the test expects')
         return choice
@@ -195,6 +223,7 @@ function makeDeps(
     systematic: {
       runGh: mock(async (args: string[]) => {
         world.ghCalls.push(args)
+        if (args[0] === 'api') return readVersionCheckFile(world, args)
         if (args[0] !== 'variable' || args[1] !== 'list')
           return {stdout: '', stderr: 'unexpected gh command', exitCode: 1}
         if (world.listFailsAfterProfileWrite && world.profileWriteAttempted) {
@@ -239,6 +268,15 @@ afterEach(() => {
   warnSpy.mockRestore()
   exitSpy.mockRestore()
 })
+
+// Pressing Enter accepts the select's `initialValue`. The test stands in for the terminal only:
+// `promptForProfile` itself is the real one, so the default under test is the one it configures.
+async function pressEnter() {
+  const clack = await import('@clack/prompts')
+  return spyOn(clack, 'select').mockImplementation(
+    (async (options: {initialValue?: unknown}) => options.initialValue) as unknown as typeof clack.select,
+  )
+}
 
 // ─── The offer ────────────────────────────────────────────────────────────────
 
@@ -353,6 +391,158 @@ describe('agent setup: Systematic profile offer', () => {
     expect(summary(world)).toContain(`${SYSTEMATIC_VARIABLE_NAME}: skipped (left untouched)`)
     // Skipping never reaches the schema, the repository or the workflows.
     expect(world.ghCalls).toEqual([])
+  })
+
+  describe('the real profile picker', () => {
+    it('lists the profiles and defaults to Skip, so Enter selects Skip', async () => {
+      const selectSpy = await pressEnter()
+      try {
+        const choice = await promptForProfile({repo: REPO, profiles: ['gogo', 'mixed', 'other']})
+
+        expect(choice).toEqual({kind: 'skip'})
+        const options = selectSpy.mock.calls[0]?.[0]
+        expect(options?.initialValue).toBe('skip')
+        expect(options?.options.map(option => option.label)).toEqual(['gogo', 'mixed', 'other', 'Skip', 'Cancel'])
+      } finally {
+        selectSpy.mockRestore()
+      }
+    })
+
+    it('publishes nothing when Enter is pressed with profiles available', async () => {
+      const selectSpy = await pressEnter()
+      try {
+        // The real picker, not the fake that answers from `world.picks`.
+        const world = makeWorld({realPicker: true})
+
+        await runSetupCommand(OPTIONS, makeDeps(world))
+
+        expect(selectSpy).toHaveBeenCalledTimes(1)
+        expect(profileWrites(world)).toHaveLength(0)
+        expect(writtenNames(world)).toEqual(['OPENCODE_AUTH_JSON', 'OPENCODE_CONFIG', 'FRO_BOT_MODEL'])
+        expect(world.variable).toBeUndefined()
+        expect(summary(world)).toContain(`${SYSTEMATIC_VARIABLE_NAME}: skipped (left untouched)`)
+        // Skipping never reaches the schema, the repository or the workflows.
+        expect(world.ghCalls).toEqual([])
+      } finally {
+        selectSpy.mockRestore()
+      }
+    })
+  })
+
+  describe('a profile the pinned fro-bot/agent cannot load', () => {
+    // An older Systematic whose strict profile schema knows one agent and no categories, so the
+    // `mixed` profile (categories, explorer) is rejected. Fetched schemas are the real ones elsewhere.
+    const OLD_SYSTEMATIC_SCHEMA = JSON.stringify({
+      type: 'object',
+      properties: {
+        profile: {type: 'string'},
+        profiles: {
+          type: 'object',
+          additionalProperties: {
+            type: 'object',
+            properties: {
+              agents: {type: 'object', properties: {'correctness-reviewer': {}}, additionalProperties: false},
+            },
+            additionalProperties: false,
+          },
+        },
+      },
+    })
+    const AGENT_SHA = '1111111111111111111111111111111111111111'
+    const constantsAt = (version: string) => `export const DEFAULT_SYSTEMATIC_VERSION = '${version}'\n`
+    const pinnedWiring = (): SystematicWiringReport => ({
+      repo: REPO,
+      listing: {kind: 'listed'},
+      workflows: [
+        {
+          kind: 'analyzed',
+          path: '.github/workflows/fro-bot.yaml',
+          steps: [
+            {
+              workflow: '.github/workflows/fro-bot.yaml',
+              job: 'agent',
+              stepOrdinal: 1,
+              uses: `fro-bot/agent@${AGENT_SHA}`,
+              wiring: {state: 'missing'},
+              notes: [],
+              agentRef: {pin: AGENT_SHA, version: 'v0.158.1'},
+            },
+          ],
+        },
+      ],
+      repoNotes: [],
+    })
+    const oldAgentWorld = (overrides: Partial<World> = {}) =>
+      makeWorld({
+        wiring: pinnedWiring(),
+        agentConstants: {[AGENT_SHA]: constantsAt('3.39.0')},
+        systematicSchemas: {'3.39.0': OLD_SYSTEMATIC_SCHEMA, '3.40.2': schemaText},
+        ...overrides,
+      })
+
+    it('shows the rejection and falls back to skip, writing no profile and keeping the credentials', async () => {
+      const world = oldAgentWorld({picks: [{kind: 'profile', name: 'mixed'}, {kind: 'skip'}]})
+
+      await runSetupCommand(OPTIONS, makeDeps(world))
+
+      // The picker is asked twice: the choice, then skip or cancel only, with the rejection as its notice.
+      expect(world.pickRequests).toHaveLength(2)
+      expect(world.pickRequests[1]).toMatchObject({repo: REPO, profiles: []})
+      const notice = world.pickRequests[1]?.notice ?? ''
+      expect(notice).toContain('cannot be published')
+      expect(notice).toContain(
+        'fro-bot/agent v0.158.1 (1111111) loads Systematic 3.39.0, which cannot parse this profile',
+      )
+      expect(notice).toContain('.github/workflows/fro-bot.yaml job agent step 1')
+      expect(profileWrites(world)).toHaveLength(0)
+      expect(writtenNames(world)).toEqual(['OPENCODE_AUTH_JSON', 'OPENCODE_CONFIG', 'FRO_BOT_MODEL'])
+      expect(world.variable).toBeUndefined()
+      expect(summary(world)).toContain(`${SYSTEMATIC_VARIABLE_NAME}: skipped (left untouched)`)
+    })
+
+    it('cancel after the rejection exits before any write', async () => {
+      const world = oldAgentWorld({picks: [{kind: 'profile', name: 'mixed'}, {kind: 'cancel'}]})
+      const deps = makeDeps(world)
+
+      await expect(runSetupCommand(OPTIONS, deps)).rejects.toThrow('process.exit(0)')
+
+      expect(world.writes).toEqual([])
+      expect(world.createdKeys).toEqual([])
+    })
+
+    it('offers a profile the pinned agent can load as usual', async () => {
+      const world = oldAgentWorld({
+        picks: [{kind: 'profile', name: 'mixed'}],
+        agentConstants: {[AGENT_SHA]: constantsAt('3.40.2')},
+      })
+
+      await runSetupCommand(OPTIONS, makeDeps(world))
+
+      expect(world.pickRequests).toHaveLength(1)
+      expect(profileWrites(world)).toHaveLength(1)
+    })
+
+    it('checks again when it writes, so a rejection after the plan still stops the profile write', async () => {
+      // The plan sees a compatible agent; by the time the profile is written the pin reads as an old one.
+      const world = oldAgentWorld({
+        picks: [{kind: 'profile', name: 'mixed'}],
+        agentConstants: {[AGENT_SHA]: constantsAt('3.40.2')},
+        onWrite: write => {
+          if (write.name === 'FRO_BOT_MODEL') world.agentConstants[AGENT_SHA] = constantsAt('3.39.0')
+        },
+      })
+
+      const error = await runSetupCommand(OPTIONS, makeDeps(world)).then(
+        () => undefined,
+        (error_: unknown) => error_,
+      )
+
+      expect(error).toBeInstanceOf(Error)
+      expect((error as Error).message).toContain('Setup partially succeeded')
+      expect((error as Error).message).toContain('which cannot parse this profile')
+      expect(profileWrites(world)).toHaveLength(0)
+      expect(writtenNames(world)).toEqual(['OPENCODE_AUTH_JSON', 'OPENCODE_CONFIG', 'FRO_BOT_MODEL'])
+    })
   })
 
   it('cancel exits before any write', async () => {

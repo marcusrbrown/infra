@@ -256,7 +256,8 @@ const systematicSchemaShape = z.object({
   properties: z.object({profiles: z.record(z.string(), z.unknown()).refine(schema => Object.keys(schema).length > 0)}),
 })
 
-function compileSchema(raw: unknown, source: string): ProfileSchema {
+/** Compile a schema document already in hand. Throws `SystematicProfileError` (`schema-unavailable`). */
+export function compileSchema(raw: unknown, source: string): ProfileSchema {
   const document = jsonSchemaDocument.safeParse(raw)
   if (!document.success) {
     return fail({kind: 'schema-unavailable', source, message: 'the schema is not a JSON object'})

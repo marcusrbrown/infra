@@ -5,10 +5,9 @@ import type {goke} from 'goke'
 import type {ActionCtx} from '../../../lib/action-ctx'
 import type {RepoResult, SystematicSyncDeps, SystematicSyncResult} from '../plugin/systematic'
 import type {ProfileErrorDetail} from '../plugin/systematic-profile'
-
+import type {StepVersionCheck} from '../plugin/systematic-version-check'
 import {cancel, confirm, intro, isCancel, log, note, outro, select, text} from '@clack/prompts'
 import {z} from 'zod'
-
 import {
   describeWiring,
   readSystematicVariable,
@@ -24,6 +23,7 @@ import {
   loadUserConfig,
   SystematicProfileError,
 } from '../plugin/systematic-profile'
+import {describeRejectedStep, rejectedChecks} from '../plugin/systematic-version-check'
 import {
   applyGhValue,
   assertGhAuthenticated,
@@ -424,6 +424,14 @@ function toProfileChange(entry: RepoResult): ProfileChange | undefined {
   }
 }
 
+function describeProfileRejected(profile: string, repo: string, rejected: readonly StepVersionCheck[]): string {
+  return [
+    `Profile "${profile}" cannot be published to ${repo}: its pinned fro-bot/agent would fail to load it.`,
+    ...rejected.map(check => `- ${describeRejectedStep(check)}`),
+    'Skip the profile, or cancel and update the fro-bot/agent pin first.',
+  ].join('\n')
+}
+
 function describeProfileOutcomeProblem(entry: RepoResult): string {
   const reason = entry.outcome.kind === 'failed' || entry.outcome.kind === 'skipped' ? entry.outcome.reason : ''
   return `Cannot check ${SYSTEMATIC_VARIABLE_NAME} on ${entry.repo}: ${reason}. The profile cannot be published from this run.`
@@ -484,6 +492,11 @@ async function offerSystematicProfile({repo, providers, pick, sync}: ProfileOffe
   if (entry === undefined) throw new Error(`The Systematic profile check returned no result for ${repo}.`)
   const change = toProfileChange(entry)
   if (change === undefined) return unavailable(describeProfileOutcomeProblem(entry))
+
+  // A profile the pinned agent cannot parse kills every Fro Bot run on the repository, so it is not
+  // offered: only skip and cancel remain, and nothing is written for it.
+  const rejected = rejectedChecks(entry.versionCheck)
+  if (rejected.length > 0) return unavailable(describeProfileRejected(choice.name, repo, rejected))
 
   return {
     kind: 'publish',
@@ -601,11 +614,16 @@ async function publishSystematicProfile(
   try {
     const result = await runSystematicSync(
       {repo: [repo], profile: offer.profile, providers: providers.join(',')},
-      // The plan already reported wiring; the write does not repeat the workflow fetches.
+      // The plan already read the workflows; the write reuses that report rather than fetching them again.
+      // It must not be an empty one: the version check reads the agent pins from it, and an empty report
+      // would let the write skip the check the plan ran.
       {
         ...sync,
         payloads: offer.payloads,
-        checkWiring: async wiringRepo => ({repo: wiringRepo, listing: {kind: 'listed'}, workflows: [], repoNotes: []}),
+        checkWiring: async wiringRepo =>
+          offer.entry.wiring.kind === 'checked'
+            ? offer.entry.wiring.report
+            : {repo: wiringRepo, listing: {kind: 'listed'}, workflows: [], repoNotes: []},
       },
     )
     const outcome = result.repos[0]?.outcome

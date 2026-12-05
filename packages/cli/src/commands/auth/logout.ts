@@ -27,11 +27,10 @@ export interface LogoutDeps {
 
 /**
  * - `revoked`: the store revoked the token.
- * - `already-invalid`: the store refused the token, so it had expired or been revoked already.
  * - `no-session`: nothing was stored, so nothing needed revoking.
  * - `not-done`: the token was not revoked remotely. It expires on its own; `infra auth revoke-all` ends it sooner.
  */
-export type RemoteRevocation = 'revoked' | 'already-invalid' | 'no-session' | 'not-done'
+export type RemoteRevocation = 'revoked' | 'no-session' | 'not-done'
 
 export interface LogoutResult {
   ok: boolean
@@ -66,14 +65,16 @@ export async function runLogout(deps: LogoutDeps = {}): Promise<LogoutResult> {
       })
       if (reply.kind === 'reply' && (reply.status === 204 || reply.status === 200)) {
         remote = 'revoked'
-      } else if (reply.kind === 'reply' && reply.status === 403) {
-        remote = 'already-invalid'
       } else {
         remote = 'not-done'
+        // A 403 does not prove the token is dead: it is what an expired token, a revoked one and a refused request all
+        // get. So it is reported as unconfirmed, like an unreachable store.
         remoteDetail =
-          reply.kind === 'unreachable'
-            ? 'The store could not be reached, so remote revocation did not happen. The token expires on its own; `infra auth revoke-all` ends it once the store is back.'
-            : `The store answered HTTP ${reply.status}, so remote revocation did not happen. The token expires on its own; \`infra auth revoke-all\` ends it.`
+          reply.kind === 'reply' && reply.status === 403
+            ? 'Remote revoke unconfirmed (403: expired, revoked or refused): the store refused the request, which does not show that the token is dead. `infra auth revoke-all` ends it if it is still valid.'
+            : reply.kind === 'unreachable'
+              ? 'The store could not be reached, so remote revocation did not happen. The token expires on its own; `infra auth revoke-all` ends it once the store is back.'
+              : `The store answered HTTP ${reply.status}, so remote revocation did not happen. The token expires on its own; \`infra auth revoke-all\` ends it.`
       }
     }
   } else if (released.failure.kind === 'no-session') {
@@ -95,8 +96,6 @@ export async function runLogout(deps: LogoutDeps = {}): Promise<LogoutResult> {
   if (remote === 'not-done') return {ok: false, remote, cleared: true, message: `Cleared locally. ${remoteDetail}`}
   const what: Record<Exclude<RemoteRevocation, 'not-done'>, string> = {
     revoked: 'Signed out. The session token was revoked and the Keychain item cleared.',
-    'already-invalid':
-      'Signed out. The session token had already expired or been revoked; the Keychain item is cleared.',
     'no-session': 'No session was stored. The Keychain item is clear.',
   }
   return {ok: true, remote, cleared: true, message: what[remote]}

@@ -44,10 +44,21 @@ describe('runLogout', () => {
     expect(h.session.calls).toEqual(['release', 'clear'])
   })
 
-  it('treats a 403 as a token that is already gone, and still clears', async () => {
+  it('does not take a 403 from revoke-self as proof: it is unconfirmed, the item is cleared and the exit is nonzero', async () => {
     const h = harness({routes: {'POST auth/token/revoke-self': {status: 403}}})
-    expect(await runLogout(h.deps)).toMatchObject({ok: true, remote: 'already-invalid', cleared: true})
+    const result = await runLogout(h.deps)
+    expect(result).toMatchObject({ok: false, remote: 'not-done', cleared: true})
+    expect(result.message).toContain('Remote revoke unconfirmed (403: expired, revoked or refused)')
+    expect(result.message).toContain('Cleared locally')
+    expect(result.message).toContain('infra auth revoke-all')
     expect(h.session.calls).toEqual(['release', 'clear'])
+  })
+
+  it('exits 1 for a 403, as it does for an unreachable store', async () => {
+    const h = harness({routes: {'POST auth/token/revoke-self': {status: 403}}})
+    const {ctx, captured} = createCapturedCtx()
+    await expect(logoutAction({}, ctx, h.deps)).rejects.toBeInstanceOf(MockProcessExit)
+    expect(captured.stderr.join('\n')).toContain('Remote revoke unconfirmed')
   })
 
   it('reports an unexpected status as not done, and still clears', async () => {

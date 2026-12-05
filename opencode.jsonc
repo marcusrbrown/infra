@@ -87,6 +87,15 @@
     "infra_vault_configure": "deny",
     "infra_cliproxy_monitor": "deny",
     "infra_cliproxy_reset-quota": "deny",
+    // Auth: sign-in, session and token lifecycle — CLI-only (defense-in-depth backstop). An agent never starts a login,
+    // issues or lists status tokens, revokes sessions, or reads the audit trail for a token.
+    "infra_login": "deny",
+    "infra_logout": "deny",
+    "infra_auth_revoke-all": "deny",
+    "infra_auth_status-token_issue": "deny",
+    "infra_auth_status-token_list": "deny",
+    "infra_auth_status-token_revoke": "deny",
+    "infra_auth_reads": "deny",
     // Agent: mutating — CLI-only (defense-in-depth backstop). Writes a repository variable for each named repository.
     "infra_agent_plugin_systematic": "deny",
     // Discord MCP (saseq/discord-mcp) exposes 65 guild tools. opencode resolves

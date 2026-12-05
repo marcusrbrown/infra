@@ -260,6 +260,58 @@ describe('vaultConfigureAction --root: the first run', () => {
   })
 })
 
+describe('vaultConfigureAction: when VAULT_OIDC_CLIENT_SECRET is needed', () => {
+  const withoutSecret = {PATH: '/usr/bin', HOME: '/home/op', VAULT_HOST: 'vault.example.test'}
+
+  it('is not needed for an operator run: it spawns the child with no secret, and asks for nothing more', async () => {
+    const {deps, spawned} = makeDeps({
+      env: withoutSecret,
+      tokenSources: {operator: async () => ({ok: true, token: 'hvs.operator-token-for-tests-0001'})},
+    })
+    await vaultConfigureAction(options(), deps)
+    expect(spawned).toHaveLength(1)
+    expect(spawned[0]?.env).toEqual({PATH: '/usr/bin', HOME: '/home/op', VAULT_HOST: 'vault.example.test'})
+    expect(spawned[0]?.command).toContain('operator')
+  })
+
+  it.each([
+    ['--root', {root: true}],
+    ['--rotate-oidc-secret', {rotateOidcSecret: true}],
+  ] as const)('is needed for %s: it stops before any prompt or spawn, and names the variable', async (_flag, flags) => {
+    for (const env of [withoutSecret, {...withoutSecret, VAULT_OIDC_CLIENT_SECRET: '   '}]) {
+      const {deps, spawned, prompts} = makeDeps({
+        env,
+        tokenSources: {operator: async () => ({ok: true, token: 'hvs.operator-token-for-tests-0001'})},
+      })
+      const error = await vaultConfigureAction(options(flags), deps).catch((error_: unknown) => error_)
+      expect((error as Error).message).toContain('VAULT_OIDC_CLIENT_SECRET')
+      expect((error as Error).message).toContain('Nothing was sent')
+      expect(spawned).toEqual([])
+      expect(prompts).toEqual([])
+    }
+  })
+
+  it('is not needed for --revoke-root, which applies nothing', async () => {
+    const {deps, spawned} = makeDeps({env: withoutSecret})
+    await vaultConfigureAction(options({revokeRoot: true}), deps)
+    expect(spawned).toHaveLength(1)
+  })
+
+  it('is not needed for --root --dry-run, which only prints the plan', async () => {
+    const {deps, lines} = makeDeps({env: withoutSecret})
+    await vaultConfigureAction(options({root: true, dryRun: true}), deps)
+    expect(lines.join('\n')).toContain('--token-kind root')
+  })
+
+  it('--reenrol with --root still needs it, as the first run does', async () => {
+    const {deps, spawned} = makeDeps({env: withoutSecret})
+    await expect(vaultConfigureAction(options({root: true, reenrol: true}), deps)).rejects.toThrow(
+      'VAULT_OIDC_CLIENT_SECRET',
+    )
+    expect(spawned).toEqual([])
+  })
+})
+
 describe('vaultConfigureAction --revoke-root', () => {
   it('reads the root token at a hidden prompt, passes --revoke-root, and forwards no OIDC client secret', async () => {
     const {deps, spawned, prompts} = makeDeps()
@@ -584,7 +636,7 @@ describe('the source CLI from a checkout (smoke)', () => {
   })
 
   it('--root with stdin closed fails cleanly at the token prompt, before any network call', async () => {
-    const {stdout, stderr, exitCode} = await run(['--root'])
+    const {stdout, stderr, exitCode} = await run(['--root'], {VAULT_OIDC_CLIENT_SECRET: OIDC_SECRET})
     expect(exitCode).toBe(1)
     expect(`${stdout}${stderr}`).toMatch(/terminal/)
     // vault.invalid cannot resolve: had a request been sent, the error would say so.
@@ -596,6 +648,13 @@ describe('the source CLI from a checkout (smoke)', () => {
     const {stdout, stderr, exitCode} = await run([], {GITHUB_ACTIONS: 'true'})
     expect(exitCode).toBe(1)
     expect(`${stdout}${stderr}`).toMatch(/operator session/)
+  })
+
+  it('--root without VAULT_OIDC_CLIENT_SECRET names it before the token prompt', async () => {
+    const {stdout, stderr, exitCode} = await run(['--root'])
+    expect(exitCode).toBe(1)
+    expect(`${stdout}${stderr}`).toContain('VAULT_OIDC_CLIENT_SECRET')
+    expect(`${stdout}${stderr}`).not.toMatch(/Root token|terminal/)
   })
 
   it('--help says it runs from a checkout only, and describes the separate revoke and re-enrol steps', async () => {

@@ -1,14 +1,32 @@
 {
-  "key_type": "ca",
+  "algorithm_signer": "default",
+  "allow_bare_domains": false,
+  "allow_commas_in_identity_templates": false,
+  "allow_empty_principals": false,
+  "allow_host_certificates": false,
+  "allow_subdomains": false,
   "allow_user_certificates": true,
   "allow_user_key_ids": false,
+  "allow_wildcards_in_identity_templates": false,
   "allowed_critical_options": "source-address",
-  "allowed_users": "root",
-  "default_user": "root",
+  "allowed_domains": "",
+  "allowed_domains_template": false,
   "allowed_extensions": "permit-pty,permit-port-forwarding",
-  "default_extensions": {"permit-pty": "", "permit-port-forwarding": ""},
-  "ttl": "5m",
+  "allowed_user_key_lengths": {},
+  "allowed_users": "root",
+  "allowed_users_template": false,
+  "default_critical_options": {},
+  "default_extensions": {
+    "permit-pty": "",
+    "permit-port-forwarding": ""
+  },
+  "default_extensions_template": false,
+  "default_user": "root",
+  "default_user_template": false,
+  "issuer_ref": "default",
+  "key_id_format": "infra-{{role_name}}-{{token_display_name}}",
+  "key_type": "ca",
   "max_ttl": "5m",
   "not_before_duration": "30s",
-  "key_id_format": "infra-{{role_name}}-{{token_display_name}}"
+  "ttl": "5m"
 }

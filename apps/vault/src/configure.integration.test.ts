@@ -6,7 +6,7 @@ import {join} from 'node:path'
 
 import {describe, expect, it} from 'bun:test'
 
-import {applyConfiguration, createBaoApi, loadConfiguration} from './configure'
+import {applyConfiguration, createBaoApi, loadConfiguration, revokeRootToken} from './configure'
 
 // Integration tests against a REAL, local OpenBao 2.7.3. They check what the replay test only reads from a recording: that
 // a second apply makes no writes against what OpenBao really reads back, the first run's enrolment and revocation, and
@@ -24,8 +24,8 @@ import {applyConfiguration, createBaoApi, loadConfiguration} from './configure'
 // written. By hand it takes VAULT_INTEGRATION_ADDR (http://127.0.0.1:8200), VAULT_INTEGRATION_ROOT_TOKEN and
 // VAULT_INTEGRATION_HOST.
 //
-// The init root token is only the parent of the tokens the tests use: the apply revokes a child root token, as it
-// revokes the init token in production, and the parent stays to issue the status, snapshot and operator tokens.
+// The init root token is only the parent of the tokens the tests use: the tests give the apply, and the separate
+// revocation, child root tokens, and the parent stays to issue the status, snapshot and operator tokens.
 //
 // Not run in CI: it needs a Docker daemon.
 
@@ -104,7 +104,7 @@ if (reason === undefined) {
     const config = loadConfiguration()
     const shown: string[] = []
 
-    it('applies from a fresh store, enrols once and revokes the token it was given', async () => {
+    it('applies from a fresh store and enrols once, and leaves the root token it was given valid', async () => {
       const child = await issue('auth/token/create', {policies: ['root'], ttl: '1h', no_parent: false})
       const result = await applyConfiguration(
         config,
@@ -117,9 +117,125 @@ if (reason === undefined) {
           enrolmentTerminal: true,
         },
       )
-      expect(result.rootRevoked).toBe(true)
       expect(result.enrolled).toBe(true)
+      expect(shown).toHaveLength(1)
+      expect((await withToken(child)('LIST', 'sys/policies/acl')).status).toBe(200)
+    })
+
+    it('repairs a deleted MFA enforcement before it touches a drifted role, on a real store', async () => {
+      const del = await fetch(`${addr}/v1/identity/mfa/login-enforcement/oidc-operator`, {
+        method: 'DELETE',
+        headers: {'X-Vault-Token': rootToken},
+      })
+      expect(del.status).toBe(204)
+      await parent('POST', 'auth/oidc/role/operator', {...config.oidcRole, token_policies: ['default']})
+      const operator = withToken(await issue('auth/token/create', {policies: ['operator'], ttl: '10m'}))
+      const log: string[] = []
+      const result = await applyConfiguration(config, {host}, 'operator', {
+        api: operator,
+        log: line => log.push(line),
+        showEnrolment: () => {},
+        enrolmentTerminal: false,
+      })
+      expect(result.writes).toEqual(['login MFA enforcement', 'oidc role operator'])
+      expect((await parent('GET', 'identity/mfa/login-enforcement/oidc-operator')).status).toBe(200)
+      expect(
+        (
+          await applyConfiguration(config, {host}, 'operator', {
+            api: operator,
+            log: () => {},
+            showEnrolment: () => {},
+            enrolmentTerminal: false,
+          })
+        ).writes,
+      ).toEqual([])
+    })
+
+    it('detects and repairs allowed_policies_glob on the status token role, allowed_domains on an SSH role and a periodic OIDC role, then makes no writes', async () => {
+      const statusRole = (await parent('GET', 'auth/token/roles/status')).body as {data: Record<string, unknown>}
+      expect(statusRole.data.allowed_policies_glob).toEqual([])
+      await parent('POST', 'auth/token/roles/status', {...config.tokenRoles.status, allowed_policies_glob: ['*']})
+      await parent('POST', 'ssh/roles/operator', {...config.sshRoles.operator, allowed_domains: '*.example.test'})
+      await parent('POST', 'auth/oidc/role/operator', {...config.oidcRole, token_period: 3600})
+      const operator = withToken(await issue('auth/token/create', {policies: ['operator'], ttl: '10m'}))
+      const run = () =>
+        applyConfiguration(config, {host}, 'operator', {
+          api: operator,
+          log: () => {},
+          showEnrolment: () => {},
+          enrolmentTerminal: false,
+        })
+      expect((await run()).writes.toSorted()).toEqual(['oidc role operator', 'ssh role operator', 'token role status'])
+      expect((await run()).writes).toEqual([])
+      const after = (await parent('GET', 'auth/token/roles/status')).body as {data: Record<string, unknown>}
+      expect(after.data.allowed_policies_glob).toEqual([])
+    })
+
+    it('repairs a token role changed through the deprecated period and explicit_max_ttl fields, and then makes no writes', async () => {
+      await parent('POST', 'auth/token/roles/status', {period: 3600, explicit_max_ttl: 100})
+      const operator = withToken(await issue('auth/token/create', {policies: ['operator'], ttl: '10m'}))
+      const run = () =>
+        applyConfiguration(config, {host}, 'operator', {
+          api: operator,
+          log: () => {},
+          showEnrolment: () => {},
+          enrolmentTerminal: false,
+        })
+      expect((await run()).writes).toEqual(['token role status'])
+      expect((await run()).writes).toEqual([])
+    })
+
+    it('re-enrols: destroys the secret, generates a new one, shows the seed once, and does not revoke', async () => {
+      const child = await issue('auth/token/create', {policies: ['root'], ttl: '1h'})
+      const seeds: string[] = []
+      const result = await applyConfiguration(
+        config,
+        {host, oidcClientSecret: 'integration-oidc-client-secret-0000000000', reenrol: true},
+        'root',
+        {
+          api: withToken(child),
+          log: () => {},
+          showEnrolment: enrolment => seeds.push(enrolment.seed),
+          enrolmentTerminal: true,
+        },
+      )
+      expect(result.enrolled).toBe(true)
+      expect(seeds).toHaveLength(1)
+      expect(seeds[0]).toMatch(/^[A-Z2-7]{32}$/)
+      expect(seeds[0]).not.toBe(shown[0])
+      expect((await withToken(child)('LIST', 'sys/policies/acl')).status).toBe(200)
+    })
+
+    it('says "already enrolled" and does not revoke when a root run meets an existing enrolment', async () => {
+      const child = await issue('auth/token/create', {policies: ['root'], ttl: '1h'})
+      const log: string[] = []
+      const result = await applyConfiguration(
+        config,
+        {host, oidcClientSecret: 'integration-oidc-client-secret-0000000000'},
+        'root',
+        {
+          api: withToken(child),
+          log: line => log.push(line),
+          showEnrolment: () => {
+            throw new Error('no seed may be shown')
+          },
+          enrolmentTerminal: true,
+        },
+      )
+      expect(result.enrolled).toBe(false)
+      expect(log.join('\n')).toContain('already enrolled; if you never received the seed, run --reenrol')
+      expect((await withToken(child)('LIST', 'sys/policies/acl')).status).toBe(200)
+    })
+
+    it('revokes a root token as its own step and confirms a 403, then refuses to revoke a token that is not root', async () => {
+      const child = await issue('auth/token/create', {policies: ['root'], ttl: '1h'})
+      const log: string[] = []
+      await revokeRootToken(withToken(child), line => log.push(line), host)
+      expect(log.join('\n')).toContain('403')
       expect((await withToken(child)('LIST', 'sys/policies/acl')).status).toBe(403)
+      const operator = withToken(await issue('auth/token/create', {policies: ['operator'], ttl: '10m'}))
+      await expect(revokeRootToken(operator, () => {}, host)).rejects.toThrow(/not a root token/)
+      expect((await operator('GET', 'kv/data/config/hosts')).status).toBe(200)
     })
 
     it('makes no writes on a second run: the apply compares what OpenBao really reads back', async () => {

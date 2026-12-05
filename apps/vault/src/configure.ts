@@ -10,21 +10,26 @@
 //   1. validate the checked-in files (an OIDC role with no GitHub-ID binding, a weakened status policy, a bad host name)
 //   2. a root run needs a terminal for the seed and the OIDC client secret: both are checked before any request
 //   3. the store is initialised and unsealed, the token is the kind the caller says, the audit device exists
-//   4. mounts, policies, OIDC config and role, TOTP method and login MFA enforcement, SSH CA and roles, token roles, hosts
-//   5. a root run only: the operator entity and alias, then TOTP enrolment (the seed is shown once, to the terminal),
-//      then `revoke-self`, then a request with the same token that must come back 403
+//   4. mounts, policies, then login MFA (the TOTP method and its enforcement on the OIDC mount, read back), and only
+//      then the OIDC client config and the operator role, so no login can exist before MFA is in force; then the SSH CA
+//      and roles, token roles and hosts
+//   5. a root run only: the operator entity and alias, then TOTP enrolment (the seed is shown once, to the terminal).
+//      A root run does NOT revoke the root token. That is `revokeRootToken` (`--revoke-root`), a separate step the
+//      operator takes once a login with the TOTP code works
 //
 // Rules this file keeps:
 //   - the token, the OIDC client secret and the TOTP seed appear in no log line, no error message and no file. The seed
 //     reaches the terminal through `showEnrolment` and nowhere else
-//   - the TOTP enrolment is the last write before the revocation, so a failure earlier leaves no seed behind, and a
-//     failed run never revokes the root token: the same token can finish the work
+//   - the server's own error text is never put in a message for a request that carries a secret (the OIDC client
+//     config, the TOTP generate and destroy, revoke-self): those messages say the method, path, status and a vetted hint
 //   - a request is refused or it is not: nothing here retries a write
 //   - OpenBao cannot create an audit device over the API (2.7.3), so the device is declared in config/openbao.hcl and
 //     this only verifies it
 //
-// The read side of OpenBao differs from the write side (durations come back as seconds, every read carries fields that
-// were never written), so a comparison looks only at the keys the repository declares and normalises both sides.
+// The read side of OpenBao differs from the write side (durations come back as seconds, nulls and empty lists stand for
+// unset), so both sides are normalised before they are compared. The role files declare every writable field, and a
+// role that reads back a field that is neither declared nor in `ROLE_IGNORED_FIELDS` is refused, not skipped: a field
+// nothing compares is a field a role can be loosened in by hand.
 
 import {readFileSync} from 'node:fs'
 import {join} from 'node:path'
@@ -282,6 +287,31 @@ function matches(desired: Rec, current: Rec | undefined, ignore: readonly string
   return true
 }
 
+/**
+ * Fields a role read carries that no write should set: derived by the server. Taken from what a real OpenBao 2.7.3
+ * returned (`__fixtures__/openbao/*.json`). A token role read repeats its own `name`, and carries `explicit_max_ttl` and
+ * `period`, the deprecated mirrors of `token_explicit_max_ttl` and `token_period`. On a real store a write of the
+ * deprecated field also sets the new one (so a hand-made change shows in the `token_*` fields, which are compared), a
+ * write of the new ones alone resets the mirrors, and writing both only draws a warning. Nothing else is ignored: every
+ * other field of an SSH role, a token role and the OIDC role is declared in `config/roles/*.json` and compared.
+ */
+export const ROLE_IGNORED_FIELDS = {token: ['name', 'explicit_max_ttl', 'period']} as const
+
+/**
+ * Whether `current` (a role as the store reads it) matches `desired`, comparing every declared field. A field the store
+ * reads back that is not declared and not ignored throws: it is writable state nothing here would ever compare.
+ */
+function reconcile(label: string, desired: Rec, current: Rec | undefined, ignored: readonly string[] = []): boolean {
+  if (current === undefined) return false
+  const unknown = Object.keys(current).filter(key => !(key in desired) && !ignored.includes(key))
+  if (unknown.length > 0) {
+    throw new Error(
+      `${label} reads back ${unknown.length === 1 ? 'a field' : 'fields'} that ${unknown.length === 1 ? 'is' : 'are'} neither declared in apps/vault/config nor ignored: ${unknown.join(', ')}. Review ${unknown.length === 1 ? 'it' : 'them'}, declare ${unknown.length === 1 ? 'it' : 'them'} in the role file with an explicit safe value, then run again. Nothing further was changed.`,
+    )
+  }
+  return matches(desired, current)
+}
+
 const sameText = (a: string, b: string): boolean =>
   a.replaceAll('\r\n', '\n').trim() === b.replaceAll('\r\n', '\n').trim()
 
@@ -296,6 +326,8 @@ export interface ConfigureInputs {
   oidcClientSecret?: string | undefined
   /** Write the OIDC client config even when nothing else changed, to apply a rotated secret. */
   rotateOidcSecret?: boolean | undefined
+  /** Root only: destroy the operator's TOTP secret and generate a new one, shown once. For a seed that never arrived. */
+  reenrol?: boolean | undefined
 }
 
 export interface ConfigureDeps {
@@ -313,13 +345,14 @@ export interface ApplyResult {
   writes: string[]
   /** The seed was generated and shown in this run. */
   enrolled: boolean
-  rootRevoked: boolean
 }
 
 const OIDC_CLIENT_ID = 'openbao'
 const OIDC_DEFAULT_ROLE = 'operator'
 const ENFORCEMENT_PATH = 'identity/mfa/login-enforcement/oidc-operator'
 const HOSTS_PATH = 'kv/data/config/hosts'
+const TOTP_GENERATE_PATH = 'identity/mfa/method/totp/admin-generate'
+const TOTP_DESTROY_PATH = 'identity/mfa/method/totp/admin-destroy'
 
 function errorText(body: unknown): string {
   const errors = typeof body === 'object' && body !== null ? (body as {errors?: unknown}).errors : undefined
@@ -347,6 +380,11 @@ export async function applyConfiguration(
   deps: ConfigureDeps,
 ): Promise<ApplyResult> {
   validateConfiguration(config)
+  if (inputs.reenrol === true && kind !== 'root') {
+    throw new Error(
+      '--reenrol needs the root token (--root): only the root token may destroy a TOTP secret. Nothing was changed.',
+    )
+  }
   if (kind === 'root') {
     if (!deps.enrolmentTerminal) {
       throw new Error(
@@ -363,11 +401,22 @@ export async function applyConfiguration(
   const {api, log} = deps
   const writes: string[] = []
 
-  const call = async (method: BaoMethod, path: string, body?: unknown, accept: readonly number[] = [200, 204]) => {
+  /**
+   * One request. A refusal names the method, path and status, and the server's own error text. A request that carries a
+   * secret passes `vetted` instead: its message is the method, path, status and that hint, and never the server's text.
+   */
+  const call = async (
+    method: BaoMethod,
+    path: string,
+    body?: unknown,
+    accept: readonly number[] = [200, 204],
+    vetted?: string,
+  ) => {
     const reply = await api(method, path, body)
     if (!accept.includes(reply.status)) {
       const hint = reply.status === 403 ? " (the token's policy does not allow it)" : ''
-      throw new Error(`${method} ${path} -> HTTP ${reply.status}${hint}${errorText(reply.body)}`)
+      const detail = vetted === undefined ? errorText(reply.body) : `: ${vetted}`
+      throw new Error(`${method} ${path} -> HTTP ${reply.status}${hint}${detail}`)
     }
     return reply
   }
@@ -376,8 +425,14 @@ export async function applyConfiguration(
     const reply = await call(method, path, undefined, [200, 404])
     return reply.status === 404 ? undefined : (dataOf(reply) ?? {})
   }
-  const write = async (label: string, method: BaoMethod, path: string, body: unknown): Promise<BaoReply> => {
-    const reply = await call(method, path, body)
+  const write = async (
+    label: string,
+    method: BaoMethod,
+    path: string,
+    body: unknown,
+    vetted?: string,
+  ): Promise<BaoReply> => {
+    const reply = await call(method, path, body, [200, 204], vetted)
     writes.push(label)
     log(`  wrote ${label}`)
     return reply
@@ -411,9 +466,7 @@ export async function applyConfiguration(
     throw new Error('The token is not a root token, and --root was given. Nothing was changed.')
   }
   if (kind === 'operator' && isRoot) {
-    throw new Error(
-      'The token is a root token. Pass it with --root, so that it is revoked when the apply is done. Nothing was changed.',
-    )
+    throw new Error('The token is a root token. Pass it with --root. Nothing was changed.')
   }
 
   const audit = await call('GET', 'sys/audit')
@@ -474,29 +527,6 @@ export async function applyConfiguration(
     }
   }
 
-  // OIDC client and role.
-  step('OIDC sign-in against Dex')
-  const desiredOidc = {
-    oidc_discovery_url: `https://${validateVaultHost(inputs.host)}/dex`,
-    oidc_client_id: OIDC_CLIENT_ID,
-    default_role: OIDC_DEFAULT_ROLE,
-  }
-  const currentOidc = await read('auth/oidc/config')
-  if (inputs.rotateOidcSecret === true || !matches(desiredOidc, currentOidc)) {
-    if (inputs.oidcClientSecret === undefined) {
-      throw new Error(
-        'VAULT_OIDC_CLIENT_SECRET is required: the OIDC client config has to be written (it is new, it changed, or a rotation was asked for), and OpenBao cannot read the secret back.',
-      )
-    }
-    await write('oidc config', 'POST', 'auth/oidc/config', {
-      ...desiredOidc,
-      oidc_client_secret: inputs.oidcClientSecret,
-    })
-  }
-  if (!matches(config.oidcRole, await read('auth/oidc/role/operator'))) {
-    await write('oidc role operator', 'POST', 'auth/oidc/role/operator', config.oidcRole)
-  }
-
   // Login MFA: the TOTP method, enforced on the OIDC mount.
   step('login MFA (TOTP) on the OIDC mount')
   const methodName = String(config.mfaMethod.method_name)
@@ -535,6 +565,32 @@ export async function applyConfiguration(
   }
   log('  enforcement verified on the OIDC mount')
 
+  // OIDC client and role. After MFA is verified: no operator login exists before the enforcement does.
+  step('OIDC sign-in against Dex')
+  const desiredOidc = {
+    oidc_discovery_url: `https://${validateVaultHost(inputs.host)}/dex`,
+    oidc_client_id: OIDC_CLIENT_ID,
+    default_role: OIDC_DEFAULT_ROLE,
+  }
+  const currentOidc = await read('auth/oidc/config')
+  if (inputs.rotateOidcSecret === true || !matches(desiredOidc, currentOidc)) {
+    if (inputs.oidcClientSecret === undefined) {
+      throw new Error(
+        'VAULT_OIDC_CLIENT_SECRET is required: the OIDC client config has to be written (it is new, it changed, or a rotation was asked for), and OpenBao cannot read the secret back.',
+      )
+    }
+    await write(
+      'oidc config',
+      'POST',
+      'auth/oidc/config',
+      {...desiredOidc, oidc_client_secret: inputs.oidcClientSecret},
+      `OpenBao rejected the OIDC client config. The usual cause is that it cannot reach Dex at ${desiredOidc.oidc_discovery_url}: check that Dex and Caddy run and that the name resolves from the OpenBao container. The server's own text is not shown.`,
+    )
+  }
+  if (!reconcile('oidc role operator', config.oidcRole, await read('auth/oidc/role/operator'))) {
+    await write('oidc role operator', 'POST', 'auth/oidc/role/operator', config.oidcRole)
+  }
+
   // SSH CA and roles.
   step('SSH CA and roles')
   const ca = await call('GET', 'ssh/config/ca', undefined, [200, 400, 404, 500])
@@ -550,15 +606,16 @@ export async function applyConfiguration(
   }
   for (const name of ['operator', 'status'] as const) {
     const desired = config.sshRoles[name]
-    if (!matches(desired, await read(`ssh/roles/${name}`)))
+    if (!reconcile(`ssh role ${name}`, desired, await read(`ssh/roles/${name}`))) {
       await write(`ssh role ${name}`, 'POST', `ssh/roles/${name}`, desired)
+    }
   }
 
   // Token roles for status and snapshot tokens.
   step('token roles')
   for (const name of ['status', 'snapshot'] as const) {
     const desired = config.tokenRoles[name]
-    if (!matches(desired, await read(`auth/token/roles/${name}`))) {
+    if (!reconcile(`token role ${name}`, desired, await read(`auth/token/roles/${name}`), ROLE_IGNORED_FIELDS.token)) {
       await write(`token role ${name}`, 'POST', `auth/token/roles/${name}`, desired)
     }
   }
@@ -572,9 +629,8 @@ export async function applyConfiguration(
     hostsReply.status === 200 && Object.entries(declared).every(([key, value]) => currentHosts[key] === value)
   if (!hostsMatch) await write('config/hosts', 'POST', HOSTS_PATH, {data: {...currentHosts, ...declared}})
 
-  // 5. A root run only: the operator entity, the enrolment, the revocation.
+  // 5. A root run only: the operator entity, the alias, the TOTP enrolment. It does not revoke the root token.
   let enrolled = false
-  let rootRevoked = false
   if (kind === 'root') {
     step('operator entity and TOTP enrolment')
     let entityId = (await read('identity/entity/name/operator'))?.id
@@ -606,10 +662,20 @@ export async function applyConfiguration(
       })
     }
 
-    const generated = await api('POST', 'identity/mfa/method/totp/admin-generate', {
-      method_id: methodId,
-      entity_id: entityId,
-    })
+    const enrolment = {method_id: methodId, entity_id: entityId}
+    if (inputs.reenrol === true) {
+      await call('POST', TOTP_DESTROY_PATH, enrolment, [200, 204], 'the operator TOTP secret was not destroyed')
+      log('  the operator TOTP secret was destroyed; a new one follows')
+    }
+
+    let generated: BaoReply
+    try {
+      generated = await api('POST', TOTP_GENERATE_PATH, enrolment)
+    } catch {
+      throw new Error(
+        `POST ${TOTP_GENERATE_PATH}: the response was lost, and OpenBao may now hold a secret you never received. No seed was shown. Run \`infra vault configure --root --reenrol\` to destroy it and make a new one. The root token was not revoked.`,
+      )
+    }
     const warnings = ((generated.body as {warnings?: unknown} | null)?.warnings ?? []) as unknown[]
     const alreadyEnrolled =
       generated.status === 200 &&
@@ -617,7 +683,7 @@ export async function applyConfiguration(
       warnings.some(warning => typeof warning === 'string' && /already has a secret/i.test(warning))
     if (alreadyEnrolled) {
       // OpenBao 2.7.3 answers 200 with no data and a warning, not an error (recorded from a real store).
-      log('  TOTP is already enrolled for the operator; no new seed was made')
+      log('  already enrolled; if you never received the seed, run --reenrol')
     } else if (generated.status === 200) {
       const url = dataOf(generated)?.url
       let seed = ''
@@ -629,7 +695,7 @@ export async function applyConfiguration(
       }
       if (seed === '' || typeof url !== 'string') {
         throw new Error(
-          'The TOTP enrolment answer was not an otpauth URL with a secret. The root token was not revoked.',
+          `The TOTP enrolment answer was not an otpauth URL with a secret.${inputs.reenrol === true ? ' The old secret was destroyed and no new seed was shown: run `infra vault configure --root --reenrol` again.' : ' If OpenBao made a secret, run `infra vault configure --root --reenrol`.'} The root token was not revoked.`,
         )
       }
       deps.showEnrolment({seed, uri: url})
@@ -637,31 +703,94 @@ export async function applyConfiguration(
       log('  TOTP secret generated; it was shown on the terminal and is not stored anywhere else')
     } else {
       throw new Error(
-        `TOTP enrolment failed (HTTP ${generated.status})${errorText(generated.body)}. The root token was not revoked.`,
+        `TOTP enrolment failed: POST ${TOTP_GENERATE_PATH} -> HTTP ${generated.status}${inputs.reenrol === true ? '. The old secret was destroyed and no new seed was shown: run `infra vault configure --root --reenrol` again' : ''}. The server's own text is not shown. The root token was not revoked.`,
       )
     }
 
-    step('revoking the root token')
-    await call('POST', 'auth/token/revoke-self')
-    const after = await api('LIST', 'sys/policies/acl')
-    if (after.status === 403) {
-      rootRevoked = true
-      log('  the root token is revoked: a follow-up request with it got HTTP 403')
-    } else if (after.status === 200) {
-      throw new Error(
-        'The root token is still valid after revoke-self. Revoke it now (`bao token revoke -self`, or by accessor) before anything else.',
-      )
-    } else {
-      throw new Error(
-        `Could not confirm the revocation: a follow-up request with the root token got HTTP ${after.status}, not 403. Treat the root token as live until it is confirmed.`,
-      )
-    }
+    log(writes.length === 0 ? 'No changes: the store already matches.' : `Done: ${writes.length} change(s) applied.`)
+    log(
+      'The root token has NOT been revoked and stays valid. Once `infra login` works with the TOTP code, revoke it with `infra vault configure --revoke-root`.',
+    )
   } else {
-    log('  skipped: the operator entity, the TOTP enrolment and the root revocation belong to a root run')
+    log('  skipped: the operator entity and the TOTP enrolment belong to a root run')
+    log(writes.length === 0 ? 'No changes: the store already matches.' : `Done: ${writes.length} change(s) applied.`)
   }
 
-  log(writes.length === 0 ? 'No changes: the store already matches.' : `Done: ${writes.length} change(s) applied.`)
-  return {writes, enrolled, rootRevoked}
+  return {writes, enrolled}
+}
+
+// ─── Revoking the root token: its own step ────────────────────────────────────
+
+/**
+ * Thrown once `revoke-self` has been sent and the token's state is not known: the response was lost, the store answered
+ * with a status, or the follow-up check failed or showed the token still working. Never say "still valid" for it.
+ */
+export class RevokeOutcomeUnknownError extends Error {}
+
+/**
+ * Revokes the root token the API holds, and confirms a 403 with the same token. It looks the token up first (a token
+ * that is not root is left alone), sends `revoke-self`, then asks for something with the token: only a 403 proves it.
+ * It writes no configuration. A failure before the revoke is sent leaves the token as it was; after it, the state is
+ * unknown and the message says how to check.
+ */
+export async function revokeRootToken(api: BaoApi, log: (line: string) => void, host: string): Promise<void> {
+  const check = `Check it: curl -s -o /dev/null -w '%{http_code}\\n' -H "X-Vault-Token: $TOKEN" https://${host}/v1/auth/token/lookup-self (403 means revoked; 200 means it works and must be revoked again with \`infra vault configure --revoke-root\`).`
+
+  let self: BaoReply
+  try {
+    self = await api('GET', 'auth/token/lookup-self')
+  } catch {
+    throw new Error(
+      'Could not reach the store. Nothing was sent that changes the token, which is unchanged and still valid.',
+    )
+  }
+  if (self.status === 403) {
+    throw new Error('The store refused the token (HTTP 403): it may already be revoked. Nothing was changed.')
+  }
+  if (self.status !== 200) {
+    throw new Error(
+      `GET auth/token/lookup-self -> HTTP ${self.status}. Nothing was sent that changes the token, which is unchanged and still valid.`,
+    )
+  }
+  const policies = dataOf(self)?.policies
+  if (!Array.isArray(policies) || !policies.includes('root')) {
+    throw new Error('The token is not a root token, so it was not revoked. Nothing was changed.')
+  }
+
+  let revoked: BaoReply
+  try {
+    revoked = await api('POST', 'auth/token/revoke-self')
+  } catch {
+    throw new RevokeOutcomeUnknownError(
+      `POST auth/token/revoke-self: the revoke request was sent and its response was lost. The root token's state is unknown. ${check}`,
+    )
+  }
+  if (revoked.status !== 200 && revoked.status !== 204) {
+    throw new RevokeOutcomeUnknownError(
+      `POST auth/token/revoke-self -> HTTP ${revoked.status}. The revoke request was sent and the root token's state is unknown. The server's own text is not shown. ${check}`,
+    )
+  }
+
+  let after: BaoReply
+  try {
+    after = await api('LIST', 'sys/policies/acl')
+  } catch {
+    throw new RevokeOutcomeUnknownError(
+      `The revoke was accepted, but the follow-up request with the token failed, so its state is unknown. ${check}`,
+    )
+  }
+  if (after.status === 403) {
+    log('  the root token is revoked: a follow-up request with it got HTTP 403')
+    return
+  }
+  if (after.status === 200) {
+    throw new RevokeOutcomeUnknownError(
+      `The revoke did not take effect: a request with the root token succeeded (HTTP 200) after revoke-self. Revoke it again with \`infra vault configure --revoke-root\`, by accessor if that fails. ${check}`,
+    )
+  }
+  throw new RevokeOutcomeUnknownError(
+    `The revoke was accepted, but a follow-up request with the token got HTTP ${after.status}, not 403, so its state is unknown. ${check}`,
+  )
 }
 
 // ─── The entry point ──────────────────────────────────────────────────────────
@@ -683,9 +812,18 @@ export interface RunDeps {
 /** A store token: letters, digits and the separators OpenBao uses. Anything else is not sent anywhere. */
 const TOKEN_SHAPE = /^[\w.-]{8,512}$/
 
-function parseArgs(argv: readonly string[]): {kind: TokenKind; rotate: boolean} | string {
+interface ParsedArgs {
+  kind: TokenKind
+  rotate: boolean
+  revokeRoot: boolean
+  reenrol: boolean
+}
+
+function parseArgs(argv: readonly string[]): ParsedArgs | string {
   let kind: string | undefined
   let rotate = false
+  let revokeRoot = false
+  let reenrol = false
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index] ?? ''
     if (arg === '--token-kind') {
@@ -695,13 +833,25 @@ function parseArgs(argv: readonly string[]): {kind: TokenKind; rotate: boolean} 
       kind = arg.slice('--token-kind='.length)
     } else if (arg === '--rotate-oidc-secret') {
       rotate = true
+    } else if (arg === '--revoke-root') {
+      revokeRoot = true
+    } else if (arg === '--reenrol') {
+      reenrol = true
     } else {
       return `Unknown argument: ${arg}`
     }
   }
   if (kind !== 'root' && kind !== 'operator') return '--token-kind root|operator is required.'
-  return {kind, rotate}
+  if (revokeRoot && kind !== 'root') return '--revoke-root needs --token-kind root.'
+  if (revokeRoot && (reenrol || rotate))
+    return '--revoke-root does nothing else: it cannot be combined with --reenrol or --rotate-oidc-secret.'
+  if (reenrol && kind !== 'root')
+    return '--reenrol needs --token-kind root: only the root token may destroy a TOTP secret.'
+  return {kind, rotate, revokeRoot, reenrol}
 }
+
+/** Exit code for a revoke whose outcome is unknown: the CLI must not say the token is still valid. */
+export const EXIT_REVOKE_UNKNOWN = 3
 
 export function formatEnrolment(enrolment: {seed: string; uri: string}): string {
   return [
@@ -719,7 +869,7 @@ export function formatEnrolment(enrolment: {seed: string; uri: string}): string 
   ].join('\n')
 }
 
-/** Reads the token from stdin, applies the configuration, and returns the exit code. */
+/** Reads the token from stdin, applies the configuration (or revokes the root token), and returns the exit code. */
 export async function runConfigure(deps: RunDeps): Promise<number> {
   const parsed = parseArgs(deps.argv)
   if (typeof parsed === 'string') {
@@ -731,7 +881,8 @@ export async function runConfigure(deps: RunDeps): Promise<number> {
   let oidcClientSecret: string | undefined
   try {
     origin = `https://${validateVaultHost(deps.env.VAULT_HOST?.trim() || VAULT_DEFAULT_HOST)}`
-    oidcClientSecret = readOidcClientSecret(deps.env)
+    // The revoke step applies nothing, so it never reads, or checks, the client secret.
+    if (!parsed.revokeRoot) oidcClientSecret = readOidcClientSecret(deps.env)
   } catch (error) {
     deps.write(error instanceof Error ? error.message : String(error))
     return 1
@@ -744,19 +895,28 @@ export async function runConfigure(deps: RunDeps): Promise<number> {
   }
 
   try {
-    const config = loadConfiguration(deps.configDir)
     const api = (deps.createApi ?? ((url, secret) => createBaoApi({origin: url, token: secret})))(origin, token)
     const host = new URL(origin).hostname
-    await applyConfiguration(config, {host, oidcClientSecret, rotateOidcSecret: parsed.rotate}, parsed.kind, {
-      api,
-      log: line => deps.write(line),
-      showEnrolment: enrolment => deps.writeSecret(formatEnrolment(enrolment)),
-      enrolmentTerminal: deps.stderrIsTty,
-    })
+    if (parsed.revokeRoot) {
+      await revokeRootToken(api, line => deps.write(line), host)
+      return 0
+    }
+    const config = loadConfiguration(deps.configDir)
+    await applyConfiguration(
+      config,
+      {host, oidcClientSecret, rotateOidcSecret: parsed.rotate, reenrol: parsed.reenrol},
+      parsed.kind,
+      {
+        api,
+        log: line => deps.write(line),
+        showEnrolment: enrolment => deps.writeSecret(formatEnrolment(enrolment)),
+        enrolmentTerminal: deps.stderrIsTty,
+      },
+    )
     return 0
   } catch (error) {
     deps.write(error instanceof Error ? error.message : String(error))
-    return 1
+    return error instanceof RevokeOutcomeUnknownError ? EXIT_REVOKE_UNKNOWN : 1
   }
 }
 

@@ -6,14 +6,14 @@ import type {BaoApi} from '../configure'
 //   VAULT_RECORD_ADDR=http://127.0.0.1:8200 VAULT_RECORD_ROOT_TOKEN=... VAULT_RECORD_HOST=vault.example.test \
 //     bun --env-file=/dev/null apps/vault/src/__fixtures__/record-openbao.ts
 //
-// The store must be fresh (initialised, unsealed, nothing configured) and on loopback. It records three runs through the
-// real code path: the first root run, a second run with an operator token, and a root run on an already configured store
-// (a recovered root token). Every exchange is written with its method, path, status and body, after `scrub`: tokens,
+// The store must be fresh (initialised, unsealed, nothing configured) and on loopback. It records five runs through the
+// real code path: the first root run, a second run with an operator token, a root run on an already configured store (a
+// recovered root token: no new seed), `--reenrol` (destroy, then a new seed), and the separate root revocation. Every exchange is written with its method, path, status and body, after `scrub`: tokens,
 // accessors, the OIDC client secret, the TOTP seed and the barcode never reach a file. The request bodies are not kept.
 import {mkdirSync, writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 
-import {applyConfiguration, createBaoApi, loadConfiguration} from '../configure'
+import {applyConfiguration, createBaoApi, loadConfiguration, revokeRootToken} from '../configure'
 
 export interface Exchange {
   method: string
@@ -81,25 +81,45 @@ async function main(): Promise<void> {
   const outDir = join(import.meta.dir, 'openbao')
   mkdirSync(outDir, {recursive: true})
   const secret = 'recorded-oidc-client-secret-0000000000'
-  const runs: {name: string; kind: 'root' | 'operator'; token: () => Promise<string>}[] = [
-    {name: 'first-root-run', kind: 'root', token: () => child(['root'])},
-    {name: 'operator-run', kind: 'operator', token: () => child(['operator'])},
-    {name: 'recovered-root-run', kind: 'root', token: () => child(['root'])},
+  interface Run {
+    name: string
+    kind: 'root' | 'operator'
+    action: 'apply' | 'revoke-root'
+    reenrol: boolean
+    token: () => Promise<string>
+  }
+  const runs: Run[] = [
+    {name: 'first-root-run', kind: 'root', action: 'apply', reenrol: false, token: () => child(['root'])},
+    {name: 'operator-run', kind: 'operator', action: 'apply', reenrol: false, token: () => child(['operator'])},
+    {name: 'recovered-root-run', kind: 'root', action: 'apply', reenrol: false, token: () => child(['root'])},
+    {name: 'reenrol-run', kind: 'root', action: 'apply', reenrol: true, token: () => child(['root'])},
+    {name: 'revoke-root-run', kind: 'root', action: 'revoke-root', reenrol: false, token: () => child(['root'])},
   ]
   for (const run of runs) {
     const exchanges: Exchange[] = []
     const api = recording(createBaoApi({origin: addr, token: await run.token()}), exchanges)
-    const result = await applyConfiguration(config, {host, oidcClientSecret: secret}, run.kind, {
-      api,
-      log: () => {},
-      showEnrolment: () => {},
-      enrolmentTerminal: true,
-    })
+    let writes: string[] = []
+    if (run.action === 'revoke-root') {
+      await revokeRootToken(api, () => {}, host)
+    } else {
+      const result = await applyConfiguration(
+        config,
+        {host, oidcClientSecret: secret, reenrol: run.reenrol},
+        run.kind,
+        {
+          api,
+          log: () => {},
+          showEnrolment: () => {},
+          enrolmentTerminal: true,
+        },
+      )
+      writes = result.writes
+    }
     writeFileSync(
       join(outDir, `${run.name}.json`),
-      `${JSON.stringify({kind: run.kind, host, writes: result.writes, exchanges}, null, 2)}\n`,
+      `${JSON.stringify({kind: run.kind, action: run.action, reenrol: run.reenrol, host, writes, exchanges}, null, 2)}\n`,
     )
-    process.stdout.write(`${run.name}: ${exchanges.length} exchanges, ${result.writes.length} writes\n`)
+    process.stdout.write(`${run.name}: ${exchanges.length} exchanges, ${writes.length} writes\n`)
   }
 }
 

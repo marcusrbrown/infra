@@ -3,7 +3,16 @@ import type {Configuration, ConfigureDeps, ConfigureInputs, TokenKind} from './c
 import {describe, expect, it} from 'bun:test'
 
 import {FakeOpenBao, SECRET_SEED} from './__fixtures__/fake-openbao'
-import {applyConfiguration, createBaoApi, loadConfiguration, runConfigure, validateConfiguration} from './configure'
+import {
+  applyConfiguration,
+  createBaoApi,
+  loadConfiguration,
+  RevokeOutcomeUnknownError,
+  revokeRootToken,
+  ROLE_IGNORED_FIELDS,
+  runConfigure,
+  validateConfiguration,
+} from './configure'
 
 const OIDC_SECRET = 'oidc-client-secret-for-tests-only-0000000000'
 
@@ -121,7 +130,7 @@ describe('validateConfiguration: refused before any request', () => {
 })
 
 describe('applyConfiguration: the first run, with the init root token', () => {
-  it('applies everything on a fresh store, enrols the operator once, and revokes the root token', async () => {
+  it('applies everything on a fresh store, enrols the operator once, and leaves the root token valid', async () => {
     const h = harness()
     const result = await apply(h, 'root')
 
@@ -141,8 +150,17 @@ describe('applyConfiguration: the first run, with the init root token', () => {
     expect([...h.fake.tokenRoles.keys()].toSorted()).toEqual(['snapshot', 'status'])
     expect(h.fake.hosts).toMatchObject({VAULT_HOST: 'vault.fro.bot'})
     expect(result.enrolled).toBe(true)
-    expect(result.rootRevoked).toBe(true)
-    expect(h.fake.tokenRevoked).toBe(true)
+    // Revoking it is a separate step (`--revoke-root`), taken once a login with the TOTP code works.
+    expect(h.fake.tokenRevoked).toBe(false)
+  })
+
+  it('tells the operator that the root token stays valid and how it is revoked', async () => {
+    const h = harness()
+    await apply(h, 'root')
+    const text = h.log.join('\n')
+    expect(text).toContain('--revoke-root')
+    expect(text).toMatch(/root token (is|stays) (still )?valid|has not been revoked/i)
+    expect(text).toContain('infra login')
   })
 
   it('enforces TOTP login MFA on the OIDC mount, and the operator entity carries the bound GitHub ID as its alias', async () => {
@@ -234,8 +252,8 @@ describe('applyConfiguration: the seed', () => {
     const h = await configured()
     await apply(h, 'root')
     expect(h.shown).toEqual([])
-    expect(h.log.join('\n')).toMatch(/already enrolled/i)
-    expect(h.fake.tokenRevoked).toBe(true)
+    expect(h.log.join('\n')).toContain('already enrolled; if you never received the seed, run --reenrol')
+    expect(h.fake.tokenRevoked).toBe(false)
   })
 
   it('stops, and does not revoke the root token, on an answer that is not an otpauth URL', async () => {
@@ -269,30 +287,115 @@ describe('applyConfiguration: the seed', () => {
   })
 })
 
-describe('applyConfiguration: revoking the root token', () => {
-  it('revokes it with revoke-self and confirms a 403 on a follow-up request with the same token', async () => {
-    const h = harness()
-    await apply(h, 'root')
-    const paths = h.fake.requests.map(request => `${request.method} ${request.path}`)
-    const revoke = paths.indexOf('POST auth/token/revoke-self')
-    expect(revoke).toBeGreaterThan(-1)
-    // The last request after the revocation is the confirmation, and it was refused.
-    expect(paths.slice(revoke + 1)).toEqual(['LIST sys/policies/acl'])
-    expect(h.log.join('\n')).toContain('403')
+describe('applyConfiguration: a root run never revokes', () => {
+  it('sends no revoke request on a fresh store, on a configured one, or with --reenrol', async () => {
+    const fresh = harness()
+    await apply(fresh, 'root')
+    const configuredStore = await configured()
+    await apply(configuredStore, 'root')
+    const reenrol = await configured()
+    await apply(reenrol, 'root', {reenrol: true})
+    for (const h of [fresh, configuredStore, reenrol]) {
+      expect(h.fake.requests.some(request => request.path === 'auth/token/revoke-self')).toBe(false)
+      expect(h.fake.tokenRevoked).toBe(false)
+    }
   })
 
-  it('fails loudly when the root token still works afterwards', async () => {
-    const h = harness()
-    h.fake.revokeIsIneffective = true
-    await expect(apply(h, 'root')).rejects.toThrow(/root token (is )?still/i)
-  })
-
-  it('does not revoke when a configuration step failed, so the same token can finish the work', async () => {
+  it('does not revoke when a configuration step failed either', async () => {
     const h = harness()
     h.fake.fail.set('PUT sys/policies/acl/operator', 500)
     await expect(apply(h, 'root')).rejects.toThrow('sys/policies/acl/operator')
-    expect(h.fake.tokenRevoked).toBe(false)
     expect(h.fake.requests.some(request => request.path === 'auth/token/revoke-self')).toBe(false)
+  })
+})
+
+describe('revokeRootToken: the separate step', () => {
+  const rootStore = () => {
+    const fake = new FakeOpenBao()
+    fake.issue('root')
+    const log: string[] = []
+    return {fake, log, run: () => revokeRootToken(fake.api, line => log.push(line), 'vault.example.test')}
+  }
+
+  it('looks the token up, revokes it with revoke-self, and confirms a 403 with the same token, doing nothing else', async () => {
+    const {fake, log, run} = rootStore()
+    await run()
+    expect(fake.requests.map(request => `${request.method} ${request.path}`)).toEqual([
+      'GET auth/token/lookup-self',
+      'POST auth/token/revoke-self',
+      'LIST sys/policies/acl',
+    ])
+    expect(fake.tokenRevoked).toBe(true)
+    expect(log.join('\n')).toContain('403')
+    expect(fake.writes).toEqual([])
+  })
+
+  it('refuses a token that is not a root token, and sends no revoke', async () => {
+    const {fake, run} = rootStore()
+    fake.issue('operator')
+    await expect(run()).rejects.toThrow(/not a root token/)
+    expect(fake.requests.some(request => request.path === 'auth/token/revoke-self')).toBe(false)
+    expect(fake.tokenRevoked).toBe(false)
+  })
+
+  it('says the token is unchanged, and still valid, when it fails before the revoke is sent', async () => {
+    const {fake, run} = rootStore()
+    fake.fail.set('GET auth/token/lookup-self', 500)
+    const error = await run().catch((error_: unknown) => error_)
+    expect(error).not.toBeInstanceOf(RevokeOutcomeUnknownError)
+    expect((error as Error).message).toMatch(/still valid/)
+    expect(fake.requests.some(request => request.path === 'auth/token/revoke-self')).toBe(false)
+  })
+
+  it('reports an unknown state, not "still valid", when the revoke response is lost', async () => {
+    const {fake, run} = rootStore()
+    fake.loseResponse.add('POST auth/token/revoke-self')
+    const error = await run().catch((error_: unknown) => error_)
+    expect(error).toBeInstanceOf(RevokeOutcomeUnknownError)
+    const message = (error as Error).message
+    expect(message).toMatch(/unknown/i)
+    expect(message).not.toMatch(/still valid/i)
+    expect(message).toContain('https://vault.example.test/v1/auth/token/lookup-self')
+    expect(message).toContain('X-Vault-Token')
+    expect(message).toMatch(/403/)
+  })
+
+  it('reports an unknown state when the revoke request fails with a status', async () => {
+    const {fake, run} = rootStore()
+    fake.fail.set('POST auth/token/revoke-self', 500)
+    const error = await run().catch((error_: unknown) => error_)
+    expect(error).toBeInstanceOf(RevokeOutcomeUnknownError)
+    expect((error as Error).message).not.toMatch(/still valid/i)
+  })
+
+  it('reports an unknown state when the follow-up request is lost or gives a status other than 403', async () => {
+    for (const arrange of [
+      (fake: FakeOpenBao) => fake.loseResponse.add('LIST sys/policies/acl'),
+      (fake: FakeOpenBao) => fake.fail.set('LIST sys/policies/acl', 502),
+    ]) {
+      const {fake, run} = rootStore()
+      arrange(fake)
+      const error = await run().catch((error_: unknown) => error_)
+      expect(error).toBeInstanceOf(RevokeOutcomeUnknownError)
+      expect((error as Error).message).not.toMatch(/still valid/i)
+    }
+  })
+
+  it('fails loudly, as a revoke that did not take effect, when the token still works afterwards', async () => {
+    const {fake, run} = rootStore()
+    fake.revokeIsIneffective = true
+    const error = await run().catch((error_: unknown) => error_)
+    expect((error as Error).message).toMatch(/did not take effect/)
+    expect((error as Error).message).not.toMatch(/still valid/i)
+  })
+
+  it('is not left holding anything secret in its messages: the server error text never reaches them', async () => {
+    const {fake, run} = rootStore()
+    fake.failWith.set('POST auth/token/revoke-self', {status: 500, body: {errors: ['SENTINEL-LEAK-REVOKE']}})
+    const error = await run().catch((error_: unknown) => error_)
+    expect((error as Error).message).not.toContain('SENTINEL-LEAK-REVOKE')
+    expect((error as Error).message).toContain('POST auth/token/revoke-self')
+    expect((error as Error).message).toContain('500')
   })
 })
 
@@ -305,13 +408,13 @@ describe('applyConfiguration: idempotence', () => {
     expect(h.fake.tokenRevoked).toBe(false)
   })
 
-  it('makes no writes on a second run with a recovered root token, and still revokes it', async () => {
+  it('makes no writes on a second run with a recovered root token, and does not revoke it', async () => {
     const h = await configured()
     const result = await apply(h, 'root')
     expect(h.fake.writes).toEqual([])
     expect(result.writes).toEqual([])
     expect(result.enrolled).toBe(false)
-    expect(result.rootRevoked).toBe(true)
+    expect(h.fake.tokenRevoked).toBe(false)
   })
 
   it('does not mistake the forms OpenBao reads durations and lists back in for drift', async () => {
@@ -379,6 +482,75 @@ describe('applyConfiguration: the OIDC client config', () => {
       'VAULT_OIDC_CLIENT_SECRET',
     )
     expect(h.fake.writes).toEqual([])
+  })
+})
+
+describe('applyConfiguration: MFA is in force before any operator login can exist', () => {
+  const indexOf = (h: Harness, key: string): number =>
+    h.fake.requests.findIndex(request => `${request.method} ${request.path}` === key)
+
+  it('writes the TOTP method and the enforcement, and reads the enforcement back, before the OIDC role is written', async () => {
+    const h = harness()
+    await apply(h, 'root')
+    const method = indexOf(h, 'POST identity/mfa/method/totp')
+    const enforce = indexOf(h, 'POST identity/mfa/login-enforcement/oidc-operator')
+    const readBack = h.fake.requests.findLastIndex(
+      request => request.method === 'GET' && request.path === 'identity/mfa/login-enforcement/oidc-operator',
+    )
+    const role = indexOf(h, 'POST auth/oidc/role/operator')
+    expect(method).toBeGreaterThan(-1)
+    expect(method).toBeLessThan(enforce)
+    expect(enforce).toBeLessThan(readBack)
+    expect(readBack).toBeLessThan(role)
+    expect(role).toBeGreaterThan(-1)
+  })
+
+  it('writes no OIDC role when the enforcement read-back fails', async () => {
+    const h = harness()
+    // The first GET is the read before the write; the second is the read-back.
+    h.fake.failNth.set('GET identity/mfa/login-enforcement/oidc-operator', {nth: 2, status: 500})
+    await expect(apply(h, 'root')).rejects.toThrow('identity/mfa/login-enforcement/oidc-operator')
+    expect(h.fake.oidcRole).toBeUndefined()
+    expect(
+      h.fake.requests.some(request => request.path === 'auth/oidc/role/operator' && request.method === 'POST'),
+    ).toBe(false)
+  })
+
+  it('writes no OIDC role when the enforcement was accepted and not kept, or targets another mount', async () => {
+    for (const arrange of [
+      (fake: FakeOpenBao) => {
+        fake.dropEnforcement = true
+      },
+      (fake: FakeOpenBao) => {
+        fake.enforcementReadsAccessor = 'auth_userpass_deadbeef'
+      },
+    ]) {
+      const h = harness()
+      arrange(h.fake)
+      await expect(apply(h, 'root')).rejects.toThrow(/MFA enforcement/)
+      expect(h.fake.oidcRole).toBeUndefined()
+    }
+  })
+
+  it('repairs a deleted enforcement before it repairs a drifted role', async () => {
+    const h = await configured()
+    h.fake.enforcement = undefined
+    h.fake.oidcRole = {...(h.fake.oidcRole as Record<string, unknown>), token_policies: ['default']}
+    const result = await apply(h, 'operator')
+    expect(result.writes).toEqual(['login MFA enforcement', 'oidc role operator'])
+    expect(indexOf(h, 'POST identity/mfa/login-enforcement/oidc-operator')).toBeLessThan(
+      indexOf(h, 'POST auth/oidc/role/operator'),
+    )
+  })
+
+  it('repairs a deleted enforcement before the OIDC role is read, and writes no role when the repair does not hold', async () => {
+    const h = await configured()
+    h.fake.enforcement = undefined
+    h.fake.dropEnforcement = true
+    h.fake.oidcRole = {...(h.fake.oidcRole as Record<string, unknown>), token_policies: ['default']}
+    await expect(apply(h, 'operator')).rejects.toThrow(/MFA enforcement/)
+    expect(h.fake.writes).toEqual(['POST identity/mfa/login-enforcement/oidc-operator'])
+    expect(indexOf(h, 'GET auth/oidc/role/operator')).toBe(-1)
   })
 })
 
@@ -559,6 +731,200 @@ describe('createBaoApi', () => {
   })
 })
 
+describe('applyConfiguration: --reenrol', () => {
+  const sequence = (h: Harness): string[] =>
+    h.fake.requests
+      .filter(request => request.path.includes('admin-'))
+      .map(request => request.path.slice(request.path.lastIndexOf('/') + 1))
+
+  it('destroys the operator TOTP secret, then generates a new one and shows the seed once', async () => {
+    const h = await configured()
+    const result = await apply(h, 'root', {reenrol: true})
+    expect(sequence(h)).toEqual(['admin-destroy', 'admin-generate'])
+    expect(h.shown).toHaveLength(1)
+    expect(result.enrolled).toBe(true)
+    expect(h.fake.tokenRevoked).toBe(false)
+    expect(h.log.join('\n')).not.toContain(SECRET_SEED)
+  })
+
+  it('sends the destroy with the method and the entity, and nothing else changes', async () => {
+    const h = await configured()
+    await apply(h, 'root', {reenrol: true})
+    const destroy = h.fake.requests.find(request => request.path.endsWith('admin-destroy'))
+    expect(destroy?.body).toEqual({method_id: [...h.fake.totpMethods.keys()][0], entity_id: h.fake.entity?.id})
+    expect(h.fake.writes).toEqual([])
+  })
+
+  it('is for a root run only, and refuses an operator run before any request', async () => {
+    const h = await configured()
+    await expect(apply(h, 'operator', {reenrol: true})).rejects.toThrow(/root/)
+    expect(h.fake.requests).toEqual([])
+  })
+
+  it('generates nothing, and shows no seed, when the destroy fails', async () => {
+    const h = await configured()
+    h.fake.fail.set('POST identity/mfa/method/totp/admin-destroy', 500)
+    await expect(apply(h, 'root', {reenrol: true})).rejects.toThrow('admin-destroy')
+    expect(sequence(h)).toEqual(['admin-destroy'])
+    expect(h.shown).toEqual([])
+  })
+
+  it('says the old secret is gone and to run it again when the generate fails after the destroy', async () => {
+    const h = await configured()
+    h.fake.fail.set('POST identity/mfa/method/totp/admin-generate', 500)
+    const error = await apply(h, 'root', {reenrol: true}).catch((error_: unknown) => error_)
+    expect((error as Error).message).toMatch(/destroyed/)
+    expect((error as Error).message).toContain('--reenrol')
+    expect(h.shown).toEqual([])
+  })
+
+  it('also covers a first run whose generate response was lost: the next plain root run says to re-enrol', async () => {
+    const h = harness()
+    h.fake.loseResponse.add('POST identity/mfa/method/totp/admin-generate')
+    await expect(apply(h, 'root')).rejects.toThrow()
+    expect(h.shown).toEqual([])
+    h.fake.loseResponse.clear()
+    h.log.length = 0
+    await apply(h, 'root')
+    expect(h.shown).toEqual([])
+    expect(h.log.join('\n')).toContain('already enrolled; if you never received the seed, run --reenrol')
+    await apply(h, 'root', {reenrol: true})
+    expect(h.shown).toHaveLength(1)
+  })
+})
+
+async function failing(arrange: (h: Harness) => void, run: (h: Harness) => Promise<unknown>) {
+  const h = await configured()
+  arrange(h)
+  const error = await run(h).catch((error_: unknown) => error_)
+  expect(error).toBeInstanceOf(Error)
+  const message = (error as Error).message
+  expect(message).not.toContain('SENTINEL')
+  expect(message).not.toContain('hunter2')
+  expect(h.log.join('\n')).not.toContain('SENTINEL')
+  return message
+}
+
+describe('applyConfiguration: the server error text on a secret-bearing request never reaches an error or a log', () => {
+  const SENTINEL = 'SENTINEL-LEAK-7f3a hunter2 s.AAAAAAAAAAAAAAAAAAAAAAAA'
+  const refusal = (status: number) => ({status, body: {errors: [SENTINEL]}})
+
+  it('the OIDC config write: method, path, status and a vetted hint only', async () => {
+    const message = await failing(
+      h => {
+        h.fake.failWith.set('POST auth/oidc/config', refusal(400))
+        h.fake.oidcConfig = undefined
+      },
+      h => apply(h, 'root'),
+    )
+    expect(message).toContain('POST auth/oidc/config')
+    expect(message).toContain('400')
+    expect(message).toMatch(/Dex/)
+  })
+
+  it('the TOTP generate', async () => {
+    const message = await failing(
+      h => {
+        h.fake.failWith.set('POST identity/mfa/method/totp/admin-generate', refusal(500))
+      },
+      h => apply(h, 'root', {reenrol: true}),
+    )
+    expect(message).toContain('admin-generate')
+    expect(message).toContain('500')
+  })
+
+  it('the TOTP generate that is not the first request: a refusal on a first enrolment', async () => {
+    const h = harness()
+    h.fake.failWith.set('POST identity/mfa/method/totp/admin-generate', refusal(400))
+    const error = await apply(h, 'root').catch((error_: unknown) => error_)
+    expect((error as Error).message).not.toContain('SENTINEL')
+    expect((error as Error).message).toContain('400')
+  })
+
+  it('the TOTP destroy', async () => {
+    const message = await failing(
+      h => {
+        h.fake.failWith.set('POST identity/mfa/method/totp/admin-destroy', refusal(500))
+      },
+      h => apply(h, 'root', {reenrol: true}),
+    )
+    expect(message).toContain('admin-destroy')
+    expect(message).toContain('500')
+  })
+
+  it('an ordinary write keeps its server text, which names the problem and holds no secret', async () => {
+    const h = await configured()
+    h.fake.policies.delete('status')
+    h.fake.failWith.set('PUT sys/policies/acl/status', {status: 400, body: {errors: ['policy has a syntax error']}})
+    await expect(apply(h, 'operator')).rejects.toThrow('policy has a syntax error')
+  })
+})
+
+describe('applyConfiguration: every writable field of a role is compared', () => {
+  it('detects and repairs drift in allowed_policies_glob, which the declaration used to omit, on the status token role', async () => {
+    const h = await configured()
+    h.fake.tokenRoles.set('status', {
+      ...(h.fake.tokenRoles.get('status') as Record<string, unknown>),
+      allowed_policies_glob: ['*'],
+    })
+    const result = await apply(h, 'operator')
+    expect(result.writes).toEqual(['token role status'])
+    expect((h.fake.tokenRoles.get('status') as {allowed_policies_glob: unknown[]}).allowed_policies_glob).toEqual([])
+    h.fake.requests.length = 0
+    expect((await apply(h, 'operator')).writes).toEqual([])
+    expect(h.fake.writes).toEqual([])
+  })
+
+  it('detects and repairs drift in allowed_domains on an SSH role, and in disallowed_policies on a token role', async () => {
+    const h = await configured()
+    h.fake.sshRoles.set('operator', {
+      ...(h.fake.sshRoles.get('operator') as Record<string, unknown>),
+      allowed_domains: '*.example.test',
+    })
+    h.fake.tokenRoles.set('snapshot', {
+      ...(h.fake.tokenRoles.get('snapshot') as Record<string, unknown>),
+      disallowed_policies: ['x'],
+    })
+    expect((await apply(h, 'operator')).writes.toSorted()).toEqual(['ssh role operator', 'token role snapshot'])
+    expect((await apply(h, 'operator')).writes).toEqual([])
+  })
+
+  it('detects and repairs drift in a periodic-token field of the OIDC role, which would make operator tokens renew forever', async () => {
+    const h = await configured()
+    h.fake.oidcRole = {...(h.fake.oidcRole as Record<string, unknown>), token_period: 3600, bound_audiences: ['x']}
+    expect((await apply(h, 'operator')).writes).toEqual(['oidc role operator'])
+    expect((await apply(h, 'operator')).writes).toEqual([])
+  })
+
+  it('refuses a role that reads back a field neither declared nor ignored, and writes nothing', async () => {
+    const h = await configured()
+    h.fake.sshRoles.set('status', {...(h.fake.sshRoles.get('status') as Record<string, unknown>), brand_new_field: 'x'})
+    const error = await apply(h, 'operator').catch((error_: unknown) => error_)
+    expect((error as Error).message).toContain('brand_new_field')
+    expect((error as Error).message).toContain('ssh role status')
+    expect(h.fake.writes).toEqual([])
+  })
+
+  it('ignores only an explicit, short list of read-only fields', () => {
+    // `explicit_max_ttl` and `period` are the deprecated mirrors of the token_* fields: a real store sets and resets them
+    // from those, and warns when both are written (see the integration test).
+    expect(ROLE_IGNORED_FIELDS).toEqual({token: ['name', 'explicit_max_ttl', 'period']})
+  })
+
+  it('declares in the role files every field a role has that the fake reads back from the recordings', () => {
+    const declared = config()
+    for (const [label, role] of [
+      ['ssh operator', declared.sshRoles.operator],
+      ['ssh status', declared.sshRoles.status],
+      ['token status', declared.tokenRoles.status],
+      ['token snapshot', declared.tokenRoles.snapshot],
+      ['oidc role', declared.oidcRole],
+    ] as const) {
+      expect(Object.keys(role).length, label).toBeGreaterThan(8)
+    }
+  })
+})
+
 describe('runConfigure: the entry point the CLI spawns', () => {
   const TOKEN = 'root-token-placeholder-0000000000'
 
@@ -598,7 +964,7 @@ describe('runConfigure: the entry point the CLI spawns', () => {
     expect(await h.run).toBe(0)
     expect(h.tokens).toEqual([TOKEN])
     expect(h.origins).toEqual(['https://vault.example.test'])
-    expect(h.fake.tokenRevoked).toBe(true)
+    expect(h.fake.tokenRevoked).toBe(false)
   })
 
   it('writes the seed to the secret channel only, and tells the operator where to keep it', async () => {
@@ -681,6 +1047,83 @@ describe('runConfigure: the entry point the CLI spawns', () => {
     expect(await h.run).toBe(0)
     expect(h.secret).toEqual([])
     expect(fake.writes).toEqual([])
+  })
+
+  it('--revoke-root revokes the token, confirms a 403, needs no OIDC client secret and no terminal, and applies nothing', async () => {
+    const h = main({
+      argv: ['--token-kind', 'root', '--revoke-root'],
+      env: {VAULT_HOST: 'vault.example.test'},
+      stderrIsTty: false,
+    })
+    expect(await h.run).toBe(0)
+    expect(h.fake.tokenRevoked).toBe(true)
+    expect(h.fake.requests.map(request => `${request.method} ${request.path}`)).toEqual([
+      'GET auth/token/lookup-self',
+      'POST auth/token/revoke-self',
+      'LIST sys/policies/acl',
+    ])
+    expect(h.out.join('\n')).toContain('403')
+    expect(h.secret).toEqual([])
+  })
+
+  it('--revoke-root exits 3, with the unknown state and a way to check it, when the revoke response is lost', async () => {
+    const fake = new FakeOpenBao()
+    fake.loseResponse.add('POST auth/token/revoke-self')
+    const h = main({fake, argv: ['--token-kind', 'root', '--revoke-root'], stderrIsTty: false})
+    expect(await h.run).toBe(3)
+    const text = h.out.join('\n')
+    expect(text).toMatch(/unknown/i)
+    expect(text).not.toMatch(/still valid/i)
+    expect(text).toContain('https://vault.example.test/v1/auth/token/lookup-self')
+    for (const value of [TOKEN, OIDC_SECRET]) expect(text).not.toContain(value)
+  })
+
+  it('--revoke-root exits 1, and says the token is unchanged, when it fails before the revoke is sent', async () => {
+    const fake = new FakeOpenBao()
+    fake.fail.set('GET auth/token/lookup-self', 500)
+    const h = main({fake, argv: ['--token-kind', 'root', '--revoke-root'], stderrIsTty: false})
+    expect(await h.run).toBe(1)
+    expect(h.out.join('\n')).toMatch(/still valid/)
+  })
+
+  it('refuses --revoke-root with an operator token kind, with --reenrol and with --rotate-oidc-secret', async () => {
+    for (const argv of [
+      ['--token-kind', 'operator', '--revoke-root'],
+      ['--token-kind', 'root', '--revoke-root', '--reenrol'],
+      ['--token-kind', 'root', '--revoke-root', '--rotate-oidc-secret'],
+    ]) {
+      const h = main({argv, stdin: `${argv.includes('operator') ? 'operator-token-placeholder-0000' : TOKEN}\n`})
+      expect(await h.run, argv.join(' ')).toBe(1)
+      expect(h.fake.requests, argv.join(' ')).toEqual([])
+    }
+  })
+
+  it('--reenrol on a root run destroys and regenerates, and shows the seed once on the secret channel', async () => {
+    const fake = new FakeOpenBao()
+    await main({fake}).run
+    fake.requests.length = 0
+    const h = main({fake, argv: ['--token-kind', 'root', '--reenrol']})
+    expect(await h.run).toBe(0)
+    expect(h.secret.join('')).toContain(SECRET_SEED)
+    expect(h.secret).toHaveLength(1)
+    expect(fake.tokenRevoked).toBe(false)
+    expect(
+      fake.requests.filter(request => request.path.includes('admin-')).map(request => request.path.split('/').pop()),
+    ).toEqual(['admin-destroy', 'admin-generate'])
+  })
+
+  it('refuses --reenrol with an operator token kind, before any request', async () => {
+    const h = main({argv: ['--token-kind', 'operator', '--reenrol'], stdin: 'operator-token-placeholder-0000\n'})
+    expect(await h.run).toBe(1)
+    expect(h.fake.requests).toEqual([])
+  })
+
+  it('a root run ends by saying the root token is still to be revoked, and how', async () => {
+    const h = main()
+    await h.run
+    const text = h.out.join('\n')
+    expect(text).toContain('infra vault configure --revoke-root')
+    expect(text).toContain('infra login')
   })
 
   it('passes --rotate-oidc-secret through', async () => {

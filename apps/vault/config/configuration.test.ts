@@ -236,10 +236,10 @@ describe('roles/ssh-status.json', () => {
     expect(role.allowed_users).toBe('infra-status')
     expect(role.default_user).toBe('infra-status')
     expect(role.default_extensions).toEqual({})
-    expect(role.allowed_extensions).toBeUndefined()
+    expect(role.allowed_extensions).toBe('')
     // Not empty: an empty list means "any option" in OpenBao 2.7.3. The status policy denies the parameter outright.
     expect(role.allowed_critical_options).toBe('source-address')
-    expect(role.default_critical_options).toBeUndefined()
+    expect(role.default_critical_options).toEqual({})
     expect(role.allow_user_key_ids).toBe(false)
     expect(role.ttl).toBe('5m')
     expect(role.max_ttl).toBe('5m')

@@ -1,5 +1,7 @@
 {
   "kind": "operator",
+  "action": "apply",
+  "reenrol": false,
   "host": "vault.localtest.example",
   "writes": [],
   "exchanges": [
@@ -13,10 +15,10 @@
         "standby": false,
         "replication_performance_mode": "primary",
         "replication_dr_mode": "disabled",
-        "server_time_utc": 1796456602,
+        "server_time_utc": 1796458967,
         "version": "2.7.3",
-        "cluster_name": "vault-cluster-f0d44a27",
-        "cluster_id": "22a938e3-08c5-3450-4568-a33456614ac9"
+        "cluster_name": "vault-cluster-c3e2a1bc",
+        "cluster_id": "f071cfaf-9f32-b7a3-cbdb-58eca095fbea"
       }
     },
     {
@@ -24,27 +26,27 @@
       "path": "auth/token/lookup-self",
       "status": 200,
       "body": {
-        "request_id": "cd0bdaac-0792-672b-3fad-a461d1dd3a05",
+        "request_id": "e5d3fe4d-be76-66a7-799c-8987820cfd51",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
         "data": {
           "accessor": "scrubbed",
-          "creation_time": 1796456602,
+          "creation_time": 1796458967,
           "creation_ttl": 3600,
           "display_name": "token",
           "entity_id": "",
-          "expire_time": "2026-12-05T08:43:22.251046455Z",
+          "expire_time": "2026-12-05T09:22:47.672423458Z",
           "explicit_max_ttl": 0,
           "id": "scrubbed",
-          "issue_time": "2026-12-05T07:43:22.251050372Z",
+          "issue_time": "2026-12-05T08:22:47.672432333Z",
           "meta": null,
           "num_uses": 0,
           "orphan": false,
           "path": "auth/token/create",
           "policies": ["default", "operator"],
           "renewable": true,
-          "ttl": 3600,
+          "ttl": 3599,
           "type": "service"
         },
         "wrap_info": null,
@@ -67,7 +69,7 @@
           "path": "file/",
           "type": "file"
         },
-        "request_id": "794cff1a-84ac-944b-65cc-c0cfc268ea91",
+        "request_id": "818f0da4-50ae-a8fe-47fa-1ffb5b6f71f5",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
@@ -93,27 +95,8 @@
       "path": "sys/auth",
       "status": 200,
       "body": {
-        "token/": {
-          "accessor": "auth_token_82ef5e7b",
-          "config": {
-            "default_lease_ttl": 0,
-            "force_no_cache": false,
-            "max_lease_ttl": 0,
-            "token_type": "default-service"
-          },
-          "description": "token based credentials",
-          "external_entropy_access": false,
-          "local": false,
-          "options": null,
-          "plugin_version": "",
-          "running_plugin_version": "v2.7.3+builtin.bao",
-          "running_sha256": "",
-          "seal_wrap": false,
-          "type": "token",
-          "uuid": "27d8ccd4-371c-6950-1fde-91a3a79191f4"
-        },
         "oidc/": {
-          "accessor": "auth_oidc_34c91f34",
+          "accessor": "auth_oidc_f0fec448",
           "config": {
             "default_lease_ttl": 0,
             "force_no_cache": false,
@@ -130,15 +113,34 @@
           "running_sha256": "",
           "seal_wrap": false,
           "type": "oidc",
-          "uuid": "fc334bd8-e900-f55f-00fb-4f94d5e59a92"
+          "uuid": "e2a2e3dd-c9cf-6c03-6eec-02ae9998e0af"
         },
-        "request_id": "40eb724d-581e-2c93-0ba2-ec2b02b96b4d",
+        "token/": {
+          "accessor": "auth_token_76cdef65",
+          "config": {
+            "default_lease_ttl": 0,
+            "force_no_cache": false,
+            "max_lease_ttl": 0,
+            "token_type": "default-service"
+          },
+          "description": "token based credentials",
+          "external_entropy_access": false,
+          "local": false,
+          "options": null,
+          "plugin_version": "",
+          "running_plugin_version": "v2.7.3+builtin.bao",
+          "running_sha256": "",
+          "seal_wrap": false,
+          "type": "token",
+          "uuid": "f1236609-44a4-ab99-0eb6-34aeabe03434"
+        },
+        "request_id": "5229c055-038c-ea20-67af-96961bf8c539",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
         "data": {
           "oidc/": {
-            "accessor": "auth_oidc_34c91f34",
+            "accessor": "auth_oidc_f0fec448",
             "config": {
               "default_lease_ttl": 0,
               "force_no_cache": false,
@@ -155,10 +157,10 @@
             "running_sha256": "",
             "seal_wrap": false,
             "type": "oidc",
-            "uuid": "fc334bd8-e900-f55f-00fb-4f94d5e59a92"
+            "uuid": "e2a2e3dd-c9cf-6c03-6eec-02ae9998e0af"
           },
           "token/": {
-            "accessor": "auth_token_82ef5e7b",
+            "accessor": "auth_token_76cdef65",
             "config": {
               "default_lease_ttl": 0,
               "force_no_cache": false,
@@ -174,7 +176,7 @@
             "running_sha256": "",
             "seal_wrap": false,
             "type": "token",
-            "uuid": "27d8ccd4-371c-6950-1fde-91a3a79191f4"
+            "uuid": "f1236609-44a4-ab99-0eb6-34aeabe03434"
           }
         },
         "wrap_info": null,
@@ -188,7 +190,7 @@
       "status": 200,
       "body": {
         "identity/": {
-          "accessor": "identity_e095301a",
+          "accessor": "identity_d1af5e1e",
           "config": {
             "default_lease_ttl": 0,
             "force_no_cache": false,
@@ -204,10 +206,10 @@
           "running_sha256": "",
           "seal_wrap": false,
           "type": "identity",
-          "uuid": "95be8890-7119-48a1-0f77-779f0b25af0e"
+          "uuid": "14ecf7a7-56c7-dd5e-1754-63f7e95ba7b3"
         },
         "sys/": {
-          "accessor": "system_c0c44e72",
+          "accessor": "system_e50deb39",
           "config": {
             "default_lease_ttl": 0,
             "force_no_cache": false,
@@ -223,10 +225,10 @@
           "running_sha256": "",
           "seal_wrap": true,
           "type": "system",
-          "uuid": "aa9e36c8-85be-d35d-0067-177511e4e9c8"
+          "uuid": "d1e77d93-973b-d8fc-907c-376fed843eb4"
         },
         "cubbyhole/": {
-          "accessor": "cubbyhole_876c6d8c",
+          "accessor": "cubbyhole_8c22c5f6",
           "config": {
             "default_lease_ttl": 0,
             "force_no_cache": false,
@@ -241,10 +243,10 @@
           "running_sha256": "",
           "seal_wrap": false,
           "type": "cubbyhole",
-          "uuid": "de2730d3-c356-50bc-7c39-6de322407733"
+          "uuid": "e53bb44b-98ea-f0f1-9e1b-3ef7a9c34136"
         },
         "ssh/": {
-          "accessor": "ssh_f8813040",
+          "accessor": "ssh_d083ab76",
           "config": {
             "default_lease_ttl": 0,
             "force_no_cache": false,
@@ -260,10 +262,10 @@
           "running_sha256": "",
           "seal_wrap": false,
           "type": "ssh",
-          "uuid": "d8ab48e0-219c-da80-0586-bd4ca222516c"
+          "uuid": "3d3c6fba-ee55-2293-ead8-5b01a643643f"
         },
         "kv/": {
-          "accessor": "kv_e99fa050",
+          "accessor": "kv_70828ab5",
           "config": {
             "default_lease_ttl": 0,
             "force_no_cache": false,
@@ -281,15 +283,15 @@
           "running_sha256": "",
           "seal_wrap": false,
           "type": "kv",
-          "uuid": "ed81e04a-8ee1-50e4-b9a4-07363bcaa51e"
+          "uuid": "5aabbc5e-7e13-7b29-32d4-7e9e9be8abfe"
         },
-        "request_id": "aacc5057-5dfd-324f-b141-6a44700e42bf",
+        "request_id": "fa157030-bb32-12fd-5eb6-72e92826d1dd",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
         "data": {
           "cubbyhole/": {
-            "accessor": "cubbyhole_876c6d8c",
+            "accessor": "cubbyhole_8c22c5f6",
             "config": {
               "default_lease_ttl": 0,
               "force_no_cache": false,
@@ -304,10 +306,10 @@
             "running_sha256": "",
             "seal_wrap": false,
             "type": "cubbyhole",
-            "uuid": "de2730d3-c356-50bc-7c39-6de322407733"
+            "uuid": "e53bb44b-98ea-f0f1-9e1b-3ef7a9c34136"
           },
           "identity/": {
-            "accessor": "identity_e095301a",
+            "accessor": "identity_d1af5e1e",
             "config": {
               "default_lease_ttl": 0,
               "force_no_cache": false,
@@ -323,10 +325,10 @@
             "running_sha256": "",
             "seal_wrap": false,
             "type": "identity",
-            "uuid": "95be8890-7119-48a1-0f77-779f0b25af0e"
+            "uuid": "14ecf7a7-56c7-dd5e-1754-63f7e95ba7b3"
           },
           "kv/": {
-            "accessor": "kv_e99fa050",
+            "accessor": "kv_70828ab5",
             "config": {
               "default_lease_ttl": 0,
               "force_no_cache": false,
@@ -344,10 +346,10 @@
             "running_sha256": "",
             "seal_wrap": false,
             "type": "kv",
-            "uuid": "ed81e04a-8ee1-50e4-b9a4-07363bcaa51e"
+            "uuid": "5aabbc5e-7e13-7b29-32d4-7e9e9be8abfe"
           },
           "ssh/": {
-            "accessor": "ssh_f8813040",
+            "accessor": "ssh_d083ab76",
             "config": {
               "default_lease_ttl": 0,
               "force_no_cache": false,
@@ -363,10 +365,10 @@
             "running_sha256": "",
             "seal_wrap": false,
             "type": "ssh",
-            "uuid": "d8ab48e0-219c-da80-0586-bd4ca222516c"
+            "uuid": "3d3c6fba-ee55-2293-ead8-5b01a643643f"
           },
           "sys/": {
-            "accessor": "system_c0c44e72",
+            "accessor": "system_e50deb39",
             "config": {
               "default_lease_ttl": 0,
               "force_no_cache": false,
@@ -382,7 +384,7 @@
             "running_sha256": "",
             "seal_wrap": true,
             "type": "system",
-            "uuid": "aa9e36c8-85be-d35d-0067-177511e4e9c8"
+            "uuid": "d1e77d93-973b-d8fc-907c-376fed843eb4"
           }
         },
         "wrap_info": null,
@@ -395,7 +397,7 @@
       "path": "sys/policies/acl/operator",
       "status": 200,
       "body": {
-        "request_id": "15198239-b1fd-92c1-1770-a7500b8b24c2",
+        "request_id": "21fc71a4-67e4-33fd-faed-ad1efdcd1fd6",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
@@ -403,7 +405,7 @@
           "allow_slashes_in_identity_templates": false,
           "allow_wildcards_in_identity_templates": false,
           "cas_required": false,
-          "modified": "2026-12-05T07:43:22.113331705Z",
+          "modified": "2026-12-05T08:22:47.517301333Z",
           "name": "operator",
           "policy": "# Operator tier. A token carries this policy only after the OIDC login and the TOTP code both succeed.\n#\n# What it leaves out on purpose:\n#   - TOTP enrolment and destruction (admin-generate, admin-destroy). The first run enrols with the init root token, and\n#     a recovered root token re-enrols.\n#   - mount creation and the SSH CA key. Both are written once, by the first run, and later runs only read them.\n#   - the root token, raw storage, init, seal, rekey and generate-root.\n#   - writing secrets. Unit 10 adds create and update on the app paths when the migration needs them.\n#\n# Known limit: this policy can rewrite itself (`sys/policies/acl/operator` below), because a later `infra vault\n# configure` run has to be able to change it. So the omissions above are a barrier against a mistake and a record in the\n# audit log, not against a holder of a live operator token who rewrites the policy first. Making that one path root-only\n# is the stricter choice, and it costs a root recovery for every change to this file.\n\n# ─── Declared secret reads: one block per app, never a wildcard over the mount ───\n\npath \"kv/data/broker/*\" {\n  capabilities = [\"read\"]\n}\n\npath \"kv/data/cliproxy/*\" {\n  capabilities = [\"read\"]\n}\n\npath \"kv/data/dashboard/*\" {\n  capabilities = [\"read\"]\n}\n\npath \"kv/data/gateway/*\" {\n  capabilities = [\"read\"]\n}\n\npath \"kv/data/keeweb/*\" {\n  capabilities = [\"read\"]\n}\n\npath \"kv/data/traces/*\" {\n  capabilities = [\"read\"]\n}\n\npath \"kv/data/umami/*\" {\n  capabilities = [\"read\"]\n}\n\npath \"kv/data/vault/*\" {\n  capabilities = [\"read\"]\n}\n\npath \"kv/data/vpn/*\" {\n  capabilities = [\"read\"]\n}\n\n# Names and versions only, never values.\npath \"kv/metadata/*\" {\n  capabilities = [\"list\", \"read\"]\n}\n\n# Non-secret host names. The configure command keeps them in step with apps/vault/config/hosts.json.\npath \"kv/data/config/hosts\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\n# ─── Short-lived operator certificates ───\n\npath \"ssh/sign/operator\" {\n  capabilities = [\"update\"]\n}\n\n# ─── Audit: hash an accessor to search the log (infra auth reads), and read the device list ───\n\npath \"sys/audit-hash/*\" {\n  capabilities = [\"update\"]\n}\n\npath \"sys/audit\" {\n  capabilities = [\"read\", \"sudo\"]\n}\n\n# ─── Status and snapshot tokens: issued through their roles only ───\n\npath \"auth/token/create/status\" {\n  capabilities = [\"update\"]\n}\n\npath \"auth/token/create/snapshot\" {\n  capabilities = [\"update\"]\n}\n\npath \"auth/token/lookup-accessor\" {\n  capabilities = [\"update\"]\n}\n\npath \"auth/token/revoke-accessor\" {\n  capabilities = [\"update\"]\n}\n\npath \"auth/token/accessors\" {\n  capabilities = [\"list\", \"sudo\"]\n}\n\n# ─── Revoke-all: every token the OIDC mount ever issued. Goes last, because it revokes the caller too ───\n\npath \"sys/leases/revoke-prefix/auth/oidc\" {\n  capabilities = [\"update\", \"sudo\"]\n}\n\npath \"sys/leases/revoke-prefix/auth/oidc/*\" {\n  capabilities = [\"update\", \"sudo\"]\n}\n\n# ─── Admin paths `infra vault configure` needs to converge the store on a later run ───\n\npath \"sys/auth\" {\n  capabilities = [\"read\"]\n}\n\npath \"sys/mounts\" {\n  capabilities = [\"read\"]\n}\n\npath \"sys/policies/acl/operator\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"sys/policies/acl/status\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"sys/policies/acl/snapshot\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"auth/oidc/config\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"auth/oidc/role/operator\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"identity/mfa/method/totp\" {\n  capabilities = [\"create\", \"list\", \"update\"]\n}\n\npath \"identity/mfa/method/totp/*\" {\n  capabilities = [\"read\", \"update\"]\n}\n\n# `identity/mfa/method/totp/*` also matches these two. The more specific path wins, so they are denied outright.\npath \"identity/mfa/method/totp/admin-generate\" {\n  capabilities = [\"deny\"]\n}\n\npath \"identity/mfa/method/totp/admin-destroy\" {\n  capabilities = [\"deny\"]\n}\n\npath \"identity/mfa/login-enforcement/oidc-operator\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"identity/entity/name/operator\" {\n  capabilities = [\"read\"]\n}\n\npath \"identity/lookup/entity\" {\n  capabilities = [\"update\"]\n}\n\npath \"ssh/config/ca\" {\n  capabilities = [\"read\"]\n}\n\npath \"ssh/roles/operator\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"ssh/roles/status\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"auth/token/roles/status\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"auth/token/roles/snapshot\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n",
           "version": 1
@@ -418,7 +420,7 @@
       "path": "sys/policies/acl/status",
       "status": 200,
       "body": {
-        "request_id": "8826e8c2-b6f3-40ea-e7cf-fb6d0f6c7409",
+        "request_id": "71d4b8dc-2741-c733-f20e-8010030311f6",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
@@ -426,7 +428,7 @@
           "allow_slashes_in_identity_templates": false,
           "allow_wildcards_in_identity_templates": false,
           "cas_required": false,
-          "modified": "2026-12-05T07:43:22.118378205Z",
+          "modified": "2026-12-05T08:22:47.526140125Z",
           "name": "status",
           "policy": "# Status tier. Tokens are issued through the `status` token role with no default policy, so this is everything one can\n# do. An empty list in denied_parameters denies the parameter whatever its value (a populated list, even `{}`, would\n# only deny those values). The sshd account on each host restricts what a certificate can do as well; this policy\n# keeps the certificate itself minimal.\n\npath \"ssh/sign/status\" {\n  capabilities = [\"update\"]\n  denied_parameters = {\n    \"critical_options\" = []\n    \"extensions\"       = []\n    \"valid_principals\" = []\n    \"ttl\"              = []\n    \"key_id\"           = []\n  }\n}\n\n# Host names, not secrets.\npath \"kv/data/config/hosts\" {\n  capabilities = [\"read\"]\n}\n",
           "version": 1
@@ -441,7 +443,7 @@
       "path": "sys/policies/acl/snapshot",
       "status": 200,
       "body": {
-        "request_id": "ddfa8de8-00ec-9f79-f993-c5c4aa33291c",
+        "request_id": "0027906d-149f-8208-0bd4-758ee27df299",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
@@ -449,10 +451,123 @@
           "allow_slashes_in_identity_templates": false,
           "allow_wildcards_in_identity_templates": false,
           "cas_required": false,
-          "modified": "2026-12-05T07:43:22.123407247Z",
+          "modified": "2026-12-05T08:22:47.533585167Z",
           "name": "snapshot",
           "policy": "# Host-local snapshot timer. Nothing else.\npath \"sys/storage/raft/snapshot\" {\n  capabilities = [\"read\"]\n}\n",
           "version": 1
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "LIST",
+      "path": "identity/mfa/method/totp",
+      "status": 200,
+      "body": {
+        "request_id": "4d6200fa-54a6-4011-6db0-2a9e002a4403",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "key_info": {
+            "2359b4b6-1930-e94f-64b7-faf145a23415": {
+              "algorithm": "SHA1",
+              "digits": 6,
+              "id": "2359b4b6-1930-e94f-64b7-faf145a23415",
+              "issuer": "infra",
+              "key_size": 20,
+              "max_validation_attempts": 5,
+              "name": "operator-totp",
+              "namespace_id": "root",
+              "namespace_path": "",
+              "period": 30,
+              "qr_size": 200,
+              "skew": 1,
+              "type": "totp"
+            }
+          },
+          "keys": ["2359b4b6-1930-e94f-64b7-faf145a23415"]
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "identity/mfa/method/totp/2359b4b6-1930-e94f-64b7-faf145a23415",
+      "status": 200,
+      "body": {
+        "request_id": "44db11dc-63f0-0a94-170e-b0d8974ca299",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "algorithm": "SHA1",
+          "digits": 6,
+          "id": "2359b4b6-1930-e94f-64b7-faf145a23415",
+          "issuer": "infra",
+          "key_size": 20,
+          "max_validation_attempts": 5,
+          "name": "operator-totp",
+          "namespace_id": "root",
+          "namespace_path": "",
+          "period": 30,
+          "qr_size": 200,
+          "skew": 1,
+          "type": "totp"
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "identity/mfa/login-enforcement/oidc-operator",
+      "status": 200,
+      "body": {
+        "request_id": "ec30ec7f-1e17-fff7-cc7b-840192c32ff7",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "auth_method_accessors": ["auth_oidc_f0fec448"],
+          "auth_method_types": [],
+          "id": "5ec3761e-9c87-385d-bcc5-0f1b29a579a5",
+          "identity_entity_ids": [],
+          "identity_group_ids": [],
+          "mfa_method_ids": ["2359b4b6-1930-e94f-64b7-faf145a23415"],
+          "name": "oidc-operator",
+          "namespace_id": "root",
+          "namespace_path": ""
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "identity/mfa/login-enforcement/oidc-operator",
+      "status": 200,
+      "body": {
+        "request_id": "268a1523-3e45-484d-6c7c-b57210c8e6ff",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "auth_method_accessors": ["auth_oidc_f0fec448"],
+          "auth_method_types": [],
+          "id": "5ec3761e-9c87-385d-bcc5-0f1b29a579a5",
+          "identity_entity_ids": [],
+          "identity_group_ids": [],
+          "mfa_method_ids": ["2359b4b6-1930-e94f-64b7-faf145a23415"],
+          "name": "oidc-operator",
+          "namespace_id": "root",
+          "namespace_path": ""
         },
         "wrap_info": null,
         "warnings": null,
@@ -464,7 +579,7 @@
       "path": "auth/oidc/config",
       "status": 200,
       "body": {
-        "request_id": "001d9b5f-c9e8-cfc7-882e-e1fb713c33af",
+        "request_id": "3906ab0d-cf28-cea9-4596-cbb09f21df62",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
@@ -495,13 +610,13 @@
       "path": "auth/oidc/role/operator",
       "status": 200,
       "body": {
-        "request_id": "956cd298-dfec-b01c-47e2-45e049dfbece",
+        "request_id": "97bd55f7-5843-c67a-0040-9b9c6ffed8fa",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
         "data": {
           "allowed_redirect_uris": ["http://localhost:8250/oidc/callback"],
-          "bound_audiences": null,
+          "bound_audiences": [],
           "bound_claims": {
             "/federated_claims/connector_id": "github",
             "/federated_claims/user_id": "831617"
@@ -509,13 +624,13 @@
           "bound_claims_type": "string",
           "bound_subject": "",
           "callback_mode": "client",
-          "claim_mappings": null,
+          "claim_mappings": {},
           "clock_skew_leeway": 0,
           "expiration_leeway": 0,
           "groups_claim": "",
           "max_age": 0,
           "not_before_leeway": 0,
-          "oauth2_metadata": null,
+          "oauth2_metadata": [],
           "oidc_disable_confirmation": false,
           "oidc_scopes": ["federated:id"],
           "role_type": "oidc",
@@ -540,131 +655,18 @@
       }
     },
     {
-      "method": "LIST",
-      "path": "identity/mfa/method/totp",
-      "status": 200,
-      "body": {
-        "request_id": "045266ed-0282-c7c6-9709-12e4dcdc818f",
-        "lease_id": "",
-        "renewable": false,
-        "lease_duration": 0,
-        "data": {
-          "key_info": {
-            "942c4eaa-e872-a398-fdf1-5524cee63bfc": {
-              "algorithm": "SHA1",
-              "digits": 6,
-              "id": "942c4eaa-e872-a398-fdf1-5524cee63bfc",
-              "issuer": "infra",
-              "key_size": 20,
-              "max_validation_attempts": 5,
-              "name": "operator-totp",
-              "namespace_id": "root",
-              "namespace_path": "",
-              "period": 30,
-              "qr_size": 200,
-              "skew": 1,
-              "type": "totp"
-            }
-          },
-          "keys": ["942c4eaa-e872-a398-fdf1-5524cee63bfc"]
-        },
-        "wrap_info": null,
-        "warnings": null,
-        "auth": null
-      }
-    },
-    {
-      "method": "GET",
-      "path": "identity/mfa/method/totp/942c4eaa-e872-a398-fdf1-5524cee63bfc",
-      "status": 200,
-      "body": {
-        "request_id": "888875e7-ccac-5e6c-6ad0-07d8684d7891",
-        "lease_id": "",
-        "renewable": false,
-        "lease_duration": 0,
-        "data": {
-          "algorithm": "SHA1",
-          "digits": 6,
-          "id": "942c4eaa-e872-a398-fdf1-5524cee63bfc",
-          "issuer": "infra",
-          "key_size": 20,
-          "max_validation_attempts": 5,
-          "name": "operator-totp",
-          "namespace_id": "root",
-          "namespace_path": "",
-          "period": 30,
-          "qr_size": 200,
-          "skew": 1,
-          "type": "totp"
-        },
-        "wrap_info": null,
-        "warnings": null,
-        "auth": null
-      }
-    },
-    {
-      "method": "GET",
-      "path": "identity/mfa/login-enforcement/oidc-operator",
-      "status": 200,
-      "body": {
-        "request_id": "357be7c8-b0c9-5387-1df2-068c8491ddad",
-        "lease_id": "",
-        "renewable": false,
-        "lease_duration": 0,
-        "data": {
-          "auth_method_accessors": ["auth_oidc_34c91f34"],
-          "auth_method_types": [],
-          "id": "6add5c2e-c015-c4ba-a89c-ded92af43033",
-          "identity_entity_ids": [],
-          "identity_group_ids": [],
-          "mfa_method_ids": ["942c4eaa-e872-a398-fdf1-5524cee63bfc"],
-          "name": "oidc-operator",
-          "namespace_id": "root",
-          "namespace_path": ""
-        },
-        "wrap_info": null,
-        "warnings": null,
-        "auth": null
-      }
-    },
-    {
-      "method": "GET",
-      "path": "identity/mfa/login-enforcement/oidc-operator",
-      "status": 200,
-      "body": {
-        "request_id": "b5686f2a-15bf-ff7f-4130-16a2b05cf0fd",
-        "lease_id": "",
-        "renewable": false,
-        "lease_duration": 0,
-        "data": {
-          "auth_method_accessors": ["auth_oidc_34c91f34"],
-          "auth_method_types": [],
-          "id": "6add5c2e-c015-c4ba-a89c-ded92af43033",
-          "identity_entity_ids": [],
-          "identity_group_ids": [],
-          "mfa_method_ids": ["942c4eaa-e872-a398-fdf1-5524cee63bfc"],
-          "name": "oidc-operator",
-          "namespace_id": "root",
-          "namespace_path": ""
-        },
-        "wrap_info": null,
-        "warnings": null,
-        "auth": null
-      }
-    },
-    {
       "method": "GET",
       "path": "ssh/config/ca",
       "status": 200,
       "body": {
-        "request_id": "8763d4eb-71fc-cbf4-eea6-ff562662faf1",
+        "request_id": "8c388fbf-5dbf-29fd-ce6e-ee2e6e805e95",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
         "data": {
-          "issuer_id": "90736941-7d5b-3b27-56a7-0d541a9acf2e",
+          "issuer_id": "8bad7576-9078-a9e9-a1ca-1cd7309adbfd",
           "issuer_name": "",
-          "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK0Q61Ptjy1Qeha4S3HiIVSZwvufxnSj7g0TYUqFz6Zb\n"
+          "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAvp0/lvVFRuHb1vLzw3kGrSydz5jyV5TZQdkuJXrKhX\n"
         },
         "wrap_info": null,
         "warnings": null,
@@ -676,7 +678,7 @@
       "path": "ssh/roles/operator",
       "status": 200,
       "body": {
-        "request_id": "c4757fa7-ab1d-d361-d93b-bae07a9f57a9",
+        "request_id": "2de5973a-82a1-51b1-ecc9-c7930bc2b7af",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
@@ -722,7 +724,7 @@
       "path": "ssh/roles/status",
       "status": 200,
       "body": {
-        "request_id": "28d9ad45-4d5c-434f-e735-177d4960946f",
+        "request_id": "465b94ff-e516-ad3e-4cc3-8e899888dd13",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
@@ -765,12 +767,12 @@
       "path": "auth/token/roles/status",
       "status": 200,
       "body": {
-        "request_id": "0478f9f2-68b9-01fe-7386-252de6c73e79",
+        "request_id": "c9a0cb65-210a-19c9-9629-deca86bcd499",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
         "data": {
-          "allowed_entity_aliases": null,
+          "allowed_entity_aliases": [],
           "allowed_policies": ["status"],
           "allowed_policies_glob": [],
           "disallowed_policies": [],
@@ -796,12 +798,12 @@
       "path": "auth/token/roles/snapshot",
       "status": 200,
       "body": {
-        "request_id": "0bd06e6c-5e84-d7a1-41e0-ad1693b66d79",
+        "request_id": "1fe2107d-6588-f648-6957-85a14ff4005f",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
         "data": {
-          "allowed_entity_aliases": null,
+          "allowed_entity_aliases": [],
           "allowed_policies": ["snapshot"],
           "allowed_policies_glob": [],
           "disallowed_policies": [],
@@ -827,7 +829,7 @@
       "path": "kv/data/config/hosts",
       "status": 200,
       "body": {
-        "request_id": "53944af5-00e6-4ff7-d557-b2550745118a",
+        "request_id": "1b61d375-2a87-58e0-288b-f11c9eddbf67",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
@@ -843,7 +845,7 @@
             "VAULT_HOST": "vault.fro.bot"
           },
           "metadata": {
-            "created_time": "2026-12-05T07:43:22.21164308Z",
+            "created_time": "2026-12-05T08:22:47.624791542Z",
             "custom_metadata": null,
             "deletion_time": "",
             "destroyed": false,

@@ -2,7 +2,7 @@ import type {Exchange} from './record-openbao'
 
 import {describe, expect, it} from 'bun:test'
 
-import {applyConfiguration, loadConfiguration} from '../configure'
+import {applyConfiguration, loadConfiguration, revokeRootToken} from '../configure'
 import {FakeOpenBao} from './fake-openbao'
 
 // The stand-in must answer the apply's questions the way the real OpenBao 2.7.3 did when it was recorded
@@ -67,10 +67,10 @@ function watched(fake: FakeOpenBao): {api: FakeOpenBao['api']; seen: Seen[]} {
   return {api, seen}
 }
 
-async function applyOn(fake: FakeOpenBao, kind: 'root' | 'operator'): Promise<Seen[]> {
+async function applyOn(fake: FakeOpenBao, kind: 'root' | 'operator', reenrol = false): Promise<Seen[]> {
   const {api, seen} = watched(fake)
   fake.issue(kind)
-  await applyConfiguration(config, {host: 'vault.localtest.example', oidcClientSecret: 'x'.repeat(40)}, kind, {
+  await applyConfiguration(config, {host: 'vault.localtest.example', oidcClientSecret: 'x'.repeat(40), reenrol}, kind, {
     api,
     log: () => {},
     showEnrolment: () => {},
@@ -107,5 +107,20 @@ describe('the stand-in answers like the recorded OpenBao 2.7.3', () => {
     const fake = new FakeOpenBao()
     await applyOn(fake, 'root')
     expectSameAnswers(await applyOn(fake, 'root'), (await recording('recovered-root-run')).exchanges)
+  })
+
+  it('on --reenrol against a configured store', async () => {
+    const fake = new FakeOpenBao()
+    await applyOn(fake, 'root')
+    expectSameAnswers(await applyOn(fake, 'root', true), (await recording('reenrol-run')).exchanges)
+  })
+
+  it('on the separate root revocation', async () => {
+    const fake = new FakeOpenBao()
+    await applyOn(fake, 'root')
+    const {api, seen} = watched(fake)
+    fake.issue('root')
+    await revokeRootToken(api, () => {}, 'vault.localtest.example')
+    expectSameAnswers(seen, (await recording('revoke-root-run')).exchanges)
   })
 })

@@ -27,7 +27,7 @@ export interface RecordedRequest {
 
 const SECRET_SEED = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
 
-const RECORDINGS = ['first-root-run', 'operator-run', 'recovered-root-run'] as const
+const RECORDINGS = ['first-root-run', 'operator-run', 'recovered-root-run', 'reenrol-run', 'revoke-root-run'] as const
 
 const normalise = (path: string): string => path.replace(/^(identity\/mfa\/method\/totp)\/[\da-f-]{36}$/, '$1/:id')
 
@@ -89,6 +89,7 @@ export class FakeOpenBao {
           request.method !== 'LIST' &&
           request.path !== 'identity/lookup/entity' &&
           request.path !== 'identity/mfa/method/totp/admin-generate' &&
+          request.path !== 'identity/mfa/method/totp/admin-destroy' &&
           request.path !== 'auth/token/revoke-self',
       )
       .map(request => `${request.method} ${request.path}`)
@@ -134,6 +135,13 @@ export class FakeOpenBao {
   fail = new Map<string, number>()
   /** What `admin-generate` answers with. */
   generateReply: BaoReply | undefined
+  /** `METHOD path` → the whole reply: a refusal with a chosen body (a server error text, say). The request changes nothing. */
+  failWith = new Map<string, BaoReply>()
+  /** `METHOD path` → fail only the Nth request (1-based) to it with this status. Earlier and later ones are served. */
+  failNth = new Map<string, {nth: number; status: number}>()
+  /** `METHOD path` → the request is applied and the response is lost: the call throws, as a dropped connection would. */
+  loseResponse = new Set<string>()
+  private counts = new Map<string, number>()
 
   constructor(options: FakeOptions = {}) {
     this.auditDevices = options.auditDevices ?? ['file/']
@@ -161,9 +169,18 @@ export class FakeOpenBao {
 
   readonly api: BaoApi = async (method, path, body) => {
     this.requests.push({method, path, body})
-    const failure = this.fail.get(`${method} ${path}`)
+    const key = `${method} ${path}`
+    const count = (this.counts.get(key) ?? 0) + 1
+    this.counts.set(key, count)
+    const failure = this.fail.get(key)
     if (failure !== undefined) return {status: failure, body: {errors: ['injected failure']}}
-    return this.handle(method, path, body)
+    const nth = this.failNth.get(key)
+    if (nth !== undefined && nth.nth === count) return {status: nth.status, body: {errors: ['injected failure']}}
+    const chosen = this.failWith.get(key)
+    if (chosen !== undefined) return chosen
+    const reply = this.handle(method, path, body)
+    if (this.loseResponse.has(key)) throw new Error('connection reset')
+    return reply
   }
 
   private denied(): BaoReply {
@@ -272,12 +289,23 @@ export class FakeOpenBao {
       return ok({method_id: methodId})
     }
     const totp = /^identity\/mfa\/method\/totp\/([^/]+)$/.exec(path)
-    if (totp !== null && totp[1] !== 'admin-generate') {
+    if (totp !== null && !totp[1]?.startsWith('admin-')) {
       const stored = this.totpMethods.get(totp[1] ?? '')
       if (stored === undefined) return missing
       if (method === 'GET') return ok(stored)
       const {method_name: name, ...rest} = input
       this.totpMethods.set(totp[1] ?? '', {...stored, name, ...rest})
+      return empty
+    }
+    if (path === 'identity/mfa/method/totp/admin-destroy') {
+      // Recorded: 204 whether or not a secret existed, and 400 for a method that does not exist.
+      if (!this.totpMethods.has(String(input.method_id))) {
+        return {
+          status: 400,
+          body: {errors: [`configuration for method ID "${String(input.method_id)}" does not exist`]},
+        }
+      }
+      this.totpEnrolled = false
       return empty
     }
     if (path === 'identity/mfa/method/totp/admin-generate') {

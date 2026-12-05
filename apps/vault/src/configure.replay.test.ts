@@ -4,7 +4,7 @@ import type {BaoApi} from './configure'
 import {describe, expect, it} from 'bun:test'
 
 import {RECORDED_SEED} from './__fixtures__/record-openbao'
-import {applyConfiguration, loadConfiguration} from './configure'
+import {applyConfiguration, loadConfiguration, revokeRootToken, ROLE_IGNORED_FIELDS} from './configure'
 
 // The apply, replayed against what a REAL OpenBao 2.7.3 answered when `record-openbao.ts` ran it on a local store
 // (`__fixtures__/openbao/*.json`). The replay is strict and in order: a request that differs from the recorded one, in
@@ -18,6 +18,8 @@ const config = loadConfiguration()
 
 interface Recording {
   kind: 'root' | 'operator'
+  action: 'apply' | 'revoke-root'
+  reenrol: boolean
   host: string
   writes: string[]
   exchanges: Exchange[]
@@ -56,7 +58,7 @@ async function run(name: string) {
   const shown: string[] = []
   const result = await applyConfiguration(
     config,
-    {host: recorded.host, oidcClientSecret: 'replay-oidc-client-secret-0000000000'},
+    {host: recorded.host, oidcClientSecret: 'replay-oidc-client-secret-0000000000', reenrol: recorded.reenrol},
     recorded.kind,
     {api, log: () => {}, showEnrolment: enrolment => shown.push(enrolment.seed), enrolmentTerminal: true},
   )
@@ -70,24 +72,51 @@ describe('the apply, replayed against a recorded OpenBao 2.7.3', () => {
     expect(result.writes).toEqual(recorded.writes)
     expect(result.writes).toHaveLength(18)
     expect(result.enrolled).toBe(true)
-    expect(result.rootRevoked).toBe(true)
     expect(shown).toEqual([RECORDED_SEED])
+    // A root run does not revoke: no revoke-self in the recording, and none in the replay.
+    expect(recorded.exchanges.some(exchange => exchange.path === 'auth/token/revoke-self')).toBe(false)
   })
 
   it('the second run, with an operator token: no writes, read against the shapes OpenBao really returns', async () => {
     const {recorded, result, consumed} = await run('operator-run')
     expect(consumed).toBe(recorded.exchanges.length)
     expect(result.writes).toEqual([])
-    expect(result.rootRevoked).toBe(false)
   })
 
-  it('a recovered root token on a configured store: no writes, no new seed, and the token is revoked again', async () => {
+  it('a recovered root token on a configured store: no writes, no new seed, and the token is not revoked', async () => {
     const {recorded, result, shown, consumed} = await run('recovered-root-run')
     expect(consumed).toBe(recorded.exchanges.length)
     expect(result.writes).toEqual([])
     expect(result.enrolled).toBe(false)
-    expect(result.rootRevoked).toBe(true)
     expect(shown).toEqual([])
+    expect(recorded.exchanges.some(exchange => exchange.path === 'auth/token/revoke-self')).toBe(false)
+  })
+
+  it('--reenrol: a 204 for the destroy, then a new seed from the generate, in that order', async () => {
+    const {recorded, result, shown, consumed} = await run('reenrol-run')
+    expect(consumed).toBe(recorded.exchanges.length)
+    const admin = recorded.exchanges.filter(exchange => exchange.path.includes('admin-'))
+    expect(admin.map(exchange => `${exchange.path.split('/').pop()} ${exchange.status}`)).toEqual([
+      'admin-destroy 204',
+      'admin-generate 200',
+    ])
+    expect(result.writes).toEqual([])
+    expect(result.enrolled).toBe(true)
+    expect(shown).toEqual([RECORDED_SEED])
+  })
+
+  it('the separate root revocation: lookup, revoke-self (204), then a 403 with the same token, and nothing else', async () => {
+    const recorded = await recording('revoke-root-run')
+    const {api, consumed} = replay(recorded.exchanges)
+    const log: string[] = []
+    await revokeRootToken(api, line => log.push(line), recorded.host)
+    expect(consumed()).toBe(3)
+    expect(recorded.exchanges.map(exchange => `${exchange.method} ${exchange.path} ${exchange.status}`)).toEqual([
+      'GET auth/token/lookup-self 200',
+      'POST auth/token/revoke-self 204',
+      'LIST sys/policies/acl 403',
+    ])
+    expect(log.join('\n')).toContain('403')
   })
 
   it('the recorded enrolment of an already enrolled entity is a 200 with no data and a warning, not an error', async () => {
@@ -97,4 +126,36 @@ describe('the apply, replayed against a recorded OpenBao 2.7.3', () => {
     expect((answer?.body as {data: unknown}).data).toBeNull()
     expect(JSON.stringify((answer?.body as {warnings: unknown}).warnings)).toMatch(/already has a secret/i)
   })
+})
+
+describe('the role files declare every field a real OpenBao reads back', () => {
+  // A field the files leave out is a field nothing compares, and a role loosened by hand in it would go unnoticed.
+  const roles: {label: string; path: string; declared: () => Record<string, unknown>; ignored: readonly string[]}[] = [
+    {label: 'ssh operator', path: 'ssh/roles/operator', declared: () => config.sshRoles.operator, ignored: []},
+    {label: 'ssh status', path: 'ssh/roles/status', declared: () => config.sshRoles.status, ignored: []},
+    {
+      label: 'token status',
+      path: 'auth/token/roles/status',
+      declared: () => config.tokenRoles.status,
+      ignored: ROLE_IGNORED_FIELDS.token,
+    },
+    {
+      label: 'token snapshot',
+      path: 'auth/token/roles/snapshot',
+      declared: () => config.tokenRoles.snapshot,
+      ignored: ROLE_IGNORED_FIELDS.token,
+    },
+    {label: 'oidc role', path: 'auth/oidc/role/operator', declared: () => config.oidcRole, ignored: []},
+  ]
+
+  for (const role of roles) {
+    it(`${role.label}: nothing the store reads back is undeclared, and nothing declared is missing from the read`, async () => {
+      const recorded = await recording('operator-run')
+      const read = recorded.exchanges.find(entry => entry.method === 'GET' && entry.path === role.path)
+      const fields = Object.keys((read?.body as {data: Record<string, unknown>}).data)
+      const declared = Object.keys(role.declared())
+      expect(fields.filter(field => !declared.includes(field) && !role.ignored.includes(field))).toEqual([])
+      expect(declared.filter(field => !fields.includes(field))).toEqual([])
+    })
+  }
 })

@@ -1,6 +1,22 @@
-import {chmodSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync} from 'node:fs'
+import {
+  chmodSync,
+  closeSync,
+  fchmodSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
 import {
@@ -133,5 +149,122 @@ describe('peekAccessor', () => {
     writeStatusToken(path, record(90), {replace: false})
     writeFileSync(path, '{"accessor":"x"}', {mode: 0o600})
     expect(peekAccessor(path)).toBeUndefined()
+  })
+})
+
+describe('writeStatusToken: a failed write leaves no partial file', () => {
+  const real = {
+    openSync: (path: string, flags: string, mode: number) => openSync(path, flags, mode),
+    writeSync: (fd: number, text: string) => writeSync(fd, text),
+    fchmodSync: (fd: number, mode: number) => fchmodSync(fd, mode),
+    closeSync: (fd: number) => closeSync(fd),
+    renameSync: (from: string, to: string) => renameSync(from, to),
+    unlinkSync: (path: string) => unlinkSync(path),
+  }
+  const failing = (step: keyof typeof real, calls: string[] = []) => ({
+    ...real,
+    unlinkSync: (path: string) => {
+      calls.push(path)
+      real.unlinkSync(path)
+    },
+    [step]: () => {
+      throw new Error(`${step} failed`)
+    },
+  })
+  const directory = () => join(home, '.config', 'infra')
+
+  it('removes the destination it created when the write fails after the create', () => {
+    const path = statusTokenPath(home, 'workstation')
+    expect(() => writeStatusToken(path, record(90), {replace: false, io: failing('writeSync')})).toThrow(
+      'writeSync failed',
+    )
+    expect(readdirSync(directory())).toEqual([])
+  })
+
+  it('removes the destination it created when the chmod after the create fails', () => {
+    const path = statusTokenPath(home, 'workstation')
+    expect(() => writeStatusToken(path, record(90), {replace: false, io: failing('fchmodSync')})).toThrow(
+      'fchmodSync failed',
+    )
+    expect(readdirSync(directory())).toEqual([])
+  })
+
+  it('never deletes a file that existed before the call: an EEXIST create leaves it as it was and removes nothing', () => {
+    const path = statusTokenPath(home, 'workstation')
+    writeStatusToken(path, record(90, {accessor: 'first'}), {replace: false})
+    const before = readFileSync(path, 'utf8')
+    const unlinked: string[] = []
+    expect(() =>
+      writeStatusToken(path, record(90, {accessor: 'second'}), {
+        replace: false,
+        io: {...real, unlinkSync: (target: string) => unlinked.push(target)},
+      }),
+    ).toThrow('already exists')
+    expect(readFileSync(path, 'utf8')).toBe(before)
+    expect(unlinked).toEqual([])
+  })
+
+  it('never deletes a file another process created in the meantime (a failed write after a lost race removes nothing)', () => {
+    const path = statusTokenPath(home, 'workstation')
+    mkdirSync(directory(), {recursive: true, mode: 0o700})
+    const unlinked: string[] = []
+    const io = {
+      ...real,
+      // The other process wins the create: our exclusive open then fails, and nothing of ours exists to remove.
+      openSync: (target: string, flags: string, mode: number) => {
+        writeFileSync(target, 'someone else', {mode: 0o600})
+        return real.openSync(target, flags, mode)
+      },
+      unlinkSync: (target: string) => unlinked.push(target),
+    }
+    expect(() => writeStatusToken(path, record(90), {replace: false, io})).toThrow('already exists')
+    expect(readFileSync(path, 'utf8')).toBe('someone else')
+    expect(unlinked).toEqual([])
+  })
+
+  it('removes the temporary file, and leaves the destination alone, when the temp write fails during replace', () => {
+    const path = statusTokenPath(home, 'workstation')
+    writeStatusToken(path, record(90, {accessor: 'old'}), {replace: false})
+    const before = readFileSync(path, 'utf8')
+    expect(() =>
+      writeStatusToken(path, record(90, {accessor: 'new'}), {replace: true, io: failing('writeSync')}),
+    ).toThrow('writeSync failed')
+    expect(readFileSync(path, 'utf8')).toBe(before)
+    expect(readdirSync(directory())).toEqual(['status-token-workstation.json'])
+  })
+
+  it('removes the temporary file, and leaves the destination alone, when the rename fails during replace', () => {
+    const path = statusTokenPath(home, 'workstation')
+    writeStatusToken(path, record(90, {accessor: 'old'}), {replace: false})
+    const before = readFileSync(path, 'utf8')
+    const unlinked: string[] = []
+    expect(() =>
+      writeStatusToken(path, record(90, {accessor: 'new'}), {replace: true, io: failing('renameSync', unlinked)}),
+    ).toThrow('renameSync failed')
+    expect(readFileSync(path, 'utf8')).toBe(before)
+    expect(readdirSync(directory())).toEqual(['status-token-workstation.json'])
+    expect(unlinked).toHaveLength(1)
+    expect(unlinked[0]).toMatch(/\.tmp$/)
+    expect(unlinked[0]).not.toBe(path)
+  })
+
+  it('still reports the original error when removing the partial file fails too', () => {
+    const path = statusTokenPath(home, 'workstation')
+    const io = {
+      ...failing('writeSync'),
+      unlinkSync: () => {
+        throw new Error('unlink failed')
+      },
+    }
+    expect(() => writeStatusToken(path, record(90), {replace: false, io})).toThrow('writeSync failed')
+  })
+
+  it('writes the same 0600 file as before on success, with or without replace', () => {
+    const path = statusTokenPath(home, 'workstation')
+    writeStatusToken(path, record(90), {replace: false})
+    expect(statSync(path).mode & 0o777).toBe(0o600)
+    writeStatusToken(path, record(90, {accessor: 'second'}), {replace: true})
+    expect(statSync(path).mode & 0o777).toBe(0o600)
+    expect(readdirSync(directory())).toEqual(['status-token-workstation.json'])
   })
 })

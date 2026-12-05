@@ -57,6 +57,7 @@ import {
   VAULT_VOLUME_MOUNT,
   VAULT_VOLUME_NAME,
 } from '../src/host'
+import {readStackSecrets, validateStackSecrets} from '../src/inputs'
 import {
   applyManagedFile,
   bashCommand,
@@ -850,6 +851,8 @@ export interface ProvisionInput {
 
 /** Create or repair. Order is in the file header. */
 export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): Promise<void> {
+  // Before any cloud call: the secrets go into the host `.env`, and a value the deploy would refuse must stop here.
+  validateStackSecrets(input.stack)
   const host = validateVaultHost(input.host)
   const {run, log} = deps
 
@@ -994,6 +997,18 @@ export function printOperatorSetupMessage(args: {
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
+/** Reads and validates every input. The secrets go through the same reader as the deploy's, so both accept the same set. */
+export function buildProvisionInput(env: Partial<Record<string, string>>): ProvisionInput {
+  return {
+    host: validateVaultHost(env.VAULT_HOST ?? ''),
+    privateKey: env.VAULT_SSH_KEY,
+    knownHostsPath: resolve(APP_ROOT, '..', '..', '.github', 'known_hosts'),
+    sshKeyName: env.VAULT_SSH_KEY_NAME ?? DEFAULT_SSH_KEY_NAME,
+    remoteUser: env.REMOTE_USER ?? 'root',
+    stack: readStackSecrets(env),
+  }
+}
+
 export async function main(
   argv = process.argv.slice(2),
   env: Partial<Record<string, string>> = process.env,
@@ -1015,21 +1030,7 @@ export async function main(
     process.exit(1)
   }
 
-  await runProvision(
-    {
-      host: validateVaultHost(env.VAULT_HOST ?? ''),
-      privateKey: env.VAULT_SSH_KEY,
-      knownHostsPath: resolve(APP_ROOT, '..', '..', '.github', 'known_hosts'),
-      sshKeyName: env.VAULT_SSH_KEY_NAME ?? DEFAULT_SSH_KEY_NAME,
-      remoteUser: env.REMOTE_USER ?? 'root',
-      stack: {
-        githubClientId: env.VAULT_DEX_GITHUB_CLIENT_ID ?? '',
-        githubClientSecret: env.VAULT_DEX_GITHUB_CLIENT_SECRET ?? '',
-        oidcClientSecret: env.VAULT_OIDC_CLIENT_SECRET ?? '',
-      },
-    },
-    deps,
-  )
+  await runProvision(buildProvisionInput(env), deps)
 }
 
 if (import.meta.main) {

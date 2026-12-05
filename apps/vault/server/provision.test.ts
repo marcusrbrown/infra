@@ -3,8 +3,10 @@ import type {ProvisionDeps, ProvisionInput} from './provision'
 
 import {describe, expect, it} from 'bun:test'
 
+import {readInputs} from '../src/deploy'
 import {VAULT_DATA_DIRS, VAULT_SENTINEL_PATH, VAULT_VOLUME_MOUNT} from '../src/host'
 import {
+  buildProvisionInput,
   childEnv,
   FIREWALL_INBOUND_RULES,
   hardeningFiles,
@@ -244,6 +246,59 @@ describe('arguments and environment', () => {
         VAULT_OIDC_CLIENT_SECRET: 'x',
       }),
     ).toEqual([])
+  })
+})
+
+describe('stack inputs', () => {
+  const env = {
+    VAULT_HOST: HOST,
+    VAULT_DEX_GITHUB_CLIENT_ID: 'Iv1.testclientid0001',
+    VAULT_DEX_GITHUB_CLIENT_SECRET: GITHUB_SECRET,
+    VAULT_OIDC_CLIENT_SECRET: OIDC_SECRET,
+  }
+
+  it('are validated before any cloud resource or host is touched: a $ or a newline stops the run with no call at all', async () => {
+    for (const bad of ['dollar$0000000000000000000000000', 'new\nline0000000000000000000000']) {
+      const w = world()
+      const error = await runProvision({...INPUT, stack: {...INPUT.stack, oidcClientSecret: bad}}, w.deps).catch(
+        (error_: unknown) => error_,
+      )
+      expect(String(error), JSON.stringify(bad)).toContain('VAULT_OIDC_CLIENT_SECRET')
+      expect(String(error), JSON.stringify(bad)).not.toContain(bad)
+      expect(w.calls, JSON.stringify(bad)).toHaveLength(0)
+    }
+  })
+
+  it('are accepted or rejected exactly as the deploy does, value for value', () => {
+    const values = [
+      OIDC_SECRET,
+      'YmFzZTY0LXBhZGRlZC1zZWNyZXQtMDAwMDAwMDA=',
+      `  ${OIDC_SECRET}  `,
+      'dollar$0000000000000000000000000',
+      'new\nline0000000000000000000000',
+      'has space 000000000000000000000',
+      'hash#0000000000000000000000000000',
+      'short',
+      '',
+      'x'.repeat(200),
+    ]
+    for (const value of values) {
+      const vars = {...env, VAULT_OIDC_CLIENT_SECRET: value}
+      const settle = (run: () => string): string => {
+        try {
+          return run()
+        } catch {
+          return 'rejected'
+        }
+      }
+      const provisioned = settle(() => buildProvisionInput(vars).stack.oidcClientSecret)
+      const deployed = settle(() => readInputs({...vars, SSH_AUTH_SOCK: '/tmp/agent.sock'}).oidcClientSecret)
+      expect(provisioned, JSON.stringify(value)).toBe(deployed)
+    }
+    expect(
+      buildProvisionInput({...env, VAULT_OIDC_CLIENT_SECRET: 'YmFzZTY0LXBhZGRlZC1zZWNyZXQtMDAwMDAwMDA='}).stack
+        .oidcClientSecret,
+    ).toBe('YmFzZTY0LXBhZGRlZC1zZWNyZXQtMDAwMDAwMDA=')
   })
 })
 

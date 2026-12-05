@@ -30,6 +30,7 @@
 //   - a remote probe prints a sentinel and needs exit 0 plus a recognised sentinel; anything else fails closed
 
 import type {MaterializedIdentity} from '@marcusrbrown/infra-shared/server/droplet-helpers'
+import type {EnvLike, StackSecrets} from './inputs'
 import type {ControlDir, Runner} from './remote'
 import type {StoreState} from './stack'
 
@@ -38,6 +39,7 @@ import {resolve} from 'node:path'
 import {materializeIdentityFile} from '@marcusrbrown/infra-shared/server/droplet-helpers'
 
 import {validateVaultHost} from './host'
+import {readStackSecrets} from './inputs'
 import {makeControlDir, runStep, withRemote} from './remote'
 import {composeUp, loadStackFiles, probeStoreState, syncStack, verifyDataDirs, verifyVolume} from './stack'
 
@@ -60,35 +62,16 @@ export type DeployInputName = (typeof VAULT_DEPLOY_SECRETS)[number] | (typeof VA
 /** Ambient names the SSH child needs. They are not inputs and carry no secret. */
 const AMBIENT_ENV = ['PATH', 'HOME', 'SSH_AUTH_SOCK'] as const
 
-export type EnvLike = Readonly<Record<string, string | undefined>>
+export type {EnvLike}
 
-export interface DeployInputs {
+export interface DeployInputs extends StackSecrets {
   host: string
   /** The private key for CI. Unset in local mode, where `SSH_AUTH_SOCK` carries the identity. */
   sshKey: string | undefined
-  githubClientId: string
-  githubClientSecret: string
-  oidcClientSecret: string
 }
-
-/** The values go into `.env`, which compose interpolates, so `$`, quotes and whitespace are out. */
-const ENV_SAFE = /^[\w.~-]+$/
 
 function read(env: EnvLike, name: DeployInputName): string {
   return env[name]?.trim() ?? ''
-}
-
-function requireEnvSafe(env: EnvLike, name: DeployInputName, min: number, max = 128): string {
-  const value = read(env, name)
-  if (value === '') throw new Error(`${name} is required for deploy`)
-  // The value is never echoed: a malformed secret may be the wrong secret.
-  if (!ENV_SAFE.test(value)) {
-    throw new Error(`${name} must use only letters, digits and the characters . _ ~ - (it goes into the host .env)`)
-  }
-  if (value.length < min || value.length > max) {
-    throw new Error(`${name} must be ${min} to ${max} characters long`)
-  }
-  return value
 }
 
 /** Read and validate every input. Throws, naming the input and never its value, before any SSH argv exists. */
@@ -106,13 +89,7 @@ export function readInputs(env: EnvLike): DeployInputs {
     throw new Error('SSH context is required: set VAULT_SSH_KEY (CI) or run with SSH_AUTH_SOCK set (local)')
   }
 
-  return {
-    host,
-    sshKey: sshKey === '' ? undefined : sshKey,
-    githubClientId: requireEnvSafe(env, 'VAULT_DEX_GITHUB_CLIENT_ID', 8, 64),
-    githubClientSecret: requireEnvSafe(env, 'VAULT_DEX_GITHUB_CLIENT_SECRET', 16),
-    oidcClientSecret: requireEnvSafe(env, 'VAULT_OIDC_CLIENT_SECRET', 32),
-  }
+  return {host, sshKey: sshKey === '' ? undefined : sshKey, ...readStackSecrets(env)}
 }
 
 // ─── Dependencies ─────────────────────────────────────────────────────────────

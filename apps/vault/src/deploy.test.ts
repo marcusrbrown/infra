@@ -174,6 +174,11 @@ describe('the deploy inputs', () => {
     }
   })
 
+  it('accept base64 padding, which is literal in a compose .env value', () => {
+    const padded = 'YmFzZTY0LXBhZGRlZC1zZWNyZXQtMDAwMDAwMDA='
+    expect(readInputs({...ENV, VAULT_OIDC_CLIENT_SECRET: padded}).oidcClientSecret).toBe(padded)
+  })
+
   it('refuse a secret shorter than its floor', () => {
     expect(() => readInputs({...ENV, VAULT_OIDC_CLIENT_SECRET: 'short'})).toThrow('VAULT_OIDC_CLIENT_SECRET')
   })

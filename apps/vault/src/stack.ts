@@ -28,7 +28,7 @@ export interface StackInputs {
 
 /**
  * The `.env` the compose file reads. Compose interpolates `$` in it, so the deploy only accepts values made of
- * `[A-Za-z0-9._~-]` (see `readInputs`). It is written over SSH stdin, mode 0600, and lives on the root disk.
+ * `[A-Za-z0-9._~=-]` (see `readStackSecrets` in inputs.ts). It is written over SSH stdin, mode 0600, and lives on the root disk.
  */
 export function buildEnvFile(inputs: StackInputs): string {
   return `${[

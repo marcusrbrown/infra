@@ -25,6 +25,7 @@ The secret store at `vault.fro.bot`: OpenBao (the store), Dex (GitHub sign-in) a
 - Caddy aliases the public name on the compose network, because OpenBao validates Dex's issuer URL from inside it.
 - The droplet is `s-1vcpu-1gb` in `nyc1` (the PoC peak was 136 MiB for OpenBao and under 25% of 2 GiB for the whole stack). The volume is 5 GiB.
 - Swap and core dumps are off: the host holds unseal material in memory.
+- Port 22 is open to all sources, like the gateway and traces droplets, because the GitHub-hosted deploy runner connects from changing addresses. SSH is key-only (`PasswordAuthentication no`, root by key).
 
 ## THE 443 GATE
 
@@ -33,7 +34,7 @@ Docker-published ports bypass UFW, so UFW cannot keep 443 closed, and Caddy cann
 1. The cloud firewall (`vault-fw`) admits 22 only until the store is initialised. Provisioning adds 443 after init and reads the rules back to prove it.
 2. Caddy is in the compose `edge` profile. Without `--profile edge`, compose starts OpenBao and Dex and nothing public. Provisioning and the deploy start the profile only when the store is initialised.
 
-A store that is initialised while 443 is closed is not trusted: this run did not initialise it. The answer is to rebuild the droplet, never to continue.
+A store that is initialised while 443 is closed is not trusted: this run did not initialise it, so provisioning changes nothing and stops. The volume holds an initialised store, so it is preserved and inspected, not rebuilt: unseal it over loopback SSH and open 443 deliberately, or rebuild only if you know the volume is disposable. Provisioning advises a rebuild on its own only when this run formatted the volume. A failed or unexpected init is different: the store was empty before it, and the answer is to rebuild.
 
 ## PROVISIONING
 
@@ -47,11 +48,13 @@ Steps:
 
 1. Create the droplet, the volume (proved attached) and the firewall with port 22 only. Every step is safe to repeat.
 2. DNS preflight: `VAULT_HOST` must already resolve to the droplet. Create the A record, then run again.
-3. Pin the host keys into `.github/known_hosts`, then stop until the operator confirms their fingerprints against the DigitalOcean console. Everything after runs with `StrictHostKeyChecking=yes`.
-4. Harden the host, format and mount the volume by UUID, write the sentinel and the data directories, write the stack and start OpenBao and Dex.
-5. If the store is uninitialised: prove 443 is closed, run `bao operator init` (one share, threshold one) over loopback SSH, print the share and the root token once to the operator's terminal, open 443, start Caddy. If anything about init is unexpected (a failed exit, a second share, no root token), 443 stays closed and the answer is to rebuild.
+3. Pin the host keys into `.github/known_hosts` (every key type the host offers, as for the other droplets), then stop until the operator confirms the fingerprint of every one against the DigitalOcean console (`for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf "$f"; done`). Everything after runs with `StrictHostKeyChecking=yes`.
+4. Harden the host, format and mount the volume by UUID (a format runs only on a device `blkid` reports with no signature at all, and any other `blkid` status stops first), write the sentinel and the data directories, write the stack, stop and remove any running Caddy (and prove no container publishes 443), then start OpenBao and Dex. A rerun therefore takes Caddy down briefly until the end of the run.
+5. If the store is uninitialised: prove 443 is closed, run `bao operator init` (one share, threshold one) over loopback SSH, print the share and the root token once to the operator's terminal (stdout when stdin and stdout are both terminals, otherwise `/dev/tty`; with neither, provisioning stops before init), open 443, start Caddy. If anything about init is unexpected (a failed exit, a second share, no root token), 443 stays closed and the answer is to rebuild.
 
-The share and the root token go to the terminal only: never to a log, a file or a child process. The store is left sealed.
+The share and the root token go to the terminal only: never to a log, a file, a redirected stdout or a child process. Do not run provisioning with its output redirected. The store is left sealed.
+
+Provisioning reads the three Dex and OIDC secrets through the same reader as the deploy (`src/inputs.ts`) before it creates anything, so a value the deploy would refuse stops provisioning first.
 
 After provisioning, commit the updated `.github/known_hosts` and copy it byte-identical to `packages/cli/src/resources/known_hosts`. The vault host did not exist when this unit was written, so neither file carries a vault entry yet, and a CI deploy fails closed until they do.
 
@@ -61,15 +64,17 @@ After provisioning, commit the updated `.github/known_hosts` and copy it byte-id
 
 1. Validate every input before any SSH argv exists.
 2. Verify the volume is mounted and carries the sentinel, and that every data directory has its owner and mode. A missing volume stops the run.
-3. Write the compose file, the three service configs and the `.env`. The secrets travel over SSH stdin only.
+3. Write the compose file, the three service configs and the `.env`, each with its bytes, mode and owner (root). A file with the right bytes and the wrong mode or owner is rewritten. The secrets travel over SSH stdin only.
 4. `docker compose up -d` for OpenBao and Dex, then read the store state on the loopback.
-5. Recreate Dex (and Caddy when it runs) if its config changed. An OpenBao config change is not applied: a restart seals the store, so the deploy says so and leaves the restart to the operator.
+5. Recreate Dex (and Caddy when it runs) if its config file is newer than the running container. This is read from the host on every run (file mtime against the container's start time), not from what this run wrote, so a retry after a failed run still applies it. An OpenBao config change is not applied: a restart seals the store, so the deploy warns on every run until OpenBao has restarted, and leaves the restart to the operator.
 6. Start Caddy only when the store is initialised.
 7. Prune unused images (a failure only warns), read the state again, and check the public route answers as OpenBao.
 
+Compose and prune run under a remote `timeout` (300s and 120s), and the deploy job has `timeout-minutes: 30`, the same as `deploy-dashboard`.
+
 The deploy never initialises the store, never writes store data and never needs the root token. A deploy that restarts OpenBao (an image bump) leaves the store sealed and still succeeds: unsealing needs the operator's share. A sealed store is the expected state after a bump or a reboot.
 
-All SSH calls share one ControlPath socket (the host's UFW limits new connections to 6 per 30 seconds). Each remote probe prints a sentinel; a step needs exit 0 and a recognised sentinel, and anything else fails closed, naming the step and the exit code.
+All SSH calls share one ControlPath socket (the host's UFW limits new connections to 6 per 30 seconds). Each remote probe prints a sentinel; a step needs exit 0 and a recognised sentinel, and anything else fails closed, naming the step and the exit code. The store-state probe prints the `sys/seal-status` body and the deploy classifies it: both `initialized` and `sealed` must be booleans, and sealed or unsealed is claimed only with `initialized: true`.
 
 ## REQUIRED SECRETS AND VARIABLES
 

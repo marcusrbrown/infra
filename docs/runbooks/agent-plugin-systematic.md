@@ -145,7 +145,7 @@ Under each repository line the report summarizes the state of every `fro-bot/age
 
 ```text
     - .github/workflows/fro-bot.yaml job fro-bot step 1 "Wrapper" via .github/actions/two-agents/action.yml step 1 "Review": wired
-    - .github/workflows/fro-bot.yaml job fro-bot step 2 "Wrapper" via .github/actions/two-agents/action.yml step 2 "Triage": missing (no systematic-config input)
+    - .github/workflows/fro-bot.yaml job fro-bot step 1 "Wrapper" via .github/actions/two-agents/action.yml step 2 "Triage": missing (no systematic-config input)
 ```
 
 A composite step without a `name:` is identified by its position only (`step 3`).

@@ -421,7 +421,7 @@ describe('checkSystematicWiring', () => {
         })
         expect(workflow.steps[1]).toMatchObject({
           job: 'fro-bot',
-          stepOrdinal: 2,
+          stepOrdinal: 1,
           stepName: 'Run Fro Bot',
           uses: './.github/actions/two-agents',
           composite: '.github/actions/two-agents/action.yml',
@@ -429,6 +429,28 @@ describe('checkSystematicWiring', () => {
           wiring: {state: 'missing'},
         })
         expect(summarizeSystematicWiring(report)).toMatchObject({wired: 1, missing: 1})
+      })
+
+      it("gives every report from one workflow step that step's ordinal, and counts the next step after it", async () => {
+        const workflow = `${CALLER_OF_TWO_AGENT_STEPS}      - name: Direct
+        uses: fro-bot/agent@v0.161.1
+        with:
+          model: m
+`
+        const gh = createFakeGh({
+          '.github/workflows/fro-bot.yaml': workflow,
+          '.github/actions/two-agents/action.yml': COMPOSITE_TWO_AGENT_STEPS,
+        })
+
+        const report = await checkSystematicWiring('o/r', {runGh: gh.runGh})
+
+        const found = report.workflows[0]
+        if (found?.kind !== 'analyzed') throw new Error('expected an analyzed workflow')
+        expect(found.steps.map(step => [step.stepOrdinal, step.stepName, step.compositeStep?.name])).toEqual([
+          [1, 'Run Fro Bot', 'Review'],
+          [1, 'Run Fro Bot', 'Triage'],
+          [2, 'Direct', undefined],
+        ])
       })
 
       it('keeps the pin note on the step it belongs to', async () => {

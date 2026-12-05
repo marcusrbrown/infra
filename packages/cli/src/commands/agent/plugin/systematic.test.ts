@@ -1,5 +1,6 @@
 /// <reference types="bun" />
 
+import type {CommandResult} from '../setup-core/gh'
 import type {SystematicStepReport, SystematicWiringReport} from '../setup-core/workflow-analyzer'
 import type {SystematicSyncDeps, SystematicSyncOptions} from './systematic'
 
@@ -11,6 +12,7 @@ import {afterAll, afterEach, beforeAll, describe, expect, it, mock, spyOn} from 
 import {goke, GokeError, GokeProcessExit} from 'goke'
 
 import {createCapturedCtx, MockProcessExit} from '../../../lib/mcp-ctx-fixture'
+import {checkSystematicWiring} from '../setup-core/workflow-analyzer'
 import {
   agentPluginSystematicAction,
   countFailures,
@@ -715,7 +717,7 @@ describe('agentPluginSystematicAction', () => {
         'acme/one',
         reportOf(
           viaComposite(1, {ordinal: 1, name: 'Review'}, {state: 'wired'}),
-          viaComposite(2, {ordinal: 2, name: 'Triage'}, {state: 'missing'}),
+          viaComposite(1, {ordinal: 2, name: 'Triage'}, {state: 'missing'}),
         ),
       )
       const {ctx, captured} = createCapturedCtx()
@@ -726,7 +728,59 @@ describe('agentPluginSystematicAction', () => {
       expect(lines).toContain('  wiring: 1 wired, 1 missing')
       expect(lines).toContain(`    - ${WORKFLOW} job fro-bot step 1 "Wrapper" via ${COMPOSITE} step 1 "Review": wired`)
       expect(lines).toContain(
-        `    - ${WORKFLOW} job fro-bot step 2 "Wrapper" via ${COMPOSITE} step 2 "Triage": missing (no systematic-config input)`,
+        `    - ${WORKFLOW} job fro-bot step 1 "Wrapper" via ${COMPOSITE} step 2 "Triage": missing (no systematic-config input)`,
+      )
+    })
+
+    it('renders what the analyzer emits for one wrapper step that runs a wired and an unwired agent step', async () => {
+      const files: Record<string, string> = {
+        [WORKFLOW]: `name: Fro Bot
+on: [issues]
+jobs:
+  fro-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wrapper
+        uses: ./.github/actions/two-agents
+        with:
+          systematic-config: \${{ vars.FRO_BOT_SYSTEMATIC_CONFIG }}
+`,
+        [COMPOSITE]: `name: Two agents
+inputs:
+  systematic-config:
+    required: false
+runs:
+  using: composite
+  steps:
+    - name: Review
+      uses: fro-bot/agent@v0.161.1
+      with:
+        systematic-config: \${{ inputs.systematic-config }}
+    - name: Triage
+      uses: fro-bot/agent@v0.161.1
+`,
+      }
+      const runGh = async (args: string[]): Promise<CommandResult> => {
+        const path = (args.at(-1) ?? '').replace(/^\/repos\/[^/]+\/[^/]+\/contents\//, '').replace(/\?ref=.*$/, '')
+        if (path === '.github/workflows') {
+          return {stdout: JSON.stringify([{name: 'fro-bot.yaml', type: 'file'}]), stderr: '', exitCode: 0}
+        }
+        const content = files[path]
+        if (content === undefined) return {stdout: '', stderr: 'gh: Not Found (HTTP 404)', exitCode: 1}
+        return {stdout: content, stderr: '', exitCode: 0}
+      }
+      const map = await writeMap({'acme/one': 'mixed'})
+      const fake = createFake()
+      const deps = {...depsFor(fake), checkWiring: (repo: string) => checkSystematicWiring(repo, {runGh})}
+      const {ctx, captured} = createCapturedCtx()
+
+      await agentPluginSystematicAction(baseOptions(map), ctx, deps)
+
+      const lines = captured.stdout.join('\n').split('\n')
+      expect(lines).toContain('  wiring: 1 wired, 1 missing')
+      expect(lines).toContain(`    - ${WORKFLOW} job fro-bot step 1 "Wrapper" via ${COMPOSITE} step 1 "Review": wired`)
+      expect(lines).toContain(
+        `    - ${WORKFLOW} job fro-bot step 1 "Wrapper" via ${COMPOSITE} step 2 "Triage": missing (no systematic-config input)`,
       )
     })
 

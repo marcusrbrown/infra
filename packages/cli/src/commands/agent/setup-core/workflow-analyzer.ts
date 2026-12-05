@@ -185,7 +185,11 @@ export type SystematicRepoNote =
 export interface SystematicStepReport {
   workflow: string
   job: string
-  /** 1-based position among the workflow's agent steps (direct or composite), in document order. */
+  /**
+   * 1-based position of the workflow step among those that run the agent (directly or through a local
+   * composite), in document order. Every report from one composite step shares it; `compositeStep`
+   * tells them apart.
+   */
   stepOrdinal: number
   stepName?: string
   /** The step's `uses:` as written. */
@@ -602,6 +606,8 @@ export async function analyzeSystematicWorkflow(
   if (!parsed.success) return {kind: 'unknown', path, reason: 'unexpected workflow shape'}
 
   const reports: SystematicStepReport[] = []
+  // Workflow steps that run the agent so far; a composite with several agent steps is still one.
+  let callerOrdinal = 0
 
   for (const [job, jobBody] of Object.entries(parsed.data.jobs ?? {})) {
     const steps = parseSteps(document, ['jobs', job, 'steps'], jobBody.steps ?? [])
@@ -611,7 +617,7 @@ export async function analyzeSystematicWorkflow(
       const base = {
         workflow: path,
         job,
-        stepOrdinal: reports.length + 1,
+        stepOrdinal: callerOrdinal + 1,
         uses: step.uses ?? '',
         ...(step.name === undefined ? {} : {stepName: step.name}),
       }
@@ -626,6 +632,7 @@ export async function analyzeSystematicWorkflow(
           wiring,
           notes: [...pinNotes(step.uses, usesComment), ...unverifiedOwnConfigNotes(own, wiring)],
         })
+        callerOrdinal += 1
         continue
       }
 
@@ -636,6 +643,7 @@ export async function analyzeSystematicWorkflow(
         action.kind === 'unknown' ? action : await resolveComposite(action.dir, callerWith, fetchFile, [])
       if (resolution.kind === 'unknown') {
         reports.push({...base, wiring: {state: 'unknown', reason: resolution.reason}, notes: []})
+        callerOrdinal += 1
         continue
       }
 
@@ -645,13 +653,13 @@ export async function analyzeSystematicWorkflow(
         const wiring = result.wiring.state === 'unknown' ? result.wiring : resolveSeparate(result.wiring, own)
         reports.push({
           ...base,
-          stepOrdinal: reports.length + 1,
           composite: result.composite,
           compositeStep: {ordinal: result.ordinal, ...(result.name === undefined ? {} : {name: result.name})},
           wiring,
           notes: [...result.notes, ...unverifiedOwnConfigNotes(own, wiring)],
         })
       }
+      if (resolution.results.length > 0) callerOrdinal += 1
     }
   }
 

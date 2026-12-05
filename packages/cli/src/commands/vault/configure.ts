@@ -74,8 +74,19 @@ export interface ConfigureOptions {
 export const CHECKOUT_ONLY_MESSAGE =
   'vault configure runs from a marcusrbrown/infra checkout: `bun packages/cli/src/cli.ts vault configure …`'
 
-/** The child exits with this when `revoke-self` was sent and the root token's state is not known. */
+/**
+ * The command every hint tells the operator to run: `vault configure` needs `apps/vault`, which the published package
+ * does not ship, so a hint never says `infra vault configure`.
+ */
+const CONFIGURE_COMMAND = 'bun packages/cli/src/cli.ts vault configure'
+
+/** The child exits with this when the root token's state after `--revoke-root` is not known. */
 const EXIT_REVOKE_UNKNOWN = 3
+
+/** The child exits with this when the store answered 403 to the supplied token: it was rejected, nothing was sent. */
+const EXIT_TOKEN_REJECTED = 4
+
+const REVOKE_RERUN = `Run \`${CONFIGURE_COMMAND} --revoke-root\` again: a rerun either completes the revoke, or reports that the supplied token was rejected (HTTP 403).`
 
 /** `start` is for tests: where the walk up to the workspace root begins. */
 export function defaultConfigureDeps(start?: string): ConfigureDeps {
@@ -131,8 +142,7 @@ export function getConfigureEnv(source: Record<string, string | undefined>): Rec
   return {PATH: path, HOME: home, ...forwarded}
 }
 
-const NO_OPERATOR_SESSION =
-  'A later run needs the operator session (`infra login`), which does not exist yet: only the first run is available. Run `infra vault configure --root` with the init root token, or with a root token recovered from the unseal share.'
+const NO_OPERATOR_SESSION = `A later run needs the operator session (\`infra login\`), which does not exist yet: only the first run is available. Run \`${CONFIGURE_COMMAND} --root\` with the init root token, or with a root token recovered from the unseal share.`
 
 async function readRootToken(deps: ConfigureDeps, revoking: boolean): Promise<TokenResult> {
   if (!deps.isTty) {
@@ -221,13 +231,19 @@ export async function vaultConfigureAction(options: ConfigureOptions, deps: Conf
   if (options.revokeRoot) {
     if (exitCode === EXIT_REVOKE_UNKNOWN) {
       throw new Error(
-        `vault configure --revoke-root: exit code ${exitCode}, the outcome is unknown, as the message above says. Run \`infra vault configure --revoke-root\` again: it reports "already revoked" or completes the revoke.`,
+        `vault configure --revoke-root: exit code ${exitCode}, the outcome is unknown, as the message above says. ${REVOKE_RERUN}`,
+      )
+    }
+    if (exitCode === EXIT_TOKEN_REJECTED) {
+      // The script's own line says the supplied token was rejected and nothing was sent. Nothing is added about the real token.
+      throw new Error(
+        `vault configure --revoke-root: exit code ${exitCode}, the supplied token was rejected, as the message above says: see the message above for what it means.`,
       )
     }
     if (exitCode !== 1) {
       // A signal (above 128) or a crash can come after the revoke request was sent: no line from the script says what happened.
       throw new Error(
-        `vault configure --revoke-root ended unexpectedly (exit code ${exitCode}) without a final answer, so the root token's state is unknown. Run \`infra vault configure --revoke-root\` again: it reports "already revoked" or completes the revoke.`,
+        `vault configure --revoke-root ended unexpectedly (exit code ${exitCode}) without a final answer, so the root token's state is unknown. ${REVOKE_RERUN}`,
       )
     }
   }
@@ -257,7 +273,7 @@ export function registerVaultConfigure(cli: ReturnType<typeof goke>): void {
         .boolean()
         .default(false)
         .describe(
-          'Read the root token at a hidden prompt, revoke it (revoke-self) and confirm a 403. Does nothing else, and needs no --root beside it. It is safe to run again: if an earlier outcome was unknown, a rerun says the token is already revoked (HTTP 403) or completes the revoke.',
+          'Read the root token at a hidden prompt, revoke it (revoke-self) and confirm a 403. Does nothing else, and needs no --root beside it. It is safe to run again: a rerun completes the revoke, or reports that the supplied token was rejected (HTTP 403) and exits 4, which proves nothing about the real root token (it may be a mistyped token).',
         ),
     )
     .option(

@@ -335,10 +335,44 @@ describe('vaultConfigureAction --revoke-root', () => {
     )
     const message = (error as Error).message
     expect(message).toContain('exit code 3')
-    expect(message).toContain('infra vault configure --revoke-root')
-    expect(message).toMatch(/already revoked/)
-    expect(message).not.toMatch(/still valid|curl|X-Vault-Token|lookup-self/i)
+    expect(message).toContain('`bun packages/cli/src/cli.ts vault configure --revoke-root`')
+    expect(message).toMatch(/completes the revoke, or reports that the supplied token was rejected/)
+    expect(message).not.toMatch(/already revoked|still valid|curl|X-Vault-Token|lookup-self/i)
     expect(message).not.toContain(ROOT_TOKEN)
+  })
+
+  it('on exit 4 (the script rejected the supplied token) passes that through, exits non-success, and says nothing about the real token', async () => {
+    const {deps} = makeDeps({}, 4)
+    const error = await vaultConfigureAction(options({root: true, revokeRoot: true}), deps).catch(
+      (error_: unknown) => error_,
+    )
+    const message = (error as Error).message
+    expect(message).toContain('exit code 4')
+    expect(message).toContain('the supplied token was rejected')
+    expect(message).toContain('see the message above')
+    expect(message).not.toMatch(/already revoked|still valid|unknown|curl|X-Vault-Token/i)
+  })
+
+  it('every hint in a CLI message names the checkout command, never `infra vault configure`', async () => {
+    const messages: string[] = []
+    for (const code of [1, 3, 4, 137]) {
+      for (const flags of [{root: true}, {root: true, revokeRoot: true}, {root: true, reenrol: true}]) {
+        const {deps} = makeDeps({}, code)
+        const error = await vaultConfigureAction(options(flags), deps).catch((error_: unknown) => error_)
+        messages.push((error as Error).message)
+      }
+    }
+    const noSession = makeDeps()
+    messages.push(
+      ((await vaultConfigureAction(options(), noSession.deps).catch((error_: unknown) => error_)) as Error).message,
+    )
+    const text = messages.join('\n')
+    expect(text).not.toContain('infra vault configure')
+    const spans = [...text.matchAll(/`([^`]+)`/g)]
+      .map(match => match[1] ?? '')
+      .filter(span => span.includes('vault configure'))
+    expect(spans.length).toBeGreaterThanOrEqual(3)
+    for (const span of spans) expect(span, span).toStartWith('bun packages/cli/src/cli.ts vault configure')
   })
 
   it('treats a child killed by a signal (exit above 128) as unknown: it may have ended after the revoke was sent', async () => {
@@ -347,7 +381,7 @@ describe('vaultConfigureAction --revoke-root', () => {
       (error_: unknown) => error_,
     )
     expect((error as Error).message).toMatch(/unknown/i)
-    expect((error as Error).message).toContain('infra vault configure --revoke-root')
+    expect((error as Error).message).toContain('`bun packages/cli/src/cli.ts vault configure --revoke-root`')
     expect((error as Error).message).not.toMatch(/still valid|curl|X-Vault-Token/i)
   })
 

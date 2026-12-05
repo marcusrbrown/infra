@@ -31,7 +31,10 @@ function accessorsOf(body: unknown): string[] | undefined {
 
 export async function runRevokeAll(deps: RevokeAllDeps = {}): Promise<RevokeAllResult> {
   const store = deps.session ?? createSessionStore()
-  const opened = await openSession({tier: 'operator', command: 'auth revoke-all'}, {...deps, session: store})
+  const opened = await openSession(
+    {tier: 'operator', command: 'auth revoke-all', renew: false},
+    {...deps, session: store},
+  )
   if (!opened.ok) return {ok: false, message: opened.message}
   if (opened.session.kind !== 'store') {
     return {ok: false, message: '`infra auth revoke-all` is an operator command and does not run in GitHub Actions.'}

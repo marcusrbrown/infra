@@ -388,6 +388,47 @@ if (reason === undefined) {
       })
     })
 
+    it('renews an operator-policy token on release: the TTL grows as time passes, is capped at the maximum, and a lapsed token is only refused', async () => {
+      // A 12 second TTL under a 15 second maximum stands in for the role's 1 hour under 8 hours.
+      const token = await issue('auth/token/create', {
+        policies: ['operator'],
+        ttl: '12s',
+        explicit_max_ttl: '15s',
+        no_parent: true,
+      })
+      const remaining = async () =>
+        ((await withToken(token)('GET', 'auth/token/lookup-self')).body as {data: {ttl: number}}).data.ttl
+      const release = async () => {
+        const outcome = await openSession(
+          {tier: 'operator', command: 'gateway deploy'},
+          {env, fetch: toLoopback, session: holding(token).store, home},
+        )
+        if (!outcome.ok || outcome.session.kind !== 'store') throw new Error('expected a store session')
+        return outcome.session
+      }
+
+      await Bun.sleep(4000)
+      const before = await remaining()
+      expect(before).toBeLessThanOrEqual(9)
+      const renewed = await release()
+      expect(renewed.renewal.state).toBe('renewed')
+      const after = await remaining()
+      expect(after).toBeGreaterThan(before)
+      // The maximum binds: a full renewal would give 12 seconds, and only about 11 are left under the cap.
+      expect(after).toBeLessThan(12)
+
+      // At the maximum a renewal still succeeds (capped) and the command can run.
+      const atMax = await release()
+      expect(atMax.renewal.state).toBe('renewed')
+      expect((await atMax.api('GET', 'kv/data/config/hosts')).kind).toBe('reply')
+
+      // Past the maximum the token is gone: the renewal fails quietly and the command's own request is refused.
+      await Bun.sleep(13_000)
+      const lapsed = await release()
+      expect(lapsed.renewal).toEqual({state: 'failed'})
+      expect(await lapsed.api('GET', 'kv/data/config/hosts')).toMatchObject({kind: 'reply', status: 403})
+    }, 60_000)
+
     it('makes no helper call and no store request under GITHUB_ACTIONS=true', async () => {
       const session = fakeSessionStore()
       const requests: string[] = []

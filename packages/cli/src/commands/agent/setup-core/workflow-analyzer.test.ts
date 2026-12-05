@@ -861,6 +861,145 @@ runs:
     })
   })
 
+  describe('a repository that runs its own action (uses: ./)', () => {
+    // The shape of fro-bot/agent's root action.yaml: a node action that declares the systematic-config input.
+    const ROOT_AGENT_ACTION = `name: Fro Bot Agent
+inputs:
+  github-token:
+    required: true
+  systematic-config:
+    required: false
+runs:
+  using: node24
+  main: dist/main.js
+`
+    // eslint-disable-next-line no-template-curly-in-string -- GitHub Actions expression
+    const WIRING_LINE = '          systematic-config: ${{ vars.FRO_BOT_SYSTEMATIC_CONFIG }}\n'
+    const selfStep = (withLines: string): string => `name: Fro Bot
+on: [issues]
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run Fro Bot
+        uses: ./
+        with:
+          github-token: x
+${withLines}`
+
+    it('reports a wired step when the root action declares the input and the step passes the variable', async () => {
+      const gh = createFakeGh({
+        '.github/workflows/fro-bot.yaml': selfStep(WIRING_LINE),
+        'action.yaml': ROOT_AGENT_ACTION,
+      })
+
+      const report = await checkSystematicWiring('fro-bot/agent', {runGh: gh.runGh})
+
+      const step = onlyStep(report)
+      expect(step).toMatchObject({uses: './', stepName: 'Run Fro Bot', wiring: {state: 'wired'}})
+      expect(step.composite).toBeUndefined()
+      expect(step.notes).toEqual([])
+    })
+
+    it('reports a missing step, with a local-action note, when the step does not pass the input', async () => {
+      const gh = createFakeGh({
+        '.github/workflows/fro-bot.yaml': selfStep(''),
+        'action.yml': ROOT_AGENT_ACTION,
+      })
+
+      const report = await checkSystematicWiring('fro-bot/agent', {runGh: gh.runGh})
+
+      const step = onlyStep(report)
+      expect(step.wiring).toEqual({state: 'missing'})
+      expect(step.notes).toEqual([{kind: 'local-action'}])
+      expect(describeSystematicNote({kind: 'local-action'})).toContain('local action')
+    })
+
+    it('counts a self-action step beside a pinned cross-repo step as two agent steps', async () => {
+      const dispatch = `      - name: Run Fro Bot (cross-repo dispatch)
+        uses: fro-bot/agent@f69d2efdd346531825749faea71d2462c01ef263 # v0.161.1
+        with:
+${WIRING_LINE}`
+      const gh = createFakeGh({
+        '.github/workflows/fro-bot.yaml': selfStep(WIRING_LINE) + dispatch,
+        'action.yaml': ROOT_AGENT_ACTION,
+      })
+
+      const report = await checkSystematicWiring('fro-bot/agent', {runGh: gh.runGh})
+
+      const workflow = report.workflows[0]
+      if (workflow?.kind !== 'analyzed') throw new Error('expected an analyzed workflow')
+      expect(workflow.steps.map(step => [step.stepOrdinal, step.uses, step.wiring.state])).toEqual([
+        [1, './', 'wired'],
+        [2, 'fro-bot/agent@f69d2efdd346531825749faea71d2462c01ef263', 'wired'],
+      ])
+      expect(summarizeSystematicWiring(report)).toMatchObject({wired: 2, missing: 0})
+    })
+
+    it('does not treat a root action that does not declare the input as an agent step', async () => {
+      const gh = createFakeGh({
+        '.github/workflows/ci.yaml': selfStep(''),
+        'action.yaml': 'name: Some tool\nruns:\n  using: node24\n  main: dist/main.js\n',
+      })
+
+      const report = await checkSystematicWiring('o/r', {runGh: gh.runGh})
+
+      expect(report.workflows).toEqual([])
+    })
+
+    it('still follows a composite root action that declares the input', async () => {
+      const gh = createFakeGh({
+        '.github/workflows/fro-bot.yaml': selfStep(''),
+        'action.yml': `name: Wrapper
+inputs:
+  systematic-config:
+    required: false
+runs:
+  using: composite
+  steps:
+    - name: Run agent
+      uses: fro-bot/agent@v0.161.1
+      with:
+        systematic-config: \${{ inputs.systematic-config }}
+`,
+      })
+
+      const report = await checkSystematicWiring('o/r', {runGh: gh.runGh})
+
+      expect(onlyStep(report)).toMatchObject({composite: 'action.yml', wiring: {state: 'missing'}})
+      expect(onlyStep(report).notes).toEqual([])
+    })
+
+    it('reads runs.using case-insensitively, so a root composite with `using: Composite` is still followed', async () => {
+      const gh = createFakeGh({
+        '.github/workflows/fro-bot.yaml': selfStep(WIRING_LINE),
+        'action.yml': `name: Wrapper
+inputs:
+  systematic-config:
+    required: false
+runs:
+  using: ' Composite '
+  steps:
+    - name: Run agent
+      uses: fro-bot/agent@v0.161.1
+      with:
+        systematic-config: \${{ inputs.systematic-config }}
+`,
+      })
+
+      const report = await checkSystematicWiring('o/r', {runGh: gh.runGh})
+
+      const workflow = report.workflows[0]
+      if (workflow?.kind !== 'analyzed') throw new Error('expected an analyzed workflow')
+      expect(workflow.steps).toHaveLength(1)
+      expect(workflow.steps[0]).toMatchObject({
+        composite: 'action.yml',
+        compositeStep: {ordinal: 1, name: 'Run agent'},
+        wiring: {state: 'wired'},
+      })
+    })
+  })
+
   describe('intentionally separate', () => {
     it('reports separate when an earlier step writes systematic.jsonc into the OpenCode config dir', async () => {
       const gh = createFakeGh({

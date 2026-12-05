@@ -134,6 +134,7 @@ describe.skipIf(SKIP_REASON !== '')(`Touch ID helper against a temporary keychai
   const TOKEN = 'hvs.keychain-test-token-not-real'
   let work = ''
   let keychain = ''
+  let otherKeychain = ''
   let testBinary = ''
   let productionBinary = ''
   let originalSearchList: string[] = []
@@ -190,13 +191,16 @@ describe.skipIf(SKIP_REASON !== '')(`Touch ID helper against a temporary keychai
     work = mkdtempSync(join(tmpdir(), 'infra-kc-'))
     originalSearchList = await searchList()
     keychain = join(work, 'helper-test.keychain-db')
-    for (const argv of [
-      ['security', 'create-keychain', '-p', 'testpw', keychain],
-      ['security', 'set-keychain-settings', '-t', '3600', keychain],
-      ['security', 'unlock-keychain', '-p', 'testpw', keychain],
-    ]) {
-      const result = await run(argv)
-      if (result.exitCode !== 0) throw new Error(`${argv[1]} failed: ${result.stderr}`)
+    otherKeychain = join(work, 'helper-test-other.keychain-db')
+    for (const file of [keychain, otherKeychain]) {
+      for (const argv of [
+        ['security', 'create-keychain', '-p', 'testpw', file],
+        ['security', 'set-keychain-settings', '-t', '3600', file],
+        ['security', 'unlock-keychain', '-p', 'testpw', file],
+      ]) {
+        const result = await run(argv)
+        if (result.exitCode !== 0) throw new Error(`${argv[1]} failed: ${result.stderr}`)
+      }
     }
     // `create-keychain` adds the file to the user's search list. The helper opens it by path, so put the list back now.
     await run(['security', 'list-keychains', '-d', 'user', '-s', ...originalSearchList])
@@ -210,7 +214,9 @@ describe.skipIf(SKIP_REASON !== '')(`Touch ID helper against a temporary keychai
   }, 240_000)
 
   afterAll(async () => {
-    if (keychain !== '') await run(['security', 'delete-keychain', keychain])
+    for (const file of [keychain, otherKeychain]) {
+      if (file !== '') await run(['security', 'delete-keychain', file])
+    }
     if (originalSearchList.length > 0) {
       await run(['security', 'list-keychains', '-d', 'user', '-s', ...originalSearchList])
     }
@@ -229,7 +235,13 @@ describe.skipIf(SKIP_REASON !== '')(`Touch ID helper against a temporary keychai
     })
 
     it('compiles out every test hook, which the test build keeps', () => {
-      const hooks = ['INFRA_TEST_AUTH', 'INFRA_TEST_KEYCHAIN', 'INFRA_TEST_PREFLIGHT', 'INFRA_TEST_FAIL_WRITE']
+      const hooks = [
+        'INFRA_TEST_AUTH',
+        'INFRA_TEST_KEYCHAIN',
+        'INFRA_TEST_PREFLIGHT',
+        'INFRA_TEST_FAIL_WRITE',
+        'INFRA_TEST_REMOVE_BEFORE_WRITE',
+      ]
       const production = readFileSync(productionBinary).toString('latin1')
       const test = readFileSync(testBinary).toString('latin1')
       for (const name of hooks) {
@@ -330,6 +342,54 @@ describe.skipIf(SKIP_REASON !== '')(`Touch ID helper against a temporary keychai
       expect(outcome.ok === false && outcome.failure.kind).toBe('not-trusted')
       expect((await run([planter, 'read', keychain, service])).stdout.trim()).toBe('shared-value')
       await run([planter, 'delete', keychain, service])
+    })
+
+    describe('a replacement write only ever updates the item that was inspected', () => {
+      const ours = 'hvs.ours'
+      const planted = 'planted-value'
+
+      // The same item name in two keychains, as a default search list can hold it: one the helper made and one
+      // another binary planted. `order` is the search order the helper sees.
+      async function plantTwoMatches(order: 'ours-first' | 'planted-first') {
+        const approved = wrapper({INFRA_TEST_AUTH: 'approve'})
+        const service = serviceNameOf(testBinary)
+        const planter = await buildPlanter()
+        await run([planter, 'delete', otherKeychain, service])
+        await approved.clear()
+        await approved.store(ours)
+        expect((await run([planter, 'add', otherKeychain, service, planted])).exitCode).toBe(0)
+        const both = order === 'ours-first' ? `${keychain}:${otherKeychain}` : `${otherKeychain}:${keychain}`
+        return {approved, service, planter, both}
+      }
+
+      for (const order of ['ours-first', 'planted-first'] as const) {
+        it(`refuses with exit 22 and changes neither item (${order})`, async () => {
+          const {approved, service, planter, both} = await plantTwoMatches(order)
+          const aclBefore = await aclOf(service)
+          const raw = await run([testBinary, 'store'], {
+            env: rawEnv({INFRA_TEST_KEYCHAIN: both}),
+            stdin: 'hvs.intruder',
+          })
+          expect(raw.exitCode).toBe(HELPER_EXIT.notTrusted)
+
+          expect((await run([planter, 'read', otherKeychain, service])).stdout.trim()).toBe(planted)
+          expect(await approved.release('run infra keychain test')).toEqual({ok: true, token: ours})
+          expect(await aclOf(service)).toBe(aclBefore)
+          await run([planter, 'delete', otherKeychain, service])
+        })
+      }
+    })
+
+    it('fails closed, with no add, when the inspected item disappears before the write', async () => {
+      const approved = wrapper({INFRA_TEST_AUTH: 'approve'})
+      await approved.clear()
+      await approved.store('hvs.old')
+      const racing = wrapper({INFRA_TEST_AUTH: 'approve', INFRA_TEST_REMOVE_BEFORE_WRITE: '1'})
+      const outcome = await racing.store('hvs.new')
+      expect(outcome.ok).toBe(false)
+      const after = await approved.release('run infra keychain test')
+      expect(after.ok === false && after.failure.kind).toBe('no-session')
+      await approved.store(TOKEN)
     })
 
     it('releases nothing when the prompt is denied or cancelled', async () => {

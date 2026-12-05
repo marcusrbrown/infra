@@ -1,5 +1,22 @@
 # @marcusrbrown/infra
 
+## 0.31.0
+
+### Minor Changes
+
+- New command `agent plugin systematic` publishes a named Systematic routing profile from your `~/.config/opencode/systematic.jsonc` as each named repository's `FRO_BOT_SYSTEMATIC_CONFIG` variable, so Fro Bot runs route subagents to the profile's models. Pass `--repo OWNER/REPO` (repeatable, or a comma list) and `--profile NAME`; both are required, and a run missing either exits 1 with a usage error before any `gh` call. The command keeps no repository-to-profile mapping and takes no mapping file. It checks every payload against Systematic's published config schema, the provider allowlist (`--providers`, default `anthropic,openai`) and model-id format before the first write, writes only on a difference, reads each value back, and reports whether each `fro-bot/agent` step passes `systematic-config` from the variable. `--plan` reports without writing. It never edits a repository's workflows. Interactive `agent setup` now offers the same profile for the repository being set up; the picker lists your profiles and defaults to skip. ([#2226](https://github.com/marcusrbrown/infra/pull/2226))
+  
+  The minimum Bun is now 1.3.6, the first release with `Bun.JSONC`, which the command uses to read your config.
+- Add `infra vault status`, `infra vault unseal` and `infra vault deploy` for the new OpenBao secret store. `vault status` reads the store's public HTTPS endpoint and reports whether it is reachable, sealed or unsealed, and whether its audit device can write; it needs no token and is available over `infra mcp`. `vault unseal` takes the unseal share at a hidden prompt (or on standard input when there is no terminal) and sends it over HTTPS only; it is not available over `infra mcp`. `vault deploy` triggers the Deploy Vault workflow, or with `--local` runs the deploy script with only the named deploy inputs and no `.env` file; it is not available over `infra mcp` either. `VAULT_HOST` overrides the default store name `vault.fro.bot`. The hidden prompt that `traces reader backend` uses now lives in a shared helper. ([#2223](https://github.com/marcusrbrown/infra/pull/2223))
+
+- Add `vault configure` (checkout only) to apply the secret store's configuration from code: the OIDC sign-in role bound to the numeric GitHub user ID, login MFA (TOTP), the operator, status and snapshot policies, the SSH CA roles, the status and snapshot token roles, and the non-secret host names. It runs from a `marcusrbrown/infra` checkout only (`bun packages/cli/src/cli.ts vault configure …`); the published package does not ship `apps/vault`. The first run (`--root`) reads the init root token at a hidden prompt, puts login MFA in force before the OIDC role exists, applies everything, and enrols the operator's TOTP, showing the seed once on the terminal only. It leaves the root token valid: `--revoke-root` revokes it as a separate step once a login with the TOTP code works, and confirms a 403. `--reenrol` destroys and regenerates the TOTP secret for a seed that never arrived. Later runs make no writes when nothing drifted, but need the operator session, which is not available yet. The command is not available over `infra mcp`. `--rotate-oidc-secret` writes a rotated OIDC client secret. ([#2230](https://github.com/marcusrbrown/infra/pull/2230))
+
+### Patch Changes
+
+- The package now ships the Swift source for a small Touch ID helper (`native/touchid-helper/main.swift`). It is groundwork for `infra login` and no command uses it yet. When a later release needs it, the CLI compiles it on first use with the Xcode Command Line Tools, signs it ad hoc and caches it under `~/.local/share/infra/touchid-helper/`. The helper keeps a session in the macOS Keychain, releases it only after Touch ID, and refuses without any prompt in an SSH session, with the screen locked or with no sensor. ([#2220](https://github.com/marcusrbrown/infra/pull/2220))
+
+- Pin the vault.fro.bot host keys so vault deploys connect with strict host-key checking. ([#2227](https://github.com/marcusrbrown/infra/pull/2227))
+
 ## 0.30.12
 
 ### Patch Changes

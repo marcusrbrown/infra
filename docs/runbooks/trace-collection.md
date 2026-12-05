@@ -397,6 +397,7 @@ The consumers:
 | --- | --- | --- |
 | `systematic` | the Actions secret `TRACES_READER_TOKEN` in `marcusrbrown/systematic` | `traces reader add systematic --repo marcusrbrown/systematic` |
 | `fro-bot-audit` | the Actions secret `TRACES_READER_TOKEN` in `fro-bot/.github` | `traces reader add fro-bot-audit --repo fro-bot/.github` |
+| `fro-bot-agent` | the Actions secret `TRACES_READER_TOKEN` in `fro-bot/agent` | `traces reader add fro-bot-agent --repo fro-bot/agent` |
 | `workstation` | `~/.config/infra/traces-reader-workstation.token` (mode 0600) | `traces reader add workstation` |
 
 The gate's limits (`apps/traces/reader-gate/constants.ts`). They are starting values:
@@ -504,16 +505,17 @@ Run these in order the first time. A failure at any step stops the rollout befor
 
    Success: `<consumer>: ... revoked: ... answered 401 for it on both routes`, then `No reader token remains. The file holds one void line, so the gate accepts nothing.`
 
-6. **Issue the three consumers.**
+6. **Issue the four consumers.**
 
    ```bash
    bunx @marcusrbrown/infra traces reader add systematic --repo marcusrbrown/systematic
    bunx @marcusrbrown/infra traces reader add fro-bot-audit --repo fro-bot/.github
+   bunx @marcusrbrown/infra traces reader add fro-bot-agent --repo fro-bot/agent
    bunx @marcusrbrown/infra traces reader add workstation
    bunx @marcusrbrown/infra traces reader list
    ```
 
-   `list` must show the three consumers with one fingerprint each. The first two set the Actions secret `TRACES_READER_TOKEN` through `gh secret set` on stdin and need a `gh` login that can write secrets on those repositories.
+   `list` must show the four consumers with one fingerprint each. The first three set the Actions secret `TRACES_READER_TOKEN` through `gh secret set` on stdin and need a `gh` login that can write secrets on those repositories.
 
 7. **Configure the workstation and run the success question.** Add the two servers from the [Consumer contract](#consumer-contract) to the local OpenCode config, with the workstation token file. With no tunnel open, ask: which tools did each subagent call last week, how often did they fail, and what were the cache-read counts. The answer must come from both stores: Langfuse for content and tool errors, Tempo and Prometheus for structure and metrics.
 
@@ -642,7 +644,7 @@ The snapshot also brings back the two backend credentials as they were: a Viewer
    - **`installed` or `placeholder`**: nothing is pending. Go on.
 3. In the Langfuse UI, create a new Viewer key. Run `bunx @marcusrbrown/infra traces reader backend langfuse` and paste it. The pair the host held before becomes `.previous`. Delete **every other Viewer key** in the API keys list, and run `bunx @marcusrbrown/infra traces reader backend langfuse --confirm-old-revoked`.
 4. `bunx @marcusrbrown/infra traces reader backend status` must show both `installed`.
-5. After `--reopen-ports`, reissue the three consumers ([Rollout order](#rollout-order), step 6) and replace the secrets and the workstation file.
+5. After `--reopen-ports`, reissue the four consumers ([Rollout order](#rollout-order), step 6) and replace the secrets and the workstation file.
 
 ### Error answers
 
@@ -694,7 +696,7 @@ A `502` or `503` with no JSON body comes from Caddy, not the gate: the gate cont
 
 ### Consumer contract
 
-This is what a repository or a workstation session must do to read traces. The consumer repositories (`marcusrbrown/systematic` and `fro-bot/.github`) add their own workflow and configuration from this section.
+This is what a repository or a workstation session must do to read traces. The consumer repositories (`marcusrbrown/systematic`, `fro-bot/.github` and `fro-bot/agent`) add their own workflow and configuration from this section.
 
 **Access is read-only.** The routes allow reads and nothing else. A consumer reads traces and writes its findings to its own issues and pull requests. It never writes into Langfuse, Tempo or Prometheus.
 

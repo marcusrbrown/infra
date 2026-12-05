@@ -1,14 +1,16 @@
-import {mkdtempSync, rmSync} from 'node:fs'
+import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
 import {
+  FAKE_ORIGIN,
   fakeSessionStore,
   fakeStore,
   forbiddenFetch,
   refusal,
   SESSION_TOKEN_TEXT,
+  sessionToken,
   unreachableFetch,
 } from './__fixtures__/fakes'
 import {createTransport, describeReply, openSession} from './client'
@@ -32,6 +34,7 @@ function writeToken(consumer: string, expiresInDays: number): void {
     {
       version: 1,
       consumer,
+      origin: ORIGIN,
       accessor: 'accessor-0001',
       token: 'hvs.status-token-for-tests-00000001',
       issuedAt: new Date(NOW.getTime() - 10 * DAY).toISOString(),
@@ -90,7 +93,7 @@ describe('openSession: operator tier', () => {
     })
     const outcome = await openSession(
       {tier: 'operator', command: 'gateway deploy'},
-      {env: {}, fetch: network.fetch, session: session.store, home, now: () => NOW},
+      {env: {VAULT_HOST: 'vault.example.test'}, fetch: network.fetch, session: session.store, home, now: () => NOW},
     )
     expect(outcome).toMatchObject({ok: false, reason: 'login-required'})
     if (!outcome.ok) expect(outcome.message).toContain('infra login')
@@ -102,7 +105,7 @@ describe('openSession: operator tier', () => {
     const session = fakeSessionStore({release: refusal('denied')})
     const outcome = await openSession(
       {tier: 'operator', command: 'gateway deploy'},
-      {env: {}, fetch: network.fetch, session: session.store, home, now: () => NOW},
+      {env: {VAULT_HOST: 'vault.example.test'}, fetch: network.fetch, session: session.store, home, now: () => NOW},
     )
     expect(outcome).toMatchObject({ok: false, reason: 'presence'})
     expect(network.calls()).toBe(0)
@@ -125,11 +128,149 @@ describe('openSession: operator tier', () => {
   })
 })
 
+describe('openSession: a credential is bound to the vault that issued it', () => {
+  const OTHER = 'https://other.example.test'
+  const env = {VAULT_HOST: 'vault.example.test'}
+  const open = (
+    tier: 'operator' | 'status',
+    store: ReturnType<typeof fakeStore>,
+    session = fakeSessionStore(),
+    extra: {consumer?: string} = {},
+  ) =>
+    openSession(
+      {tier, command: 'gateway deploy', ...extra},
+      {env, fetch: store.fetch, session: session.store, home, now: () => NOW},
+    )
+
+  describe('operator tier', () => {
+    it('sends nothing, not even the renewal, when the session came from another vault', async () => {
+      const store = fakeStore({})
+      const session = fakeSessionStore({release: {ok: true, token: sessionToken(), origin: OTHER}})
+      const outcome = await open('operator', store, session)
+      expect(outcome).toMatchObject({ok: false, reason: 'origin-mismatch'})
+      expect(!outcome.ok && outcome.message).toContain(
+        `session was issued by ${OTHER}, but VAULT_HOST resolves to ${ORIGIN}: log in again, or unset VAULT_HOST`,
+      )
+      expect(store.calls).toEqual([])
+      expect(store.renewals).toEqual([])
+      expect(store.unrouted).toEqual([])
+    })
+
+    it('sends nothing for a session from a different host with the same registrable look', async () => {
+      const store = fakeStore({})
+      const session = fakeSessionStore({
+        release: {ok: true, token: sessionToken(), origin: 'https://vault.example.test.evil.test'},
+      })
+      expect(await open('operator', store, session)).toMatchObject({ok: false, reason: 'origin-mismatch'})
+      expect([...store.calls, ...store.renewals]).toEqual([])
+    })
+
+    it('works, renews and reports the origin when the session came from this vault', async () => {
+      const store = fakeStore({'POST auth/token/renew-self': {status: 200, body: {auth: {lease_duration: 3600}}}})
+      const outcome = await open('operator', store)
+      if (!outcome.ok || outcome.session.kind !== 'store') throw new Error('expected a store session')
+      expect(outcome.session.origin).toBe(FAKE_ORIGIN)
+      expect(outcome.session.renewal).toEqual({state: 'renewed', seconds: 3600})
+      expect(store.renewals).toHaveLength(1)
+    })
+
+    it('refuses an item the helper returned in a format this CLI does not read, with `infra login` guidance and no request', async () => {
+      const store = fakeStore({})
+      const session = fakeSessionStore({
+        release: refusal(
+          'session-unusable',
+          'The stored session is in a format this CLI does not read. Run `infra login`.',
+        ),
+      })
+      const outcome = await open('operator', store, session)
+      expect(outcome).toMatchObject({ok: false, reason: 'login-required'})
+      expect(!outcome.ok && outcome.message).toContain('infra login')
+      expect([...store.calls, ...store.renewals]).toEqual([])
+    })
+  })
+
+  describe('status tier', () => {
+    it('sends nothing when the token file came from another vault, and says to reissue it', async () => {
+      writeStatusToken(
+        statusTokenPath(home, 'workstation'),
+        {
+          version: 1,
+          consumer: 'workstation',
+          origin: OTHER,
+          accessor: 'accessor-0001',
+          token: 'hvs.status-token-for-tests-00000001',
+          issuedAt: new Date(NOW.getTime() - DAY).toISOString(),
+          expiresAt: new Date(NOW.getTime() + 60 * DAY).toISOString(),
+        },
+        {replace: false},
+      )
+      const store = fakeStore({})
+      const outcome = await open('status', store)
+      expect(outcome).toMatchObject({ok: false, reason: 'origin-mismatch'})
+      expect(!outcome.ok && outcome.message).toContain(
+        `status token was issued by ${OTHER}, but VAULT_HOST resolves to ${ORIGIN}`,
+      )
+      expect(!outcome.ok && outcome.message).toContain('infra auth status-token issue --consumer workstation --replace')
+      expect(!outcome.ok && outcome.message).toContain('or unset VAULT_HOST')
+      expect([...store.calls, ...store.renewals]).toEqual([])
+    })
+
+    it('refuses a file with no recorded origin, with the reissue command, and sends nothing', async () => {
+      mkdirSync(join(home, '.config', 'infra'), {recursive: true, mode: 0o700})
+      writeFileSync(
+        statusTokenPath(home, 'workstation'),
+        JSON.stringify({
+          version: 1,
+          consumer: 'workstation',
+          accessor: 'accessor-0001',
+          token: 'hvs.status-token-for-tests-00000001',
+          issuedAt: new Date(NOW.getTime() - DAY).toISOString(),
+          expiresAt: new Date(NOW.getTime() + 60 * DAY).toISOString(),
+        }),
+        {mode: 0o600},
+      )
+      const store = fakeStore({})
+      const outcome = await open('status', store)
+      expect(outcome).toMatchObject({ok: false, reason: 'status-token-unusable'})
+      expect(!outcome.ok && outcome.message).toContain('no recorded origin')
+      expect(!outcome.ok && outcome.message).toContain('infra auth status-token issue --consumer workstation --replace')
+      expect([...store.calls, ...store.renewals]).toEqual([])
+    })
+
+    it('works, and reports the origin, when the file came from this vault', async () => {
+      writeToken('workstation', 60)
+      const store = fakeStore({'GET kv/data/config/hosts': {status: 200, body: {data: {data: {}}}}})
+      const outcome = await open('status', store)
+      if (!outcome.ok || outcome.session.kind !== 'store') throw new Error('expected a store session')
+      expect(outcome.session.origin).toBe(ORIGIN)
+      await outcome.session.api('GET', 'kv/data/config/hosts')
+      expect(store.calls).toHaveLength(1)
+    })
+  })
+
+  it('makes no helper call and no request in GitHub Actions, whatever the origin', async () => {
+    const store = fakeStore({})
+    const session = fakeSessionStore()
+    const outcome = await openSession(
+      {tier: 'operator', command: 'x'},
+      {
+        env: {GITHUB_ACTIONS: 'true', VAULT_HOST: 'other.example.test'},
+        fetch: store.fetch,
+        session: session.store,
+        home,
+      },
+    )
+    expect(outcome).toEqual({ok: true, session: {kind: 'actions'}})
+    expect(session.calls).toEqual([])
+    expect([...store.calls, ...store.renewals]).toEqual([])
+  })
+})
+
 describe('openSession: renewal on release', () => {
   const operator = (store: ReturnType<typeof fakeStore>, session = fakeSessionStore(), extra: {renew?: boolean} = {}) =>
     openSession(
       {tier: 'operator', command: 'gateway deploy', ...extra},
-      {env: {}, fetch: store.fetch, session: session.store, home, now: () => NOW},
+      {env: {VAULT_HOST: 'vault.example.test'}, fetch: store.fetch, session: session.store, home, now: () => NOW},
     )
 
   it('renews the released token after Touch ID, so the session slides, and writes nothing back to the Keychain', async () => {
@@ -183,7 +324,13 @@ describe('openSession: renewal on release', () => {
   it('keeps using the token when the store cannot be reached for the renewal', async () => {
     const outcome = await openSession(
       {tier: 'operator', command: 'gateway deploy'},
-      {env: {}, fetch: unreachableFetch, session: fakeSessionStore().store, home, now: () => NOW},
+      {
+        env: {VAULT_HOST: 'vault.example.test'},
+        fetch: unreachableFetch,
+        session: fakeSessionStore().store,
+        home,
+        now: () => NOW,
+      },
     )
     expect(outcome.ok && outcome.session.kind === 'store' ? outcome.session.renewal : undefined).toEqual({
       state: 'failed',
@@ -215,7 +362,13 @@ describe('openSession: renewal on release', () => {
     const store = fakeStore({})
     const outcome = await openSession(
       {tier: 'status', command: 'status'},
-      {env: {}, fetch: store.fetch, session: fakeSessionStore().store, home, now: () => NOW},
+      {
+        env: {VAULT_HOST: 'vault.example.test'},
+        fetch: store.fetch,
+        session: fakeSessionStore().store,
+        home,
+        now: () => NOW,
+      },
     )
     expect(outcome.ok && outcome.session.kind === 'store' ? outcome.session.renewal : undefined).toEqual({
       state: 'skipped',
@@ -228,7 +381,7 @@ describe('openSession: renewal on release', () => {
     await openSession(
       {tier: 'operator', command: 'x'},
       {
-        env: {},
+        env: {VAULT_HOST: 'vault.example.test'},
         fetch: store.fetch,
         session: fakeSessionStore({release: refusal('denied')}).store,
         home,
@@ -244,7 +397,13 @@ describe('openSession: bind', () => {
     const store = fakeStore({'GET kv/data/config/hosts': {status: 200, body: {data: {data: {}}}}})
     const outcome = await openSession(
       {tier: 'operator', command: 'auth status-token issue'},
-      {env: {}, fetch: store.fetch, session: fakeSessionStore().store, home, now: () => NOW},
+      {
+        env: {VAULT_HOST: 'vault.example.test'},
+        fetch: store.fetch,
+        session: fakeSessionStore().store,
+        home,
+        now: () => NOW,
+      },
     )
     if (!outcome.ok || outcome.session.kind !== 'store') throw new Error('expected a store session')
     await outcome.session.bind('hvs.some-other-token-0000001')('GET', 'kv/data/config/hosts')
@@ -258,7 +417,13 @@ describe('openSession: status tier', () => {
     const session = fakeSessionStore()
     const outcome = await openSession(
       {tier: 'status', command: 'status'},
-      {env: {}, fetch: forbiddenFetch().fetch, session: session.store, home, now: () => NOW},
+      {
+        env: {VAULT_HOST: 'vault.example.test'},
+        fetch: forbiddenFetch().fetch,
+        session: session.store,
+        home,
+        now: () => NOW,
+      },
     )
     expect(outcome.ok).toBe(true)
     if (!outcome.ok || outcome.session.kind !== 'store') throw new Error('expected a store session')
@@ -271,7 +436,13 @@ describe('openSession: status tier', () => {
     writeToken('mcp', 60)
     const outcome = await openSession(
       {tier: 'status', command: 'status', consumer: 'mcp'},
-      {env: {}, fetch: forbiddenFetch().fetch, session: fakeSessionStore().store, home, now: () => NOW},
+      {
+        env: {VAULT_HOST: 'vault.example.test'},
+        fetch: forbiddenFetch().fetch,
+        session: fakeSessionStore().store,
+        home,
+        now: () => NOW,
+      },
     )
     expect(outcome.ok).toBe(true)
   })
@@ -280,14 +451,26 @@ describe('openSession: status tier', () => {
     writeToken('workstation', 14)
     const near = await openSession(
       {tier: 'status', command: 'status'},
-      {env: {}, fetch: forbiddenFetch().fetch, session: fakeSessionStore().store, home, now: () => NOW},
+      {
+        env: {VAULT_HOST: 'vault.example.test'},
+        fetch: forbiddenFetch().fetch,
+        session: fakeSessionStore().store,
+        home,
+        now: () => NOW,
+      },
     )
     expect(near.ok && near.session.kind === 'store' ? near.session.warning : undefined).toContain('14 days')
     rmSync(statusTokenPath(home, 'workstation'))
     writeToken('workstation', 15)
     const far = await openSession(
       {tier: 'status', command: 'status'},
-      {env: {}, fetch: forbiddenFetch().fetch, session: fakeSessionStore().store, home, now: () => NOW},
+      {
+        env: {VAULT_HOST: 'vault.example.test'},
+        fetch: forbiddenFetch().fetch,
+        session: fakeSessionStore().store,
+        home,
+        now: () => NOW,
+      },
     )
     expect(far.ok && far.session.kind === 'store' ? far.session.warning : 'x').toBeUndefined()
   })
@@ -296,7 +479,13 @@ describe('openSession: status tier', () => {
     const network = forbiddenFetch()
     const outcome = await openSession(
       {tier: 'status', command: 'status'},
-      {env: {}, fetch: network.fetch, session: fakeSessionStore().store, home, now: () => NOW},
+      {
+        env: {VAULT_HOST: 'vault.example.test'},
+        fetch: network.fetch,
+        session: fakeSessionStore().store,
+        home,
+        now: () => NOW,
+      },
     )
     expect(outcome).toMatchObject({ok: false, reason: 'no-status-token'})
     if (!outcome.ok) expect(outcome.message).toContain('infra auth status-token issue')
@@ -308,7 +497,13 @@ describe('openSession: status tier', () => {
     const network = forbiddenFetch()
     const outcome = await openSession(
       {tier: 'status', command: 'status'},
-      {env: {}, fetch: network.fetch, session: fakeSessionStore().store, home, now: () => NOW},
+      {
+        env: {VAULT_HOST: 'vault.example.test'},
+        fetch: network.fetch,
+        session: fakeSessionStore().store,
+        home,
+        now: () => NOW,
+      },
     )
     expect(outcome).toMatchObject({ok: false, reason: 'status-token-expired'})
     expect(network.calls()).toBe(0)

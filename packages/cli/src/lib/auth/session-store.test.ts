@@ -3,9 +3,13 @@ import type {PresenceRequest, SessionToken} from './session-store'
 import {readFileSync} from 'node:fs'
 import {join, relative, resolve} from 'node:path'
 import {describe, expect, it} from 'bun:test'
+import {needsLogin} from './helper'
 import {createSessionStore, parseSessionToken, presenceReason} from './session-store'
 
 const RAW_TOKEN = 'hvs.CAESIExampleTokenValueNotReal'
+const ORIGIN = 'https://vault.fro.bot'
+/** The Keychain value: a versioned envelope, so the session carries the vault that issued it. */
+const ENVELOPE = `{"v":1,"origin":"${ORIGIN}","token":"${RAW_TOKEN}"}`
 
 function mustParse(raw: string): SessionToken {
   const token = parseSessionToken(raw)
@@ -42,7 +46,7 @@ function fakeHelper(replies: {release?: ReleaseOutcome; confirm?: ConfirmOutcome
     },
     async release(reason) {
       calls.push({verb: 'release', arg: reason})
-      return replies.release ?? {ok: true, token: RAW_TOKEN}
+      return replies.release ?? {ok: true, token: ENVELOPE}
     },
     async confirm(reason) {
       calls.push({verb: 'confirm', arg: reason})
@@ -117,7 +121,7 @@ describe('release', () => {
   it('returns the token only after the helper released it, and passes the reason', async () => {
     const {helper, calls} = fakeHelper()
     const outcome = await createSessionStore(helper).release({command: 'gateway deploy', target: 'gateway'})
-    expect(outcome).toEqual({ok: true, token: SESSION_TOKEN})
+    expect(outcome).toEqual({ok: true, token: SESSION_TOKEN, origin: ORIGIN})
     expect(calls).toEqual([{verb: 'release', arg: 'run infra gateway deploy on gateway'}])
   })
 
@@ -142,14 +146,41 @@ describe('release', () => {
     }
   })
 
-  it('refuses a release whose token is malformed, without echoing it', async () => {
-    for (const bad of [`${RAW_TOKEN}\n`, 'two words', '\u0000']) {
-      const {helper} = fakeHelper({release: {ok: true, token: bad}})
-      const outcome = await createSessionStore(helper).release({command: 'x'})
-      expect(outcome.ok).toBe(false)
-      if (!outcome.ok) expect(outcome.failure.kind).toBe('helper-error')
-      expect(JSON.stringify(outcome)).not.toContain(bad.trim() || 'never')
-    }
+  const wrap = (fields: Record<string, unknown>) => JSON.stringify({v: 1, origin: ORIGIN, token: RAW_TOKEN, ...fields})
+
+  it.each([
+    ['a token with a trailing newline', wrap({token: `${RAW_TOKEN}\n`})],
+    ['a token with a space', wrap({token: 'two words'})],
+    ['a token with a control character', wrap({token: '\u0000'})],
+    ['an empty token', wrap({token: ''})],
+    ['a token that is not a string', wrap({token: 7})],
+    ['no token', JSON.stringify({v: 1, origin: ORIGIN})],
+    ['no origin', JSON.stringify({v: 1, token: RAW_TOKEN})],
+    ['no version', JSON.stringify({origin: ORIGIN, token: RAW_TOKEN})],
+    ['another version', wrap({v: 2})],
+    ['a string version', wrap({v: '1'})],
+    ['an extra field', wrap({extra: true})],
+    ['plain HTTP', wrap({origin: 'http://vault.fro.bot'})],
+    ['an origin with a path', wrap({origin: `${ORIGIN}/v1`})],
+    ['an origin with a port', wrap({origin: `${ORIGIN}:8200`})],
+    ['an origin with credentials', wrap({origin: 'https://user@vault.fro.bot'})],
+    ['an upper-case origin', wrap({origin: 'https://VAULT.fro.bot'})],
+    ['an IP origin', wrap({origin: 'https://10.0.0.1'})],
+    ['an origin that is not a string', wrap({origin: 7})],
+    ['JSON that is not an object', '"just a string"'],
+    ['JSON null', 'null'],
+    ['an array', JSON.stringify([1, ORIGIN, RAW_TOKEN])],
+    ['text that is not JSON', 'not json at all'],
+    ['a bare token from before origins were recorded', RAW_TOKEN],
+  ])('refuses a stored item with %s, without echoing it, with `infra login` guidance', async (_name, stored) => {
+    const {helper} = fakeHelper({release: {ok: true, token: stored}})
+    const outcome = await createSessionStore(helper).release({command: 'x'})
+    expect(outcome.ok).toBe(false)
+    if (outcome.ok) return
+    expect(outcome.failure.kind).toBe('session-unusable')
+    expect(needsLogin(outcome.failure)).toBe(true)
+    expect(outcome.failure.message).toContain('infra login')
+    expect(JSON.stringify(outcome)).not.toContain(RAW_TOKEN)
   })
 
   it('keeps no copy: every release asks the helper again', async () => {
@@ -183,15 +214,54 @@ describe('confirm', () => {
 })
 
 describe('save and clear', () => {
-  it('stores the parsed token through the helper', async () => {
+  it('stores the parsed token and its origin through the helper as one versioned envelope', async () => {
     const {helper, calls} = fakeHelper()
-    expect(await createSessionStore(helper).save(SESSION_TOKEN)).toEqual({ok: true})
-    expect(calls).toEqual([{verb: 'store', arg: RAW_TOKEN}])
+    expect(await createSessionStore(helper).save(SESSION_TOKEN, ORIGIN)).toEqual({ok: true})
+    expect(calls).toEqual([{verb: 'store', arg: ENVELOPE}])
   })
+
+  it('writes an envelope that is printable ASCII with no spaces and fits the helper limit, and reads back as written', async () => {
+    const {helper, calls} = fakeHelper()
+    await createSessionStore(helper).save(SESSION_TOKEN, ORIGIN)
+    const stored = calls[0]?.arg ?? ''
+    expect(stored).toMatch(/^[\u0021-\u007E]+$/)
+    expect(stored.length).toBeLessThanOrEqual(8192)
+    const {helper: reading} = fakeHelper({release: {ok: true, token: stored}})
+    expect(await createSessionStore(reading).release({command: 'x'})).toEqual({
+      ok: true,
+      token: SESSION_TOKEN,
+      origin: ORIGIN,
+    })
+  })
+
+  it('round-trips a token that contains a quote and a backslash', async () => {
+    const token = mustParse(String.raw`hvs.a"b\c`)
+    const {helper, calls} = fakeHelper()
+    await createSessionStore(helper).save(token, ORIGIN)
+    const {helper: reading} = fakeHelper({release: {ok: true, token: calls[0]?.arg ?? ''}})
+    expect(await createSessionStore(reading).release({command: 'x'})).toMatchObject({ok: true, token})
+  })
+
+  it('refuses a session that does not fit the helper limit, without calling the helper', async () => {
+    const {helper, calls} = fakeHelper()
+    const outcome = await createSessionStore(helper).save(mustParse('a'.repeat(8192)), ORIGIN)
+    expect(outcome.ok === false && outcome.failure.kind).toBe('usage')
+    expect(calls).toEqual([])
+  })
+
+  it.each(['http://vault.fro.bot', 'https://vault.fro.bot/v1', 'vault.fro.bot', '', 'https://VAULT.fro.bot'])(
+    'refuses to record the origin %j, without calling the helper',
+    async origin => {
+      const {helper, calls} = fakeHelper()
+      const outcome = await createSessionStore(helper).save(SESSION_TOKEN, origin)
+      expect(outcome.ok === false && outcome.failure.kind).toBe('usage')
+      expect(calls).toEqual([])
+    },
+  )
 
   it('reports a failed store, and the caller keeps the old session', async () => {
     const {helper} = fakeHelper({store: refusal('keychain-error')})
-    const outcome = await createSessionStore(helper).save(SESSION_TOKEN)
+    const outcome = await createSessionStore(helper).save(SESSION_TOKEN, ORIGIN)
     expect(outcome.ok === false && outcome.failure.kind).toBe('keychain-error')
   })
 

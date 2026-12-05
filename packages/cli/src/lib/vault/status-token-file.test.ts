@@ -30,6 +30,7 @@ import {
   type StatusTokenRecord,
 } from './status-token-file'
 
+const ORIGIN = 'https://vault.example.test'
 const NOW = new Date('2026-12-05T12:00:00Z')
 const DAY = 86_400_000
 
@@ -45,6 +46,7 @@ function record(expiresInDays: number, overrides: Partial<StatusTokenRecord> = {
   return {
     version: 1,
     consumer: 'workstation',
+    origin: ORIGIN,
     accessor: 'accessor-0001',
     token: 'hvs.status-token-for-tests-00000001',
     issuedAt: new Date(NOW.getTime() - DAY).toISOString(),
@@ -150,6 +152,59 @@ describe('peekAccessor', () => {
     writeStatusToken(path, record(90), {replace: false})
     writeFileSync(path, '{"accessor":"x"}', {mode: 0o600})
     expect(peekAccessor(path)).toBeUndefined()
+  })
+})
+
+describe('the recorded origin', () => {
+  const path = () => statusTokenPath(home, 'workstation')
+  const legacy = () => {
+    const {origin: _origin, ...rest} = record(90)
+    return rest
+  }
+  const writeRaw = (value: unknown) => {
+    mkdirSync(join(home, '.config', 'infra'), {recursive: true, mode: 0o700})
+    writeFileSync(path(), JSON.stringify(value), {mode: 0o600})
+  }
+
+  it('is written with the token and read back', () => {
+    writeStatusToken(path(), record(90), {replace: false})
+    expect(JSON.parse(readFileSync(path(), 'utf8'))).toMatchObject({origin: ORIGIN})
+    const read = readStatusToken(path(), NOW)
+    expect(read.ok && read.record.origin).toBe(ORIGIN)
+  })
+
+  it('makes a file without one `no-origin`, so the client can say to issue the token again', () => {
+    writeRaw(legacy())
+    expect(readStatusToken(path(), NOW)).toEqual({ok: false, reason: 'no-origin'})
+  })
+
+  it('is `no-origin` for a lapsed legacy file too: the format is the first thing wrong', () => {
+    const {origin: _origin, ...rest} = record(-3)
+    writeRaw(rest)
+    expect(readStatusToken(path(), NOW)).toEqual({ok: false, reason: 'no-origin'})
+  })
+
+  it.each([
+    ['plain HTTP', 'http://vault.example.test'],
+    ['a path', 'https://vault.example.test/v1'],
+    ['an empty string', ''],
+    ['a number', 7],
+  ])('refuses a file whose origin is %s as invalid', (_name, origin) => {
+    writeRaw({...record(90), origin})
+    expect(readStatusToken(path(), NOW)).toEqual({ok: false, reason: 'invalid'})
+  })
+
+  it('refuses to write a record with no valid origin, and leaves no file', () => {
+    expect(() =>
+      writeStatusToken(path(), record(90, {origin: 'http://vault.example.test'}), {replace: false}),
+    ).toThrow()
+    expect(() => writeStatusToken(path(), legacy() as unknown as StatusTokenRecord, {replace: false})).toThrow()
+    expect(() => readFileSync(path())).toThrow()
+  })
+
+  it('still lets rotation and revocation read the accessor of a legacy file', () => {
+    writeRaw(legacy())
+    expect(peekAccessor(path())).toBe('accessor-0001')
   })
 })
 

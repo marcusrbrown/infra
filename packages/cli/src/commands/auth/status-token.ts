@@ -160,7 +160,16 @@ export async function runStatusTokenIssue(options: IssueOptions, deps: StatusTok
   try {
     writeStatusToken(
       path,
-      {version: 1, consumer, accessor, token: auth.client_token, issuedAt: now.toISOString(), expiresAt},
+      {
+        version: 1,
+        consumer,
+        // The vault that issued it, so the client never sends the token to another one.
+        origin: opened.session.origin,
+        accessor,
+        token: auth.client_token,
+        issuedAt: now.toISOString(),
+        expiresAt,
+      },
       {replace},
     )
   } catch (error) {
@@ -426,7 +435,7 @@ export function registerStatusToken(cli: ReturnType<typeof goke>): void {
   cli
     .command(
       'auth status-token issue',
-      `Issue a read-only status token for a consumer and write it to ~/.config/infra/status-token-<consumer>.json (0600). It lives ${STATUS_TOKEN_DAYS} days, is not renewable, and survives the end of your session. It is never printed. Needs the operator session (Touch ID). With --replace: issue, prove, write, then revoke the old token.`,
+      `Issue a read-only status token for a consumer and write it to ~/.config/infra/status-token-<consumer>.json (0600). It lives ${STATUS_TOKEN_DAYS} days, is not renewable, and survives the end of your session. It records the vault that issued it, and is refused when VAULT_HOST resolves to another one. It is never printed. Needs the operator session (Touch ID). With --replace: issue, prove, write, then revoke the old token.`,
     )
     .option('--consumer [name]', z.string().describe(`Who reads the token: workstation (default) or mcp. Lower-case.`))
     .option('--replace', 'Rotate an existing token file: the old token is revoked only after the new one is proven.')

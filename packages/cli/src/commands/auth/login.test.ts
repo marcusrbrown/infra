@@ -322,6 +322,37 @@ describe('runLogin', () => {
     expect(h.store.calls.find(call => call.path === 'auth/token/revoke-self')?.token).toBe(NEW_TOKEN)
   })
 
+  it('records the origin that issued the session next to the token, and writes nothing else', async () => {
+    const h = harness()
+    const result = await runLogin(h.deps)
+    expect(result.ok).toBe(true)
+    expect(h.session.saved).toEqual([NEW_TOKEN])
+    expect(h.session.savedOrigins).toEqual(['https://vault.example.test'])
+  })
+
+  it('records the origin of the host the sign-in went to, not a default', async () => {
+    const h = harness({
+      env: {VAULT_HOST: 'vault.other.test'},
+      routes: {
+        'POST auth/oidc/oidc/auth_url': {
+          status: 200,
+          body: {data: {auth_url: 'https://vault.other.test/dex/auth?client_id=openbao&state=state-abc'}},
+        },
+      },
+    })
+    await runLogin({
+      ...h.deps,
+      fetch: (url, init) => h.store.fetch(String(url).replace('vault.other.test', 'vault.example.test'), init),
+    })
+    expect(h.session.savedOrigins).toEqual(['https://vault.other.test'])
+  })
+
+  it('records no origin when no token is stored', async () => {
+    const h = harness({code: ''})
+    await runLogin(h.deps)
+    expect(h.session.savedOrigins).toEqual([])
+  })
+
   it('arms the listener with the sign-in state before the browser opens, so only that callback counts', async () => {
     const h = harness()
     await runLogin(h.deps)

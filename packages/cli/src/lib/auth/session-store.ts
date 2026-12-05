@@ -1,4 +1,7 @@
 import type {ConfirmOutcome, HelperFailure, TouchIdHelper} from './helper'
+import {z} from 'zod'
+
+import {isVaultOrigin} from '../vault/origin'
 import {createTouchIdHelper} from './helper'
 
 /**
@@ -66,12 +69,48 @@ export function presenceReason(request: PresenceRequest): PresenceReason {
   return capped as PresenceReason
 }
 
-export type SessionReleaseOutcome = {ok: true; token: SessionToken} | {ok: false; failure: HelperFailure}
+/**
+ * What the Keychain item holds: a small versioned envelope, so a session carries the vault that issued it. The helper
+ * stores an opaque string (1 to 8192 bytes), so the envelope is compact JSON with a printable-ASCII, space-free body.
+ * Anything that is not exactly this shape is refused: a bare token from before origins were recorded, another version,
+ * an extra field, an origin that is not `https://<valid host>`.
+ */
+const sessionEnvelope = z.strictObject({
+  v: z.literal(1),
+  origin: z.string().refine(isVaultOrigin),
+  token: z.string(),
+})
+
+const UNUSABLE: HelperFailure = {
+  kind: 'session-unusable',
+  message:
+    'The stored session is not in the format this CLI reads (it predates recorded origins, or it is damaged), so it was not used. Run `infra login`.',
+}
+
+/** Parse, don't validate: the envelope becomes a token and its origin, or nothing. Never echoes what it was given. */
+function parseEnvelope(raw: string): {token: SessionToken; origin: string} | undefined {
+  let json: unknown
+  try {
+    json = JSON.parse(raw)
+  } catch {
+    return undefined
+  }
+  const parsed = sessionEnvelope.safeParse(json)
+  if (!parsed.success) return undefined
+  const token = parseSessionToken(parsed.data.token)
+  return token === undefined ? undefined : {token, origin: parsed.data.origin}
+}
+
+export type SessionReleaseOutcome =
+  {ok: true; token: SessionToken; origin: string} | {ok: false; failure: HelperFailure}
 
 export interface SessionStore {
-  /** Replaces this helper build's stored session. A failure leaves the caller's old session as it was. */
-  save: (token: SessionToken) => Promise<ConfirmOutcome>
-  /** Touch ID, then the token. Not cached: every call asks again. */
+  /**
+   * Replaces this helper build's stored session with the token and the origin that issued it. A failure leaves the
+   * caller's old session as it was.
+   */
+  save: (token: SessionToken, origin: string) => Promise<ConfirmOutcome>
+  /** Touch ID, then the token and the origin that issued it. Not cached: every call asks again. */
   release: (request: PresenceRequest) => Promise<SessionReleaseOutcome>
   /** Touch ID only. Releases nothing. */
   confirm: (request: PresenceRequest) => Promise<ConfirmOutcome>
@@ -81,19 +120,22 @@ export interface SessionStore {
 
 export function createSessionStore(helper: TouchIdHelper = createTouchIdHelper()): SessionStore {
   return {
-    save: token => helper.store(token),
+    async save(token, origin) {
+      if (!isVaultOrigin(origin)) {
+        return {ok: false, failure: {kind: 'usage', message: 'The session origin is not an https vault origin.'}}
+      }
+      const envelope = JSON.stringify({v: 1, origin, token})
+      if (envelope.length > MAX_TOKEN_BYTES) {
+        return {ok: false, failure: {kind: 'usage', message: 'The session is too large for the Keychain item.'}}
+      }
+      return helper.store(envelope)
+    },
     async release(request) {
       const outcome = await helper.release(presenceReason(request))
       if (!outcome.ok) return outcome
-      const token = parseSessionToken(outcome.token)
-      if (token === undefined) {
-        // Never echo what came back.
-        return {
-          ok: false,
-          failure: {kind: 'helper-error', message: 'The stored session is not a valid token. Run `infra login`.'},
-        }
-      }
-      return {ok: true, token}
+      // Never echo what came back.
+      const session = parseEnvelope(outcome.token)
+      return session === undefined ? {ok: false, failure: UNUSABLE} : {ok: true, ...session}
     },
     async confirm(request) {
       return helper.confirm(presenceReason(request))

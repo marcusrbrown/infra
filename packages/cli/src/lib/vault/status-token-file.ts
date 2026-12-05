@@ -13,10 +13,15 @@ import {
 import {dirname, join} from 'node:path'
 import {z} from 'zod'
 
+import {isVaultOrigin} from './origin'
+
 /**
  * The status token on this workstation: one 0600 JSON file per consumer under `~/.config/infra/`. It holds the token
  * plus its accessor and its issue and expiry times, so `status-token list` can show age and expiry and the client can
  * warn before the token lapses. A status token is non-renewable and lives 90 days.
+ *
+ * It also records the origin of the vault that issued it, and the client refuses to send the token anywhere else. A file
+ * with no origin (written before origins were recorded) is refused too: it cannot show where it may be sent.
  */
 
 export const STATUS_TOKEN_DAYS = 90
@@ -34,11 +39,15 @@ export function isConsumerName(name: string): boolean {
 const recordSchema = z.object({
   version: z.literal(1),
   consumer: z.string().regex(CONSUMER_PATTERN),
+  origin: z.string().refine(isVaultOrigin),
   accessor: z.string().min(1).max(256),
   token: z.string().regex(TOKEN_PATTERN),
   issuedAt: z.iso.datetime(),
   expiresAt: z.iso.datetime(),
 })
+
+/** A record without its origin: the format of a file written before origins were recorded. */
+const legacyRecordSchema = recordSchema.omit({origin: true})
 
 export type StatusTokenRecord = z.infer<typeof recordSchema>
 
@@ -48,7 +57,7 @@ export function statusTokenPath(home: string, consumer: string): string {
 
 export type ReadStatusToken =
   | {ok: true; record: StatusTokenRecord}
-  | {ok: false; reason: 'missing' | 'unreadable' | 'invalid' | 'insecure-mode' | 'expired'}
+  | {ok: false; reason: 'missing' | 'unreadable' | 'invalid' | 'insecure-mode' | 'no-origin' | 'expired'}
 
 /**
  * Reads and checks the file. A file other users can read is refused, as ssh refuses such a key, and nothing read from a
@@ -70,7 +79,11 @@ export function readStatusToken(path: string, now: Date): ReadStatusToken {
     return {ok: false, reason: 'invalid'}
   }
   const parsed = recordSchema.safeParse(raw)
-  if (!parsed.success) return {ok: false, reason: 'invalid'}
+  if (!parsed.success) {
+    // A well-formed record that only lacks `origin` is an older file: say so, so the operator knows to issue it again.
+    const hasOrigin = typeof raw === 'object' && raw !== null && 'origin' in raw
+    return {ok: false, reason: !hasOrigin && legacyRecordSchema.safeParse(raw).success ? 'no-origin' : 'invalid'}
+  }
   if (Date.parse(parsed.data.expiresAt) <= now.getTime()) return {ok: false, reason: 'expired'}
   return {ok: true, record: parsed.data}
 }
@@ -195,7 +208,8 @@ export function expiryWarning(record: StatusTokenRecord, now: Date): string | un
  */
 export function peekAccessor(path: string): string | undefined {
   try {
-    const parsed = recordSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')))
+    // The legacy shape: a file with no origin can still be rotated or revoked, which is how its token gets ended.
+    const parsed = legacyRecordSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')))
     return parsed.success ? parsed.data.accessor : undefined
   } catch {
     return undefined

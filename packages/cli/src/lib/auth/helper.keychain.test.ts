@@ -1,5 +1,5 @@
 import type {TouchIdHelper} from './helper'
-import {copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
@@ -88,6 +88,48 @@ print(status == errSecSuccess ? "READ-OK" : "read status=\(status)")
 print("delete status=\(SecItemDelete(base as CFDictionary))")
 `
 
+/**
+ * Creates items the way another application would: an ACL trusting only the planter, plus any extra paths.
+ *   planter add <keychain> <service> <value> [trusted path...]   planter read|delete <keychain> <service>
+ */
+const PLANTER_SOURCE = String.raw`
+import Foundation
+import Security
+SecKeychainSetUserInteractionAllowed(false)
+let args = CommandLine.arguments
+var kc: SecKeychain?
+SecKeychainOpen(args[2], &kc)
+let base: [String: Any] = [
+  kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: args[3],
+  kSecAttrAccount as String: "operator", kSecMatchSearchList as String: [kc!],
+]
+switch args[1] {
+case "add":
+  var apps: [SecTrustedApplication] = []
+  for path in [nil] + args.dropFirst(5).map({ Optional($0) }) {
+    var app: SecTrustedApplication?
+    SecTrustedApplicationCreateFromPath(path, &app)
+    apps.append(app!)
+  }
+  var access: SecAccess?
+  SecAccessCreate("planted" as CFString, apps as CFArray, &access)
+  var query = base
+  query[kSecMatchSearchList as String] = nil
+  query[kSecUseKeychain as String] = kc!
+  query[kSecValueData as String] = Data(args[4].utf8)
+  query[kSecAttrAccess as String] = access!
+  exit(SecItemAdd(query as CFDictionary, nil) == errSecSuccess ? 0 : 1)
+case "read":
+  var query = base
+  query[kSecReturnData as String] = true
+  var result: CFTypeRef?
+  let status = SecItemCopyMatching(query as CFDictionary, &result)
+  print(status == errSecSuccess ? String(data: result as! Data, encoding: .utf8)! : "status=\(status)")
+default:
+  print("delete status=\(SecItemDelete(base as CFDictionary))")
+}
+`
+
 describe.skipIf(SKIP_REASON !== '')(`Touch ID helper against a temporary keychain (${SKIP_REASON || 'macOS'})`, () => {
   const TOKEN = 'hvs.keychain-test-token-not-real'
   let work = ''
@@ -115,9 +157,33 @@ describe.skipIf(SKIP_REASON !== '')(`Touch ID helper against a temporary keychai
     }
   }
 
+  /** The item's access-control section from `security dump-keychain`, which never decrypts the value. */
+  async function aclOf(service: string): Promise<string> {
+    const {stdout} = await run(['security', 'dump-keychain', '-a', keychain])
+    const block = stdout.split(/^keychain: /m).find(candidate => candidate.includes(`"svce"<blob>="${service}"`))
+    if (block === undefined) throw new Error(`no item named ${service}`)
+    return block.slice(block.indexOf('access:'))
+  }
+
   /** Attributes only: asks the system whether an item of that name exists, and never decrypts it. */
   async function itemExists(service: string): Promise<boolean> {
     return (await run(['security', 'find-generic-password', '-s', service, keychain])).exitCode === 0
+  }
+
+  /** Builds and ad-hoc signs the planter once. */
+  async function buildPlanter(): Promise<string> {
+    const binary = join(work, 'planter')
+    if (existsSync(binary)) return binary
+    const source = join(work, 'planter.swift')
+    writeFileSync(source, PLANTER_SOURCE)
+    const env = {PATH: process.env.PATH ?? '/usr/bin', HOME: process.env.HOME ?? ''}
+    const compiled = await run(['swiftc', '-suppress-warnings', '-O', source, '-o', binary, '-framework', 'Security'], {
+      env,
+    })
+    if (compiled.exitCode !== 0) throw new Error(compiled.stderr)
+    const signed = await run(['codesign', '--force', '--sign', '-', '--identifier', 'dev.mrbrown.test-planter', binary])
+    if (signed.exitCode !== 0) throw new Error(signed.stderr)
+    return binary
   }
 
   beforeAll(async () => {
@@ -163,13 +229,14 @@ describe.skipIf(SKIP_REASON !== '')(`Touch ID helper against a temporary keychai
     })
 
     it('compiles out every test hook, which the test build keeps', () => {
-      const names = ['INFRA_TEST_AUTH', 'INFRA_TEST_KEYCHAIN', 'INFRA_TEST_PREFLIGHT', 'INFRA_TEST_HOOKS', 'test build']
+      const hooks = ['INFRA_TEST_AUTH', 'INFRA_TEST_KEYCHAIN', 'INFRA_TEST_PREFLIGHT', 'INFRA_TEST_FAIL_WRITE']
       const production = readFileSync(productionBinary).toString('latin1')
       const test = readFileSync(testBinary).toString('latin1')
-      for (const name of names.slice(0, 3)) {
+      for (const name of hooks) {
         expect(production).not.toContain(name)
         expect(test).toContain(name)
       }
+      expect(production).not.toContain('write forced to fail')
       expect(production).not.toContain('test build')
       // The graphic-access check is linked into the one that ships.
       expect(production).toContain('SessionGetInfo')
@@ -197,7 +264,76 @@ describe.skipIf(SKIP_REASON !== '')(`Touch ID helper against a temporary keychai
       await approved.store(TOKEN)
     })
 
+    it('keeps the old session when the replacement write fails', async () => {
+      const approved = wrapper({INFRA_TEST_AUTH: 'approve'})
+      await approved.store('hvs.old')
+      const failing = wrapper({INFRA_TEST_AUTH: 'approve', INFRA_TEST_FAIL_WRITE: '1'})
+      const outcome = await failing.store('hvs.new')
+      expect(outcome.ok === false && outcome.failure.kind).toBe('keychain-error')
+      expect(await approved.release('run infra keychain test')).toEqual({ok: true, token: 'hvs.old'})
+      await approved.store(TOKEN)
+    })
+
+    it('a failed first write leaves no session', async () => {
+      await wrapper().clear()
+      const failing = wrapper({INFRA_TEST_AUTH: 'approve', INFRA_TEST_FAIL_WRITE: '1'})
+      expect((await failing.store('hvs.new')).ok).toBe(false)
+      const outcome = await failing.release('run infra keychain test')
+      expect(outcome.ok === false && outcome.failure.kind).toBe('no-session')
+    })
+
+    it('updates in place without changing the ACL', async () => {
+      const approved = wrapper({INFRA_TEST_AUTH: 'approve'})
+      await wrapper().clear()
+      await approved.store('hvs.first')
+      const service = serviceNameOf(testBinary)
+      const before = await aclOf(service)
+      // Exactly one trusted application, the helper itself.
+      expect(before).toContain('applications (1):')
+      expect(before).toContain(testBinary)
+
+      await approved.store('hvs.second')
+      await approved.store('hvs.third')
+      expect(await aclOf(service)).toBe(before)
+      expect(await approved.release('run infra keychain test')).toEqual({ok: true, token: 'hvs.third'})
+      await approved.store(TOKEN)
+    })
+
+    it('refuses to overwrite an item whose ACL does not trust this build', async () => {
+      const approved = wrapper({INFRA_TEST_AUTH: 'approve'})
+      await approved.clear()
+      const service = serviceNameOf(testBinary)
+      // An item of the same name that another binary created, with an ACL that trusts only that binary.
+      const planter = await buildPlanter()
+      expect((await run([planter, 'add', keychain, service, 'foreign-value'])).exitCode).toBe(0)
+      const before = await aclOf(service)
+
+      const raw = await run([testBinary, 'store'], {env: rawEnv(), stdin: 'hvs.intruder'})
+      expect(raw.exitCode).toBe(HELPER_EXIT.notTrusted)
+      const outcome = await approved.store('hvs.intruder')
+      expect(outcome.ok === false && outcome.failure.kind).toBe('not-trusted')
+
+      // Neither the value nor the ACL changed.
+      expect((await run([planter, 'read', keychain, service])).stdout.trim()).toBe('foreign-value')
+      expect(await aclOf(service)).toBe(before)
+      await run([planter, 'delete', keychain, service])
+      await approved.clear()
+    })
+
+    it('refuses an item that trusts this build and another application', async () => {
+      const approved = wrapper({INFRA_TEST_AUTH: 'approve'})
+      await approved.clear()
+      const service = serviceNameOf(testBinary)
+      const planter = await buildPlanter()
+      expect((await run([planter, 'add', keychain, service, 'shared-value', testBinary])).exitCode).toBe(0)
+      const outcome = await approved.store('hvs.intruder')
+      expect(outcome.ok === false && outcome.failure.kind).toBe('not-trusted')
+      expect((await run([planter, 'read', keychain, service])).stdout.trim()).toBe('shared-value')
+      await run([planter, 'delete', keychain, service])
+    })
+
     it('releases nothing when the prompt is denied or cancelled', async () => {
+      await wrapper({INFRA_TEST_AUTH: 'approve'}).store(TOKEN)
       const denied = await wrapper({INFRA_TEST_AUTH: 'deny'}).release('run infra keychain test')
       const cancelled = await wrapper({INFRA_TEST_AUTH: 'cancel'}).release('run infra keychain test')
       expect(denied.ok === false && denied.failure.kind).toBe('denied')

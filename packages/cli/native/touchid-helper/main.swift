@@ -161,11 +161,37 @@ func removeItem(_ keychain: SecKeychain?) -> OSStatus {
   SecItemDelete(baseQuery(keychain) as CFDictionary)
 }
 
+func failWriteIfForced() {
+  #if INFRA_TEST_HOOKS
+    if (ProcessInfo.processInfo.environment["INFRA_TEST_FAIL_WRITE"] ?? "").isEmpty { return }
+    fail(.keychain, "test build: write forced to fail")
+  #endif
+}
+
+// Replaces this build's session without ever removing the old one first. An interrupted or failed write must
+// leave the old session readable, because `SessionStore.save` promises that a failed save keeps it.
+//   - An item exists: its value is updated in place. The update passes the new value and nothing else, so the
+//     item's ACL (this binary only) is neither rebuilt nor widened. An item whose ACL does not trust this build
+//     cannot be updated with interaction off, and is reported as not trusted, never overwritten.
+//   - No item exists: one is added with an ACL that trusts only this binary.
 func storeToken(_ token: Data) {
   let keychain = selectedKeychain()
-  let removed = removeItem(keychain)
-  if removed != errSecSuccess && removed != errSecItemNotFound {
-    fail(.notTrusted, "the existing item is not trusted by this build and was not replaced (\(removed))")
+  if itemExists(keychain) {
+    // The system lets any app write an item's value (the default "encrypt" entry is open), so trust is checked
+    // here, from the ACL, before anything is written. No prompt, and the value is never read.
+    if !itemTrustsOnlyThisBuild(keychain) {
+      fail(.notTrusted, "the existing item does not trust exactly this build and was not changed")
+    }
+    failWriteIfForced()
+    let status = SecItemUpdate(baseQuery(keychain) as CFDictionary, [kSecValueData as String: token] as CFDictionary)
+    switch status {
+    case errSecSuccess: return
+    case errSecItemNotFound: break  // removed since the check; add it below
+    case errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled:
+      fail(.notTrusted, "the existing item is not trusted by this build and was not changed (\(status))")
+    default:
+      fail(.keychain, "SecItemUpdate failed (\(status))")
+    }
   }
   var query = baseQuery(keychain)
   query[kSecMatchSearchList as String] = nil
@@ -173,22 +199,58 @@ func storeToken(_ token: Data) {
   query[kSecAttrAccess as String] = makeAccess()
   query[kSecAttrLabel as String] = "infra operator session"
   if let keychain { query[kSecUseKeychain as String] = keychain }
+  failWriteIfForced()
   let status = SecItemAdd(query as CFDictionary, nil)
   guard status == errSecSuccess else { fail(.keychain, "SecItemAdd failed (\(status))") }
 }
 
-// Attributes only: needs no ACL approval and never decrypts the value. Lets `release` stop before the prompt
-// when there is nothing to release.
-func requireStoredItem() {
-  var query = baseQuery(selectedKeychain())
+// True only when the item's decrypt ACL lists exactly one trusted application and it is this binary. An item that
+// trusts anyone else (or anyone at all, `nil`), or that cannot be inspected, is not ours to update.
+func itemTrustsOnlyThisBuild(_ keychain: SecKeychain?) -> Bool {
+  var query = baseQuery(keychain)
+  query[kSecReturnRef as String] = true
+  query[kSecMatchLimit as String] = kSecMatchLimitOne
+  var ref: CFTypeRef?
+  guard SecItemCopyMatching(query as CFDictionary, &ref) == errSecSuccess, let ref else { return false }
+  var access: SecAccess?
+  guard SecKeychainItemCopyAccess(ref as! SecKeychainItem, &access) == errSecSuccess, let access else { return false }
+  guard let acls = SecAccessCopyMatchingACLList(access, kSecACLAuthorizationDecrypt) as? [SecACL],
+    !acls.isEmpty
+  else { return false }
+  var mine: SecTrustedApplication?
+  guard SecTrustedApplicationCreateFromPath(nil, &mine) == errSecSuccess, let mine else { return false }
+  var myData: CFData?
+  guard SecTrustedApplicationCopyData(mine, &myData) == errSecSuccess, let myData else { return false }
+  for acl in acls {
+    var applications: CFArray?
+    var description: CFString?
+    var selector = SecKeychainPromptSelector()
+    guard SecACLCopyContents(acl, &applications, &description, &selector) == errSecSuccess,
+      let list = applications as? [SecTrustedApplication], list.count == 1
+    else { return false }
+    var data: CFData?
+    guard SecTrustedApplicationCopyData(list[0], &data) == errSecSuccess, let data, (data as Data) == (myData as Data)
+    else { return false }
+  }
+  return true
+}
+
+// Attributes only: needs no ACL approval and never decrypts the value.
+func itemExists(_ keychain: SecKeychain?) -> Bool {
+  var query = baseQuery(keychain)
   query[kSecReturnAttributes as String] = true
   query[kSecMatchLimit as String] = kSecMatchLimitOne
   var result: CFTypeRef?
   switch SecItemCopyMatching(query as CFDictionary, &result) {
-  case errSecSuccess: return
-  case errSecItemNotFound: fail(.notFound, "no session stored for this build; log in again")
+  case errSecSuccess: return true
+  case errSecItemNotFound: return false
   case let status: fail(.keychain, "SecItemCopyMatching failed (\(status))")
   }
+}
+
+// Lets `release` stop before the prompt when there is nothing to release.
+func requireStoredItem() {
+  if !itemExists(selectedKeychain()) { fail(.notFound, "no session stored for this build; log in again") }
 }
 
 func readToken() -> Data {

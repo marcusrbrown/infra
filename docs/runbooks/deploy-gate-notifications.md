@@ -50,7 +50,7 @@ On Linux, substitute `xclip -o -selection clipboard` for `pbpaste`. Clear the cl
 
 ### 4. Verify
 
-Dispatch `deploy.yaml` on a branch. Expect every app's jobs to be created (no startup failure), each `notify` job skipped by its main-only condition with nothing posted, and each job that targets an environment rejected by that environment's `main`-only deployment branch policy (see [Branch dispatches](#branch-dispatches)). After the next merge to `main` that triggers a deploy, confirm the message content, the run link, a phone push, and GitHub's pending-deployment notification.
+Dispatch `deploy.yaml` on a branch. Expect jobs for each app the router invokes to be created (no startup failure), each `notify` job skipped by its main-only condition with nothing posted, and each job that targets an environment rejected by that environment's `main`-only deployment branch policy (see [Branch dispatches](#branch-dispatches)). The router skips the vault callee while `VAULT_DEPLOY_ENABLED` is not `true`, so vault then has no `notify` job and no environment rejection. After the next merge to `main` that triggers a deploy, confirm the message content, the run link, a phone push, and GitHub's pending-deployment notification.
 
 ---
 
@@ -83,7 +83,7 @@ If the `notify` job itself fails before its first step (runner failure) or is sk
 
 ## Branch dispatches
 
-The `notify` job runs only on the `main` ref (under `workflow_call`, `github.ref` is the caller's ref). A `workflow_dispatch` of a deploy workflow (or the router) from any other branch skips `notify`: nothing posts and the secret is never bound to a branch run. All nine environments (`keeweb`, `cliproxy`, `gateway`, `dashboard`, `umami`, `vpn`, `broker`, `traces`, `vault`) allow deployments from `main` only. A deploy job that targets one of them from another branch is rejected by the branch policy at once and never waits for a reviewer. `deploy-traces` has no such job on a branch: its `build-collector` job is main-only, so the deploy job is skipped. This is how the branch verification in setup step 4 exercises notify-skip tolerance.
+The `notify` job runs only on the `main` ref (under `workflow_call`, `github.ref` is the caller's ref). A `workflow_dispatch` of a deploy workflow (or the router) from any other branch skips `notify`: nothing posts and the webhook is not injected into a `notify` step on a branch run. The router still passes the repository secret to the reusable workflows it calls; the environment branch policy protects the deploy, not the webhook. All nine environments (`keeweb`, `cliproxy`, `gateway`, `dashboard`, `umami`, `vpn`, `broker`, `traces`, `vault`) allow deployments from `main` only. A deploy job that targets one of them from another branch is rejected by the branch policy at once and never waits for a reviewer. `deploy-traces` has no such job on a branch: its `build-collector` job is main-only, so the deploy job is skipped. This is how the branch verification in setup step 4 exercises notify-skip tolerance.
 
 ---
 

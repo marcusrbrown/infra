@@ -8,22 +8,26 @@ import {describe, expect, it} from 'bun:test'
 
 import {applyConfiguration, createBaoApi, loadConfiguration} from './configure'
 
-// Integration tests against a REAL, local OpenBao store. They check what the stand-in in __fixtures__/fake-openbao.ts
-// only models: that a second apply makes no writes against the shapes OpenBao really reads back, and the status and
-// snapshot token boundaries the policies promise.
+// Integration tests against a REAL, local OpenBao 2.7.3. They check what the replay test only reads from a recording: that
+// a second apply makes no writes against what OpenBao really reads back, the first run's enrolment and revocation, and
+// the status, snapshot and operator token boundaries the policies promise.
 //
 // They never contact the production store: the address must be loopback, and without one every test here is skipped.
 //
-// What the store has to be, started by the operator (the apps/vault compose with a local override works):
-//   - OpenBao 2.7.3, initialised and unsealed, with nothing configured and the declared `file` audit device
-//   - Dex reachable at https://$VAULT_INTEGRATION_HOST/dex, because OpenBao checks the OIDC discovery URL when the
-//     client config is written
-//   - VAULT_INTEGRATION_ADDR (http://127.0.0.1:8200), VAULT_INTEGRATION_ROOT_TOKEN, VAULT_INTEGRATION_HOST
+//   bun --env-file=/dev/null apps/vault/src/__fixtures__/local-store.ts fresh   # needs Docker; the suite needs an EMPTY store
+//   . .context/vault-it/env
+//   bun --env-file=/dev/null test apps/vault/src/configure.integration.test.ts
+//   bun --env-file=/dev/null apps/vault/src/__fixtures__/local-store.ts down
+//
+// `local-store.ts` starts the stack's own OpenBao, Dex and Caddy pins on throwaway volumes, initialised 1/1 and unsealed.
+// Dex has to be there because OpenBao checks the OIDC discovery URL (`https://<host>/dex`) when the client config is
+// written. By hand it takes VAULT_INTEGRATION_ADDR (http://127.0.0.1:8200), VAULT_INTEGRATION_ROOT_TOKEN and
+// VAULT_INTEGRATION_HOST.
 //
 // The init root token is only the parent of the tokens the tests use: the apply revokes a child root token, as it
 // revokes the init token in production, and the parent stays to issue the status, snapshot and operator tokens.
 //
-// Not run in CI, and not run by the author of this change: the local Docker daemon was down.
+// Not run in CI: it needs a Docker daemon.
 
 const addr = process.env.VAULT_INTEGRATION_ADDR ?? ''
 const rootToken = process.env.VAULT_INTEGRATION_ROOT_TOKEN ?? ''
@@ -68,13 +72,32 @@ if (reason === undefined) {
   const withToken = (token: string): BaoApi => createBaoApi({origin: addr, token})
 
   const keyDir = mkdtempSync(join(tmpdir(), 'vault-it-'))
-  const publicKey = async (): Promise<string> => {
-    const proc = Bun.spawn(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', join(keyDir, 'k')], {
-      stdout: 'ignore',
+  let cachedKey: Promise<string> | undefined
+  /** One throwaway key for the whole file: ssh-keygen refuses to overwrite it. */
+  const publicKey = (): Promise<string> => {
+    cachedKey ??= (async () => {
+      const proc = Bun.spawn(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', join(keyDir, 'k')], {
+        stdout: 'ignore',
+        stderr: 'ignore',
+      })
+      if ((await proc.exited) !== 0) throw new Error('ssh-keygen is required')
+      return (await Bun.file(join(keyDir, 'k.pub')).text()).trim()
+    })()
+    return cachedKey
+  }
+
+  async function inspectCertificate(signedKey: string, name: string): Promise<string> {
+    await Bun.write(join(keyDir, `${name}-cert.pub`), signedKey)
+    const inspect = Bun.spawn(['ssh-keygen', '-L', '-f', join(keyDir, `${name}-cert.pub`)], {
+      stdout: 'pipe',
       stderr: 'ignore',
     })
-    if ((await proc.exited) !== 0) throw new Error('ssh-keygen is required')
-    return (await Bun.file(join(keyDir, 'k.pub')).text()).trim()
+    return new Response(inspect.stdout).text()
+  }
+
+  function validitySeconds(text: string): number {
+    const [from, to] = /Valid: from (\S+) to (\S+)/.exec(text)?.slice(1) ?? []
+    return (Date.parse(`${to}Z`) - Date.parse(`${from}Z`)) / 1000
   }
 
   describe('against a local store', () => {
@@ -108,6 +131,57 @@ if (reason === undefined) {
         enrolmentTerminal: false,
       })
       expect(result.writes).toEqual([])
+    })
+
+    it('lets an operator token repair drift in a policy, an SSH role and config/hosts, and then makes no writes', async () => {
+      await parent('PUT', 'sys/policies/acl/status', {policy: 'path "kv/data/*" { capabilities = ["read"] }'})
+      await parent('POST', 'ssh/roles/status', {...config.sshRoles.status, allowed_users: '*'})
+      await parent('POST', 'kv/data/config/hosts', {
+        data: {GATEWAY_HOST: 'elsewhere.example.test', VPN_HOST: 'kept.example.test'},
+      })
+      const operator = withToken(await issue('auth/token/create', {policies: ['operator'], ttl: '10m'}))
+      const run = () =>
+        applyConfiguration(config, {host}, 'operator', {
+          api: operator,
+          log: () => {},
+          showEnrolment: () => {},
+          enrolmentTerminal: false,
+        })
+      expect((await run()).writes.toSorted()).toEqual(['config/hosts', 'policy status', 'ssh role status'])
+      expect((await run()).writes).toEqual([])
+      const hosts = (await parent('GET', 'kv/data/config/hosts')).body as {data: {data: Record<string, string>}}
+      expect(hosts.data.data.VPN_HOST).toBe('kept.example.test')
+    })
+
+    it('keeps from an operator token what only the root token may do: enrol or destroy TOTP, mount, generate root', async () => {
+      const operator = withToken(await issue('auth/token/create', {policies: ['operator'], ttl: '10m'}))
+      const body = {method_id: 'x', entity_id: 'y'}
+      expect((await operator('POST', 'identity/mfa/method/totp/admin-generate', body)).status).toBe(403)
+      expect((await operator('POST', 'identity/mfa/method/totp/admin-destroy', body)).status).toBe(403)
+      expect((await operator('POST', 'sys/mounts/extra', {type: 'kv'})).status).toBe(403)
+      expect((await operator('POST', 'ssh/config/ca', {generate_signing_key: true})).status).toBe(403)
+      expect((await operator('POST', 'ssh/sign/status', {public_key: await publicKey()})).status).toBe(403)
+      expect((await operator('GET', 'kv/data/config/hosts')).status).toBe(200)
+    })
+
+    it('gives an operator token a certificate for root with pty and port forwarding for 5m30s, and refuses critical options', async () => {
+      const operator = withToken(await issue('auth/token/create', {policies: ['operator'], ttl: '10m'}))
+      const key = await publicKey()
+      const signed = await operator('POST', 'ssh/sign/operator', {public_key: key})
+      expect(signed.status).toBe(200)
+      const text = await inspectCertificate((signed.body as {data: {signed_key: string}}).data.signed_key, 'operator')
+      expect(text).toMatch(/Principals:\s+root\s/)
+      expect(text).toMatch(/permit-pty/)
+      expect(text).toMatch(/permit-port-forwarding/)
+      expect(text).not.toMatch(/Critical Options: \(none\)[\s\S]*force-command/)
+      expect(validitySeconds(text)).toBe(330)
+      const withOption = await operator('POST', 'ssh/sign/operator', {
+        public_key: key,
+        critical_options: {'force-command': 'id'},
+      })
+      expect(withOption.status).not.toBe(200)
+      const otherUser = await operator('POST', 'ssh/sign/operator', {public_key: key, valid_principals: 'ubuntu'})
+      expect(otherUser.status).not.toBe(200)
     })
 
     it('enforces TOTP login MFA on the OIDC mount', async () => {

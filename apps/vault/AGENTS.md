@@ -126,4 +126,11 @@ Never passed to the deploy: the root token, the unseal share, a snapshot token a
 - **`config/hosts`**: the keys in `config/hosts.json` are authoritative; keys the operator added (`VPN_HOST` is set by hand, never in a tracked file) are kept. Names only: the validator refuses an address.
 - **Audit**: the device is declared in `config/openbao.hcl`; the apply only verifies it and stops before any write when it is missing.
 - **The operator policy has no path to TOTP enrolment, mount creation or the SSH CA key.** Those stay with the root token. It can rewrite its own policy, so this stops a mistake and leaves an audit record; it does not stop a holder of a live operator token (see the note at the top of `config/policies/operator.hcl`). It reads secrets under per-app paths only; Unit 10 adds writes when the migration needs them.
-- **Tests**: `config/configuration.test.ts` pins the checked-in files; `src/configure.test.ts` runs the apply against a stateful stand-in for the API; `src/configure.integration.test.ts` runs against a local store when `VAULT_INTEGRATION_ADDR`, `VAULT_INTEGRATION_ROOT_TOKEN` and `VAULT_INTEGRATION_HOST` are set, and skips otherwise.
+- **Critical options**: an EMPTY `allowed_critical_options` means "any option" in OpenBao 2.7.3 (a real store signed a `force-command` request for the operator role). Both SSH roles allow `source-address` only, which can only narrow a certificate. The status policy denies the parameter outright.
+- **The TOTP label**: the account name in the enrolment URI is the operator entity's ID, not "operator" (`infra:<uuid>` in the authenticator).
+- **Already enrolled**: OpenBao answers a second enrolment with HTTP 200, no data and a warning, not an error. The apply treats exactly that as "already enrolled".
+- **Tests**:
+  - `config/configuration.test.ts` pins the checked-in files.
+  - `src/configure.test.ts` runs the apply against a stateful stand-in, `src/__fixtures__/fake-openbao.ts`, which is built on real recordings.
+  - `src/configure.replay.test.ts` replays the apply against `src/__fixtures__/openbao/*.json`, answers a real OpenBao 2.7.3 gave. `fake-openbao.test.ts` holds the stand-in to the same recordings. Record again with `record-openbao.ts` (its header says how) when `config/` changes or the OpenBao pin moves.
+  - `src/configure.integration.test.ts` runs against a local store from `src/__fixtures__/local-store.ts` (needs Docker) and skips otherwise.

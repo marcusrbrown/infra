@@ -57,6 +57,8 @@ function harness(options: {
   return {deps, seen, prompts, stdinReads: () => stdinReads}
 }
 
+const coded = (code: string): Error => Object.assign(new Error('network error'), {code})
+
 async function run(options: Parameters<typeof harness>[0]) {
   const h = harness(options)
   const {ctx, captured} = createCapturedCtx()
@@ -185,9 +187,41 @@ describe('vault unseal: the answer', () => {
     }
   })
 
-  it('names an unreachable store', async () => {
-    const result = await run({throws: new Error('ECONNREFUSED')})
-    expect(result.output).toContain('could not be reached')
-    expect(result.exit).toBe(1)
+  it('says nothing was changed only when the request cannot have been sent: the connection was refused or the name did not resolve', async () => {
+    for (const error of [
+      coded('ECONNREFUSED'),
+      coded('ENOTFOUND'),
+      coded('ConnectionRefused'),
+      Object.assign(new TypeError('fetch failed'), {cause: coded('ECONNREFUSED')}),
+    ]) {
+      const result = await run({throws: error})
+      expect(result.output).toContain('could not be reached')
+      expect(result.output).toContain('Nothing was changed')
+      expect(result.exit).toBe(1)
+    }
+  })
+
+  it('reports the outcome as unknown, and points at vault status, when the request may have been sent', async () => {
+    for (const error of [
+      new DOMException('The operation timed out.', 'TimeoutError'),
+      new DOMException('The operation was aborted.', 'AbortError'),
+      coded('ECONNRESET'),
+      coded('UND_ERR_SOCKET'),
+      new Error('socket closed'),
+    ]) {
+      const result = await run({throws: error})
+      expect(result.output, String(error)).toContain('outcome is unknown')
+      expect(result.output, String(error)).toContain('infra vault status')
+      expect(result.output, String(error)).not.toContain('Nothing was changed')
+      expect(result.output, String(error)).not.toContain('still sealed')
+      expect(result.exit).toBe(1)
+    }
+  })
+
+  it('does not put the share or the error text in the unknown-outcome message', async () => {
+    const result = await run({throws: new Error(`socket closed while sending ${SHARE}`)})
+    expect(result.output).toContain('outcome is unknown')
+    expect(result.output).not.toContain(SHARE)
+    expect(result.output).not.toContain('socket closed')
   })
 })

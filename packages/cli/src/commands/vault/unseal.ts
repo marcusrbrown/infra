@@ -32,6 +32,34 @@ const NO_SHARE =
 const NOT_A_SHARE = 'That does not look like an unseal share. Nothing was sent.'
 
 /**
+ * Errors that mean no request left this machine: the connection was refused, the name did not resolve, or the TLS
+ * handshake failed. Anything else (a timeout, a reset, an unknown error) may come after the PUT was sent, and the store
+ * may have taken the share.
+ */
+const NOT_SENT_CODES = new Set([
+  'ECONNREFUSED',
+  'ConnectionRefused',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'FailedToOpenSocket',
+  'CERT_HAS_EXPIRED',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+])
+
+function codeOf(value: unknown): unknown {
+  return typeof value === 'object' && value !== null ? (value as {code?: unknown}).code : undefined
+}
+
+function failedBeforeSend(error: unknown): boolean {
+  const cause = typeof error === 'object' && error !== null ? (error as {cause?: unknown}).cause : undefined
+  return [codeOf(error), codeOf(cause)].some(code => typeof code === 'string' && NOT_SENT_CODES.has(code))
+}
+
+/**
  * The share, from a hidden prompt when there is a terminal (or a prompt was injected), otherwise from one line on
  * stdin. Either way it never reaches an argv or an environment.
  */
@@ -85,8 +113,12 @@ export async function vaultUnsealAction(
       signal: AbortSignal.timeout(deps.timeoutMs ?? UNSEAL_TIMEOUT_MS),
       redirect: 'manual',
     })
-  } catch {
-    ctx.console.error('The store could not be reached. Nothing was changed.')
+  } catch (error) {
+    ctx.console.error(
+      failedBeforeSend(error)
+        ? 'The store could not be reached. Nothing was changed.'
+        : 'The outcome is unknown: the request may or may not have reached the store, and the answer was lost (a timeout or a dropped connection). Run `infra vault status` to see whether the store is sealed or unsealed before you send the share again.',
+    )
     ctx.process.exit(1)
     return
   }

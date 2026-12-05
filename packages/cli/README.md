@@ -47,7 +47,7 @@ Configure model credentials for the Fro Bot agent, wire the optional S3 durable-
 | `agent setup` | Interactive wizard to configure generalized agent model-credential secrets/variables |
 | `agent storage --repo OWNER/REPO --manifest FILE` | Verify the provisioned S3 handoff and wire non-secret GitHub storage variables |
 | `agent storage teardown --repo OWNER/REPO --manifest FILE` | Unwire S3 variables and remove the repo-scoped storage resources |
-| `agent plugin systematic` | Publish a Systematic routing profile from your user config as each mapped repository's `FRO_BOT_SYSTEMATIC_CONFIG` variable, and report whether each `fro-bot/agent` step passes it |
+| `agent plugin systematic` | Publish a Systematic routing profile from your user config as each named repository's `FRO_BOT_SYSTEMATIC_CONFIG` variable (`--repo` and `--profile` are both required), and report whether each `fro-bot/agent` step passes it |
 
 ```bash
 bunx @marcusrbrown/infra agent setup
@@ -55,8 +55,8 @@ bunx @marcusrbrown/infra agent setup --repo owner/repo --harness opencode --key 
 bunx @marcusrbrown/infra agent storage --repo owner/repo --manifest handoff.json
 bunx @marcusrbrown/infra agent storage --repo owner/repo --manifest handoff.json --plan  # report without mutating
 bunx @marcusrbrown/infra agent storage teardown --repo owner/repo --manifest handoff.json
-bunx @marcusrbrown/infra agent plugin systematic --map profiles.json --plan  # validate and report without writing
-bunx @marcusrbrown/infra agent plugin systematic --repo owner/repo --profile mixed  # a repository outside the mapping
+bunx @marcusrbrown/infra agent plugin systematic --repo owner/repo --profile mixed --plan  # validate and report without writing
+bunx @marcusrbrown/infra agent plugin systematic --repo owner/repo --profile mixed  # publish the profile
 ```
 
 ### CLIProxyAPI

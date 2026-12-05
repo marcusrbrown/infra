@@ -15,7 +15,7 @@ import {SYSTEMATIC_VARIABLE_NAME} from '../plugin/systematic'
 import {runSetupCommand} from './index'
 
 // The `agent setup` Systematic profile offer. Nothing here touches the network, the real `gh`, the
-// operator's config or a terminal: every boundary is a seam in `deps`, the user config and mapping
+// operator's config or a terminal: every boundary is a seam in `deps`, the user config
 // are served by a fake `readText`, and the schema is the vendored copy used by the plugin tests.
 const SCHEMA_FILE = join(import.meta.dir, '..', 'plugin', '__fixtures__', 'systematic-config.schema.json')
 
@@ -41,7 +41,6 @@ const MIXED_JSON = payloadJson('mixed', MIXED_BODY)
 const OTHER_JSON = payloadJson('other', OTHER_BODY)
 
 const REPO = 'owner/repo'
-const MAPPING_FILE = 'systematic-profiles.json'
 
 let schemaText: string
 
@@ -74,8 +73,6 @@ interface World {
   onWrite: ((write: Write) => void) | undefined
   /** User config file text; `undefined` = no file. */
   userConfig: string | undefined
-  /** Mapping file text; `undefined` = no file. */
-  mapping: string | undefined
   /** Make the schema fetch fail. */
   schemaFetchFails: boolean
   wiring: SystematicWiringReport
@@ -117,7 +114,6 @@ function makeWorld(overrides: Partial<World> = {}): World {
     profileWriteAttempted: false,
     onWrite: undefined,
     userConfig: USER_CONFIG_TEXT,
-    mapping: JSON.stringify({[REPO]: 'mixed'}),
     schemaFetchFails: false,
     wiring: emptyWiring(REPO),
     picks: [],
@@ -213,9 +209,7 @@ function makeDeps(
         if (world.schemaFetchFails) throw new Error('network unreachable')
         return new Response(schemaText)
       },
-      repoRoot: () => '/checkout',
       readText: async (path: string) => {
-        if (path.endsWith(MAPPING_FILE)) return world.mapping
         if (path.endsWith('systematic.jsonc')) return world.userConfig
         return undefined
       },
@@ -246,12 +240,10 @@ afterEach(() => {
   exitSpy.mockRestore()
 })
 
-const warnings = () => warnSpy.mock.calls.map(call => String(call[0]))
-
 // ─── The offer ────────────────────────────────────────────────────────────────
 
 describe('agent setup: Systematic profile offer', () => {
-  it('writes credentials, FRO_BOT_MODEL, then the mapped profile, in that order', async () => {
+  it('writes credentials, FRO_BOT_MODEL, then the chosen profile, in that order', async () => {
     const world = makeWorld({
       picks: [{kind: 'profile', name: 'mixed'}],
       wiring: {
@@ -288,66 +280,21 @@ describe('agent setup: Systematic profile offer', () => {
     expect(profileWrites(world)[0]).toEqual({kind: 'variable', name: SYSTEMATIC_VARIABLE_NAME, value: MIXED_JSON})
     expect(world.variable).toBe(MIXED_JSON)
 
-    // The mapped profile is preselected; the picker lists the local profiles.
+    // The picker lists the local profiles and preselects none.
     expect(world.pickRequests).toHaveLength(1)
-    expect(world.pickRequests[0]).toMatchObject({repo: REPO, profiles: ['gogo', 'mixed', 'other'], preselect: 'mixed'})
+    expect(world.pickRequests[0]).toMatchObject({repo: REPO, profiles: ['gogo', 'mixed', 'other']})
+    expect(world.pickRequests[0]).not.toHaveProperty('preselect')
 
     // The plan shows the variable diff and the wiring status before anything is confirmed.
     expect(summary(world)).toContain(`- variable ${SYSTEMATIC_VARIABLE_NAME} (profile "mixed" will be created)`)
     expect(summary(world)).toContain('wiring: 1 missing')
-    expect(warnings().some(message => message.includes('one-off'))).toBe(false)
   })
 
-  it('lists local profiles without a preselection for an unmapped repository', async () => {
-    const world = makeWorld({
-      mapping: JSON.stringify({'someone/else': 'mixed'}),
-      picks: [{kind: 'profile', name: 'other'}],
-    })
-
-    await runSetupCommand(OPTIONS, makeDeps(world))
-
-    expect(world.pickRequests[0]?.profiles).toEqual(['gogo', 'mixed', 'other'])
-    expect(world.pickRequests[0]?.preselect).toBeUndefined()
-    expect(profileWrites(world)[0]?.value).toBe(OTHER_JSON)
-    // Nothing is mapped, so there is nothing a fleet sync would restore.
-    expect(warnings().some(message => message.includes('one-off'))).toBe(false)
-  })
-
-  it('lists local profiles without a preselection when no mapping file is found', async () => {
-    const world = makeWorld({mapping: undefined, picks: [{kind: 'profile', name: 'mixed'}]})
-
-    await runSetupCommand(OPTIONS, makeDeps(world))
-
-    expect(world.pickRequests[0]?.profiles).toEqual(['gogo', 'mixed', 'other'])
-    expect(world.pickRequests[0]?.preselect).toBeUndefined()
-    expect(profileWrites(world)).toHaveLength(1)
-  })
-
-  it('does not look for a mapping outside a source checkout', async () => {
-    const world = makeWorld({picks: [{kind: 'profile', name: 'mixed'}]})
-    const deps = makeDeps(world)
-    deps.systematic = {
-      ...deps.systematic,
-      repoRoot: () => {
-        throw new Error('not a checkout')
-      },
-    }
-
-    await runSetupCommand(OPTIONS, deps)
-
-    expect(world.pickRequests[0]?.preselect).toBeUndefined()
-    expect(profileWrites(world)).toHaveLength(1)
-  })
-
-  it('warns that a profile differing from the mapping is a one-off the next fleet sync undoes', async () => {
+  it('publishes a profile the operator picks, with no mapping to compare it against', async () => {
     const world = makeWorld({picks: [{kind: 'profile', name: 'other'}]})
 
     await runSetupCommand(OPTIONS, makeDeps(world))
 
-    const warning = warnings().find(message => message.includes('one-off'))
-    expect(warning).toContain('"other" differs from the profile mapped to owner/repo ("mixed")')
-    expect(warning).toContain('restores "mixed"')
-    expect(warning).toContain('never edits the mapping')
     expect(profileWrites(world)[0]?.value).toBe(OTHER_JSON)
   })
 
@@ -449,7 +396,7 @@ describe('agent setup: profile validation', () => {
   })
 
   it('accepts an anthropic-only profile for an anthropic-only setup', async () => {
-    const world = makeWorld({mapping: undefined, picks: [{kind: 'profile', name: 'other'}]})
+    const world = makeWorld({picks: [{kind: 'profile', name: 'other'}]})
 
     await runSetupCommand(OPTIONS, makeDeps(world, ['anthropic']))
 
@@ -457,11 +404,11 @@ describe('agent setup: profile validation', () => {
   })
 
   it('validates against the installed providers, so opencode-go is accepted only when installed', async () => {
-    const accepted = makeWorld({mapping: undefined, picks: [{kind: 'profile', name: 'gogo'}]})
+    const accepted = makeWorld({picks: [{kind: 'profile', name: 'gogo'}]})
     await runSetupCommand(OPTIONS, makeDeps(accepted, ['anthropic', 'opencode-go']))
     expect(profileWrites(accepted)).toHaveLength(1)
 
-    const rejected = makeWorld({mapping: undefined, picks: [{kind: 'profile', name: 'gogo'}]})
+    const rejected = makeWorld({picks: [{kind: 'profile', name: 'gogo'}]})
     await expect(runSetupCommand(OPTIONS, makeDeps(rejected, ['anthropic', 'openai']))).rejects.toThrow(
       'agents.explorer.model',
     )
@@ -476,7 +423,7 @@ describe('agent setup: provider window', () => {
 
   it('warns in the plan when the published profile routes to a provider setup drops, before the confirmation', async () => {
     // MIXED routes categories.review and agents.correctness-reviewer to openai; setup keeps only anthropic.
-    const world = makeWorld({variable: MIXED_JSON, mapping: undefined, picks: [{kind: 'profile', name: 'other'}]})
+    const world = makeWorld({variable: MIXED_JSON, picks: [{kind: 'profile', name: 'other'}]})
 
     await runSetupCommand(OPTIONS, makeDeps(world, ['anthropic']))
 
@@ -494,7 +441,7 @@ describe('agent setup: provider window', () => {
   })
 
   it('stays out of GitHub when the profile is skipped', async () => {
-    const world = makeWorld({variable: MIXED_JSON, mapping: undefined, picks: [{kind: 'skip'}]})
+    const world = makeWorld({variable: MIXED_JSON, picks: [{kind: 'skip'}]})
 
     await runSetupCommand(OPTIONS, makeDeps(world, ['anthropic']))
 
@@ -503,7 +450,7 @@ describe('agent setup: provider window', () => {
   })
 
   it('adds no warning when setup keeps every provider the published profile uses', async () => {
-    const world = makeWorld({variable: MIXED_JSON, mapping: undefined, picks: [{kind: 'profile', name: 'other'}]})
+    const world = makeWorld({variable: MIXED_JSON, picks: [{kind: 'profile', name: 'other'}]})
 
     await runSetupCommand(OPTIONS, makeDeps(world, ['anthropic', 'openai']))
 
@@ -511,7 +458,7 @@ describe('agent setup: provider window', () => {
   })
 
   it('adds no warning when the published profile only uses providers setup keeps', async () => {
-    const world = makeWorld({variable: OTHER_JSON, mapping: undefined, picks: [{kind: 'profile', name: 'other'}]})
+    const world = makeWorld({variable: OTHER_JSON, picks: [{kind: 'profile', name: 'other'}]})
 
     await runSetupCommand(OPTIONS, makeDeps(world, ['anthropic']))
 
@@ -519,17 +466,17 @@ describe('agent setup: provider window', () => {
   })
 
   it('adds no warning when nothing is published yet, or the value is not a profile', async () => {
-    const none = makeWorld({mapping: undefined, picks: [{kind: 'profile', name: 'other'}]})
+    const none = makeWorld({picks: [{kind: 'profile', name: 'other'}]})
     await runSetupCommand(OPTIONS, makeDeps(none, ['anthropic']))
     expect(warningText(none)).not.toContain('WARNING')
 
-    const junk = makeWorld({variable: 'not json', mapping: undefined, picks: [{kind: 'profile', name: 'other'}]})
+    const junk = makeWorld({variable: 'not json', picks: [{kind: 'profile', name: 'other'}]})
     await runSetupCommand(OPTIONS, makeDeps(junk, ['anthropic']))
     expect(warningText(junk)).not.toContain('WARNING')
   })
 
   it('says so, instead of staying silent, when the published value cannot be read for the check', async () => {
-    const world = makeWorld({mapping: undefined, picks: [{kind: 'profile', name: 'other'}]})
+    const world = makeWorld({picks: [{kind: 'profile', name: 'other'}]})
     const deps = makeDeps(world, ['anthropic'])
     const inner = deps.systematic?.runGh
     let listCalls = 0
@@ -586,7 +533,6 @@ describe('agent setup: profile write failure', () => {
 
   it('names the installed providers in the recovery command when the default allowlist would reject the profile', async () => {
     const world = makeWorld({
-      mapping: undefined,
       picks: [{kind: 'profile', name: 'gogo'}],
       failProfileWrite: 'boom',
     })
@@ -654,7 +600,6 @@ describe('agent setup: profile offer unavailable', () => {
     expect(world.pickRequests).toHaveLength(1)
     expect(world.pickRequests[0]?.profiles).toEqual([])
     expect(world.pickRequests[0]?.notice).toContain('No Systematic user config found')
-    expect(world.pickRequests[0]?.preselect).toBeUndefined()
     expect(writtenNames(world)).toEqual(['OPENCODE_AUTH_JSON', 'OPENCODE_CONFIG', 'FRO_BOT_MODEL'])
   })
 
@@ -711,15 +656,6 @@ describe('agent setup: profile offer unavailable', () => {
     expect(world.pickRequests[1]?.notice).toContain(`Cannot check ${SYSTEMATIC_VARIABLE_NAME}`)
     expect(world.pickRequests[1]?.notice).toContain('HTTP 502')
     expect(profileWrites(world)).toHaveLength(0)
-  })
-
-  it('notes a mapped profile the user config does not define', async () => {
-    const world = makeWorld({mapping: JSON.stringify({[REPO]: 'missing'}), picks: [{kind: 'skip'}]})
-
-    await runSetupCommand(OPTIONS, makeDeps(world))
-
-    expect(world.pickRequests[0]?.preselect).toBeUndefined()
-    expect(world.pickRequests[0]?.notice).toContain('assigns "missing" to owner/repo')
   })
 })
 

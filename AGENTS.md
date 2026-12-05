@@ -79,8 +79,8 @@ Bun workspace monorepo for personal infrastructure — KeeWeb deploy automation,
 | Configure agent action | `bunx @marcusrbrown/infra agent setup` | Generalized model-credential setup; absorbs `cliproxy setup` |
 | Wire agent storage | `bunx @marcusrbrown/infra agent storage --repo OWNER/REPO --manifest FILE` | Fail-closed resource/OIDC prechecks, non-secret S3 variables, workflow verification |
 | Teardown agent storage | `bunx @marcusrbrown/infra agent storage teardown --repo OWNER/REPO --manifest FILE` | Unwire variables and remove repo-scoped resources; retain state by default |
-| Sync Systematic routing profiles | `bun packages/cli/src/cli.ts agent plugin systematic [--plan]` | Publishes a profile from `~/.config/opencode/systematic.jsonc` as `FRO_BOT_SYSTEMATIC_CONFIG` per `apps/agent/systematic-profiles.json`; reports `systematic-config` wiring |
-| Agent Systematic runbook | `docs/runbooks/agent-plugin-systematic.md` | Mapping, `--plan` first, one-line wiring, routed-run check, removing a repository |
+| Publish a Systematic routing profile | `bun packages/cli/src/cli.ts agent plugin systematic --repo OWNER/REPO --profile NAME [--plan]` | Publishes a profile from `~/.config/opencode/systematic.jsonc` as `FRO_BOT_SYSTEMATIC_CONFIG` to the named repositories; reports `systematic-config` wiring |
+| Agent Systematic runbook | `docs/runbooks/agent-plugin-systematic.md` | `--repo` and `--profile`, `--plan` first, one-line wiring, routed-run check, removing a repository |
 | Unified status | `bunx @marcusrbrown/infra status` | Table of typed observations per app; `--json` emits `{schemaVersion, generatedAt, apps[{app, observations, facts}]}` (gateway workspace memory is `facts.workspace`). Exit code is always 0 |
 | Docs site | `apps/docs/AGENTS.md` | Build pipeline, adding diagrams and sources, anti-patterns; published at `https://mrbro.dev/infra/` by `.github/workflows/site.yaml` |
 | Docs site runbook | `docs/runbooks/docs-site.md` | Pages enablement, history bootstrap and reset, emergency takedown, 60-day schedule disable |
@@ -192,7 +192,7 @@ bunx @marcusrbrown/infra traces reader backend langfuse  # Install or rotate the
 bunx @marcusrbrown/infra agent setup              # Generalized fro-bot/agent model-credential setup
 bunx @marcusrbrown/infra agent storage --repo OWNER/REPO --manifest FILE  # Wire non-secret S3 vars + verify workflow
 bunx @marcusrbrown/infra agent storage teardown --repo OWNER/REPO --manifest FILE  # Unwire + remove repo resources
-bunx @marcusrbrown/infra agent plugin systematic --plan  # Report Systematic profile drift and wiring (add --map FILE outside a checkout; drop --plan to write)
+bunx @marcusrbrown/infra agent plugin systematic --repo OWNER/REPO --profile NAME --plan  # Report Systematic profile drift and wiring (drop --plan to write)
 bunx @marcusrbrown/infra status                   # Unified status (all deployments)
 bunx @marcusrbrown/infra status --json            # Schema-versioned typed observations per app
 bunx @marcusrbrown/infra mcp                      # Start MCP server

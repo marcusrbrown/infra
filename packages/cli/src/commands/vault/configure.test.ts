@@ -1,9 +1,15 @@
 import type {ConfigureDeps, SpawnedConfigure, TokenSources} from './configure'
 
+import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join, resolve} from 'node:path'
+
 import {describe, expect, it} from 'bun:test'
 
 import {RELEASE_INPUT_NAME, runStubDeploy, SENTINEL_NAME} from '../../lib/local-deploy-fixture'
 import {
+  CHECKOUT_ONLY_MESSAGE,
+  defaultConfigureDeps,
   getConfigureCommand,
   getConfigureEnv,
   resolveConfigureScriptPath,
@@ -53,6 +59,8 @@ function makeDeps(
 const options = (overrides: Partial<Parameters<typeof vaultConfigureAction>[0]> = {}) => ({
   root: false,
   rotateOidcSecret: false,
+  revokeRoot: false,
+  reenrol: false,
   dryRun: false,
   ...overrides,
 })
@@ -106,14 +114,14 @@ describe('getConfigureEnv', () => {
 
 describe('getConfigureCommand', () => {
   it('runs the script by path under --env-file=/dev/null, with the token kind', () => {
-    expect(getConfigureCommand(SCRIPT, 'root', false)).toEqual([
+    expect(getConfigureCommand(SCRIPT, 'root', {})).toEqual([
       process.execPath,
       '--env-file=/dev/null',
       SCRIPT,
       '--token-kind',
       'root',
     ])
-    expect(getConfigureCommand(SCRIPT, 'operator', true)).toEqual([
+    expect(getConfigureCommand(SCRIPT, 'operator', {rotateOidcSecret: true})).toEqual([
       process.execPath,
       '--env-file=/dev/null',
       SCRIPT,
@@ -123,9 +131,22 @@ describe('getConfigureCommand', () => {
     ])
   })
 
+  it('adds --revoke-root and --reenrol when asked', () => {
+    expect(getConfigureCommand(SCRIPT, 'root', {revokeRoot: true}).slice(-3)).toEqual([
+      '--token-kind',
+      'root',
+      '--revoke-root',
+    ])
+    expect(getConfigureCommand(SCRIPT, 'root', {reenrol: true}).slice(-3)).toEqual([
+      '--token-kind',
+      'root',
+      '--reenrol',
+    ])
+  })
+
   it('does not hand a .env in the working directory to the script', async () => {
     const report = await runStubDeploy(
-      ({dir, scriptPath}) => ({argv: getConfigureCommand(scriptPath, 'root', false), cwd: dir}),
+      ({dir, scriptPath}) => ({argv: getConfigureCommand(scriptPath, 'root', {}), cwd: dir}),
       getConfigureEnv({PATH: process.env.PATH, HOME: process.env.HOME, VAULT_HOST: 'vault.example.test'}),
     )
     expect(report.exitCode).toBe(0)
@@ -137,6 +158,12 @@ describe('getConfigureCommand', () => {
 })
 
 describe('vaultConfigureAction --root: the first run', () => {
+  it('passes no revoke flag: a root run never revokes (the script says so in its last lines)', async () => {
+    const {deps, spawned} = makeDeps()
+    await vaultConfigureAction(options({root: true}), deps)
+    expect(spawned[0]?.command).not.toContain('--revoke-root')
+  })
+
   it('reads the root token at a hidden prompt and hands it to the script over stdin, in no argv and no env', async () => {
     const {deps, spawned, prompts} = makeDeps()
     await vaultConfigureAction(options({root: true}), deps)
@@ -205,7 +232,7 @@ describe('vaultConfigureAction --root: the first run', () => {
 
   it('refuses when the script is missing, before it asks for the token', async () => {
     const {deps, spawned, prompts} = makeDeps({exists: () => false})
-    await expect(vaultConfigureAction(options({root: true}), deps)).rejects.toThrow('not found')
+    await expect(vaultConfigureAction(options({root: true}), deps)).rejects.toThrow(CHECKOUT_ONLY_MESSAGE)
     expect(prompts).toEqual([])
     expect(spawned).toEqual([])
   })
@@ -214,7 +241,9 @@ describe('vaultConfigureAction --root: the first run', () => {
     const {deps} = makeDeps({}, 1)
     const error = await vaultConfigureAction(options({root: true}), deps).catch((error_: unknown) => error_)
     expect((error as Error).message).toContain('exit code 1')
-    expect((error as Error).message).toContain('root token')
+    // A root run never revokes: the token is untouched, and the message says so, with no claim that it was revoked.
+    expect((error as Error).message).toMatch(/root token is (unchanged|still valid)/)
+    expect((error as Error).message).not.toMatch(/is revoked only after/)
     expect((error as Error).message).not.toContain(ROOT_TOKEN)
   })
 
@@ -227,6 +256,216 @@ describe('vaultConfigureAction --root: the first run', () => {
     expect(output).toContain('VAULT_OIDC_CLIENT_SECRET')
     expect(output).not.toContain(OIDC_SECRET)
     expect(output).toContain('--token-kind root')
+  })
+})
+
+describe('vaultConfigureAction --revoke-root', () => {
+  it('reads the root token at a hidden prompt, passes --revoke-root, and forwards no OIDC client secret', async () => {
+    const {deps, spawned, prompts} = makeDeps()
+    await vaultConfigureAction(options({root: true, revokeRoot: true}), deps)
+    expect(prompts).toEqual(['Root token'])
+    expect(spawned[0]?.command).toEqual([
+      process.execPath,
+      '--env-file=/dev/null',
+      SCRIPT,
+      '--token-kind',
+      'root',
+      '--revoke-root',
+    ])
+    expect(spawned[0]?.stdin).toBe(`${ROOT_TOKEN}\n`)
+    expect(spawned[0]?.env).toEqual({PATH: '/usr/bin', HOME: '/home/op', VAULT_HOST: 'vault.example.test'})
+  })
+
+  it('does not need a terminal for the revocation itself, only the prompt', async () => {
+    const {deps, spawned} = makeDeps({isTty: false, prompt: async () => undefined})
+    await expect(vaultConfigureAction(options({root: true, revokeRoot: true}), deps)).rejects.toThrow(
+      /terminal|root token/,
+    )
+    expect(spawned).toEqual([])
+  })
+
+  it('needs no --root beside it: it reads the root token itself', async () => {
+    const {deps, spawned, prompts} = makeDeps()
+    await vaultConfigureAction(options({revokeRoot: true}), deps)
+    expect(prompts).toEqual(['Root token'])
+    expect(spawned[0]?.command.slice(-3)).toEqual(['--token-kind', 'root', '--revoke-root'])
+  })
+
+  it('cannot be combined with --reenrol or --rotate-oidc-secret', async () => {
+    for (const extra of [{reenrol: true}, {rotateOidcSecret: true}]) {
+      const {deps, spawned} = makeDeps()
+      await expect(vaultConfigureAction(options({root: true, revokeRoot: true, ...extra}), deps)).rejects.toThrow(
+        /cannot be combined|nothing else/,
+      )
+      expect(spawned).toEqual([])
+    }
+  })
+
+  it('on a child that exits 1 (failed before any revoke was sent) says the token is unchanged and still valid', async () => {
+    const {deps} = makeDeps({}, 1)
+    const error = await vaultConfigureAction(options({root: true, revokeRoot: true}), deps).catch(
+      (error_: unknown) => error_,
+    )
+    expect((error as Error).message).toMatch(/no revoke request was sent/i)
+    expect((error as Error).message).toMatch(/still valid/)
+  })
+
+  it('on exit 3 (revoke sent, outcome unknown) reports an unknown state and how to check, never "still valid"', async () => {
+    const {deps} = makeDeps({}, 3)
+    const error = await vaultConfigureAction(options({root: true, revokeRoot: true}), deps).catch(
+      (error_: unknown) => error_,
+    )
+    const message = (error as Error).message
+    expect(message).toMatch(/unknown/i)
+    expect(message).not.toMatch(/still valid/i)
+    expect(message).toContain('lookup-self')
+    expect(message).toContain('X-Vault-Token')
+    expect(message).toContain('vault.example.test')
+    expect(message).not.toContain(ROOT_TOKEN)
+  })
+
+  it('treats a child killed by a signal (exit above 128) as unknown too: the revoke may have been sent', async () => {
+    const {deps} = makeDeps({}, 137)
+    const error = await vaultConfigureAction(options({root: true, revokeRoot: true}), deps).catch(
+      (error_: unknown) => error_,
+    )
+    expect((error as Error).message).toMatch(/unknown/i)
+    expect((error as Error).message).not.toMatch(/still valid/i)
+  })
+
+  it('a dry run names the revocation and asks for nothing', async () => {
+    const {deps, spawned, prompts, lines} = makeDeps()
+    await vaultConfigureAction(options({root: true, revokeRoot: true, dryRun: true}), deps)
+    expect(spawned).toEqual([])
+    expect(prompts).toEqual([])
+    expect(lines.join('\n')).toContain('--revoke-root')
+  })
+})
+
+describe('vaultConfigureAction --reenrol', () => {
+  it('is for a root run: passes --reenrol, reads the root token at the prompt, and needs --root', async () => {
+    const {deps, spawned} = makeDeps()
+    await vaultConfigureAction(options({root: true, reenrol: true}), deps)
+    expect(spawned[0]?.command).toContain('--reenrol')
+    const refused = makeDeps()
+    await expect(vaultConfigureAction(options({reenrol: true}), refused.deps)).rejects.toThrow('--root')
+    expect(refused.spawned).toEqual([])
+    expect(refused.prompts).toEqual([])
+  })
+})
+
+describe('vault configure is checkout-only', () => {
+  it('says so, with the supported invocation, when the repository root cannot be found', async () => {
+    const {deps, spawned, prompts} = makeDeps({
+      repoRoot: () => {
+        throw new Error('Workspace root not found: could not locate a package.json ...')
+      },
+    })
+    const error = await vaultConfigureAction(options({root: true}), deps).catch((error_: unknown) => error_)
+    expect((error as Error).message).toBe(CHECKOUT_ONLY_MESSAGE)
+    expect(CHECKOUT_ONLY_MESSAGE).toBe(
+      'vault configure runs from a marcusrbrown/infra checkout: `bun packages/cli/src/cli.ts vault configure …`',
+    )
+    expect(prompts).toEqual([])
+    expect(spawned).toEqual([])
+  })
+
+  it('says so, and not "script not found", when the root exists but apps/vault does not', async () => {
+    const {deps, spawned} = makeDeps({exists: () => false})
+    const error = await vaultConfigureAction(options({root: true}), deps).catch((error_: unknown) => error_)
+    expect((error as Error).message).toBe(CHECKOUT_ONLY_MESSAGE)
+    expect(spawned).toEqual([])
+  })
+
+  it('fails fast in a packaged layout (an installed @marcusrbrown/infra, dist/ inside node_modules) before any prompt', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'infra-packaged-'))
+    try {
+      const dist = join(dir, 'node_modules', '@marcusrbrown', 'infra', 'dist')
+      mkdirSync(dist, {recursive: true})
+      writeFileSync(
+        join(dir, 'node_modules', '@marcusrbrown', 'infra', 'package.json'),
+        '{"name":"@marcusrbrown/infra"}',
+      )
+      writeFileSync(join(dir, 'package.json'), '{"name":"some-app"}')
+      const real = defaultConfigureDeps(dist)
+      const prompts: string[] = []
+      const spawned: string[][] = []
+      const error = await vaultConfigureAction(options({root: true}), {
+        ...real,
+        env: {PATH: '/usr/bin', HOME: '/home/op'},
+        isTty: true,
+        prompt: async message => {
+          prompts.push(message)
+          return ROOT_TOKEN
+        },
+        spawn: command => {
+          spawned.push(command)
+          return {exited: Promise.resolve(0)}
+        },
+      }).catch((error_: unknown) => error_)
+      expect((error as Error).message).toBe(CHECKOUT_ONLY_MESSAGE)
+      expect(prompts).toEqual([])
+      expect(spawned).toEqual([])
+    } finally {
+      rmSync(dir, {recursive: true, force: true})
+    }
+  })
+})
+
+describe('the source CLI from a checkout (smoke)', () => {
+  const root = resolve(import.meta.dir, '..', '..', '..', '..', '..')
+  const run = async (args: string[], env: Record<string, string> = {}) => {
+    const proc = Bun.spawn(['bun', '--env-file=/dev/null', 'packages/cli/src/cli.ts', 'vault', 'configure', ...args], {
+      cwd: root,
+      env: {
+        PATH: process.env.PATH ?? '',
+        HOME: process.env.HOME ?? '',
+        NO_COLOR: '1',
+        VAULT_HOST: 'vault.invalid',
+        ...env,
+      },
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ])
+    return {stdout, stderr, exitCode}
+  }
+
+  it('--root --dry-run with stdin closed prints the plan, exits 0, and asks for and sends nothing', async () => {
+    const {stdout, stderr, exitCode} = await run(['--root', '--dry-run'])
+    expect(exitCode).toBe(0)
+    expect(stdout).toContain('Dry run: vault configure')
+    expect(stdout).toContain('--token-kind root')
+    expect(stdout).not.toMatch(/Root token|unreachable|ENOTFOUND/)
+    expect(stderr).toBe('')
+  })
+
+  it('--root with stdin closed fails cleanly at the token prompt, before any network call', async () => {
+    const {stdout, stderr, exitCode} = await run(['--root'])
+    expect(exitCode).toBe(1)
+    expect(`${stdout}${stderr}`).toMatch(/terminal/)
+    // vault.invalid cannot resolve: had a request been sent, the error would say so.
+    expect(`${stdout}${stderr}`).not.toMatch(/ENOTFOUND|could not be reached|network error|HTTP \d{3}/)
+  })
+
+  it('without --root fails with the operator-session message and sends nothing', async () => {
+    const {stdout, stderr, exitCode} = await run([])
+    expect(exitCode).toBe(1)
+    expect(`${stdout}${stderr}`).toMatch(/operator session/)
+  })
+
+  it('--help says it runs from a checkout only, and describes the separate revoke and re-enrol steps', async () => {
+    const {stdout, exitCode} = await run(['--help'])
+    expect(exitCode).toBe(0)
+    expect(stdout).toContain('checkout')
+    expect(stdout).toContain('--revoke-root')
+    expect(stdout).toContain('--reenrol')
+    expect(stdout).not.toMatch(/then revoke the root token\./)
   })
 })
 

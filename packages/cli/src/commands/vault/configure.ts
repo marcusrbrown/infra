@@ -60,13 +60,28 @@ export interface ConfigureDeps {
 export interface ConfigureOptions {
   root: boolean
   rotateOidcSecret: boolean
+  /** Revoke the root token, and do nothing else. A separate step, after a login with the TOTP code has worked. */
+  revokeRoot: boolean
+  /** Destroy the operator's TOTP secret and show a new seed once. For a seed that never arrived. */
+  reenrol: boolean
   dryRun: boolean
 }
 
-export function defaultConfigureDeps(): ConfigureDeps {
+/**
+ * `vault configure` needs `apps/vault` (the script and `config/`), which the published package does not ship. The text
+ * is fixed: it is what the operator is told when this runs from anywhere but a checkout.
+ */
+export const CHECKOUT_ONLY_MESSAGE =
+  'vault configure runs from a marcusrbrown/infra checkout: `bun packages/cli/src/cli.ts vault configure …`'
+
+/** The child exits with this when `revoke-self` was sent and the root token's state is not known. */
+const EXIT_REVOKE_UNKNOWN = 3
+
+/** `start` is for tests: where the walk up to the workspace root begins. */
+export function defaultConfigureDeps(start?: string): ConfigureDeps {
   return {
     env: process.env,
-    repoRoot: () => findRepoRoot(),
+    repoRoot: () => findRepoRoot(start),
     exists: existsSync,
     isTty: process.stdin.isTTY === true && process.stderr.isTTY === true,
     prompt: promptHidden,
@@ -88,11 +103,17 @@ export function resolveConfigureScriptPath(repoRoot: string): string {
 }
 
 /** `bun --env-file=/dev/null <script> --token-kind <kind>`: a `.env` in the working directory never reaches the script. */
-export function getConfigureCommand(scriptPath: string, kind: ConfigureTokenKind, rotateOidcSecret: boolean): string[] {
+export function getConfigureCommand(
+  scriptPath: string,
+  kind: ConfigureTokenKind,
+  flags: {rotateOidcSecret?: boolean; revokeRoot?: boolean; reenrol?: boolean},
+): string[] {
   return getScriptLocalDeployArgv(scriptPath, [
     '--token-kind',
     kind,
-    ...(rotateOidcSecret ? ['--rotate-oidc-secret'] : []),
+    ...(flags.rotateOidcSecret === true ? ['--rotate-oidc-secret'] : []),
+    ...(flags.revokeRoot === true ? ['--revoke-root'] : []),
+    ...(flags.reenrol === true ? ['--reenrol'] : []),
   ])
 }
 
@@ -113,12 +134,13 @@ export function getConfigureEnv(source: Record<string, string | undefined>): Rec
 const NO_OPERATOR_SESSION =
   'A later run needs the operator session (`infra login`), which does not exist yet: only the first run is available. Run `infra vault configure --root` with the init root token, or with a root token recovered from the unseal share.'
 
-async function readRootToken(deps: ConfigureDeps): Promise<TokenResult> {
+async function readRootToken(deps: ConfigureDeps, revoking: boolean): Promise<TokenResult> {
   if (!deps.isTty) {
     return {
       ok: false,
-      message:
-        'The root run shows the TOTP seed once, and needs a terminal for the hidden token prompt and for the seed. Run it in a terminal. Nothing was sent.',
+      message: revoking
+        ? 'Revoking the root token needs a terminal for the hidden token prompt. Run it in a terminal. Nothing was sent.'
+        : 'The root run shows the TOTP seed once, and needs a terminal for the hidden token prompt and for the seed. Run it in a terminal. Nothing was sent.',
     }
   }
   const answer = (await deps.prompt('Root token'))?.trim()
@@ -129,27 +151,45 @@ async function readRootToken(deps: ConfigureDeps): Promise<TokenResult> {
 }
 
 async function resolveToken(options: ConfigureOptions, deps: ConfigureDeps): Promise<TokenResult> {
-  if (options.root) return (deps.tokenSources?.root ?? (() => readRootToken(deps)))()
+  if (options.root) return (deps.tokenSources?.root ?? (() => readRootToken(deps, options.revokeRoot)))()
   return (deps.tokenSources?.operator ?? (async () => ({ok: false, message: NO_OPERATOR_SESSION}) as const))()
 }
 
 /**
- * Applies the store configuration. The work happens in `apps/vault/src/configure.ts`, run as a child with no `.env`
- * and the filtered environment above; this reads the token and hands it over on stdin, so it is in no argv, no
- * environment and no output. With `--root` it reads the init root token at a hidden prompt, and the script enrols the
- * operator's TOTP (the seed goes to the terminal, never through here) and revokes the root token. Without it, the
- * token comes from the operator session.
+ * Applies the store configuration, or revokes the root token. The work happens in `apps/vault/src/configure.ts`, run as
+ * a child with no `.env` and the filtered environment above; this reads the token and hands it over on stdin, so it is
+ * in no argv, no environment and no output.
+ *
+ * - `--root`: reads the init root token at a hidden prompt; the script applies, enrols the operator's TOTP (the seed
+ *   goes to the terminal, never through here) and leaves the root token valid.
+ * - `--root --revoke-root`: reads the root token and revokes it, confirming a 403. It does nothing else.
+ * - `--root --reenrol`: as `--root`, destroying the operator's TOTP secret first and showing a new seed once.
+ * - neither: the operator session supplies the token.
+ *
+ * Checkout only: the script and the config are not in the published package.
  */
 export async function vaultConfigureAction(options: ConfigureOptions, deps: ConfigureDeps): Promise<void> {
   // Everything that can be checked without a secret is checked before one is asked for.
-  resolveVaultHost(deps.env)
-  const scriptPath = resolveConfigureScriptPath(deps.repoRoot())
-  if (!deps.exists(scriptPath)) {
-    throw new Error(`Configure script not found at expected path: ${scriptPath}`)
+  if (options.revokeRoot && (options.reenrol || options.rotateOidcSecret)) {
+    throw new Error('--revoke-root does nothing else: it cannot be combined with --reenrol or --rotate-oidc-secret.')
   }
-  const env = getConfigureEnv(deps.env)
+  // --revoke-root reads the root token itself, so it needs no --root beside it.
+  if (options.revokeRoot && !options.root) options = {...options, root: true}
+  if (options.reenrol && !options.root) {
+    throw new Error('--reenrol needs --root: only the root token may destroy a TOTP secret.')
+  }
+  const host = resolveVaultHost(deps.env)
+  let scriptPath: string
+  try {
+    scriptPath = resolveConfigureScriptPath(deps.repoRoot())
+  } catch {
+    throw new Error(CHECKOUT_ONLY_MESSAGE)
+  }
+  if (!deps.exists(scriptPath)) throw new Error(CHECKOUT_ONLY_MESSAGE)
+  // The revocation applies nothing, so it forwards no OIDC client secret.
+  const env = getConfigureEnv(options.revokeRoot ? {...deps.env, VAULT_OIDC_CLIENT_SECRET: undefined} : deps.env)
   const kind: ConfigureTokenKind = options.root ? 'root' : 'operator'
-  const command = getConfigureCommand(scriptPath, kind, options.rotateOidcSecret)
+  const command = getConfigureCommand(scriptPath, kind, options)
 
   if (options.dryRun) {
     deps.log('Dry run: vault configure')
@@ -162,6 +202,7 @@ export async function vaultConfigureAction(options: ConfigureOptions, deps: Conf
         ? '- token: the root token, read at a hidden prompt and passed on stdin'
         : '- token: the operator session, passed on stdin',
     )
+    if (options.revokeRoot) deps.log('- does: revoke the root token (revoke-self) and confirm a 403. Nothing else.')
     return
   }
 
@@ -172,22 +213,41 @@ export async function vaultConfigureAction(options: ConfigureOptions, deps: Conf
   }
 
   const exitCode = await deps.spawn(command, {env, stdin: `${result.token}\n`}).exited
-  if (exitCode !== 0) {
-    throw new Error(
-      `vault configure failed with exit code ${exitCode}. ${
-        options.root
-          ? 'The root token is revoked only after every step and the enrolment succeeded: if the output above does not say it was revoked, it is still valid. Fix the cause and run it again.'
-          : 'Fix the cause and run it again.'
-      }`,
-    )
+  // On success the child has already said, as its last lines, that a root run leaves the root token valid.
+  if (exitCode === 0) return
+
+  if (options.revokeRoot) {
+    // Exit 1 is a failure before any revoke request was sent. Exit 3, a signal (above 128) or anything unexpected may
+    // come after it, so the root token's state is not known and must not be called valid.
+    if (exitCode === 1) {
+      throw new Error(
+        `vault configure --revoke-root failed (exit code 1). No revoke request was sent, so the root token is unchanged and still valid: see the message above, fix the cause and run it again.`,
+      )
+    }
+    throw new Error(unknownRevokeMessage(exitCode, host))
   }
+  throw new Error(
+    `vault configure failed with exit code ${exitCode}. ${
+      options.root
+        ? 'The root token is unchanged and still valid (a root run never revokes it). Fix the cause and run it again.'
+        : 'Fix the cause and run it again.'
+    }`,
+  )
+}
+
+function unknownRevokeMessage(exitCode: number, host: string): string {
+  const why =
+    exitCode === EXIT_REVOKE_UNKNOWN
+      ? 'The revoke request was sent and its outcome could not be confirmed.'
+      : `The command ended unexpectedly (exit code ${exitCode}), possibly after the revoke request was sent.`
+  return String.raw`vault configure --revoke-root: the root token's state is unknown. ${why} Check it with a request that uses it, for example: curl -s -o /dev/null -w '%{http_code}\n' -H "X-Vault-Token: <the root token>" https://${host}/v1/auth/token/lookup-self (403 means it is revoked; 200 means it works, and --revoke-root must be run again).`
 }
 
 export function registerVaultConfigure(cli: ReturnType<typeof goke>): void {
   cli
     .command(
       'vault configure',
-      "Apply the secret store's configuration from apps/vault/config: auth, policies, SSH roles, host names and login MFA. The first run (--root) also enrols the operator's TOTP and revokes the root token.",
+      "Apply the secret store's configuration from apps/vault/config: auth, policies, SSH roles, host names and login MFA. Runs from a marcusrbrown/infra checkout only (`bun packages/cli/src/cli.ts vault configure ...`): the published package does not ship apps/vault. The first run (--root) also enrols the operator's TOTP and leaves the root token valid; revoking it is a separate step (--revoke-root).",
     )
     .option(
       '--root',
@@ -195,7 +255,25 @@ export function registerVaultConfigure(cli: ReturnType<typeof goke>): void {
         .boolean()
         .default(false)
         .describe(
-          'First run: read the init root token at a hidden prompt, apply, show the TOTP seed once on the terminal, then revoke the root token. Also for a root token recovered from the unseal share.',
+          'First run: read the init root token at a hidden prompt, apply, and show the TOTP seed once on the terminal. The root token is NOT revoked: do that with --revoke-root once `infra login` works with the TOTP code. Also for a root token recovered from the unseal share.',
+        ),
+    )
+    .option(
+      '--revoke-root',
+      z
+        .boolean()
+        .default(false)
+        .describe(
+          'Read the root token at a hidden prompt, revoke it (revoke-self) and confirm a 403. Does nothing else, and needs no --root beside it. If the outcome cannot be confirmed it says the state is unknown and how to check.',
+        ),
+    )
+    .option(
+      '--reenrol',
+      z
+        .boolean()
+        .default(false)
+        .describe(
+          "With --root: destroy the operator's TOTP secret, then generate a new one and show the seed once. For a first run whose seed never arrived.",
         ),
     )
     .option(
@@ -212,13 +290,23 @@ export function registerVaultConfigure(cli: ReturnType<typeof goke>): void {
       z.boolean().default(false).describe('Print what would run, with input names and no values, and ask for nothing.'),
     )
     .example('# First run on a freshly initialised store (reads the root token at a hidden prompt)')
-    .example('infra vault configure --root')
+    .example('bun packages/cli/src/cli.ts vault configure --root')
+    .example('# Later, once `infra login` works with the TOTP code')
+    .example('bun packages/cli/src/cli.ts vault configure --revoke-root')
+    .example('# The seed never arrived: destroy it and make a new one')
+    .example('bun packages/cli/src/cli.ts vault configure --root --reenrol')
     .example('# Show the plan without asking for a token')
-    .example('infra vault configure --root --dry-run')
+    .example('bun packages/cli/src/cli.ts vault configure --root --dry-run')
     .action(async options => {
       try {
         await vaultConfigureAction(
-          {root: options.root, rotateOidcSecret: options.rotateOidcSecret, dryRun: options.dryRun},
+          {
+            root: options.root,
+            rotateOidcSecret: options.rotateOidcSecret,
+            revokeRoot: options.revokeRoot,
+            reenrol: options.reenrol,
+            dryRun: options.dryRun,
+          },
           defaultConfigureDeps(),
         )
       } catch (error) {

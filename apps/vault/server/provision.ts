@@ -577,7 +577,7 @@ ${VAULT_DATA_DIRS.openbaoAudit.path}/audit.log {
     dateext
     create 0600 ${VAULT_DATA_DIRS.openbaoAudit.uid} ${VAULT_DATA_DIRS.openbaoAudit.gid}
     postrotate
-        cd ${VAULT_APP_DIR} && docker compose kill -s HUP openbao || true
+        cd ${VAULT_APP_DIR} && docker compose kill -s HUP openbao
     endscript
 }
 `,

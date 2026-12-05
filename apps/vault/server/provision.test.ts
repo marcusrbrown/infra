@@ -624,6 +624,13 @@ describe('hardeningFiles', () => {
     expect(rotation?.content).not.toContain('/dev/null')
   })
 
+  it('does not swallow a failed audit log reopen in postrotate, so logrotate reports the failure', () => {
+    const content = byPath('logrotate.d')?.content ?? ''
+    const postrotate = content.slice(content.indexOf('postrotate'), content.indexOf('endscript'))
+    expect(postrotate).toContain('kill -s HUP openbao')
+    expect(postrotate).not.toMatch(/\|\|\s*(true|:)/)
+  })
+
   it('names every file as managed, and installs each outside the volume', () => {
     for (const file of files) {
       expect(file.content, file.path).toContain('managed by marcusrbrown/infra apps/vault/server/provision.ts')

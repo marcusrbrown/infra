@@ -7,7 +7,7 @@ Self-hosted KeeWeb v1.18.7 password manager at `kw.igg.ms`. Download-based build
 | Task | Location | Notes |
 | --- | --- | --- |
 | Change KeeWeb version | `src/build.ts` | Update `KEEWEB_VERSION` constant |
-| Modify nginx config | `config/kw.igg.ms.conf` | Requires `--nginx` flag to deploy |
+| Modify nginx config | `config/kw.igg.ms.conf`, `config/kw-security-headers.conf` | See nginx deployment triggers below |
 | Change app config template | `config/config.json` | Never put real secrets here |
 | Modify deploy behavior | `deploy.sh` | Content-only by default |
 | Re-provision server user | `server/setup-deploy-user.ts` | Run via `bun run` locally, SSHes into server |
@@ -43,6 +43,8 @@ deploy.sh [--nginx]
 
 On `nginx -t` failure, the activation helper restores existing configuration backups and exits nonzero. This does not roll back site content, and a reload failure does not take the configuration-restore path. The deploy user stages files; only the privileged activation helper installs nginx configuration.
 
+The local script includes nginx config only when given `--nginx`. In GitHub Actions, a manual dispatch of the KeeWeb workflow or the deploy router includes nginx config. On a push to `main`, the router requests nginx deployment only when `config/kw.igg.ms.conf` changes; a change to the security headers snippet alone does not trigger that step. Remote deploys require `keeweb` environment approval.
+
 ## SERVER
 
 - User: `deploy-kw` (uid 997, `www-data` group)
@@ -56,8 +58,8 @@ On `nginx -t` failure, the activation helper restores existing configuration bac
 The `packages/cli/` provides wrapper commands for keeweb operations:
 
 - `bunx @marcusrbrown/infra keeweb status` — HTTP check, last deploy, content hash comparison
-- `bunx @marcusrbrown/infra keeweb deploy` — triggers GitHub Actions workflow or local deploy.sh
-- `bunx @marcusrbrown/infra keeweb deploy --local` — runs deploy.sh directly (requires ssh-agent)
+- `bunx @marcusrbrown/infra keeweb deploy` — dispatches the GitHub Actions workflow for content and nginx config
+- `bunx @marcusrbrown/infra keeweb deploy --local` — runs `deploy.sh` directly (requires ssh-agent); add `--nginx` to include nginx config
 - `bunx @marcusrbrown/infra keeweb open` — opens https://kw.igg.ms/ in default browser (fire-and-forget)
 
 See `packages/cli/AGENTS.md` for CLI conventions.
@@ -66,6 +68,6 @@ See `packages/cli/AGENTS.md` for CLI conventions.
 
 - Never commit real `dropboxSecret` — template stays empty, CI injects from env.
 - Never run `deploy.sh` without building first — it validates `dist/` contents.
-- Never deploy nginx config without `--nginx` flag — content-only is the safe default.
+- For local deploys, omit `--nginx` unless you intend to update nginx config. Remote manual dispatch is not content-only.
 - `rsync` uses `--no-times --no-perms` to avoid permission errors with the deploy user.
 - In CI, `DROPBOX_APP_SECRET` must be set and non-empty — `build.ts` throws. Locally, empty secret is tolerated (Dropbox storage disabled).

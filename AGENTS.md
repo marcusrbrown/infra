@@ -132,7 +132,7 @@ Bun workspace monorepo for personal infrastructure — KeeWeb deploy automation,
 ## UNIQUE STYLES
 
 - Download-based build: KeeWeb v1.18.7 release zip cached in `.cache/`, `dist/` rebuilt every run (source build infeasible — 2017-era tooling).
-- Deploy separation: content-only by default, `--nginx` flag for config deploy (requires explicit flag + environment approval).
+- KeeWeb deploy separation: local deploy is content-only unless given `--nginx`. The remote workflow includes nginx config on manual dispatch or when the deploy router requests it after a site-config change. Remote deploys require `keeweb` environment approval.
 - Scoped deploy user: `deploy-kw` on server has write access to site dir only + sudo for single activation script.
 - CLI framework: `goke` with Zod schemas, space-separated subcommands, `@goke/mcp` bridge for MCP tool exposure.
 - `bun.lock` (text format) committed for reproducible CI; `bun.lockb` (binary) is not used.

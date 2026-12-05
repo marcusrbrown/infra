@@ -35,7 +35,7 @@ Validation covers:
    bun packages/cli/src/cli.ts agent plugin systematic --help
    ```
 
-   The published bundle cannot locate a checkout, so `bunx @marcusrbrown/infra agent plugin systematic` needs `--map FILE`.
+   The published bundle cannot locate a checkout, so `bunx @marcusrbrown/infra agent plugin systematic` needs `--map FILE`. `--map` takes a value: a bare `--map` exits `1` before any `gh` call, and omitting it uses the checkout's mapping.
 
 The command fetches the schema over HTTPS on every run and fails if it cannot. Pass `--schema-file PATH` with a local copy to work offline. Validation cannot be skipped.
 

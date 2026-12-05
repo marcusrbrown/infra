@@ -1008,6 +1008,33 @@ describe('agent plugin systematic (goke command)', () => {
     expect(run.sets).toEqual([])
   })
 
+  // `--map [map]` would let goke read a bare `--map` as omitted and quietly use the checkout's default mapping.
+  it.each([
+    ['at the end of argv', ['--map']],
+    ['before another flag', ['--map', '--plan']],
+  ])('rejects a bare --map %s with a nonzero exit and no gh call', async (_label, tail) => {
+    const run = await runCli(['--user-config', userConfigPath, '--schema-file', SCHEMA_FILE, ...tail])
+
+    expect(run.exitCode).toBe(1)
+    expect(run.stderr).toContain('--map')
+    expect(run.stderr).toContain('needs a value')
+    expect(run.ghCalls).toEqual([])
+    expect(run.sets).toEqual([])
+  })
+
+  it('uses the checkout default mapping when --map is omitted', async () => {
+    const run = await runCli(['--user-config', userConfigPath, '--schema-file', SCHEMA_FILE, '--plan'])
+
+    const committed = parseMapping(
+      await Bun.file(
+        join(import.meta.dir, '..', '..', '..', '..', '..', '..', 'apps', 'agent', 'systematic-profiles.json'),
+      ).text(),
+      'apps/agent/systematic-profiles.json',
+    )
+    expect(run.exitCode).toBeNull()
+    expect(run.listed.toSorted()).toEqual([...committed.values()].map(entry => entry.repo).toSorted())
+  })
+
   it('syncs the whole mapping when --repo is omitted in apply mode', async () => {
     const flags = await offlineFlags(FLEET)
 

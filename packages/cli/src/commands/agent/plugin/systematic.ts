@@ -734,7 +734,8 @@ export function registerAgentPluginSystematic(cli: ReturnType<typeof goke>): voi
       `Publish a Systematic routing profile from your user config as each repository's ${SYSTEMATIC_VARIABLE_NAME} variable, driven by ${SYSTEMATIC_MAPPING_PATH}. Validates every payload before the first write and reports whether each fro-bot/agent step passes the variable. Run one at a time.`,
     )
     .option(
-      '--map [map]',
+      // `<map>`, not `[map]`: goke reads a bare `[value]` flag as omitted, which would quietly use the default mapping.
+      '--map <map>',
       z
         .string()
         .describe(

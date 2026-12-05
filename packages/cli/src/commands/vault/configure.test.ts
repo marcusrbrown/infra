@@ -3,15 +3,16 @@ import type {ConfigureDeps, SpawnedConfigure, TokenSources} from './configure'
 import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
-
 import {describe, expect, it} from 'bun:test'
 
 import {RELEASE_INPUT_NAME, runStubDeploy, SENTINEL_NAME} from '../../lib/local-deploy-fixture'
+import {fakeSessionStore, refusal, SESSION_TOKEN_TEXT} from '../../lib/vault/__fixtures__/fakes'
 import {
   CHECKOUT_ONLY_MESSAGE,
   defaultConfigureDeps,
   getConfigureCommand,
   getConfigureEnv,
+  operatorTokenSource,
   resolveConfigureScriptPath,
   VAULT_CONFIGURE_ENV,
   vaultConfigureAction,
@@ -591,7 +592,8 @@ describe('the source CLI from a checkout (smoke)', () => {
   })
 
   it('without --root fails with the operator-session message and sends nothing', async () => {
-    const {stdout, stderr, exitCode} = await run([])
+    // GITHUB_ACTIONS keeps the real Touch ID helper out of this subprocess: no build, no prompt, no Keychain.
+    const {stdout, stderr, exitCode} = await run([], {GITHUB_ACTIONS: 'true'})
     expect(exitCode).toBe(1)
     expect(`${stdout}${stderr}`).toMatch(/operator session/)
   })
@@ -650,5 +652,36 @@ describe('vaultConfigureAction without --root: a later run', () => {
     await vaultConfigureAction(options({root: true}), deps)
     expect(operatorAsked).toBe(false)
     expect(spawned[0]?.command).toContain('root')
+  })
+})
+
+describe('operatorTokenSource: the operator session behind `vault configure`', () => {
+  it('releases the session after Touch ID, with a reason naming the command, and hands over its token', async () => {
+    const session = fakeSessionStore()
+    const result = await operatorTokenSource({env: {VAULT_HOST: 'vault.example.test'}, session: session.store})()
+    expect(result).toEqual({ok: true, token: SESSION_TOKEN_TEXT})
+    expect(session.reasons).toEqual(['vault configure'])
+  })
+
+  it('reports why a refused session gave no token, with `infra login` guidance for a missing one', async () => {
+    const session = fakeSessionStore({
+      release: refusal('no-session', 'No operator session is stored. Run `infra login`.'),
+    })
+    const result = await operatorTokenSource({env: {VAULT_HOST: 'vault.example.test'}, session: session.store})()
+    expect(result.ok).toBe(false)
+    expect(!result.ok && result.message).toContain('infra login')
+  })
+
+  it('has no session in GitHub Actions and never calls the helper', async () => {
+    const session = fakeSessionStore()
+    const result = await operatorTokenSource({env: {GITHUB_ACTIONS: 'true'}, session: session.store})()
+    expect(result.ok).toBe(false)
+    expect(!result.ok && result.message).toContain('operator session')
+    expect(session.calls).toEqual([])
+  })
+
+  it('is the default operator source, so a later run needs only `infra login`', () => {
+    expect(defaultConfigureDeps().tokenSources?.operator).toBeFunction()
+    expect(defaultConfigureDeps().tokenSources?.root).toBeUndefined()
   })
 })

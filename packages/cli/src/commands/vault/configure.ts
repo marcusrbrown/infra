@@ -6,6 +6,7 @@ import {z} from 'zod'
 import {getScriptLocalDeployArgv} from '../../lib/local-deploy'
 import {promptHidden} from '../../lib/prompt-hidden'
 import {findRepoRoot} from '../../lib/repo-root'
+import {openSession, type ClientDeps} from '../../lib/vault/client'
 import {resolveVaultHost} from './host'
 
 declare const process: {
@@ -31,7 +32,7 @@ export type TokenResult = {ok: true; token: string} | {ok: false; message: strin
 
 /**
  * Where a token comes from. `root` is the init (or a recovered) root token, read at a hidden prompt. `operator` is the
- * operator session: `infra login` and the Keychain helper provide it, and until that command exists nothing does.
+ * operator session: `infra login` stores it and the Keychain helper releases it after Touch ID (`operatorTokenSource`).
  * The two are separate on purpose: `--root` never falls back to a session, and a run without it never asks for a root token.
  */
 export interface TokenSources {
@@ -102,6 +103,21 @@ export class ConfigureExitError extends Error {
 
 const REVOKE_RERUN = `Run \`${CONFIGURE_COMMAND} --revoke-root\` again: a rerun either completes the revoke, or reports that the supplied token was rejected (HTTP 403).`
 
+/**
+ * The operator session as a token source: Touch ID, then the Keychain's token for this one run. It goes to the child on
+ * stdin like the root token does. In GitHub Actions there is no operator session, and the helper is never called.
+ */
+export function operatorTokenSource(deps: ClientDeps = {}): () => Promise<TokenResult> {
+  return async () => {
+    const opened = await openSession({tier: 'operator', command: 'vault configure'}, deps)
+    if (!opened.ok) return {ok: false, message: opened.message}
+    if (opened.session.kind !== 'store') {
+      return {ok: false, message: 'vault configure needs the operator session, which does not exist in GitHub Actions.'}
+    }
+    return {ok: true, token: opened.session.token}
+  }
+}
+
 /** `start` is for tests: where the walk up to the workspace root begins. */
 export function defaultConfigureDeps(start?: string): ConfigureDeps {
   return {
@@ -120,6 +136,7 @@ export function defaultConfigureDeps(start?: string): ConfigureDeps {
     log: line => {
       console.log(line)
     },
+    tokenSources: {operator: operatorTokenSource()},
   }
 }
 
@@ -156,7 +173,7 @@ export function getConfigureEnv(source: Record<string, string | undefined>): Rec
   return {PATH: path, HOME: home, ...forwarded}
 }
 
-const NO_OPERATOR_SESSION = `A later run needs the operator session (\`infra login\`), which does not exist yet: only the first run is available. Run \`${CONFIGURE_COMMAND} --root\` with the init root token, or with a root token recovered from the unseal share.`
+const NO_OPERATOR_SESSION = `A later run needs the operator session: run \`infra login\` first. For the first run, or after a restore, run \`${CONFIGURE_COMMAND} --root\` with the init root token, or with a root token recovered from the unseal share.`
 
 async function readRootToken(deps: ConfigureDeps, revoking: boolean): Promise<TokenResult> {
   if (!deps.isTty) {

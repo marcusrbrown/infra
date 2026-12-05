@@ -1,6 +1,6 @@
 import type {goke} from 'goke'
 import type {ActionCtx} from '../../lib/action-ctx'
-import type {ClientDeps} from '../../lib/vault/client'
+import type {ClientDeps, VaultApi} from '../../lib/vault/client'
 
 import {createSessionStore} from '../../lib/auth/session-store'
 import {describeReply, openSession} from '../../lib/vault/client'
@@ -56,20 +56,41 @@ export async function runRevokeAll(deps: RevokeAllDeps = {}): Promise<RevokeAllR
     return {ok: false, message: `${describeReply(listed, 'operator', 'list the token accessors')} Nothing was revoked.`}
   }
 
-  const others = accessors.filter(accessor => accessor !== own)
-  let failed = 0
-  for (const accessor of others) {
-    const reply = await api('POST', 'auth/token/revoke-accessor', {accessor})
-    if (reply.kind !== 'reply' || (reply.status !== 204 && reply.status !== 200)) failed += 1
-  }
-  if (failed > 0) {
+  const revoked = await sweep(
+    api,
+    accessors.filter(accessor => accessor !== own),
+  )
+  if (revoked.failed > 0) {
     return {
       ok: false,
-      message: `${failed} of ${others.length} other tokens could not be revoked. Your session is still valid and nothing else was changed: run \`infra auth revoke-all\` again.`,
+      message: `${revoked.failed} of ${revoked.total} other tokens could not be revoked. Your session is still valid and nothing else was changed: run \`infra auth revoke-all\` again.`,
     }
   }
 
-  const prefix = await api('POST', OIDC_PREFIX)
+  // A token can be issued while the sweep runs (another operator command, a status-token issue). Look once more, so
+  // anything that appeared since the first list goes before the caller does.
+  const seen = new Set(accessors)
+  const relisted = await api('LIST', 'auth/token/accessors')
+  const latest = relisted.kind === 'reply' && relisted.status === 200 ? accessorsOf(relisted.body) : undefined
+  if (latest === undefined) {
+    return {
+      ok: false,
+      message: `The other tokens were revoked, but the second list of token accessors failed. ${describeReply(relisted, 'operator', 'list the token accessors again')} Your session is still valid: run \`infra auth revoke-all\` again.`,
+    }
+  }
+  const late = await sweep(
+    api,
+    latest.filter(accessor => accessor !== own && !seen.has(accessor)),
+  )
+  if (late.failed > 0) {
+    return {
+      ok: false,
+      message: `${late.total} ${late.total === 1 ? 'token' : 'tokens'} appeared during the sweep and ${late.failed} could not be revoked. Your session is still valid and nothing else was changed: run \`infra auth revoke-all\` again.`,
+    }
+  }
+
+  // `sync` makes the answer come after the revocation is done, so the check below sees the real state.
+  const prefix = await api('POST', OIDC_PREFIX, {sync: true})
   if (prefix.kind !== 'reply' || (prefix.status !== 204 && prefix.status !== 200)) {
     return {
       ok: false,
@@ -77,30 +98,75 @@ export async function runRevokeAll(deps: RevokeAllDeps = {}): Promise<RevokeAllR
     }
   }
 
-  // The prefix covers every token the OIDC mount issued, so the caller's own is normally dead now.
-  const after = await api('GET', 'auth/token/lookup-self')
-  let ownState = 'revoked with the OIDC prefix'
-  if (after.kind === 'reply' && after.status === 200) {
-    const direct = await api('POST', 'auth/token/revoke-self')
-    ownState =
-      direct.kind === 'reply' && (direct.status === 204 || direct.status === 200)
-        ? 'revoked directly (the OIDC prefix did not cover it)'
-        : 'NOT confirmed revoked'
-  } else if (after.kind === 'unreachable') {
-    ownState = 'not confirmed revoked (the store stopped answering)'
+  const outcome = await confirmOwnRevocation(api)
+  // The Keychain item is the only way to retry, so it stays unless the store has confirmed this token is dead.
+  const cleared = outcome.state === 'unconfirmed' ? undefined : await store.clear()
+  const total = revoked.total + late.total
+  const lines = [
+    `Revoked ${revoked.total} other ${revoked.total === 1 ? 'token' : 'tokens'} (every status token and the host snapshot token included), then the ${OIDC_PREFIX.replace('sys/leases/revoke-prefix/', '')} prefix.`,
+    ...(late.total > 0
+      ? [
+          `${late.total} more ${late.total === 1 ? 'token' : 'tokens'} appeared during the sweep and ${late.total === 1 ? 'was' : 'were'} revoked (${total} in all).`,
+        ]
+      : []),
+    describeOwn(outcome),
+  ]
+  if (cleared === undefined) {
+    lines.push('The Keychain item was kept so that you can run `infra auth revoke-all` again.')
+  } else if (cleared.ok) {
+    lines.push('The Keychain item is cleared.')
+  } else {
+    lines.push(`${cleared.failure.message} The Keychain item was not cleared.`)
   }
+  lines.push(
+    'The host snapshot token is revoked too: reissue it before the next scheduled snapshot (see the vault runbook).',
+    'A root token is not covered by this: a recovered root token revokes itself.',
+  )
+  return {ok: cleared?.ok === true, message: lines.join('\n')}
+}
 
-  const cleared = await store.clear()
-  const clearedText = cleared.ok
-    ? 'The Keychain item is cleared.'
-    : `${cleared.failure.message} The Keychain item was not cleared.`
+/** Revokes each accessor, one by one, and counts the ones the store did not confirm. */
+async function sweep(api: VaultApi, accessors: string[]): Promise<{total: number; failed: number}> {
+  let failed = 0
+  for (const accessor of accessors) {
+    const reply = await api('POST', 'auth/token/revoke-accessor', {accessor})
+    if (reply.kind !== 'reply' || (reply.status !== 204 && reply.status !== 200)) failed += 1
+  }
+  return {total: accessors.length, failed}
+}
+
+/**
+ * How the caller's own token ended. Only two things count as ended: the store now refuses the token (a 403 on
+ * lookup-self after the prefix revoke), or a direct revoke-self it confirmed. A lost connection, a 5xx or any other
+ * answer proves nothing, so it is `unconfirmed`.
+ */
+type OwnRevocation = {state: 'by-prefix'} | {state: 'directly'} | {state: 'unconfirmed'; why: string}
+
+async function confirmOwnRevocation(api: VaultApi): Promise<OwnRevocation> {
+  const after = await api('GET', 'auth/token/lookup-self')
+  if (after.kind === 'unreachable') return {state: 'unconfirmed', why: 'the store could not be reached to check'}
+  if (after.status === 403) return {state: 'by-prefix'}
+  if (after.status !== 200) return {state: 'unconfirmed', why: `the store answered HTTP ${after.status} to the check`}
+  // The token still works: the prefix did not cover it (it was not issued by the OIDC mount). End it directly.
+  const direct = await api('POST', 'auth/token/revoke-self')
+  if (direct.kind === 'reply' && (direct.status === 204 || direct.status === 200)) return {state: 'directly'}
   return {
-    ok: cleared.ok && !ownState.startsWith('NOT'),
-    message: [
-      `Revoked ${others.length} other ${others.length === 1 ? 'token' : 'tokens'} (every status token and the host snapshot token included), then the ${OIDC_PREFIX.replace('sys/leases/revoke-prefix/', '')} prefix. This session's token: ${ownState}. ${clearedText}`,
-      'The host snapshot token is revoked too: reissue it before the next scheduled snapshot (see the vault runbook).',
-      'A root token is not covered by this: a recovered root token revokes itself.',
-    ].join('\n'),
+    state: 'unconfirmed',
+    why:
+      direct.kind === 'unreachable'
+        ? 'the direct revoke could not reach the store'
+        : `the direct revoke answered HTTP ${direct.status}`,
+  }
+}
+
+function describeOwn(outcome: OwnRevocation): string {
+  switch (outcome.state) {
+    case 'by-prefix':
+      return "This session's token: revoked with the OIDC prefix (confirmed: the store now refuses it)."
+    case 'directly':
+      return "This session's token: revoked directly (confirmed; the OIDC prefix did not cover it)."
+    case 'unconfirmed':
+      return `This session's token: NOT confirmed revoked (${outcome.why}). It may still be valid: run \`infra auth revoke-all\` again once the store answers.`
   }
 }
 

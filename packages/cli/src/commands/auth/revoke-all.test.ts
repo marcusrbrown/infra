@@ -14,12 +14,24 @@ import {revokeAllAction, runRevokeAll} from './revoke-all'
 
 const STATUS_TOKEN = 'hvs.status-token-for-tests-00000001'
 const SELF_ACCESSOR = 'acc-self'
+const LATE_TOKEN = 'hvs.late-status-token-0000000001'
 
 /**
  * A store that remembers which tokens are alive. Each token has an accessor; revoking an accessor kills its token, and
  * revoking the OIDC prefix kills every token it issued (the caller's included).
  */
-function statefulStore(options: {failAccessor?: string; selfIsOidc?: boolean} = {}) {
+function statefulStore(
+  options: {
+    failAccessor?: string
+    selfIsOidc?: boolean
+    /** A status token is minted when the first sweep revoke happens, i.e. after the first list and before the prefix. */
+    lateToken?: boolean
+    /** What the lookup-self after the prefix revoke answers, instead of the real state. */
+    afterPrefix?: 'unreachable' | 500 | 400
+    /** What a direct revoke-self answers, instead of revoking. */
+    directRevoke?: 500 | 'unreachable'
+  } = {},
+) {
   const tokens = new Map<string, {accessor: string; oidc: boolean; alive: boolean}>([
     [SESSION_TOKEN_TEXT, {accessor: SELF_ACCESSOR, oidc: options.selfIsOidc ?? true, alive: true}],
     [STATUS_TOKEN, {accessor: 'acc-status', oidc: false, alive: true}],
@@ -27,12 +39,16 @@ function statefulStore(options: {failAccessor?: string; selfIsOidc?: boolean} = 
     ['hvs.snapshot-token-for-tests-001', {accessor: 'acc-snapshot', oidc: false, alive: true}],
   ])
   const order: string[] = []
+  let prefixed = false
   const live = (call: RecordedCall) => (call.token === undefined ? undefined : tokens.get(call.token))
   const alive = (call: RecordedCall): boolean => live(call)?.alive === true
   const denied: FakeReply = {status: 403, body: {errors: ['permission denied']}}
   const store = fakeStore({
-    'GET auth/token/lookup-self': call =>
-      alive(call) ? {status: 200, body: {data: {accessor: live(call)?.accessor}}} : denied,
+    'GET auth/token/lookup-self': call => {
+      if (prefixed && options.afterPrefix === 'unreachable') throw new Error('connection reset')
+      if (prefixed && typeof options.afterPrefix === 'number') return {status: options.afterPrefix}
+      return alive(call) ? {status: 200, body: {data: {accessor: live(call)?.accessor}}} : denied
+    },
     'LIST auth/token/accessors': call =>
       alive(call)
         ? {status: 200, body: {data: {keys: [...tokens.values()].filter(t => t.alive).map(t => t.accessor)}}}
@@ -41,6 +57,9 @@ function statefulStore(options: {failAccessor?: string; selfIsOidc?: boolean} = 
       if (!alive(call)) return denied
       const accessor = (call.body as {accessor: string}).accessor
       order.push(`accessor:${accessor}`)
+      if (options.lateToken === true && !tokens.has(LATE_TOKEN)) {
+        tokens.set(LATE_TOKEN, {accessor: 'acc-late', oidc: false, alive: true})
+      }
       if (accessor === options.failAccessor) return {status: 500}
       for (const token of tokens.values()) if (token.accessor === accessor) token.alive = false
       return {status: 204}
@@ -48,10 +67,13 @@ function statefulStore(options: {failAccessor?: string; selfIsOidc?: boolean} = 
     'POST sys/leases/revoke-prefix/auth/oidc': call => {
       if (!alive(call)) return denied
       order.push('prefix')
+      prefixed = true
       for (const token of tokens.values()) if (token.oidc) token.alive = false
       return {status: 204}
     },
     'POST auth/token/revoke-self': call => {
+      if (options.directRevoke === 'unreachable') throw new Error('connection reset')
+      if (options.directRevoke === 500) return {status: 500}
       if (!alive(call)) return denied
       order.push('revoke-self')
       const token = live(call)
@@ -152,6 +174,87 @@ describe('runRevokeAll', () => {
   it('mentions the host snapshot token, which the sweep revokes too', async () => {
     const result = await runRevokeAll(harness().deps)
     expect(result.message).toContain('snapshot')
+  })
+})
+
+describe('runRevokeAll: revoking the caller itself must be confirmed', () => {
+  it.each([
+    ['the store stops answering', {afterPrefix: 'unreachable'}, 'could not be reached'],
+    ['the store answers HTTP 500', {afterPrefix: 500}, 'HTTP 500'],
+    ['the store answers HTTP 400', {afterPrefix: 400}, 'HTTP 400'],
+  ] as const)(
+    'is not a success when after the prefix revoke %s: the Keychain item is kept',
+    async (_name, options, text) => {
+      const h = harness(options)
+      const result = await runRevokeAll(h.deps)
+      expect(result.ok).toBe(false)
+      expect(result.message).toContain('NOT confirmed')
+      expect(result.message).toContain(text)
+      expect(result.message).toContain('infra auth revoke-all')
+      expect(h.session.calls).toEqual(['release'])
+    },
+  )
+
+  it('is a success on a confirmed 403 after the prefix revoke, and clears the Keychain item', async () => {
+    const h = harness()
+    const result = await runRevokeAll(h.deps)
+    expect(result.ok).toBe(true)
+    expect(result.message).toContain('revoked with the OIDC prefix')
+    expect(result.message).toContain('confirmed')
+    expect(h.session.calls).toEqual(['release', 'clear'])
+  })
+
+  it('is a success on a confirmed direct revoke when the prefix did not cover the token', async () => {
+    const h = harness({selfIsOidc: false})
+    const result = await runRevokeAll(h.deps)
+    expect(result.ok).toBe(true)
+    expect(result.message).toContain('revoked directly')
+    expect(h.session.calls).toEqual(['release', 'clear'])
+  })
+
+  it.each([[500], ['unreachable']] as const)(
+    'is not a success when the direct revoke answers %j: the Keychain item is kept',
+    async directRevoke => {
+      const h = harness({selfIsOidc: false, directRevoke})
+      const result = await runRevokeAll(h.deps)
+      expect(result.ok).toBe(false)
+      expect(result.message).toContain('NOT confirmed')
+      expect(h.session.calls).toEqual(['release'])
+    },
+  )
+
+  it('sends sync=true with the prefix revoke, so the answer comes after the revocation is done', async () => {
+    const h = harness()
+    await runRevokeAll(h.deps)
+    const prefix = h.store.calls.find(call => call.path === 'sys/leases/revoke-prefix/auth/oidc')
+    expect(prefix?.body).toEqual({sync: true})
+  })
+})
+
+describe('runRevokeAll: a token issued while the sweep runs', () => {
+  it('lists the accessors again before the caller goes, revokes a token minted in between and reports it', async () => {
+    const h = harness({lateToken: true})
+    const result = await runRevokeAll(h.deps)
+    expect(result.ok).toBe(true)
+    expect(h.tokens.get(LATE_TOKEN)?.alive).toBe(false)
+    expect(h.order).toContain('accessor:acc-late')
+    expect(h.order.indexOf('accessor:acc-late')).toBeLessThan(h.order.indexOf('prefix'))
+    expect(result.message).toContain('1 more token appeared during the sweep and was revoked')
+    expect(h.store.calls.filter(call => call.method === 'LIST')).toHaveLength(2)
+  })
+
+  it('says nothing about late tokens when none appeared', async () => {
+    const result = await runRevokeAll(harness().deps)
+    expect(result.message).not.toContain('appeared')
+  })
+
+  it('stops with the session intact when a late token cannot be revoked', async () => {
+    const h = harness({lateToken: true, failAccessor: 'acc-late'})
+    const result = await runRevokeAll(h.deps)
+    expect(result.ok).toBe(false)
+    expect(result.message).toContain('appeared during the sweep')
+    expect(h.order).not.toContain('prefix')
+    expect(h.session.calls).toEqual(['release'])
   })
 })
 

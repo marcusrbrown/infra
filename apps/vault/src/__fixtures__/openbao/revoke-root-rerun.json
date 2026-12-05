@@ -1,0 +1,17 @@
+{
+  "kind": "root",
+  "action": "revoke-root",
+  "reenrol": false,
+  "host": "vault.localtest.example",
+  "writes": [],
+  "exchanges": [
+    {
+      "method": "GET",
+      "path": "auth/token/lookup-self",
+      "status": 403,
+      "body": {
+        "errors": ["permission denied"]
+      }
+    }
+  ]
+}

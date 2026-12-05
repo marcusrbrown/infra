@@ -52,3 +52,15 @@ export function readStackSecrets(env: EnvLike): StackSecrets {
     oidcClientSecret: read('VAULT_OIDC_CLIENT_SECRET'),
   })
 }
+
+/**
+ * The OIDC client secret alone, for `vault configure`, which writes it to the store and does not need the other two.
+ * Unset or blank is `undefined`: a run that changes nothing in the OIDC config never needs it. A set value is checked
+ * exactly like the deploy checks it.
+ */
+export function readOidcClientSecret(env: EnvLike): string | undefined {
+  const value = env.VAULT_OIDC_CLIENT_SECRET?.trim() ?? ''
+  if (value === '') return undefined
+  const {name, min, max} = FIELDS.find(entry => entry.field === 'oidcClientSecret') ?? FIELDS[2]
+  return check(name, value, min, max)
+}

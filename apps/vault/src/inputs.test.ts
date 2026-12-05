@@ -1,6 +1,6 @@
 import {describe, expect, it} from 'bun:test'
 
-import {readStackSecrets, validateStackSecrets} from './inputs'
+import {readOidcClientSecret, readStackSecrets, validateStackSecrets} from './inputs'
 
 const GOOD = {
   VAULT_DEX_GITHUB_CLIENT_ID: 'Iv1.testclientid0001',
@@ -79,5 +79,23 @@ describe('validateStackSecrets', () => {
     expect(message(() => validateStackSecrets({...secrets, githubClientId: ''}))).toContain(
       'VAULT_DEX_GITHUB_CLIENT_ID is required',
     )
+  })
+})
+
+describe('readOidcClientSecret', () => {
+  it('returns the trimmed secret, and undefined when it is unset or blank', () => {
+    expect(readOidcClientSecret({VAULT_OIDC_CLIENT_SECRET: `  ${GOOD.VAULT_OIDC_CLIENT_SECRET}\n`})).toBe(
+      GOOD.VAULT_OIDC_CLIENT_SECRET,
+    )
+    expect(readOidcClientSecret({})).toBeUndefined()
+    expect(readOidcClientSecret({VAULT_OIDC_CLIENT_SECRET: '  '})).toBeUndefined()
+  })
+
+  it('applies the same rules as the deploy, naming the input and never the value', () => {
+    for (const bad of ['short', 'has space 000000000000000000000000000', 'dollar$00000000000000000000000000000']) {
+      const text = message(() => readOidcClientSecret({VAULT_OIDC_CLIENT_SECRET: bad}))
+      expect(text, bad).toContain('VAULT_OIDC_CLIENT_SECRET')
+      expect(text, bad).not.toContain(bad)
+    }
   })
 })

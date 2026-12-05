@@ -39,3 +39,4 @@ bun.lockb
 
 # Archify ships pre-rendered example pages; doctor needs only the JSON examples
 .agents/skills/archify/examples/*.html
+.context/vault-it/

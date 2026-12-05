@@ -1,0 +1,56 @@
+{
+  "kind": "root",
+  "action": "revoke-root",
+  "reenrol": false,
+  "host": "vault.localtest.example",
+  "writes": [],
+  "exchanges": [
+    {
+      "method": "GET",
+      "path": "auth/token/lookup-self",
+      "status": 200,
+      "body": {
+        "request_id": "01b7945b-49a6-e87b-a80e-851cbd05da30",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "accessor": "scrubbed",
+          "creation_time": 1796489545,
+          "creation_ttl": 3600,
+          "display_name": "token",
+          "entity_id": "",
+          "expire_time": "2026-12-05T17:52:25.980018123Z",
+          "explicit_max_ttl": 0,
+          "id": "scrubbed",
+          "issue_time": "2026-12-05T16:52:25.980020539Z",
+          "meta": null,
+          "num_uses": 0,
+          "orphan": false,
+          "path": "auth/token/create",
+          "policies": ["root"],
+          "renewable": true,
+          "ttl": 3599,
+          "type": "service"
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "POST",
+      "path": "auth/token/revoke-self",
+      "status": 204,
+      "body": null
+    },
+    {
+      "method": "LIST",
+      "path": "sys/policies/acl",
+      "status": 403,
+      "body": {
+        "errors": ["permission denied"]
+      }
+    }
+  ]
+}

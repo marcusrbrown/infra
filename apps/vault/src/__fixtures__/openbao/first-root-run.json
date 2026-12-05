@@ -1,0 +1,722 @@
+{
+  "kind": "root",
+  "action": "apply",
+  "reenrol": false,
+  "host": "vault.localtest.example",
+  "writes": [
+    "mount auth/oidc",
+    "mount ssh",
+    "mount kv",
+    "policy operator",
+    "policy status",
+    "policy snapshot",
+    "totp method operator-totp",
+    "login MFA enforcement",
+    "oidc config",
+    "oidc role operator",
+    "ssh ca",
+    "ssh role operator",
+    "ssh role status",
+    "token role status",
+    "token role snapshot",
+    "config/hosts",
+    "entity operator",
+    "entity alias"
+  ],
+  "exchanges": [
+    {
+      "method": "GET",
+      "path": "sys/health",
+      "status": 200,
+      "body": {
+        "initialized": true,
+        "sealed": false,
+        "standby": false,
+        "replication_performance_mode": "primary",
+        "replication_dr_mode": "disabled",
+        "server_time_utc": 1796489545,
+        "version": "2.7.3",
+        "cluster_name": "vault-cluster-8ed81d54",
+        "cluster_id": "7a1136c8-18db-ef22-7830-cbaa05c927c7"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "auth/token/lookup-self",
+      "status": 200,
+      "body": {
+        "request_id": "7b9251ad-71f9-a8b9-e257-d6736dc18cc4",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "accessor": "scrubbed",
+          "creation_time": 1796489545,
+          "creation_ttl": 3600,
+          "display_name": "token",
+          "entity_id": "",
+          "expire_time": "2026-12-05T17:52:25.723473539Z",
+          "explicit_max_ttl": 0,
+          "id": "scrubbed",
+          "issue_time": "2026-12-05T16:52:25.723479789Z",
+          "meta": null,
+          "num_uses": 0,
+          "orphan": false,
+          "path": "auth/token/create",
+          "policies": ["root"],
+          "renewable": true,
+          "ttl": 3599,
+          "type": "service"
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "sys/audit",
+      "status": 200,
+      "body": {
+        "file/": {
+          "description": "Audit log on the store volume",
+          "local": false,
+          "options": {
+            "file_path": "/openbao/logs/audit.log",
+            "mode": "0600"
+          },
+          "path": "file/",
+          "type": "file"
+        },
+        "request_id": "c993616a-ee50-8e67-53af-3ced91802cb1",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "file/": {
+            "description": "Audit log on the store volume",
+            "local": false,
+            "options": {
+              "file_path": "/openbao/logs/audit.log",
+              "mode": "0600"
+            },
+            "path": "file/",
+            "type": "file"
+          }
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "sys/auth",
+      "status": 200,
+      "body": {
+        "token/": {
+          "accessor": "auth_token_a01174a8",
+          "config": {
+            "default_lease_ttl": 0,
+            "force_no_cache": false,
+            "max_lease_ttl": 0,
+            "token_type": "default-service"
+          },
+          "description": "token based credentials",
+          "external_entropy_access": false,
+          "local": false,
+          "options": null,
+          "plugin_version": "",
+          "running_plugin_version": "v2.7.3+builtin.bao",
+          "running_sha256": "",
+          "seal_wrap": false,
+          "type": "token",
+          "uuid": "8b0922a0-cc8b-6754-880e-b0f3519b1e18"
+        },
+        "request_id": "a049224b-5606-6c39-d426-7a921ac3dd77",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "token/": {
+            "accessor": "auth_token_a01174a8",
+            "config": {
+              "default_lease_ttl": 0,
+              "force_no_cache": false,
+              "max_lease_ttl": 0,
+              "token_type": "default-service"
+            },
+            "description": "token based credentials",
+            "external_entropy_access": false,
+            "local": false,
+            "options": null,
+            "plugin_version": "",
+            "running_plugin_version": "v2.7.3+builtin.bao",
+            "running_sha256": "",
+            "seal_wrap": false,
+            "type": "token",
+            "uuid": "8b0922a0-cc8b-6754-880e-b0f3519b1e18"
+          }
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "sys/mounts",
+      "status": 200,
+      "body": {
+        "cubbyhole/": {
+          "accessor": "cubbyhole_c75b4c3d",
+          "config": {
+            "default_lease_ttl": 0,
+            "force_no_cache": false,
+            "max_lease_ttl": 0
+          },
+          "description": "per-token private secret storage",
+          "external_entropy_access": false,
+          "local": true,
+          "options": null,
+          "plugin_version": "",
+          "running_plugin_version": "v2.7.3+builtin.bao",
+          "running_sha256": "",
+          "seal_wrap": false,
+          "type": "cubbyhole",
+          "uuid": "0769bb49-4567-9d5a-e747-9f495120db75"
+        },
+        "identity/": {
+          "accessor": "identity_005c6285",
+          "config": {
+            "default_lease_ttl": 0,
+            "force_no_cache": false,
+            "max_lease_ttl": 0,
+            "passthrough_request_headers": ["Authorization"]
+          },
+          "description": "identity store",
+          "external_entropy_access": false,
+          "local": false,
+          "options": null,
+          "plugin_version": "",
+          "running_plugin_version": "v2.7.3+builtin.bao",
+          "running_sha256": "",
+          "seal_wrap": false,
+          "type": "identity",
+          "uuid": "43374a72-4869-3fd4-3abc-83512f6a7071"
+        },
+        "sys/": {
+          "accessor": "system_b0af74ec",
+          "config": {
+            "default_lease_ttl": 0,
+            "force_no_cache": false,
+            "max_lease_ttl": 0,
+            "passthrough_request_headers": ["Accept"]
+          },
+          "description": "system endpoints used for control, policy and debugging",
+          "external_entropy_access": false,
+          "local": false,
+          "options": null,
+          "plugin_version": "",
+          "running_plugin_version": "v2.7.3+builtin.bao",
+          "running_sha256": "",
+          "seal_wrap": true,
+          "type": "system",
+          "uuid": "adcc1ac7-85b9-1c42-bb86-327f7d90874e"
+        },
+        "request_id": "63f80af7-cbfa-e61a-f67f-0a3f066bf648",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "cubbyhole/": {
+            "accessor": "cubbyhole_c75b4c3d",
+            "config": {
+              "default_lease_ttl": 0,
+              "force_no_cache": false,
+              "max_lease_ttl": 0
+            },
+            "description": "per-token private secret storage",
+            "external_entropy_access": false,
+            "local": true,
+            "options": null,
+            "plugin_version": "",
+            "running_plugin_version": "v2.7.3+builtin.bao",
+            "running_sha256": "",
+            "seal_wrap": false,
+            "type": "cubbyhole",
+            "uuid": "0769bb49-4567-9d5a-e747-9f495120db75"
+          },
+          "identity/": {
+            "accessor": "identity_005c6285",
+            "config": {
+              "default_lease_ttl": 0,
+              "force_no_cache": false,
+              "max_lease_ttl": 0,
+              "passthrough_request_headers": ["Authorization"]
+            },
+            "description": "identity store",
+            "external_entropy_access": false,
+            "local": false,
+            "options": null,
+            "plugin_version": "",
+            "running_plugin_version": "v2.7.3+builtin.bao",
+            "running_sha256": "",
+            "seal_wrap": false,
+            "type": "identity",
+            "uuid": "43374a72-4869-3fd4-3abc-83512f6a7071"
+          },
+          "sys/": {
+            "accessor": "system_b0af74ec",
+            "config": {
+              "default_lease_ttl": 0,
+              "force_no_cache": false,
+              "max_lease_ttl": 0,
+              "passthrough_request_headers": ["Accept"]
+            },
+            "description": "system endpoints used for control, policy and debugging",
+            "external_entropy_access": false,
+            "local": false,
+            "options": null,
+            "plugin_version": "",
+            "running_plugin_version": "v2.7.3+builtin.bao",
+            "running_sha256": "",
+            "seal_wrap": true,
+            "type": "system",
+            "uuid": "adcc1ac7-85b9-1c42-bb86-327f7d90874e"
+          }
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "POST",
+      "path": "sys/auth/oidc",
+      "status": 204,
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "sys/auth",
+      "status": 200,
+      "body": {
+        "token/": {
+          "accessor": "auth_token_a01174a8",
+          "config": {
+            "default_lease_ttl": 0,
+            "force_no_cache": false,
+            "max_lease_ttl": 0,
+            "token_type": "default-service"
+          },
+          "description": "token based credentials",
+          "external_entropy_access": false,
+          "local": false,
+          "options": null,
+          "plugin_version": "",
+          "running_plugin_version": "v2.7.3+builtin.bao",
+          "running_sha256": "",
+          "seal_wrap": false,
+          "type": "token",
+          "uuid": "8b0922a0-cc8b-6754-880e-b0f3519b1e18"
+        },
+        "oidc/": {
+          "accessor": "auth_oidc_afde098d",
+          "config": {
+            "default_lease_ttl": 0,
+            "force_no_cache": false,
+            "max_lease_ttl": 0,
+            "token_type": "default-service"
+          },
+          "deprecation_status": "supported",
+          "description": "Dex sign-in",
+          "external_entropy_access": false,
+          "local": false,
+          "options": {},
+          "plugin_version": "",
+          "running_plugin_version": "v2.7.3+builtin.bao",
+          "running_sha256": "",
+          "seal_wrap": false,
+          "type": "oidc",
+          "uuid": "1518a43e-8c1f-0e16-46c2-988821a25a75"
+        },
+        "request_id": "41fa1d5b-b121-4afa-80d0-86f8be1e3138",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "oidc/": {
+            "accessor": "auth_oidc_afde098d",
+            "config": {
+              "default_lease_ttl": 0,
+              "force_no_cache": false,
+              "max_lease_ttl": 0,
+              "token_type": "default-service"
+            },
+            "deprecation_status": "supported",
+            "description": "Dex sign-in",
+            "external_entropy_access": false,
+            "local": false,
+            "options": {},
+            "plugin_version": "",
+            "running_plugin_version": "v2.7.3+builtin.bao",
+            "running_sha256": "",
+            "seal_wrap": false,
+            "type": "oidc",
+            "uuid": "1518a43e-8c1f-0e16-46c2-988821a25a75"
+          },
+          "token/": {
+            "accessor": "auth_token_a01174a8",
+            "config": {
+              "default_lease_ttl": 0,
+              "force_no_cache": false,
+              "max_lease_ttl": 0,
+              "token_type": "default-service"
+            },
+            "description": "token based credentials",
+            "external_entropy_access": false,
+            "local": false,
+            "options": null,
+            "plugin_version": "",
+            "running_plugin_version": "v2.7.3+builtin.bao",
+            "running_sha256": "",
+            "seal_wrap": false,
+            "type": "token",
+            "uuid": "8b0922a0-cc8b-6754-880e-b0f3519b1e18"
+          }
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "POST",
+      "path": "sys/mounts/ssh",
+      "status": 204,
+      "body": null
+    },
+    {
+      "method": "POST",
+      "path": "sys/mounts/kv",
+      "status": 204,
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "sys/policies/acl/operator",
+      "status": 404,
+      "body": {
+        "errors": []
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "sys/policies/acl/operator",
+      "status": 204,
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "sys/policies/acl/status",
+      "status": 404,
+      "body": {
+        "errors": []
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "sys/policies/acl/status",
+      "status": 204,
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "sys/policies/acl/snapshot",
+      "status": 404,
+      "body": {
+        "errors": []
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "sys/policies/acl/snapshot",
+      "status": 204,
+      "body": null
+    },
+    {
+      "method": "LIST",
+      "path": "identity/mfa/method/totp",
+      "status": 404,
+      "body": {
+        "errors": []
+      }
+    },
+    {
+      "method": "POST",
+      "path": "identity/mfa/method/totp",
+      "status": 200,
+      "body": {
+        "request_id": "e220a823-2fc0-8f2f-47e6-a5d4c37156b8",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "method_id": "0b68fea0-b5c0-bb1c-0819-3643a66a6960"
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "identity/mfa/login-enforcement/oidc-operator",
+      "status": 404,
+      "body": {
+        "errors": []
+      }
+    },
+    {
+      "method": "POST",
+      "path": "identity/mfa/login-enforcement/oidc-operator",
+      "status": 204,
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "identity/mfa/login-enforcement/oidc-operator",
+      "status": 200,
+      "body": {
+        "request_id": "29cb9932-d1f2-c848-9aad-b8b06af4661d",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "auth_method_accessors": ["auth_oidc_afde098d"],
+          "auth_method_types": [],
+          "id": "5c0bca4e-58fb-9bcd-3aee-6742185b067a",
+          "identity_entity_ids": [],
+          "identity_group_ids": [],
+          "mfa_method_ids": ["0b68fea0-b5c0-bb1c-0819-3643a66a6960"],
+          "name": "oidc-operator",
+          "namespace_id": "root",
+          "namespace_path": ""
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "auth/oidc/config",
+      "status": 404,
+      "body": {
+        "errors": []
+      }
+    },
+    {
+      "method": "POST",
+      "path": "auth/oidc/config",
+      "status": 204,
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "auth/oidc/role/operator",
+      "status": 404,
+      "body": {
+        "errors": []
+      }
+    },
+    {
+      "method": "POST",
+      "path": "auth/oidc/role/operator",
+      "status": 204,
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "ssh/config/ca",
+      "status": 400,
+      "body": {
+        "errors": ["no default issuer currently configured"]
+      }
+    },
+    {
+      "method": "POST",
+      "path": "ssh/config/ca",
+      "status": 200,
+      "body": {
+        "request_id": "e1da4dce-1d7d-14d0-a005-1fa45bf1683c",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "issuer_id": "cc0ec1f2-fbcf-e599-6258-a41156ff6d36",
+          "issuer_name": "",
+          "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFcg9SBR4eYsZsZ5SiDg9KVC3msSov2TC/M+LJz2WRyF\n"
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "ssh/roles/operator",
+      "status": 404,
+      "body": {
+        "errors": []
+      }
+    },
+    {
+      "method": "POST",
+      "path": "ssh/roles/operator",
+      "status": 204,
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "ssh/roles/status",
+      "status": 404,
+      "body": {
+        "errors": []
+      }
+    },
+    {
+      "method": "POST",
+      "path": "ssh/roles/status",
+      "status": 204,
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "auth/token/roles/status",
+      "status": 404,
+      "body": {
+        "errors": []
+      }
+    },
+    {
+      "method": "POST",
+      "path": "auth/token/roles/status",
+      "status": 204,
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "auth/token/roles/snapshot",
+      "status": 404,
+      "body": {
+        "errors": []
+      }
+    },
+    {
+      "method": "POST",
+      "path": "auth/token/roles/snapshot",
+      "status": 204,
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "kv/data/config/hosts",
+      "status": 404,
+      "body": {
+        "errors": []
+      }
+    },
+    {
+      "method": "POST",
+      "path": "kv/data/config/hosts",
+      "status": 200,
+      "body": {
+        "request_id": "989df505-efe2-347c-5d1b-ba6d8c8953d7",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "created_time": "2026-12-05T16:52:25.835485748Z",
+          "custom_metadata": null,
+          "deletion_time": "",
+          "destroyed": false,
+          "version": 1
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "identity/entity/name/operator",
+      "status": 404,
+      "body": {
+        "errors": []
+      }
+    },
+    {
+      "method": "POST",
+      "path": "identity/entity",
+      "status": 200,
+      "body": {
+        "request_id": "10a2749d-f9ab-04d4-3b69-c4591d6ceac8",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "aliases": null,
+          "id": "934d5c63-ece1-ef6d-c84e-9db04ec8fc4b",
+          "name": "operator"
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "POST",
+      "path": "identity/lookup/entity",
+      "status": 204,
+      "body": null
+    },
+    {
+      "method": "POST",
+      "path": "identity/entity-alias",
+      "status": 200,
+      "body": {
+        "request_id": "b56ababb-2b65-fb27-54ab-19426e7216a9",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "canonical_id": "934d5c63-ece1-ef6d-c84e-9db04ec8fc4b",
+          "id": "fec4ee1f-c6de-6c09-17f8-ab93ebe0f37a"
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "POST",
+      "path": "identity/mfa/method/totp/admin-generate",
+      "status": 200,
+      "body": {
+        "request_id": "e3002810-34fe-e22d-26b6-61ebf1e21a1b",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "barcode": "scrubbed",
+          "url": "otpauth://totp/infra:934d5c63-ece1-ef6d-c84e-9db04ec8fc4b?algorithm=SHA1&digits=6&issuer=infra&period=30&secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    }
+  ]
+}

@@ -15,7 +15,9 @@ The secret store at `vault.fro.bot`: OpenBao (the store), Dex (GitHub sign-in) a
 | Host validator and layout | `src/host.ts` | `validateVaultHost`, the data directories, uids, names |
 | Remote runner | `src/remote.ts` | One multiplexed SSH session, sentinel-checked steps, managed files |
 | Stack helpers | `src/stack.ts` | Compose up, store-state probe, volume and data-directory checks |
-| CLI commands | `packages/cli/src/commands/vault/` | `status` (MCP-safe), `unseal` and `deploy` (CLI-only) |
+| Store configuration | `config/policies/*.hcl`, `config/roles/*.json`, `config/hosts.json` | Policies, the OIDC role, the TOTP method, SSH CA roles, token roles, and the host names seeded to `config/hosts` |
+| Apply configuration | `src/configure.ts` | Idempotent apply, the TOTP enrolment and the root revocation. Run by `bun packages/cli/src/cli.ts vault configure` |
+| CLI commands | `packages/cli/src/commands/vault/` | `status` (MCP-safe), `unseal`, `deploy` and `configure` (CLI-only) |
 
 ## STACK AND LAYOUT
 
@@ -99,6 +101,9 @@ Never passed to the deploy: the root token, the unseal share, a snapshot token a
 | `bunx @marcusrbrown/infra vault status` | Reachability, sealed or unsealed, and whether the audit device writes. Public HTTPS, no token. MCP-exposed |
 | `bunx @marcusrbrown/infra vault unseal` | Sends the unseal share over HTTPS. Reads it at a hidden prompt (or stdin with no terminal). CLI-only |
 | `bunx @marcusrbrown/infra vault deploy` | Triggers the Deploy Vault workflow (default) or runs `src/deploy.ts` with `--local`. CLI-only |
+| `bun packages/cli/src/cli.ts vault configure --root` | **Checkout only** (the published package does not ship `apps/vault`; elsewhere it fails with "vault configure runs from a marcusrbrown/infra checkout"). First run: reads the init root token at a hidden prompt, applies `config/`, enrols the operator's TOTP (seed shown once, terminal only). It does NOT revoke the root token. Later runs need the operator session (`infra login`, not built yet). CLI-only |
+| `… vault configure --revoke-root` | Reads the root token at a hidden prompt, revokes it (`revoke-self`) and confirms a 403. Does nothing else. Run it once `infra login` works with the TOTP code. CLI-only |
+| `… vault configure --root --reenrol` | Destroys the operator's TOTP secret (`admin-destroy`), generates a new one and shows the seed once. For a first run whose seed never arrived. CLI-only |
 
 `VAULT_HOST` overrides the default name for `status` and `unseal`. There is no `vault logs`: break-glass SSH to the vault host uses the kit key.
 
@@ -113,3 +118,26 @@ Never passed to the deploy: the root token, the unseal share, a snapshot token a
 - **Never turn on Dex sessions or `skipApprovalScreen`.** With sessions on, Dex remembers consent and stops showing the approval screen, which is the click a script-started login cannot give.
 - **Never use `ssh-keyscan` in CI.** Host keys are pinned in `.github/known_hosts` at provision time.
 - **Never run `docker compose down -v` or delete anything under `/mnt/vault`.** That is the store.
+
+## STORE CONFIGURATION
+
+`vault configure` runs `src/configure.ts` as a child with `--env-file=/dev/null`, the token on stdin and only `VAULT_HOST` and `VAULT_OIDC_CLIENT_SECRET` in its environment. The apply reads each item and writes it only when it differs from the declared one, so a second run on a converged store makes no writes.
+
+- **Checkout only.** The script and `config/` are not in the published package, so run it as `bun packages/cli/src/cli.ts vault configure …` from a `marcusrbrown/infra` checkout. From anywhere else it fails before any prompt with that instruction.
+- **First run** (`--root`): needs a terminal, the init root token, and `VAULT_OIDC_CLIENT_SECRET` (the value `vault deploy` wrote to the host). It mounts and writes policies, then the login MFA (the TOTP method and its enforcement on the OIDC mount, read back), and only then the OIDC client and role, so no operator login can exist before MFA is in force. Then the SSH CA and roles, the token roles and `config/hosts`; then it creates the operator entity and alias, enrols the TOTP and shows the seed once. **It does not revoke the root token** and ends by saying so. If MFA enforcement cannot be verified the run stops before any OIDC role write.
+- **Revoking the root token** (`--revoke-root`) is its own step, taken once `infra login` works with the TOTP code. It reads the token at the hidden prompt and looks it up. A **200 for a root token** revokes it (`revoke-self`) and requires a 403 on a follow-up request with the same token: only that 403 prints "revoked". A **403 on the first lookup proves nothing about the real token**, because a mistyped token of the right shape gets the same answer while the root token stays live: it prints "the supplied token was rejected (HTTP 403); no revoke was sent. If it is the root token from the offline kit, it is already revoked; if you may have mistyped it, run this again.", sends no revoke and exits **4** (distinct from 1, a refusal, and 3, an unknown state). The CLI process returns the script's code for these outcomes (0, 1, 3, 4); a signal or any other exit of the script during `--revoke-root` returns 3, and every other failure returns 1. A valid token that is not root is refused (exit 1). Anything else is an UNKNOWN state (exit 3) that says to run it again: `bun packages/cli/src/cli.ts vault configure --revoke-root`, which either completes the revoke or reports that the supplied token was rejected. The script prints its own line for each outcome and the CLI adds nothing about the token's state, so it never says "still valid" on its own. **No message tells the operator to put a token on a command line** (no `curl` with a token header, no token variable), and **every hint names the checkout command** `bun packages/cli/src/cli.ts vault configure …`, never `infra vault configure`, which would run the published CLI and fail.
+- **Re-enrolling** (`--root --reenrol`): `admin-destroy` (a 204 whether or not a secret existed), then `admin-generate`, and the seed shows once. A first run whose generate answer was lost leaves a secret nobody has: the next root run says "already enrolled; if you never received the seed, run --reenrol" and does not revoke.
+- **Error text**: for the OIDC client config, the TOTP generate and destroy and `revoke-self`, an error names the method, path, status and a vetted hint, and never the server's own text. Every other request keeps it.
+- **OIDC client secret**: OpenBao cannot read it back. The apply writes the OIDC config when it is new or its readable fields changed, and not otherwise. A rotated secret needs `--rotate-oidc-secret`.
+- **`config/hosts`**: the keys in `config/hosts.json` are authoritative; keys the operator added (`VPN_HOST` is set by hand, never in a tracked file) are kept. Names only: the validator refuses an address.
+- **Audit**: the device is declared in `config/openbao.hcl`; the apply only verifies it and stops before any write when it is missing.
+- **The operator policy has no path to TOTP enrolment, mount creation or the SSH CA key.** Those stay with the root token. It can rewrite its own policy, so this stops a mistake and leaves an audit record; it does not stop a holder of a live operator token (see the note at the top of `config/policies/operator.hcl`). It reads secrets under per-app paths only; Unit 10 adds writes when the migration needs them.
+- **Critical options**: an EMPTY `allowed_critical_options` means "any option" in OpenBao 2.7.3 (a real store signed a `force-command` request for the operator role). Both SSH roles allow `source-address` only, which can only narrow a certificate. The status policy denies the parameter outright.
+- **The TOTP label**: the account name in the enrolment URI is the operator entity's ID, not "operator" (`infra:<uuid>` in the authenticator).
+- **Already enrolled**: OpenBao answers a second enrolment with HTTP 200, no data and a warning, not an error. The apply treats exactly that as "already enrolled".
+- **Every writable field is declared.** `config/roles/*.json` list the complete field set of the SSH roles, the token roles and the OIDC role, with explicit safe values (empty globs and lists), and the apply compares all of them. A role that reads back a field neither declared nor in `ROLE_IGNORED_FIELDS` (`name`, and the deprecated `explicit_max_ttl` and `period` mirrors on a token role) is refused, not skipped. If OpenBao adds a field, declare it with a safe value.
+- **Tests**:
+  - `config/configuration.test.ts` pins the checked-in files.
+  - `src/configure.test.ts` runs the apply against a stateful stand-in, `src/__fixtures__/fake-openbao.ts`, which is built on real recordings.
+  - `src/configure.replay.test.ts` replays the apply against `src/__fixtures__/openbao/*.json`, answers a real OpenBao 2.7.3 gave. `fake-openbao.test.ts` holds the stand-in to the same recordings. Record again with `record-openbao.ts` (its header says how) when `config/` changes or the OpenBao pin moves.
+  - `src/configure.integration.test.ts` runs against a local store from `src/__fixtures__/local-store.ts` (needs Docker) and skips otherwise.

@@ -1,0 +1,10 @@
+{
+  "method_name": "operator-totp",
+  "issuer": "infra",
+  "period": 30,
+  "key_size": 20,
+  "algorithm": "SHA1",
+  "digits": 6,
+  "skew": 1,
+  "max_validation_attempts": 5
+}

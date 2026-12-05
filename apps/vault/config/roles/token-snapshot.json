@@ -1,0 +1,14 @@
+{
+  "allowed_entity_aliases": [],
+  "allowed_policies": ["snapshot"],
+  "allowed_policies_glob": [],
+  "disallowed_policies": [],
+  "disallowed_policies_glob": [],
+  "orphan": true,
+  "path_suffix": "",
+  "renewable": false,
+  "token_explicit_max_ttl": "8760h",
+  "token_no_default_policy": true,
+  "token_period": 0,
+  "token_type": "service"
+}

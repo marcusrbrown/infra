@@ -429,7 +429,7 @@ sequenceDiagram
 - Create: a changeset for the CLI.
 
 **Approach:**
-- The first run uses the init root token, entered at a hidden prompt, then revokes it.
+- The first run uses the init root token, entered at a hidden prompt. It does not revoke it: revoking is a separate step (`infra vault configure --revoke-root`) taken after a login with the TOTP code is verified, which Unit 7's verification covers.
 - Later runs use the operator session, which goes through Touch ID.
 - Configured items:
   - OIDC mount and role, with `user_claim: /federated_claims/user_id` and `user_claim_json_pointer: true`, the `federated:id` scope, and `bound_claims` keyed by JSON pointer on the Dex connector ID and the numeric GitHub ID, with a loopback redirect URI;
@@ -445,7 +445,7 @@ sequenceDiagram
 - The snapshot policy allows only the Raft snapshot endpoint.
 - The operator policy covers declared secret reads, `config/hosts`, `ssh/sign/operator`, `sys/audit-hash`, status-token management, snapshot-token issue, and the admin paths the vault commands need.
 - `dex.yaml` sets `skipApprovalScreen: false`, so every login shows Dex's approval screen. Dex sessions stay off (`DEX_SESSIONS_ENABLED` unset), because with sessions on Dex remembers consent per client and scopes and stops showing the screen.
-- The first run also enrols the operator's TOTP before the root token is revoked, because a login needs MFA and enrolment cannot wait for one. It creates the operator's entity and alias, generates the seed, and shows it once at the terminal for the phone authenticator and the offline kit. The seed is never logged, written to a file or stored in KV.
+- The first run also enrols the operator's TOTP while the root token is still valid, because a login needs MFA and enrolment cannot wait for one. It creates the operator's entity and alias, generates the seed, and shows it once at the terminal for the phone authenticator and the offline kit. The seed is never logged, written to a file or stored in KV.
 - Status tokens are issued by operator command, so the login MFA enforcement does not touch them.
 
 **Execution note:** Test-first against recorded OpenBao API responses.
@@ -461,7 +461,7 @@ sequenceDiagram
 - Integration: a snapshot token can read the Raft snapshot endpoint and nothing else.
 
 **Verification:**
-- A fresh store reaches the full configured state from one command, and the init root token is revoked.
+- A fresh store reaches the full configured state from one command, and the init root token is revoked by the separate `--revoke-root` step once a login works.
 
 - [ ] **Unit 5: Backups, monitoring, offline kit and restore rehearsal**
 

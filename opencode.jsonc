@@ -80,10 +80,11 @@
     "infra_traces_reader_backend_langfuse": "deny",
     "infra_traces_reader_backend_grafana": "deny",
     "infra_traces_reader_backend_status": "deny",
-    // Vault: deploy mutates the live store host; unseal handles the unseal share. CLI-only (defense-in-depth backstop).
-    // Only `vault status` is exposed over MCP: it reads public HTTPS and needs no token.
+    // Vault: deploy mutates the live store host; unseal handles the unseal share; configure handles the root token and the TOTP seed.
+    // CLI-only (defense-in-depth backstop). Only `vault status` is exposed over MCP: it reads public HTTPS and needs no token.
     "infra_vault_deploy": "deny",
     "infra_vault_unseal": "deny",
+    "infra_vault_configure": "deny",
     "infra_cliproxy_monitor": "deny",
     "infra_cliproxy_reset-quota": "deny",
     // Agent: mutating — CLI-only (defense-in-depth backstop). Writes a repository variable for each named repository.

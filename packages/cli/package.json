@@ -26,6 +26,7 @@
   },
   "files": [
     "dist",
+    "native/touchid-helper/main.swift",
     "src/commands/vpn/peers.ts"
   ],
   "scripts": {

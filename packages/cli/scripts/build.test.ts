@@ -19,6 +19,8 @@ import {join, resolve} from 'node:path'
 
 import {afterAll, beforeAll, describe, expect, it} from 'bun:test'
 
+import {resolveHelperSourcePath} from '../src/lib/auth/helper'
+
 // ── Paths ─────────────────────────────────────────────────────────────────────
 
 const pkgDir = resolve(import.meta.dir, '..')
@@ -179,4 +181,38 @@ describe('dist/cli.js bundle integrity', () => {
     expect(cliText).toContain('cli.parse(process.argv')
     expect(cliText).toContain('cli.runMatchedCommand()')
   })
+})
+
+// ── Touch ID helper source ────────────────────────────────────────────────────
+
+describe('Touch ID helper source', () => {
+  const sourceRel = join('native', 'touchid-helper', 'main.swift')
+
+  it('is listed in package.json files', async () => {
+    const pkgJson = (await Bun.file(join(pkgDir, 'package.json')).json()) as {files: string[]}
+    expect(pkgJson.files).toContain('native/touchid-helper/main.swift')
+  })
+
+  it('is found by the built CLI layout, beside dist/ and not inside it', () => {
+    // dist/cli.js runs with import.meta.dir === dist/.
+    expect(resolveHelperSourcePath(distDir)).toBe(join(pkgDir, sourceRel))
+  })
+
+  it('is in the packed tarball, with no other source file besides peers.ts', async () => {
+    const proc = Bun.spawn(['bun', 'pm', 'pack', '--dry-run', '--ignore-scripts'], {
+      cwd: pkgDir,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ])
+    expect(exitCode).toBe(0)
+    const packed = `${stdout}\n${stderr}`
+    expect(packed).toContain('native/touchid-helper/main.swift')
+    const sources = [...packed.matchAll(/packed\s+\S+\s+(src\/\S+)/g)].map(match => match[1])
+    expect(sources).toEqual(['src/commands/vpn/peers.ts'])
+  }, 30_000)
 })

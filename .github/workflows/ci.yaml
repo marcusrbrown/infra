@@ -148,6 +148,11 @@ jobs:
             exit 1
           fi
 
+          if ! tar tzf "${TGZ}" | grep -qx 'package/native/touchid-helper/main.swift'; then
+            echo "❌ Tarball missing the Touch ID helper source"
+            exit 1
+          fi
+
           # Must NOT contain src/ files other than the intentionally shipped peers.ts source export.
           # We allow exactly package/src/commands/vpn/peers.ts (the ./vpn/peers export ships as source).
           UNEXPECTED_SRC=$(tar tzf "${TGZ}" | grep '^package/src/' | grep -v '^package/src/commands/vpn/peers\.ts$' || true)

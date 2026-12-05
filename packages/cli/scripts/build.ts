@@ -8,6 +8,7 @@
  * - The private @marcusrbrown/infra-shared INLINED into the bundle
  * - known_hosts file-asset copied into dist/ by Bun's asset loader
  * - Shebang + executable bit on dist/cli.js (Bun sets these automatically)
+ * - The Touch ID helper's Swift source is verified present and listed in package.json `files`
  *
  * Style mirrors apps/keeweb/src/build.ts.
  */
@@ -45,6 +46,11 @@ function logError(message: string): void {
 // ── External deps (kept as runtime imports in the bundle) ─────────────────────
 
 const EXTERNAL_DEPS = ['@clack/prompts', '@goke/mcp', 'goke', 'string-dedent', 'zod'] as const
+
+// ── Shipped native source ─────────────────────────────────────────────────────
+
+/** Package-relative path of the Swift source for the Touch ID helper. Not bundled: it ships as a file. */
+const HELPER_SOURCE = 'native/touchid-helper/main.swift'
 
 // ── Build ─────────────────────────────────────────────────────────────────────
 
@@ -112,6 +118,19 @@ export async function build(): Promise<void> {
   for (const asset of assetFiles) {
     logSuccess(`Asset emitted: ${asset.path}`)
   }
+
+  // 6. Verify the Touch ID helper source ships
+  // The helper is compiled on the operator's Mac on first use, so the published package must carry its source.
+  // It sits beside dist/ (not inside it) and package.json `files` lists it; dist/cli.js finds it at ../native/....
+  const helperSource = join(pkgDir, HELPER_SOURCE)
+  if (!existsSync(helperSource) || (await Bun.file(helperSource).text()).trim() === '') {
+    throw new Error(`Touch ID helper source missing or empty: ${helperSource}`)
+  }
+  const pkg = (await Bun.file(join(pkgDir, 'package.json')).json()) as {files?: string[]}
+  if (!pkg.files?.includes(HELPER_SOURCE)) {
+    throw new Error(`package.json "files" must list ${HELPER_SOURCE}, or the published CLI cannot build the helper`)
+  }
+  logSuccess(`${HELPER_SOURCE}: present and listed in package.json files`)
 
   logSuccess(`Build complete → ${distDir}`)
 }

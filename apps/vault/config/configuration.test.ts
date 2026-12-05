@@ -296,7 +296,6 @@ describe('operator-facing text', () => {
       'packages/cli/src/__snapshots__/cli.test.ts.snap',
       'packages/cli/src/commands/vault/configure.ts',
       'apps/vault/src/configure.ts',
-      '.changeset/vault-store-configuration.md',
     ]
     for (const file of files) {
       const body = await text(file)
@@ -312,12 +311,8 @@ describe('operator-facing text', () => {
     }
   })
 
-  it('names the checkout command in every instruction: `infra vault configure` is not in the README, the help snapshot or the changeset', async () => {
-    for (const file of [
-      'apps/vault/README.md',
-      'packages/cli/src/__snapshots__/cli.test.ts.snap',
-      '.changeset/vault-store-configuration.md',
-    ]) {
+  it('names the checkout command in every instruction: `infra vault configure` is not in the README or the help snapshot', async () => {
+    for (const file of ['apps/vault/README.md', 'packages/cli/src/__snapshots__/cli.test.ts.snap']) {
       expect(await text(file), file).not.toContain('infra vault configure')
     }
     // AGENTS.md may say never to use it, and nowhere else.

@@ -1,0 +1,399 @@
+import type {TouchIdHelper} from './helper'
+import {copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+
+import {afterAll, beforeAll, describe, expect, it} from 'bun:test'
+import {createTouchIdHelper, HELPER_EXIT} from './helper'
+
+/**
+ * Runs the real Swift helper against a TEMPORARY keychain, with a test build in which an environment variable
+ * stands in for the Touch ID verdict. It never prompts, never reads the user's keychains and never touches the
+ * production build's verbs: the production binary is only built and inspected.
+ *
+ * macOS only. Everywhere else, and wherever the Command Line Tools are missing, the suite is skipped with a reason.
+ */
+
+function tool(argv: string[]): boolean {
+  try {
+    return Bun.spawnSync(argv, {stdout: 'ignore', stderr: 'ignore'}).exitCode === 0
+  } catch {
+    return false
+  }
+}
+
+const SKIP_REASON =
+  process.platform === 'darwin'
+    ? tool(['xcrun', '--find', 'swiftc'])
+      ? Bun.which('codesign') === null || Bun.which('security') === null
+        ? 'codesign or security is not available'
+        : ''
+      : 'swiftc is not available (install the Xcode Command Line Tools)'
+    : 'the Touch ID helper builds and runs on macOS only'
+
+if (SKIP_REASON !== '') console.warn(`Skipping the keychain tests: ${SKIP_REASON}.`)
+
+interface Run {
+  exitCode: number
+  stdout: string
+  stderr: string
+}
+
+async function run(argv: string[], options: {env?: Record<string, string>; stdin?: string} = {}): Promise<Run> {
+  const proc = Bun.spawn(argv, {
+    env: options.env ?? {PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? ''},
+    stdin: options.stdin === undefined ? 'ignore' : new TextEncoder().encode(options.stdin),
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ])
+  return {exitCode, stdout, stderr}
+}
+
+async function searchList(): Promise<string[]> {
+  const {stdout} = await run(['security', 'list-keychains', '-d', 'user'])
+  return stdout
+    .split('\n')
+    .map(line => line.trim().replaceAll('"', ''))
+    .filter(line => line !== '')
+}
+
+/** The Keychain item name of a helper build: a hash of its own bytes. Pinned here and in main.swift. */
+function serviceNameOf(binary: string): string {
+  const hash = new Bun.CryptoHasher('sha256').update(readFileSync(binary)).digest('hex')
+  return `infra-session-${hash.slice(0, 16)}`
+}
+
+const READER_SOURCE = String.raw`
+import Foundation
+import Security
+SecKeychainSetUserInteractionAllowed(false)
+var kc: SecKeychain?
+SecKeychainOpen(CommandLine.arguments[1], &kc)
+let service = CommandLine.arguments[2]
+let base: [String: Any] = [
+  kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+  kSecAttrAccount as String: "operator", kSecMatchSearchList as String: [kc!],
+]
+var query = base
+query[kSecReturnData as String] = true
+query[kSecMatchLimit as String] = kSecMatchLimitOne
+var result: CFTypeRef?
+let status = SecItemCopyMatching(query as CFDictionary, &result)
+print(status == errSecSuccess ? "READ-OK" : "read status=\(status)")
+print("delete status=\(SecItemDelete(base as CFDictionary))")
+`
+
+describe.skipIf(SKIP_REASON !== '')(`Touch ID helper against a temporary keychain (${SKIP_REASON || 'macOS'})`, () => {
+  const TOKEN = 'hvs.keychain-test-token-not-real'
+  let work = ''
+  let keychain = ''
+  let testBinary = ''
+  let productionBinary = ''
+  let originalSearchList: string[] = []
+
+  function wrapper(testEnv: Record<string, string> = {}): TouchIdHelper {
+    return createTouchIdHelper({
+      variant: 'test',
+      cacheRoot: join(work, 'cache'),
+      env: {PATH: process.env.PATH, HOME: process.env.HOME},
+      testEnv: {INFRA_TEST_KEYCHAIN: keychain, INFRA_TEST_PREFLIGHT: 'ok', ...testEnv},
+    })
+  }
+
+  function rawEnv(testEnv: Record<string, string> = {}): Record<string, string> {
+    return {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      HOME: process.env.HOME ?? '',
+      INFRA_TEST_KEYCHAIN: keychain,
+      INFRA_TEST_PREFLIGHT: 'ok',
+      ...testEnv,
+    }
+  }
+
+  /** Attributes only: asks the system whether an item of that name exists, and never decrypts it. */
+  async function itemExists(service: string): Promise<boolean> {
+    return (await run(['security', 'find-generic-password', '-s', service, keychain])).exitCode === 0
+  }
+
+  beforeAll(async () => {
+    work = mkdtempSync(join(tmpdir(), 'infra-kc-'))
+    originalSearchList = await searchList()
+    keychain = join(work, 'helper-test.keychain-db')
+    for (const argv of [
+      ['security', 'create-keychain', '-p', 'testpw', keychain],
+      ['security', 'set-keychain-settings', '-t', '3600', keychain],
+      ['security', 'unlock-keychain', '-p', 'testpw', keychain],
+    ]) {
+      const result = await run(argv)
+      if (result.exitCode !== 0) throw new Error(`${argv[1]} failed: ${result.stderr}`)
+    }
+    // `create-keychain` adds the file to the user's search list. The helper opens it by path, so put the list back now.
+    await run(['security', 'list-keychains', '-d', 'user', '-s', ...originalSearchList])
+
+    const test = await wrapper().ensureBuilt()
+    if (!test.ok) throw new Error(test.failure.message)
+    testBinary = test.path
+    const production = await createTouchIdHelper({cacheRoot: join(work, 'cache')}).ensureBuilt()
+    if (!production.ok) throw new Error(production.failure.message)
+    productionBinary = production.path
+  }, 240_000)
+
+  afterAll(async () => {
+    if (keychain !== '') await run(['security', 'delete-keychain', keychain])
+    if (originalSearchList.length > 0) {
+      await run(['security', 'list-keychains', '-d', 'user', '-s', ...originalSearchList])
+    }
+    if (work !== '') rmSync(work, {recursive: true, force: true})
+  })
+
+  it('leaves the user keychain search list as it was and never lists the temporary keychain', async () => {
+    expect(await searchList()).toEqual(originalSearchList)
+  })
+
+  describe('production build', () => {
+    it('is ad-hoc signed', async () => {
+      const {stderr} = await run(['codesign', '-dvv', productionBinary])
+      expect(stderr).toContain('Signature=adhoc')
+      expect(stderr).toContain('Identifier=dev.mrbrown.infra-touchid-helper')
+    })
+
+    it('compiles out every test hook, which the test build keeps', () => {
+      const names = ['INFRA_TEST_AUTH', 'INFRA_TEST_KEYCHAIN', 'INFRA_TEST_PREFLIGHT', 'INFRA_TEST_HOOKS', 'test build']
+      const production = readFileSync(productionBinary).toString('latin1')
+      const test = readFileSync(testBinary).toString('latin1')
+      for (const name of names.slice(0, 3)) {
+        expect(production).not.toContain(name)
+        expect(test).toContain(name)
+      }
+      expect(production).not.toContain('test build')
+      // The graphic-access check is linked into the one that ships.
+      expect(production).toContain('SessionGetInfo')
+    })
+
+    it('has no preflight verb', () => {
+      const production = readFileSync(productionBinary).toString('latin1')
+      expect(production).not.toContain('preflight takes no arguments')
+      expect(readFileSync(testBinary).toString('latin1')).toContain('preflight takes no arguments')
+    })
+  })
+
+  describe('store and release', () => {
+    it('round-trips the exact token bytes after an approved prompt, with no trailing newline', async () => {
+      const approved = wrapper({INFRA_TEST_AUTH: 'approve'})
+      expect(await approved.store(TOKEN)).toEqual({ok: true})
+      expect(await approved.release('run infra keychain test')).toEqual({ok: true, token: TOKEN})
+    })
+
+    it('replaces the stored session on a second store', async () => {
+      const approved = wrapper({INFRA_TEST_AUTH: 'approve'})
+      await approved.store('hvs.first')
+      await approved.store('hvs.second')
+      expect(await approved.release('run infra keychain test')).toEqual({ok: true, token: 'hvs.second'})
+      await approved.store(TOKEN)
+    })
+
+    it('releases nothing when the prompt is denied or cancelled', async () => {
+      const denied = await wrapper({INFRA_TEST_AUTH: 'deny'}).release('run infra keychain test')
+      const cancelled = await wrapper({INFRA_TEST_AUTH: 'cancel'}).release('run infra keychain test')
+      expect(denied.ok === false && denied.failure.kind).toBe('denied')
+      expect(cancelled.ok === false && cancelled.failure.kind).toBe('cancelled')
+
+      const raw = await run([testBinary, 'release', '--reason', 'x'], {env: rawEnv({INFRA_TEST_AUTH: 'deny'})})
+      expect(raw.exitCode).toBe(HELPER_EXIT.denied)
+      expect(raw.stdout).toBe('')
+    })
+
+    it('confirm releases nothing', async () => {
+      const raw = await run([testBinary, 'confirm', '--reason', 'run infra login'], {
+        env: rawEnv({INFRA_TEST_AUTH: 'approve'}),
+      })
+      expect(raw.exitCode).toBe(0)
+      expect(raw.stdout).toBe('')
+      const denied = await wrapper({INFRA_TEST_AUTH: 'deny'}).confirm('run infra login')
+      expect(denied.ok === false && denied.failure.kind).toBe('denied')
+    })
+  })
+
+  describe('arguments', () => {
+    it('requires a reason for release and confirm', async () => {
+      for (const argv of [
+        ['release'],
+        ['confirm'],
+        ['release', '--reason'],
+        ['release', '--reason', ''],
+        ['confirm', '--reason', '   '],
+        ['confirm', '--reason', '\u0007'],
+        ['release', '--reason', 'x', 'extra'],
+        ['release', 'x'],
+      ]) {
+        const result = await run([testBinary, ...argv], {env: rawEnv({INFRA_TEST_AUTH: 'approve'})})
+        expect(result.exitCode).toBe(HELPER_EXIT.usage)
+        expect(result.stdout).toBe('')
+      }
+    })
+
+    it('rejects no verb, an unknown verb and stray arguments', async () => {
+      for (const argv of [[], ['frobnicate'], ['store', 'x'], ['clear', 'x']]) {
+        const result = await run([testBinary, ...argv], {env: rawEnv(), stdin: TOKEN})
+        expect(result.exitCode).toBe(HELPER_EXIT.usage)
+      }
+    })
+
+    it('rejects an empty token on stdin', async () => {
+      const result = await run([testBinary, 'store'], {env: rawEnv(), stdin: ''})
+      expect(result.exitCode).toBe(HELPER_EXIT.usage)
+    })
+  })
+
+  describe('refusals come before any prompt', () => {
+    // INFRA_TEST_AUTH is deliberately unset in these. If the helper consulted the verdict first, it would exit 2.
+    const refusals = [
+      ['no-gui-session', HELPER_EXIT.noGuiSession],
+      ['screen-locked', HELPER_EXIT.screenLocked],
+      ['no-biometry', HELPER_EXIT.noBiometry],
+    ] as const
+
+    for (const [forced, exitCode] of refusals) {
+      it(`${forced}: release and confirm exit ${exitCode} with no output, ahead of the verdict`, async () => {
+        const helper = wrapper({INFRA_TEST_PREFLIGHT: forced})
+        await wrapper({INFRA_TEST_AUTH: 'approve'}).store(TOKEN)
+        for (const verb of ['release', 'confirm']) {
+          const raw = await run([testBinary, verb, '--reason', 'run infra x'], {
+            env: rawEnv({INFRA_TEST_PREFLIGHT: forced}),
+          })
+          expect(raw.exitCode).toBe(exitCode)
+          expect(raw.stdout).toBe('')
+        }
+        const release = await helper.release('run infra x')
+        const confirm = await helper.confirm('run infra x')
+        expect(release.ok === false && release.failure.kind).toBe(forced)
+        expect(confirm.ok === false && confirm.failure.kind).toBe(forced)
+      })
+    }
+
+    it('treats an SSH connection variable as a refusal, from the real check', async () => {
+      const result = await run([testBinary, 'preflight'], {env: rawEnv({SSH_CONNECTION: '10.0.0.1 5000 10.0.0.2 22'})})
+      expect(result.exitCode).toBe(HELPER_EXIT.noGuiSession)
+      expect(result.stderr).toContain('no-gui-session')
+    })
+
+    it('reports the real preflight without prompting or touching the keychain', async () => {
+      const result = await run([testBinary, 'preflight'], {env: {PATH: '/usr/bin:/bin', HOME: process.env.HOME ?? ''}})
+      // Whatever this machine and session allow: one presence code, and never a prompt or a keychain error.
+      expect([0, HELPER_EXIT.noBiometry, HELPER_EXIT.noGuiSession, HELPER_EXIT.screenLocked]).toContain(result.exitCode)
+      expect(result.stdout).toBe('')
+    })
+
+    it('rejects an unknown forced preflight value', async () => {
+      const result = await run([testBinary, 'confirm', '--reason', 'x'], {env: rawEnv({INFRA_TEST_PREFLIGHT: 'maybe'})})
+      expect(result.exitCode).toBe(HELPER_EXIT.usage)
+    })
+  })
+
+  describe('no session', () => {
+    it('release with nothing stored reports no-session without reaching the prompt', async () => {
+      await wrapper().clear()
+      // No verdict is set: reaching the prompt would exit 2.
+      const raw = await run([testBinary, 'release', '--reason', 'run infra x'], {env: rawEnv()})
+      expect(raw.exitCode).toBe(HELPER_EXIT.notFound)
+      expect(raw.stdout).toBe('')
+      const outcome = await wrapper({INFRA_TEST_AUTH: 'approve'}).release('run infra x')
+      expect(outcome.ok === false && outcome.failure.kind).toBe('no-session')
+    })
+
+    it('clear is idempotent and removes the session', async () => {
+      const approved = wrapper({INFRA_TEST_AUTH: 'approve'})
+      await approved.store(TOKEN)
+      expect(await approved.clear()).toEqual({ok: true})
+      expect(await approved.clear()).toEqual({ok: true})
+      const outcome = await approved.release('run infra x')
+      expect(outcome.ok === false && outcome.failure.kind).toBe('no-session')
+    })
+  })
+
+  it('a test build refuses every keychain verb without an explicit temporary keychain', async () => {
+    // confirm is left out on purpose: it never reads or writes the keychain.
+    for (const argv of [['store'], ['clear'], ['release', '--reason', 'x']]) {
+      const env = {
+        PATH: '/usr/bin:/bin',
+        HOME: process.env.HOME ?? '',
+        INFRA_TEST_AUTH: 'approve',
+        INFRA_TEST_PREFLIGHT: 'ok',
+      }
+      const result = await run([testBinary, ...argv], {env, stdin: TOKEN})
+      expect(result.exitCode).toBe(HELPER_EXIT.usage)
+      expect(result.stderr).toContain('INFRA_TEST_KEYCHAIN')
+    }
+  })
+
+  describe('a rebuilt helper', () => {
+    it('names its item after a hash of its own bytes', async () => {
+      await wrapper({INFRA_TEST_AUTH: 'approve'}).store(TOKEN)
+      expect(await itemExists(serviceNameOf(testBinary))).toBe(true)
+    })
+
+    it('starts with no session, and never reads, replaces or deletes the old build’s item', async () => {
+      const approved = wrapper({INFRA_TEST_AUTH: 'approve'})
+      await approved.store(TOKEN)
+      const oldService = serviceNameOf(testBinary)
+
+      // A different build: same code, another signature identifier, so other bytes and another cdhash.
+      const rebuilt = join(work, 'rebuilt-helper')
+      copyFileSync(testBinary, rebuilt)
+      expect(
+        (await run(['codesign', '--force', '--sign', '-', '--identifier', 'dev.mrbrown.rebuilt', rebuilt])).exitCode,
+      ).toBe(0)
+      const newService = serviceNameOf(rebuilt)
+      expect(newService).not.toBe(oldService)
+
+      const env = rawEnv({INFRA_TEST_AUTH: 'approve'})
+      // It sees no session, because the item name differs.
+      const release = await run([rebuilt, 'release', '--reason', 'run infra x'], {env})
+      expect(release.exitCode).toBe(HELPER_EXIT.notFound)
+      expect(release.stdout).toBe('')
+
+      // Its own clear and store never touch the old item.
+      expect((await run([rebuilt, 'clear'], {env})).exitCode).toBe(0)
+      expect(await itemExists(oldService)).toBe(true)
+      expect((await run([rebuilt, 'store'], {env, stdin: 'hvs.rebuilt'})).exitCode).toBe(0)
+      expect(await itemExists(newService)).toBe(true)
+      expect(await itemExists(oldService)).toBe(true)
+
+      // Each build still reads only its own.
+      expect((await run([rebuilt, 'release', '--reason', 'x'], {env})).stdout).toBe('hvs.rebuilt')
+      expect(await approved.release('run infra x')).toEqual({ok: true, token: TOKEN})
+      await run([rebuilt, 'clear'], {env})
+    })
+
+    it('shows why the name carries the hash: another signed binary can neither read nor delete the item', async () => {
+      await wrapper({INFRA_TEST_AUTH: 'approve'}).store(TOKEN)
+      const source = join(work, 'reader.swift')
+      const reader = join(work, 'reader')
+      writeFileSync(source, READER_SOURCE)
+      const compiled = await run(
+        ['swiftc', '-suppress-warnings', '-O', source, '-o', reader, '-framework', 'Security'],
+        {
+          env: {PATH: process.env.PATH ?? '/usr/bin', HOME: process.env.HOME ?? ''},
+        },
+      )
+      expect(compiled.exitCode).toBe(0)
+      expect(
+        (await run(['codesign', '--force', '--sign', '-', '--identifier', 'dev.mrbrown.test-reader', reader])).exitCode,
+      ).toBe(0)
+
+      const outcome = await run([reader, keychain, serviceNameOf(testBinary)])
+      expect(outcome.stdout).not.toContain('READ-OK')
+      expect(outcome.stdout).not.toContain(TOKEN)
+      expect(outcome.stdout).toMatch(/read status=-\d+/)
+      expect(outcome.stdout).toMatch(/delete status=-\d+/)
+      // The delete attempt did not remove it.
+      expect(await itemExists(serviceNameOf(testBinary))).toBe(true)
+      expect(await wrapper({INFRA_TEST_AUTH: 'approve'}).release('run infra x')).toEqual({ok: true, token: TOKEN})
+    })
+  })
+})

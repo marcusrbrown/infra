@@ -154,7 +154,12 @@ export const SYSTEMATIC_CONFIG_MIN_AGENT_VERSION = 'v0.36.0'
 
 const SYSTEMATIC_CONFIG_INPUT = 'systematic-config'
 const SYSTEMATIC_CONFIG_VARIABLE = 'FRO_BOT_SYSTEMATIC_CONFIG'
-const PROJECT_CONFIG_PATHS = ['.systematic.jsonc', '.systematic.json', '.opencode/systematic.jsonc'] as const
+const PROJECT_CONFIG_PATHS = [
+  '.systematic.jsonc',
+  '.systematic.json',
+  '.opencode/systematic.jsonc',
+  '.opencode/systematic.json',
+] as const
 const WORKFLOWS_DIR = '.github/workflows'
 const FETCH_CONCURRENCY = 5
 

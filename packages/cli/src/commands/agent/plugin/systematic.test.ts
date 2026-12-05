@@ -7,7 +7,8 @@ import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
-import {afterAll, beforeAll, describe, expect, it, mock} from 'bun:test'
+import {afterAll, afterEach, beforeAll, describe, expect, it, mock, spyOn} from 'bun:test'
+import {goke, GokeProcessExit} from 'goke'
 
 import {createCapturedCtx, MockProcessExit} from '../../../lib/mcp-ctx-fixture'
 import {
@@ -15,6 +16,7 @@ import {
   jsonEqual,
   parseMapping,
   parseRepoList,
+  registerAgentPluginSystematic,
   runSystematicSync,
   SYSTEMATIC_VARIABLE_NAME,
 } from './systematic'
@@ -293,6 +295,31 @@ describe('runSystematicSync', () => {
       /--profile applies to --repo targets only/,
     )
     expect(fake.ghCalls).toEqual([])
+  })
+
+  it.each([[','], [' , '], [''], [['']], [[',', ' ']]])(
+    'rejects a --repo that names no repository (%j) instead of syncing the whole mapping',
+    async repo => {
+      const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'other'})
+      const fake = createFake()
+
+      await expect(runSystematicSync(baseOptions(map, {repo}), depsFor(fake))).rejects.toThrow(
+        /--repo names no repository/,
+      )
+      expect(fake.authChecks).toBe(0)
+      expect(fake.ghCalls).toEqual([])
+      expect(fake.sets).toEqual([])
+    },
+  )
+
+  it('selects every mapped repository when --repo is omitted', async () => {
+    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'other'})
+    const fake = createFake()
+
+    const result = await outcomes(baseOptions(map), depsFor(fake))
+
+    expect(result).toEqual({'acme/one': 'created', 'acme/two': 'created'})
+    expect(fake.sets.map(set => set.repo)).toEqual(['acme/one', 'acme/two'])
   })
 
   it('names --map when run outside a source checkout without one', async () => {
@@ -651,6 +678,205 @@ describe('agentPluginSystematicAction', () => {
     expect(captured.stderr.join('\n')).toContain('Profile "nope" not found')
     expect(captured.stdout).toEqual([])
     expect(fake.sets).toEqual([])
+  })
+})
+
+// ─── CLI parsing ──────────────────────────────────────────────────────────────
+
+// These tests drive the registered goke command with real argv, so flag parsing (`--repo` repeats and
+// comma lists, `--profile`, `--plan`) is covered end to end. The command's `deps` are not injectable
+// through goke, so the boundary mocked here is `Bun.spawn`: a fake `gh` answers every call, and
+// `--map`, `--user-config` and `--schema-file` keep the rest offline. goke's own `stdout`, `stderr`
+// and `exit` options capture the output and the exit code.
+
+async function offlineFlags(mapping: Record<string, string>): Promise<string[]> {
+  const map = await writeMap(mapping)
+  return ['--map', map, '--user-config', userConfigPath, '--schema-file', SCHEMA_FILE]
+}
+
+describe('agent plugin systematic (goke command)', () => {
+  interface GhCall {
+    args: string[]
+    isVariableSet: boolean
+  }
+
+  interface CliRun {
+    stdout: string
+    stderr: string
+    exitCode: number | null
+    ghCalls: GhCall[]
+    /** Repositories passed to `gh variable set`, in call order. */
+    sets: string[]
+    /** Repositories whose variable was listed (the prepare phase), in first-seen order. */
+    listed: string[]
+  }
+
+  let spawnSpy: ReturnType<typeof spyOn<typeof Bun, 'spawn'>> | undefined
+
+  afterEach(() => {
+    spawnSpy?.mockRestore()
+    spawnSpy = undefined
+  })
+
+  function fakeProc(stdout: string, exitCode = 0, stderr = ''): ReturnType<typeof Bun.spawn> {
+    const encoder = new TextEncoder()
+    const stream = (text: string) =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(text))
+          controller.close()
+        },
+      })
+    return {stdout: stream(stdout), stderr: stream(stderr), exited: Promise.resolve(exitCode)} as never
+  }
+
+  async function runCli(argv: readonly string[], initial: Record<string, string> = {}): Promise<CliRun> {
+    const variables = new Map(Object.entries(initial))
+    const ghCalls: GhCall[] = []
+    const listed = new Set<string>()
+    const sets: string[] = []
+
+    spawnSpy = spyOn(Bun, 'spawn').mockImplementation(((cmd: string[]) => {
+      const [command, group, verb] = cmd
+      const args = cmd.slice(1)
+      const repo = args[args.indexOf('--repo') + 1] ?? ''
+      ghCalls.push({args, isVariableSet: command === 'gh' && group === 'variable' && verb === 'set'})
+
+      if (command !== 'gh') return fakeProc('', 1, `unexpected command: ${command}`)
+      if (group === 'auth') return fakeProc('')
+      if (group === 'repo' && verb === 'view') {
+        return fakeProc(JSON.stringify({nameWithOwner: args[2], viewerPermission: 'ADMIN'}))
+      }
+      if (group === 'variable' && verb === 'list') {
+        listed.add(repo)
+        const value = variables.get(repo)
+        return fakeProc(JSON.stringify(value === undefined ? [] : [{name: SYSTEMATIC_VARIABLE_NAME, value}]))
+      }
+      if (group === 'variable' && verb === 'set') {
+        sets.push(repo)
+        variables.set(repo, args[args.indexOf('--body') + 1] ?? '')
+        return fakeProc('')
+      }
+      // Wiring checks read workflows through `gh api`; a 404 is a clean "no workflows" answer.
+      if (group === 'api') return fakeProc('', 1, 'gh: Not Found (HTTP 404)')
+      return fakeProc('', 1, 'unexpected gh command')
+    }) as unknown as typeof Bun.spawn)
+
+    let stdout = ''
+    let stderr = ''
+    let exitCode: number | null = null
+    const cli = goke('infra', {
+      stdout: {
+        write: text => {
+          stdout += text
+        },
+      },
+      stderr: {
+        write: text => {
+          stderr += text
+        },
+      },
+      exit: code => {
+        exitCode = code
+      },
+    })
+    registerAgentPluginSystematic(cli)
+    cli.parse(['bun', 'infra', 'agent', 'plugin', 'systematic', ...argv], {run: false})
+    try {
+      await cli.runMatchedCommand()
+    } catch (error) {
+      if (!(error instanceof GokeProcessExit)) throw error
+    }
+
+    return {stdout, stderr, exitCode, ghCalls, sets, listed: [...listed]}
+  }
+
+  const FLEET = {'acme/one': 'mixed', 'acme/two': 'other', 'acme/three': 'mixed'}
+
+  it('selects the targets of repeated --repo flags and nothing else', async () => {
+    const flags = await offlineFlags(FLEET)
+
+    const run = await runCli([...flags, '--repo', 'acme/one', '--repo', 'acme/two', '--plan'])
+
+    expect(run.exitCode).toBeNull()
+    expect(run.listed).toEqual(['acme/one', 'acme/two'])
+    expect(run.stdout).toContain('acme/one  profile=mixed  would create')
+    expect(run.stdout).toContain('acme/two  profile=other  would create')
+    expect(run.stdout).not.toContain('acme/three')
+  })
+
+  it('selects the same targets from a comma-separated --repo', async () => {
+    const flags = await offlineFlags(FLEET)
+
+    const run = await runCli([...flags, '--repo', 'acme/one,acme/two', '--plan'])
+
+    expect(run.exitCode).toBeNull()
+    expect(run.listed).toEqual(['acme/one', 'acme/two'])
+    expect(run.stdout).toContain('2 repositories: 2 to create.')
+  })
+
+  it('selects the whole mapping when --repo is omitted', async () => {
+    const flags = await offlineFlags(FLEET)
+
+    const run = await runCli([...flags, '--plan'])
+
+    expect(run.exitCode).toBeNull()
+    expect(run.listed.toSorted()).toEqual(['acme/one', 'acme/three', 'acme/two'])
+  })
+
+  it('applies --profile to every --repo target, including one the mapping does not list', async () => {
+    const flags = await offlineFlags(FLEET)
+
+    const run = await runCli([...flags, '--repo', 'acme/one', '--repo', 'acme/private', '--profile', 'other'])
+
+    expect(run.exitCode).toBeNull()
+    expect(run.sets.toSorted()).toEqual(['acme/one', 'acme/private'])
+    expect(run.stdout).toContain('acme/one  profile=other  created')
+    expect(run.stdout).toContain('acme/private  profile=other  created')
+  })
+
+  it('writes with --repo and --profile but not with --plan', async () => {
+    const flags = await offlineFlags(FLEET)
+
+    const applied = await runCli([...flags, '--repo', 'acme/one', '--profile', 'other'])
+    expect(applied.sets).toEqual(['acme/one'])
+
+    const planned = await runCli([...flags, '--repo', 'acme/one', '--profile', 'other', '--plan'])
+    expect(planned.exitCode).toBeNull()
+    expect(planned.listed).toEqual(['acme/one'])
+    expect(planned.ghCalls.filter(call => call.isVariableSet)).toEqual([])
+    expect(planned.stdout).toContain('Plan only: no variables will be written.')
+    expect(planned.stdout).toContain('acme/one  profile=other  would create')
+  })
+
+  it('makes no variable set call in plan mode for the whole mapping either', async () => {
+    const flags = await offlineFlags(FLEET)
+
+    const run = await runCli([...flags, '--plan'])
+
+    expect(run.ghCalls.filter(call => call.isVariableSet)).toEqual([])
+    expect(run.ghCalls.length).toBeGreaterThan(0)
+  })
+
+  it.each([[','], [' , '], ['']])('rejects --repo %j with a usage error before any gh call', async repo => {
+    const flags = await offlineFlags(FLEET)
+
+    const run = await runCli([...flags, '--repo', repo])
+
+    expect(run.exitCode).toBe(1)
+    expect(run.stderr).toContain('--repo names no repository')
+    expect(run.ghCalls).toEqual([])
+    expect(run.sets).toEqual([])
+  })
+
+  it('rejects --profile without --repo before any gh call', async () => {
+    const flags = await offlineFlags(FLEET)
+
+    const run = await runCli([...flags, '--profile', 'other'])
+
+    expect(run.exitCode).toBe(1)
+    expect(run.stderr).toContain('--profile applies to --repo targets only')
+    expect(run.ghCalls).toEqual([])
   })
 })
 

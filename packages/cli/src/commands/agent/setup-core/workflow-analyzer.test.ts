@@ -649,6 +649,18 @@ jobs:
       expect(describeSystematicNote(report.repoNotes[0] as never)).toContain('.opencode/systematic.jsonc')
     })
 
+    it('flags a profile set in .opencode/systematic.json, the last project-config fallback', async () => {
+      const gh = createFakeGh({
+        '.github/workflows/fro-bot.yaml': DIRECT_WITH_INPUT,
+        '.opencode/systematic.json': '{"profile": "mixed"}',
+      })
+
+      const report = await checkSystematicWiring('o/r', {runGh: gh.runGh})
+
+      expect(report.repoNotes).toEqual([{kind: 'project-profile', path: '.opencode/systematic.json'}])
+      expect(describeSystematicNote(report.repoNotes[0] as never)).toContain('.opencode/systematic.json')
+    })
+
     it('notes a project config it cannot read instead of assuming it is absent', async () => {
       const gh = createFakeGh({
         '.github/workflows/fro-bot.yaml': DIRECT_WITH_INPUT,

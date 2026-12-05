@@ -232,7 +232,9 @@ export function parseRepoList(input: readonly string[] | string | undefined): st
 
 /**
  * Decide which repositories to sync and with which profile.
- * - no `--repo`: every mapping entry;
+ * - `--repo` omitted: every mapping entry;
+ * - `--repo` supplied but naming no repository (`--repo ,`, `--repo ''`): a usage error, never the
+ *   whole mapping;
  * - `--repo`: only those, with `--profile` when given (it overrides the mapping), else the mapped
  *   profile. An unmapped `--repo` target needs `--profile`.
  * The mapping is read only when a decision needs it.
@@ -240,6 +242,14 @@ export function parseRepoList(input: readonly string[] | string | undefined): st
 export async function resolveTargets(options: SystematicSyncOptions, deps: SystematicSyncDeps): Promise<Target[]> {
   const repos = parseRepoList(options.repo)
   const profile = options.profile?.trim()
+
+  // Fleet-wide selection is for an omitted `--repo` only. A supplied value that parses to nothing
+  // is a typo, and falling back to the mapping would write to every mapped repository.
+  if (options.repo !== undefined && repos.length === 0) {
+    throw new SystematicSyncAbort(
+      '--repo names no repository; pass OWNER/REPO (repeatable, or a comma list), or omit --repo to sync the mapping.',
+    )
+  }
 
   if (options.profile !== undefined && profile === '') {
     throw new SystematicSyncAbort('--profile must not be empty.')

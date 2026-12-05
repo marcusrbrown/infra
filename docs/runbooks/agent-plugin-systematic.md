@@ -123,7 +123,7 @@ Notes attach to a step or repository:
 
 - **Old pin.** The `fro-bot/agent` pin predates `v0.36.0`, the first release with the input. Update the pin.
 - **Unverified pin.** The pin is a SHA with no version comment, so the command cannot tell whether it has the input. Add the `# vX.Y.Z` comment.
-- **Project config sets `profile`.** A committed `.systematic.jsonc`, `.systematic.json` or `.opencode/systematic.jsonc` sets `profile`. Check that it does not override the published profile.
+- **Project config sets `profile`.** A committed `.systematic.jsonc`, `.systematic.json`, `.opencode/systematic.jsonc` or `.opencode/systematic.json` sets `profile`. Check that it does not override the published profile.
 
 ---
 

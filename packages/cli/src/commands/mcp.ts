@@ -54,6 +54,7 @@ import {createMcpAction} from '@goke/mcp'
  * - `traces reader backend status`   — sensitive: reads credential state over SSH; CLI-only
  * - `vault deploy`           — mutating: deploys the secret store stack to a live droplet; CLI-only
  * - `vault unseal`           — secret-bearing: takes the store's unseal share at a hidden prompt; CLI-only
+ * - `agent plugin systematic` — mutating: writes FRO_BOT_SYSTEMATIC_CONFIG repository variables across repositories from operator-local config; CLI-only
  *
  * A defense-in-depth backstop also denies these in opencode.jsonc `permission`
  * so that even if MCP_ALLOWLIST were mistakenly re-expanded, opencode's native

@@ -212,13 +212,20 @@ If subagents run on the root's model, the step is not receiving the variable: ch
 
 ## Removing a repository
 
-The command never deletes a variable. To stop publishing to a repository, delete its variable by hand:
+Two different actions get called "removing". Pick by goal:
+
+| Goal | Do this | Effect |
+| --- | --- | --- |
+| Stop updating a repository's profile | Leave it out of `--repo` | Future publishes skip it. Its variable stays, so Fro Bot runs there keep using the last profile published |
+| Stop a repository's Fro Bot runs from using the profile | Delete its `FRO_BOT_SYSTEMATIC_CONFIG` variable | Subsequent runs get no profile, and routing falls back to the defaults |
+
+The command never deletes a variable. To remove the profile from a repository's runs, delete its variable by hand:
 
 ```bash
 gh variable delete FRO_BOT_SYSTEMATIC_CONFIG --repo OWNER/REPO
 ```
 
-Then drop the `systematic-config` line from its workflow if it should no longer apply.
+Then drop the `systematic-config` line from its workflow if it should no longer apply. The line is harmless while the variable is gone, but a later publish brings the profile back.
 
 ---
 

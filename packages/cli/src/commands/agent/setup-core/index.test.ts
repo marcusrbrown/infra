@@ -12,7 +12,7 @@ import {log} from '@clack/prompts'
 import {afterEach, beforeAll, beforeEach, describe, expect, it, mock, spyOn} from 'bun:test'
 
 import {SYSTEMATIC_VARIABLE_NAME} from '../plugin/systematic'
-import {runSetupCommand} from './index'
+import {promptForProfile, runSetupCommand} from './index'
 
 // The `agent setup` Systematic profile offer. Nothing here touches the network, the real `gh`, the
 // operator's config or a terminal: every boundary is a seam in `deps`, the user config
@@ -76,6 +76,8 @@ interface World {
   /** Make the schema fetch fail. */
   schemaFetchFails: boolean
   wiring: SystematicWiringReport
+  /** Run the real `promptForProfile` instead of answering from `picks`. */
+  realPicker: boolean
   /** Answers for the profile picker, one per call. */
   picks: ProfileChoice[]
   pickRequests: ProfilePickerRequest[]
@@ -116,6 +118,7 @@ function makeWorld(overrides: Partial<World> = {}): World {
     userConfig: USER_CONFIG_TEXT,
     schemaFetchFails: false,
     wiring: emptyWiring(REPO),
+    realPicker: false,
     picks: [],
     pickRequests: [],
     notes: [],
@@ -180,6 +183,7 @@ function makeDeps(
       promptForModel: async () => (providers.length === 1 ? `${providers[0]}/model-test-1` : 'openai/gpt-5.4-mini'),
       promptForProfile: async (request: ProfilePickerRequest): Promise<ProfileChoice> => {
         world.pickRequests.push(request)
+        if (world.realPicker) return promptForProfile(request)
         const choice = world.picks.shift()
         if (choice === undefined) throw new Error('the profile picker was called more often than the test expects')
         return choice
@@ -239,6 +243,15 @@ afterEach(() => {
   warnSpy.mockRestore()
   exitSpy.mockRestore()
 })
+
+// Pressing Enter accepts the select's `initialValue`. The test stands in for the terminal only:
+// `promptForProfile` itself is the real one, so the default under test is the one it configures.
+async function pressEnter() {
+  const clack = await import('@clack/prompts')
+  return spyOn(clack, 'select').mockImplementation(
+    (async (options: {initialValue?: unknown}) => options.initialValue) as unknown as typeof clack.select,
+  )
+}
 
 // ─── The offer ────────────────────────────────────────────────────────────────
 
@@ -353,6 +366,42 @@ describe('agent setup: Systematic profile offer', () => {
     expect(summary(world)).toContain(`${SYSTEMATIC_VARIABLE_NAME}: skipped (left untouched)`)
     // Skipping never reaches the schema, the repository or the workflows.
     expect(world.ghCalls).toEqual([])
+  })
+
+  describe('the real profile picker', () => {
+    it('lists the profiles and defaults to Skip, so Enter selects Skip', async () => {
+      const selectSpy = await pressEnter()
+      try {
+        const choice = await promptForProfile({repo: REPO, profiles: ['gogo', 'mixed', 'other']})
+
+        expect(choice).toEqual({kind: 'skip'})
+        const options = selectSpy.mock.calls[0]?.[0]
+        expect(options?.initialValue).toBe('skip')
+        expect(options?.options.map(option => option.label)).toEqual(['gogo', 'mixed', 'other', 'Skip', 'Cancel'])
+      } finally {
+        selectSpy.mockRestore()
+      }
+    })
+
+    it('publishes nothing when Enter is pressed with profiles available', async () => {
+      const selectSpy = await pressEnter()
+      try {
+        // The real picker, not the fake that answers from `world.picks`.
+        const world = makeWorld({realPicker: true})
+
+        await runSetupCommand(OPTIONS, makeDeps(world))
+
+        expect(selectSpy).toHaveBeenCalledTimes(1)
+        expect(profileWrites(world)).toHaveLength(0)
+        expect(writtenNames(world)).toEqual(['OPENCODE_AUTH_JSON', 'OPENCODE_CONFIG', 'FRO_BOT_MODEL'])
+        expect(world.variable).toBeUndefined()
+        expect(summary(world)).toContain(`${SYSTEMATIC_VARIABLE_NAME}: skipped (left untouched)`)
+        // Skipping never reaches the schema, the repository or the workflows.
+        expect(world.ghCalls).toEqual([])
+      } finally {
+        selectSpy.mockRestore()
+      }
+    })
   })
 
   it('cancel exits before any write', async () => {

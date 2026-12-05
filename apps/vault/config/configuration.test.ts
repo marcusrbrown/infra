@@ -311,4 +311,32 @@ describe('operator-facing text', () => {
       )
     }
   })
+
+  it('names the checkout command in every instruction: `infra vault configure` is not in the README, the help snapshot or the changeset', async () => {
+    for (const file of [
+      'apps/vault/README.md',
+      'packages/cli/src/__snapshots__/cli.test.ts.snap',
+      '.changeset/vault-store-configuration.md',
+    ]) {
+      expect(await text(file), file).not.toContain('infra vault configure')
+    }
+    // AGENTS.md may say never to use it, and nowhere else.
+    for (const line of (await text('apps/vault/AGENTS.md'))
+      .split('\n')
+      .filter(line => line.includes('infra vault configure'))) {
+      expect(line).toContain('never `infra vault configure`')
+    }
+  })
+
+  it('does not say a first-lookup 403 means the root token is revoked', async () => {
+    for (const file of [
+      'apps/vault/AGENTS.md',
+      'apps/vault/README.md',
+      'packages/cli/src/__snapshots__/cli.test.ts.snap',
+    ]) {
+      const body = await text(file)
+      expect(body, file).not.toContain('the root token is already revoked')
+      expect(body, file).not.toMatch(/reports "already revoked"|"already revoked" or completes/)
+    }
+  })
 })

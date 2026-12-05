@@ -6,9 +6,11 @@ import {FakeOpenBao, SECRET_SEED} from './__fixtures__/fake-openbao'
 import {
   applyConfiguration,
   createBaoApi,
+  EXIT_TOKEN_REJECTED,
   loadConfiguration,
   RevokeOutcomeUnknownError,
   revokeRootToken,
+  RevokeTokenRejectedError,
   ROLE_IGNORED_FIELDS,
   runConfigure,
   validateConfiguration,
@@ -340,15 +342,19 @@ describe('revokeRootToken: the separate step', () => {
     expect(fake.tokenRevoked).toBe(false)
   })
 
-  it('says "already revoked" and sends no revoke when the lookup is a 403', async () => {
+  it('rejects a token the lookup answers 403 for, with the fixed line, and sends no revoke: a 403 proves nothing about the real token', async () => {
     const {fake, log, run} = rootStore()
     fake.tokenRevoked = true
-    await run()
-    expect(log).toEqual(['  the root token is already revoked (HTTP 403)'])
+    const error = await run().catch((error_: unknown) => error_)
+    expect(error).toBeInstanceOf(RevokeTokenRejectedError)
+    expect((error as Error).message).toBe(
+      'the supplied token was rejected (HTTP 403); no revoke was sent. If it is the root token from the offline kit, it is already revoked; if you may have mistyped it, run this again.',
+    )
+    expect(log).toEqual([])
     expect(fake.requests.map(request => `${request.method} ${request.path}`)).toEqual(['GET auth/token/lookup-self'])
   })
 
-  it('a retry after a lost revoke response finds the token already revoked, exits quietly, and sends no revoke', async () => {
+  it('a retry after a lost revoke response ends in the rejected line, not in success, and sends no revoke', async () => {
     const {fake, log, run} = rootStore()
     fake.loseResponse.add('POST auth/token/revoke-self')
     await expect(run()).rejects.toBeInstanceOf(RevokeOutcomeUnknownError)
@@ -356,8 +362,10 @@ describe('revokeRootToken: the separate step', () => {
     fake.loseResponse.clear()
     fake.requests.length = 0
     log.length = 0
-    await run()
-    expect(log.join('\n')).toContain('the root token is already revoked (HTTP 403)')
+    const error = await run().catch((error_: unknown) => error_)
+    expect(error).toBeInstanceOf(RevokeTokenRejectedError)
+    expect((error as Error).message).toContain('the supplied token was rejected (HTTP 403)')
+    expect(log).toEqual([])
     expect(fake.requests.map(request => `${request.method} ${request.path}`)).toEqual(['GET auth/token/lookup-self'])
   })
 
@@ -397,8 +405,9 @@ describe('revokeRootToken: the separate step', () => {
     const message = (error as Error).message
     expect(message).toMatch(/unknown/i)
     expect(message).not.toMatch(/still valid/i)
-    expect(message).toContain('infra vault configure --revoke-root')
-    expect(message).toMatch(/already revoked/)
+    expect(message).toContain('`bun packages/cli/src/cli.ts vault configure --revoke-root`')
+    expect(message).toMatch(/completes the revoke, or reports that the supplied token was rejected/)
+    expect(message).not.toMatch(/already revoked/)
   })
 
   it('puts no token on a command line in any revoke outcome: no curl, no header, no token variable, no token', async () => {
@@ -457,7 +466,7 @@ describe('revokeRootToken: the separate step', () => {
     fake.revokeIsIneffective = true
     const error = await run().catch((error_: unknown) => error_)
     expect((error as Error).message).toMatch(/did not take effect/)
-    expect((error as Error).message).toContain('infra vault configure --revoke-root')
+    expect((error as Error).message).toContain('`bun packages/cli/src/cli.ts vault configure --revoke-root`')
   })
 
   it('is not left holding anything secret in its messages: the server error text never reaches them', async () => {
@@ -467,6 +476,81 @@ describe('revokeRootToken: the separate step', () => {
     expect((error as Error).message).not.toContain('SENTINEL-LEAK-REVOKE')
     expect((error as Error).message).toContain('POST auth/token/revoke-self')
     expect((error as Error).message).toContain('500')
+  })
+})
+
+async function collect(): Promise<string> {
+  const out: string[] = []
+  const capture = async (
+    arrange: (fake: FakeOpenBao) => void,
+    kind: 'root' | 'operator',
+    extra: Partial<ConfigureInputs> = {},
+  ) => {
+    const h = harness()
+    arrange(h.fake)
+    h.fake.issue(kind)
+    const error = await applyConfiguration(config(), inputs(extra), kind, h.deps).catch((error_: unknown) => error_)
+    out.push(...h.log, error instanceof Error ? error.message : '')
+  }
+  await capture(() => {}, 'root')
+  await capture(() => {}, 'operator')
+  await capture(fake => fake.loseResponse.add('POST identity/mfa/method/totp/admin-generate'), 'root')
+  await capture(
+    fake => fake.failWith.set('POST identity/mfa/method/totp/admin-generate', {status: 500, body: {errors: ['x']}}),
+    'root',
+  )
+  await capture(fake => fake.fail.set('POST identity/mfa/method/totp/admin-destroy', 500), 'root', {reenrol: true})
+  await capture(fake => (fake.generateReply = {status: 200, body: {data: {url: 'https://x.test/'}}}), 'root', {
+    reenrol: true,
+  })
+  await capture(() => {}, 'root', {reenrol: true})
+  for (const arrange of [
+    (fake: FakeOpenBao) => {
+      fake.tokenRevoked = true
+    },
+    (fake: FakeOpenBao) => fake.issue('operator'),
+    (fake: FakeOpenBao) => fake.loseResponse.add('GET auth/token/lookup-self'),
+    (fake: FakeOpenBao) => fake.loseResponse.add('POST auth/token/revoke-self'),
+    (fake: FakeOpenBao) => fake.fail.set('POST auth/token/revoke-self', 500),
+    (fake: FakeOpenBao) => fake.loseResponse.add('LIST sys/policies/acl'),
+    (fake: FakeOpenBao) => {
+      fake.revokeIsIneffective = true
+    },
+  ]) {
+    const fake = new FakeOpenBao()
+    fake.issue('root')
+    arrange(fake)
+    const log: string[] = []
+    const error = await revokeRootToken(fake.api, line => log.push(line)).catch((error_: unknown) => error_)
+    out.push(...log, error instanceof Error ? error.message : '')
+  }
+  return out.join('\n')
+}
+
+describe('every hint names the checkout command', () => {
+  const COMMAND = 'bun packages/cli/src/cli.ts vault configure'
+
+  /** The backtick-quoted spans of a message: where the code puts a command for the operator to run. */
+  const spans = (text: string): string[] => [...text.matchAll(/`([^`]+)`/g)].map(match => match[1] ?? '')
+
+  it('never says `infra vault configure`, and every vault configure command in backticks is the checkout command', async () => {
+    const text = await collect()
+    expect(text).toContain('--revoke-root')
+    expect(text).toContain('--reenrol')
+    expect(text).not.toContain('infra vault configure')
+    const commands = spans(text).filter(span => span.includes('vault configure'))
+    expect(commands.length).toBeGreaterThan(4)
+    for (const command of commands) expect(command, command).toStartWith(COMMAND)
+  })
+
+  it('no output anywhere says the root token is already revoked: only the follow-up 403 after revoke-self reports revoked', async () => {
+    const text = await collect()
+    expect(text).not.toContain('the root token is already revoked')
+    expect(text).not.toMatch(/reports "already revoked"/)
+    // The one place the words appear is the rejected line, as a condition ("if it is the root token ..., it is already revoked").
+    for (const line of text.split('\n').filter(line => /already revoked/.test(line))) {
+      expect(line).toContain('the supplied token was rejected (HTTP 403); no revoke was sent. If it is the root token')
+    }
   })
 })
 
@@ -1147,21 +1231,42 @@ describe('runConfigure: the entry point the CLI spawns', () => {
     const text = h.out.join('\n')
     expect(text).toMatch(/unknown/i)
     expect(text).not.toMatch(/still valid/i)
-    expect(text).toContain('infra vault configure --revoke-root')
+    expect(text).toContain('`bun packages/cli/src/cli.ts vault configure --revoke-root`')
     expect(text).not.toMatch(/curl|X-Vault-Token/i)
     for (const value of [TOKEN, OIDC_SECRET]) expect(text).not.toContain(value)
   })
 
-  it('--revoke-root run again after that lost response says the root token is already revoked and exits 0, with no revoke sent', async () => {
+  it('--revoke-root run again after that lost response exits 4, with the rejected line, and no revoke sent', async () => {
     const fake = new FakeOpenBao()
     fake.loseResponse.add('POST auth/token/revoke-self')
     expect(await main({fake, argv: ['--token-kind', 'root', '--revoke-root'], stderrIsTty: false}).run).toBe(3)
     fake.loseResponse.clear()
     fake.requests.length = 0
     const again = main({fake, keepState: true, argv: ['--token-kind', 'root', '--revoke-root'], stderrIsTty: false})
-    expect(await again.run).toBe(0)
-    expect(again.out.join('\n')).toContain('the root token is already revoked (HTTP 403)')
+    expect(await again.run).toBe(EXIT_TOKEN_REJECTED)
+    expect(EXIT_TOKEN_REJECTED).toBe(4)
+    const text = again.out.join('\n')
+    expect(text).toContain(
+      'the supplied token was rejected (HTTP 403); no revoke was sent. If it is the root token from the offline kit, it is already revoked; if you may have mistyped it, run this again.',
+    )
+    expect(text).not.toContain('the root token is already revoked')
     expect(fake.requests.map(request => `${request.method} ${request.path}`)).toEqual(['GET auth/token/lookup-self'])
+  })
+
+  it('--revoke-root with a mistyped token that passes the shape check is rejected the same way, and the real token is untouched', async () => {
+    const fake = new FakeOpenBao()
+    fake.issue('root')
+    const mistyped = main({
+      fake,
+      keepState: true,
+      argv: ['--token-kind', 'root', '--revoke-root'],
+      stdin: 'root-token-placeholder-0000000001\n',
+      stderrIsTty: false,
+    })
+    fake.tokenRevoked = true // what the store says to a token it does not know
+    expect(await mistyped.run).toBe(EXIT_TOKEN_REJECTED)
+    expect(mistyped.out.join('\n')).toContain('the supplied token was rejected (HTTP 403)')
+    expect(fake.requests.some(request => request.path === 'auth/token/revoke-self')).toBe(false)
   })
 
   it('--revoke-root exits 3 when the lookup fails with a server error, and sends no revoke', async () => {
@@ -1220,7 +1325,7 @@ describe('runConfigure: the entry point the CLI spawns', () => {
     const h = main()
     await h.run
     const text = h.out.join('\n')
-    expect(text).toContain('infra vault configure --revoke-root')
+    expect(text).toContain('`bun packages/cli/src/cli.ts vault configure --revoke-root`')
     expect(text).toContain('infra login')
   })
 

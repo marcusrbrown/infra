@@ -227,22 +227,28 @@ if (reason === undefined) {
       expect((await withToken(child)('LIST', 'sys/policies/acl')).status).toBe(200)
     })
 
-    it('revokes a root token as its own step, reports a rerun as already revoked, and refuses a token that is not root', async () => {
+    it('revokes a root token as its own step, rejects a rerun with the same token, and refuses a token that is not root', async () => {
       const child = await issue('auth/token/create', {policies: ['root'], ttl: '1h'})
       const log: string[] = []
       await revokeRootToken(withToken(child), line => log.push(line))
-      expect(log.join('\n')).toContain('403')
+      expect(log.join('\n')).toContain('the root token is revoked: a follow-up request with it got HTTP 403')
       expect((await withToken(child)('LIST', 'sys/policies/acl')).status).toBe(403)
-      // The rerun that follows an unknown outcome: the same token, now revoked. It says so and sends no revoke.
-      const again: string[] = []
+      // The rerun that follows an unknown outcome: the same token, now revoked. A 403 proves only that the store
+      // rejects the token it was given, so the answer is "rejected", never "revoked", and no revoke is sent.
       const seen: string[] = []
       const recording: typeof parent = async (method, path, body) => {
         seen.push(`${method} ${path}`)
         return withToken(child)(method, path, body)
       }
-      await revokeRootToken(recording, line => again.push(line))
-      expect(again).toEqual(['  the root token is already revoked (HTTP 403)'])
+      await expect(revokeRootToken(recording, () => {})).rejects.toThrow('the supplied token was rejected (HTTP 403)')
       expect(seen).toEqual(['GET auth/token/lookup-self'])
+      // A mistyped token of the right shape is rejected the same way, while the real one is untouched.
+      const live = await issue('auth/token/create', {policies: ['root'], ttl: '1h'})
+      const mistyped = `${live.slice(0, -3)}${live.endsWith('xyz') ? 'abc' : 'xyz'}`
+      await expect(revokeRootToken(withToken(mistyped), () => {})).rejects.toThrow(
+        'the supplied token was rejected (HTTP 403)',
+      )
+      expect((await withToken(live)('LIST', 'sys/policies/acl')).status).toBe(200)
       const operator = withToken(await issue('auth/token/create', {policies: ['operator'], ttl: '10m'}))
       await expect(revokeRootToken(operator, () => {})).rejects.toThrow(/valid but is not a root token/)
       expect((await operator('GET', 'kv/data/config/hosts')).status).toBe(200)

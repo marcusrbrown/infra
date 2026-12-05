@@ -3,7 +3,7 @@
 // ─── Vault configuration as code ──────────────────────────────────────────────
 //
 // Brings a store to the configured state this repository describes: auth, policies, SSH roles, host names, login MFA.
-// It is the entry point `infra vault configure` spawns. It reads the token on stdin, never from argv or the environment.
+// It is the entry point `vault configure` spawns. It reads the token on stdin, never from argv or the environment.
 //
 // Every item is read first and written only when it differs, so a second run on a converged store makes no writes.
 // Order, with the checks that must pass before the first write:
@@ -38,6 +38,12 @@ import {validateVaultHost, VAULT_DEFAULT_HOST} from './host'
 import {readOidcClientSecret} from './inputs'
 
 type Rec = Record<string, unknown>
+
+/**
+ * The command every hint tells the operator to run. `vault configure` needs `apps/vault`, which the published package
+ * does not ship, so a hint never says `infra vault configure`: that would run the published CLI and fail.
+ */
+const CONFIGURE_COMMAND = 'bun packages/cli/src/cli.ts vault configure'
 
 // ─── The API seam ─────────────────────────────────────────────────────────────
 
@@ -439,7 +445,7 @@ export async function applyConfiguration(
   }
   const needRoot = (what: string): never => {
     throw new Error(
-      `${what} needs the root token: it is written once, by the first run. Run \`infra vault configure --root\` with a root token (the init token, or one recovered from the unseal share).`,
+      `${what} needs the root token: it is written once, by the first run. Run \`${CONFIGURE_COMMAND} --root\` with a root token (the init token, or one recovered from the unseal share).`,
     )
   }
   const step = (message: string): void => log(`==> ${message}`)
@@ -673,7 +679,7 @@ export async function applyConfiguration(
       generated = await api('POST', TOTP_GENERATE_PATH, enrolment)
     } catch {
       throw new Error(
-        `POST ${TOTP_GENERATE_PATH}: the response was lost, and OpenBao may now hold a secret you never received. No seed was shown. Run \`infra vault configure --root --reenrol\` to destroy it and make a new one. The root token was not revoked.`,
+        `POST ${TOTP_GENERATE_PATH}: the response was lost, and OpenBao may now hold a secret you never received. No seed was shown. Run \`${CONFIGURE_COMMAND} --root --reenrol\` to destroy it and make a new one. The root token was not revoked.`,
       )
     }
     const warnings = ((generated.body as {warnings?: unknown} | null)?.warnings ?? []) as unknown[]
@@ -695,7 +701,7 @@ export async function applyConfiguration(
       }
       if (seed === '' || typeof url !== 'string') {
         throw new Error(
-          `The TOTP enrolment answer was not an otpauth URL with a secret.${inputs.reenrol === true ? ' The old secret was destroyed and no new seed was shown: run `infra vault configure --root --reenrol` again.' : ' If OpenBao made a secret, run `infra vault configure --root --reenrol`.'} The root token was not revoked.`,
+          `The TOTP enrolment answer was not an otpauth URL with a secret.${inputs.reenrol === true ? ` The old secret was destroyed and no new seed was shown: run \`${CONFIGURE_COMMAND} --root --reenrol\` again.` : ` If OpenBao made a secret, run \`${CONFIGURE_COMMAND} --root --reenrol\`.`} The root token was not revoked.`,
         )
       }
       deps.showEnrolment({seed, uri: url})
@@ -703,13 +709,13 @@ export async function applyConfiguration(
       log('  TOTP secret generated; it was shown on the terminal and is not stored anywhere else')
     } else {
       throw new Error(
-        `TOTP enrolment failed: POST ${TOTP_GENERATE_PATH} -> HTTP ${generated.status}${inputs.reenrol === true ? '. The old secret was destroyed and no new seed was shown: run `infra vault configure --root --reenrol` again' : ''}. The server's own text is not shown. The root token was not revoked.`,
+        `TOTP enrolment failed: POST ${TOTP_GENERATE_PATH} -> HTTP ${generated.status}${inputs.reenrol === true ? `. The old secret was destroyed and no new seed was shown: run \`${CONFIGURE_COMMAND} --root --reenrol\` again` : ''}. The server's own text is not shown. The root token was not revoked.`,
       )
     }
 
     log(writes.length === 0 ? 'No changes: the store already matches.' : `Done: ${writes.length} change(s) applied.`)
     log(
-      'The root token has NOT been revoked and stays valid. Once `infra login` works with the TOTP code, revoke it with `infra vault configure --revoke-root`.',
+      `The root token has NOT been revoked and stays valid. Once \`infra login\` works with the TOTP code, revoke it with \`${CONFIGURE_COMMAND} --revoke-root\`.`,
     )
   } else {
     log('  skipped: the operator entity and the TOTP enrolment belong to a root run')
@@ -728,14 +734,28 @@ export async function applyConfiguration(
 export class RevokeOutcomeUnknownError extends Error {}
 
 /** What every unknown outcome tells the operator: a rerun is the recovery path, and it never needs the token on a command line. */
-const REVOKE_RERUN =
-  'Run `infra vault configure --revoke-root` again: it reports "already revoked" or completes the revoke.'
+const REVOKE_RERUN = `Run \`${CONFIGURE_COMMAND} --revoke-root\` again: a rerun either completes the revoke, or reports that the supplied token was rejected (HTTP 403).`
+
+/** The line for a lookup the store answers 403: the supplied token was rejected, which proves nothing about the real one. */
+export const REJECTED_TOKEN_LINE =
+  'the supplied token was rejected (HTTP 403); no revoke was sent. If it is the root token from the offline kit, it is already revoked; if you may have mistyped it, run this again.'
+
+/** The exit code for a rejected token: not success, and not "unknown" (3). */
+export const EXIT_TOKEN_REJECTED = 4
+
+/**
+ * The preflight lookup was a 403. A 403 means only that the store would not accept the token it was given: a mistyped
+ * token of the right shape gets the same answer while the real root token stays live. It is never reported as "revoked".
+ */
+export class RevokeTokenRejectedError extends Error {}
 
 /**
  * Revokes the root token the API holds, and confirms a 403 with the same token. It is safe to run again, which is the
  * recovery path when an outcome is unknown. Each outcome prints, or throws, its own definitive line:
  *
- * - the lookup is a 403: "the root token is already revoked (HTTP 403)". Nothing is sent, and it returns normally.
+ * - the lookup is a 403: a `RevokeTokenRejectedError` with `REJECTED_TOKEN_LINE` (exit 4). Nothing is sent. A 403 on the
+ *   first lookup does not prove the root token was revoked: it may be a mistyped token. Only the 403 that follows
+ *   `revoke-self`, for a token the lookup identified as root, is reported as "revoked".
  * - the lookup is a 200 for a root token: `revoke-self`, then a 403 with the same token ("the root token is revoked").
  * - the lookup is a 200 for a token that is not root: an `Error`, "valid but is not a root token", nothing changed.
  * - anything else (the lookup lost or any other status; `revoke-self` lost or refused; the follow-up lost, a 200 or any
@@ -753,10 +773,7 @@ export async function revokeRootToken(api: BaoApi, log: (line: string) => void):
       `GET auth/token/lookup-self: the request failed, so the root token's state is unknown. Nothing was sent that changes it. ${REVOKE_RERUN}`,
     )
   }
-  if (self.status === 403) {
-    log('  the root token is already revoked (HTTP 403)')
-    return
-  }
+  if (self.status === 403) throw new RevokeTokenRejectedError(REJECTED_TOKEN_LINE)
   if (self.status !== 200) {
     throw new RevokeOutcomeUnknownError(
       `GET auth/token/lookup-self -> HTTP ${self.status}. The root token's state is unknown. Nothing was sent that changes it. ${REVOKE_RERUN}`,
@@ -928,6 +945,7 @@ export async function runConfigure(deps: RunDeps): Promise<number> {
     return 0
   } catch (error) {
     deps.write(error instanceof Error ? error.message : String(error))
+    if (error instanceof RevokeTokenRejectedError) return EXIT_TOKEN_REJECTED
     return error instanceof RevokeOutcomeUnknownError ? EXIT_REVOKE_UNKNOWN : 1
   }
 }

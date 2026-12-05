@@ -86,7 +86,9 @@ All SSH calls share one ControlPath socket (the host's UFW limits new connection
 | `VAULT_DEX_GITHUB_CLIENT_SECRET` | secret | ✓ | Client secret of that app |
 | `VAULT_OIDC_CLIENT_SECRET` | secret | ✓ | The secret OpenBao presents to Dex. Also in the offline kit: login after a restore needs it |
 
-All are scoped to the `vault` GitHub Environment. `DEPLOY_GATE_DISCORD_WEBHOOK` is a repository secret read by the `notify` job. The deploy takes no variables. The names are the lists `src/deploy.ts` exports (`VAULT_DEPLOY_SECRETS`, `VAULT_DEPLOY_VARS`); `packages/cli/src/conventions.test.ts` compares them with `.github/workflows/deploy-vault.yaml` and the caller in `deploy.yaml`.
+All are scoped to the `vault` GitHub Environment. `DEPLOY_GATE_DISCORD_WEBHOOK` is a repository secret read by the `notify` job. The deploy takes no variables.
+
+`VAULT_DEPLOY_ENABLED` is a repository variable (not a secret, not a deploy input) that gates the `deploy-vault` job in the shared `deploy.yaml` router: only the exact string `true` lets a push or a router dispatch reach the store deploy. Leave it unset until the host is provisioned and initialised; until then a change under `apps/vault` does not deploy. The dedicated `deploy-vault.yaml` has its own `workflow_dispatch` and ignores the variable, so `infra vault deploy` (which dispatches that workflow) and the first deploy after provisioning work before it is set. Set it with `gh variable set VAULT_DEPLOY_ENABLED --body true --repo marcusrbrown/infra` from the operator's terminal. The names are the lists `src/deploy.ts` exports (`VAULT_DEPLOY_SECRETS`, `VAULT_DEPLOY_VARS`); `packages/cli/src/conventions.test.ts` compares them with `.github/workflows/deploy-vault.yaml` and the caller in `deploy.yaml`.
 
 Never passed to the deploy: the root token, the unseal share, a snapshot token and `DIGITALOCEAN_ACCESS_TOKEN`. The GitHub OAuth app's callback URL is `https://<VAULT_HOST>/dex/callback`.
 

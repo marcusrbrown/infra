@@ -7760,8 +7760,16 @@ describe('vault deploy: workflow inputs are one contract', () => {
     const outputs = isRecord(detect.outputs) ? detect.outputs : {}
     expect(outputs.vault).toBe(ghaExpression('steps.filter.outputs.vault'))
     expect(normalizeExpression(workflowJob(workflow, 'deploy-vault').if)).toBe(
-      "github.event_name == 'workflow_dispatch' || needs.detect-changes.outputs.vault == 'true'",
+      "vars.VAULT_DEPLOY_ENABLED == 'true' && (github.event_name == 'workflow_dispatch' || needs.detect-changes.outputs.vault == 'true')",
     )
+  })
+
+  it('keeps the dedicated workflow dispatchable, so a first deploy runs before the shared router is enabled', async () => {
+    const {workflow} = await loadVaultWorkflow(VAULT_CALLEE_FILE)
+    const on = isRecord(workflow.on) ? workflow.on : {}
+    expect(Object.keys(on)).toContain('workflow_dispatch')
+    expect(Object.keys(on)).toContain('workflow_call')
+    expect(normalizeExpression(workflowJob(workflow, 'deploy-vault').if)).toBe('!cancelled()')
   })
 })
 

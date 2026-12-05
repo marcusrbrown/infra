@@ -265,11 +265,14 @@ jobs:
       TRACES_LANGFUSE_BOOTSTRAP_SECRET_KEY: ${{ secrets.TRACES_LANGFUSE_BOOTSTRAP_SECRET_KEY }}
       DEPLOY_GATE_DISCORD_WEBHOOK: ${{ secrets.DEPLOY_GATE_DISCORD_WEBHOOK }}
 
+  # Gated on the repository variable VAULT_DEPLOY_ENABLED: until the host exists and has been provisioned, a change under
+  # apps/vault must not route here. The dedicated deploy-vault.yaml stays dispatchable (`infra vault deploy`).
   deploy-vault:
     needs: detect-changes
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      needs.detect-changes.outputs.vault == 'true'
+      vars.VAULT_DEPLOY_ENABLED == 'true' &&
+      (github.event_name == 'workflow_dispatch' ||
+      needs.detect-changes.outputs.vault == 'true')
     uses: ./.github/workflows/deploy-vault.yaml
     secrets:
       VAULT_SSH_KEY: ${{ secrets.VAULT_SSH_KEY }}

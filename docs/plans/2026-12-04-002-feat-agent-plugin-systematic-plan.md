@@ -136,8 +136,8 @@ Routing profiles already live in the operator's `~/.config/opencode/systematic.j
 
 ### Deferred to Implementation
 
-- The first Bun release with `Bun.JSONC`: sets the `engines.bun` floor.
-- The first `fro-bot/agent` release that declares `systematic-config`: sets the pin threshold the wiring report flags. v0.161.0 has it.
+- The first Bun release with `Bun.JSONC`: 1.3.6, which sets the `engines.bun` floor.
+- The first `fro-bot/agent` release that declares `systematic-config`: v0.36.0, the pin threshold the wiring report flags.
 - Exit code values: follow the existing CLI convention for partial failure.
 
 ## High-Level Technical Design
@@ -163,7 +163,7 @@ flowchart TD
 
 ## Implementation Units
 
-- [ ] **Unit 1: Profile payload and validation**
+- [x] **Unit 1: Profile payload and validation**
 
 **Goal:** Turn a profile name and the user config into a validated payload.
 
@@ -201,7 +201,7 @@ flowchart TD
 **Verification:**
 - Every current profile in the operator's config validates or fails for a stated reason.
 
-- [ ] **Unit 2: Wiring report**
+- [x] **Unit 2: Wiring report**
 
 **Goal:** Report whether each `fro-bot/agent` step in a target repository passes the profile.
 

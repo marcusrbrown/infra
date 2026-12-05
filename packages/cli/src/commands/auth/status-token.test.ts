@@ -1,4 +1,14 @@
-import {chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
@@ -66,19 +76,41 @@ function harness(options: {routes?: Record<string, RouteHandler>; session?: Fake
   }
 }
 
-function seedFile(consumer: string, accessor: string, expiresInDays: number): void {
+function seedFile(
+  consumer: string,
+  accessor: string,
+  expiresInDays: number,
+  origin = 'https://vault.example.test',
+): void {
   writeStatusToken(
     statusTokenPath(home, consumer),
     {
       version: 1,
       consumer,
-      origin: 'https://vault.example.test',
+      origin,
       accessor,
       token: OLD_TOKEN,
       issuedAt: new Date(NOW.getTime() - 30 * DAY).toISOString(),
       expiresAt: new Date(NOW.getTime() + expiresInDays * DAY).toISOString(),
     },
     {replace: false},
+  )
+}
+
+/** A file written before origins were recorded: a valid record with no `origin`. */
+function seedLegacyFile(consumer: string, accessor: string): void {
+  mkdirSync(join(home, '.config', 'infra'), {recursive: true, mode: 0o700})
+  writeFileSync(
+    statusTokenPath(home, consumer),
+    JSON.stringify({
+      version: 1,
+      consumer,
+      accessor,
+      token: OLD_TOKEN,
+      issuedAt: new Date(NOW.getTime() - 30 * DAY).toISOString(),
+      expiresAt: new Date(NOW.getTime() + 60 * DAY).toISOString(),
+    }),
+    {mode: 0o600},
   )
 }
 
@@ -487,6 +519,146 @@ describe('status-token list: a 200 lookup that cannot be read', () => {
     }
     const result = await runStatusTokenList({json: true}, {...h.deps, fetch: asText})
     expect(result.ok && result.failed).toEqual(['acc-2'])
+  })
+})
+
+describe('a token file is acted on only by the vault that issued it', () => {
+  const A = 'https://vault-a.example.test'
+  const B = 'https://vault.example.test'
+  const GONE = {status: 400, body: {errors: ['1 error occurred:\n\t* invalid accessor\n\n']}}
+  const MISMATCH = `This token file was issued by ${A}; your session is for ${B}: sign in to ${A} to revoke or replace it.`
+  const bytes = (consumer: string) => readFileSync(statusTokenPath(home, consumer), 'utf8')
+  const sent = (h: ReturnType<typeof harness>) => [...h.store.calls, ...h.store.renewals]
+
+  describe('a file from another vault, with a session on this one', () => {
+    it('revoke --consumer sends nothing, changes no file and fails, even though this vault would say "invalid accessor"', async () => {
+      seedFile('mcp', 'acc-a', 60, A)
+      const before = bytes('mcp')
+      const h = harness({routes: {'POST auth/token/lookup-accessor': GONE}})
+      const result = await runStatusTokenRevoke({consumer: 'mcp'}, h.deps)
+      expect(result.ok).toBe(false)
+      expect(result.ok === false && result.message).toContain(MISMATCH)
+      expect(sent(h)).toEqual([])
+      expect(bytes('mcp')).toBe(before)
+    })
+
+    it('issue --replace sends nothing, does not overwrite the file and does not ask this vault to revoke its accessor', async () => {
+      seedFile('mcp', 'acc-a', 60, A)
+      const before = bytes('mcp')
+      const h = harness()
+      const result = await runStatusTokenIssue({consumer: 'mcp', replace: true}, h.deps)
+      expect(result.ok).toBe(false)
+      expect(result.ok === false && result.message).toContain(MISMATCH)
+      expect(sent(h)).toEqual([])
+      expect(bytes('mcp')).toBe(before)
+      expect(readdirSync(join(home, '.config', 'infra'))).toEqual(['status-token-mcp.json'])
+    })
+
+    it('stops before the Touch ID prompt: a doomed command does not ask for a fingerprint', async () => {
+      seedFile('mcp', 'acc-a', 60, A)
+      const h = harness()
+      await runStatusTokenRevoke({consumer: 'mcp'}, h.deps)
+      await runStatusTokenIssue({consumer: 'mcp', replace: true}, h.deps)
+      expect(h.session.calls).toEqual([])
+    })
+
+    it('exits 1 through both actions, with the guidance on stderr', async () => {
+      seedFile('mcp', 'acc-a', 60, A)
+      const h = harness()
+      for (const run of [
+        (ctx: ReturnType<typeof createCapturedCtx>['ctx']) => statusTokenRevokeAction({consumer: 'mcp'}, ctx, h.deps),
+        (ctx: ReturnType<typeof createCapturedCtx>['ctx']) =>
+          statusTokenIssueAction({consumer: 'mcp', replace: true}, ctx, h.deps),
+      ]) {
+        const {ctx, captured} = createCapturedCtx()
+        await expect(run(ctx)).rejects.toBeInstanceOf(MockProcessExit)
+        expect(captured.stderr.join('\n')).toContain(MISMATCH)
+      }
+      expect(sent(h)).toEqual([])
+    })
+
+    it('a revoke by explicit accessor leaves the file alone, whether the lookup finds the token or says it is gone', async () => {
+      for (const lookup of [GONE, {status: 200, body: {data: {policies: ['status']}}}]) {
+        rmSync(join(home, '.config'), {recursive: true, force: true})
+        seedFile('mcp', 'acc-a', 60, A)
+        const before = bytes('mcp')
+        const h = harness({routes: {'POST auth/token/lookup-accessor': lookup}})
+        const result = await runStatusTokenRevoke({accessor: 'acc-a'}, h.deps)
+        expect(result.ok, JSON.stringify(lookup)).toBe(true)
+        const text = result.ok ? result.lines.join('\n') : ''
+        expect(text).not.toContain('Removed')
+        expect(text).toContain(`was issued by ${A}`)
+        expect(bytes('mcp')).toBe(before)
+      }
+    })
+
+    it('a revoke by explicit accessor removes only the file whose origin is this vault', async () => {
+      seedFile('mcp', 'acc-1', 60, A)
+      seedFile('workstation', 'acc-1', 60, B)
+      const h = harness()
+      const result = await runStatusTokenRevoke({accessor: 'acc-1'}, h.deps)
+      expect(result.ok).toBe(true)
+      expect(existsSync(statusTokenPath(home, 'workstation'))).toBe(false)
+      expect(existsSync(statusTokenPath(home, 'mcp'))).toBe(true)
+    })
+  })
+
+  describe('with matching origins the behaviour is unchanged', () => {
+    it('revoke --consumer revokes and removes the file', async () => {
+      seedFile('mcp', 'acc-1', 60, B)
+      const h = harness()
+      const result = await runStatusTokenRevoke({consumer: 'mcp'}, h.deps)
+      expect(result.ok).toBe(true)
+      expect(h.store.calls.map(call => call.path)).toContain('auth/token/revoke-accessor')
+      expect(existsSync(statusTokenPath(home, 'mcp'))).toBe(false)
+    })
+
+    it('issue --replace rotates: the new token is written and the old accessor revoked', async () => {
+      seedFile('mcp', 'acc-old', 60, B)
+      const h = harness()
+      const result = await runStatusTokenIssue({consumer: 'mcp', replace: true}, h.deps)
+      expect(result.ok).toBe(true)
+      expect(h.store.calls.at(-1)).toMatchObject({path: 'auth/token/revoke-accessor', body: {accessor: 'acc-old'}})
+      expect(JSON.parse(bytes('mcp'))).toMatchObject({accessor: 'acc-new', origin: B})
+    })
+  })
+
+  describe('a file with no recorded vault', () => {
+    const guidance = (accessor: string, consumer: string) =>
+      `This token file has no recorded vault: revoke its accessor ${accessor} from the vault that issued it with \`infra auth status-token revoke ${accessor}\`, then delete ${statusTokenPath(home, consumer)}.`
+
+    it('is refused by revoke --consumer, which sends nothing and does not guess a vault', async () => {
+      seedLegacyFile('mcp', 'acc-legacy')
+      const before = bytes('mcp')
+      const h = harness()
+      const result = await runStatusTokenRevoke({consumer: 'mcp'}, h.deps)
+      expect(result.ok).toBe(false)
+      expect(result.ok === false && result.message).toContain(guidance('acc-legacy', 'mcp'))
+      expect(sent(h)).toEqual([])
+      expect(h.session.calls).toEqual([])
+      expect(bytes('mcp')).toBe(before)
+    })
+
+    it('is refused by issue --replace, which sends nothing and does not overwrite it', async () => {
+      seedLegacyFile('mcp', 'acc-legacy')
+      const before = bytes('mcp')
+      const h = harness()
+      const result = await runStatusTokenIssue({consumer: 'mcp', replace: true}, h.deps)
+      expect(result.ok).toBe(false)
+      expect(result.ok === false && result.message).toContain(guidance('acc-legacy', 'mcp'))
+      expect(sent(h)).toEqual([])
+      expect(bytes('mcp')).toBe(before)
+    })
+
+    it('is left alone by a revoke of its accessor, which says why', async () => {
+      seedLegacyFile('mcp', 'acc-legacy')
+      const before = bytes('mcp')
+      const h = harness()
+      const result = await runStatusTokenRevoke({accessor: 'acc-legacy'}, h.deps)
+      expect(result.ok).toBe(true)
+      expect(result.ok && result.lines.join('\n')).toContain('no recorded vault')
+      expect(bytes('mcp')).toBe(before)
+    })
   })
 })
 

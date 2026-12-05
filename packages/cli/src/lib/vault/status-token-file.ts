@@ -203,14 +203,18 @@ export function expiryWarning(record: StatusTokenRecord, now: Date): string | un
 }
 
 /**
- * The accessor a file records, whatever its expiry or mode: rotation and revocation need it to end a token whose file
- * has lapsed. `undefined` when the file is absent or is not a status token record.
+ * The accessor and the origin a file records, whatever its expiry or mode: rotation and revocation need the accessor to
+ * end a token whose file has lapsed, and the origin to know which vault may end it. `origin` is `undefined` for a file
+ * written before origins were recorded (and for one whose origin is not a vault origin): such a file says nowhere it may
+ * be sent, and no vault is guessed. `undefined` overall when the file is absent or is not a status token record.
  */
-export function peekAccessor(path: string): string | undefined {
+export function peekRecord(path: string): {accessor: string; origin: string | undefined} | undefined {
   try {
-    // The legacy shape: a file with no origin can still be rotated or revoked, which is how its token gets ended.
-    const parsed = legacyRecordSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')))
-    return parsed.success ? parsed.data.accessor : undefined
+    const raw: unknown = JSON.parse(readFileSync(path, 'utf8'))
+    const parsed = legacyRecordSchema.safeParse(raw)
+    if (!parsed.success) return undefined
+    const origin = (raw as {origin?: unknown}).origin
+    return {accessor: parsed.data.accessor, origin: isVaultOrigin(origin) ? origin : undefined}
   } catch {
     return undefined
   }

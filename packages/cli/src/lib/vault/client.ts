@@ -170,6 +170,19 @@ async function renewSession(transport: Transport, token: string): Promise<Renewa
   return typeof seconds === 'number' && seconds > 0 ? {state: 'renewed', seconds} : {state: 'failed'}
 }
 
+/**
+ * The vault this run would talk to: `VAULT_HOST` resolved to an origin, `undefined` when it does not resolve (the session
+ * open then reports that). A command that reads a local credential file can compare the file's origin with it before it
+ * asks for Touch ID.
+ */
+export function destinationOrigin(deps: ClientDeps = {}): string | undefined {
+  try {
+    return resolveVaultOrigin(deps.env ?? process.env)
+  } catch {
+    return undefined
+  }
+}
+
 export async function openSession(request: SessionRequest, deps: ClientDeps = {}): Promise<SessionOutcome> {
   const env = deps.env ?? process.env
   if (env.GITHUB_ACTIONS === 'true') return {ok: true, session: {kind: 'actions'}}

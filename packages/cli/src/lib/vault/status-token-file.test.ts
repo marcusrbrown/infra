@@ -23,7 +23,7 @@ import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 import {
   expiryWarning,
   isConsumerName,
-  peekAccessor,
+  peekRecord,
   readStatusToken,
   statusTokenPath,
   writeStatusToken,
@@ -138,20 +138,35 @@ describe('expiryWarning', () => {
   })
 })
 
-describe('peekAccessor', () => {
-  it('reads the accessor of a lapsed or loosely-permissioned file, and nothing else', () => {
+describe('peekRecord', () => {
+  it('reads the accessor and the recorded origin of a lapsed or loosely-permissioned file, and nothing else', () => {
     const path = statusTokenPath(home, 'workstation')
     writeStatusToken(path, record(-5), {replace: false})
     chmodSync(path, 0o644)
-    expect(peekAccessor(path)).toBe('accessor-0001')
+    expect(peekRecord(path)).toEqual({accessor: 'accessor-0001', origin: ORIGIN})
   })
 
   it('is undefined for a missing file and for one that is not a status token record', () => {
     const path = statusTokenPath(home, 'workstation')
-    expect(peekAccessor(path)).toBeUndefined()
+    expect(peekRecord(path)).toBeUndefined()
     writeStatusToken(path, record(90), {replace: false})
     writeFileSync(path, '{"accessor":"x"}', {mode: 0o600})
-    expect(peekAccessor(path)).toBeUndefined()
+    expect(peekRecord(path)).toBeUndefined()
+  })
+
+  it('has no origin for a file written before origins were recorded, and still has its accessor', () => {
+    const path = statusTokenPath(home, 'workstation')
+    const {origin: _origin, ...legacy} = record(90)
+    mkdirSync(join(home, '.config', 'infra'), {recursive: true, mode: 0o700})
+    writeFileSync(path, JSON.stringify(legacy), {mode: 0o600})
+    expect(peekRecord(path)).toEqual({accessor: 'accessor-0001', origin: undefined})
+  })
+
+  it('has no origin for a file whose origin is not a vault origin, rather than trusting it', () => {
+    const path = statusTokenPath(home, 'workstation')
+    mkdirSync(join(home, '.config', 'infra'), {recursive: true, mode: 0o700})
+    writeFileSync(path, JSON.stringify({...record(90), origin: 'http://vault.example.test'}), {mode: 0o600})
+    expect(peekRecord(path)).toEqual({accessor: 'accessor-0001', origin: undefined})
   })
 })
 
@@ -204,7 +219,7 @@ describe('the recorded origin', () => {
 
   it('still lets rotation and revocation read the accessor of a legacy file', () => {
     writeRaw(legacy())
-    expect(peekAccessor(path())).toBe('accessor-0001')
+    expect(peekRecord(path())?.accessor).toBe('accessor-0001')
   })
 })
 

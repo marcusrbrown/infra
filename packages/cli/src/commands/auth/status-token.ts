@@ -9,12 +9,12 @@ import {z} from 'zod'
 
 import {createSessionStore} from '../../lib/auth/session-store'
 import {isInvalidAccessor, revokeAccessor, revokeConfirmed} from '../../lib/vault/accessors'
-import {describeReply, openSession} from '../../lib/vault/client'
+import {describeReply, destinationOrigin, openSession} from '../../lib/vault/client'
 import {HOSTS_PATH, KV_MOUNT} from '../../lib/vault/secrets'
 import {
   DEFAULT_CONSUMER,
   isConsumerName,
-  peekAccessor,
+  peekRecord,
   STATUS_TOKEN_DAYS,
   statusTokenPath,
   writeStatusToken,
@@ -78,6 +78,37 @@ async function operatorSession(
   return {ok: true, session: opened.session}
 }
 
+/**
+ * A token file is revoked or replaced only through the vault that issued it. The accessor in it means something to that
+ * vault alone: another vault answers "invalid accessor" for it, which would look like "already gone". So before a
+ * command that reads an existing file changes anything, the file's origin must be the vault this run talks to.
+ *
+ * - A file with no recorded vault (from before origins were recorded) is refused: no vault is guessed. The operator
+ *   revokes its accessor on the vault that issued it and deletes the file.
+ * - A file from another vault is refused with the vault to sign in to.
+ *
+ * Both refusals send nothing, and the caller changes no file. The check is against the destination `VAULT_HOST`
+ * resolves to, which is the origin the operator session is bound to, and it runs before the Touch ID prompt.
+ */
+function refuseFile(
+  file: {accessor: string; origin: string | undefined},
+  path: string,
+  deps: StatusTokenDeps,
+): Failure | undefined {
+  if (file.origin === undefined) {
+    return {
+      ok: false,
+      message: `This token file has no recorded vault: revoke its accessor ${file.accessor} from the vault that issued it with \`infra auth status-token revoke ${file.accessor}\`, then delete ${path}. Nothing was sent.`,
+    }
+  }
+  const destination = destinationOrigin(deps)
+  if (destination === undefined || destination === file.origin) return undefined
+  return {
+    ok: false,
+    message: `This token file was issued by ${file.origin}; your session is for ${destination}: sign in to ${file.origin} to revoke or replace it. Nothing was sent.`,
+  }
+}
+
 // ─── issue ────────────────────────────────────────────────────────────────────
 
 export interface IssueOptions {
@@ -104,7 +135,12 @@ export async function runStatusTokenIssue(options: IssueOptions, deps: StatusTok
       message: `${path} already exists. Pass --replace to rotate it: the new token is issued and proven first, and the old one is revoked after.`,
     }
   }
-  const previousAccessor = replace ? peekAccessor(path) : undefined
+  const previous = replace ? peekRecord(path) : undefined
+  if (previous !== undefined) {
+    const refused = refuseFile(previous, path, deps)
+    if (refused !== undefined) return refused
+  }
+  const previousAccessor = previous?.accessor
 
   const opened = await operatorSession(deps, 'auth status-token issue', consumer)
   if (!opened.ok) return opened
@@ -329,14 +365,35 @@ export interface RevokeOptions {
 
 export type RevokeResult = {ok: true; lines: string[]} | Failure
 
-/** Every local status token file that records this accessor. */
-function localFilesFor(home: string, accessor: string): string[] {
+/**
+ * The local files that record this accessor, split by what may be done with them. A file is removed only when the vault
+ * that confirmed the revocation is the file's origin. A file from another vault, or with no recorded vault, is left
+ * alone (and reported): the accessor in it belongs to a vault this command did not ask.
+ */
+function localFilesFor(
+  home: string,
+  accessor: string,
+  origin: string,
+): {remove: string[]; left: {file: string; why: string}[]} {
+  const result: {remove: string[]; left: {file: string; why: string}[]} = {remove: [], left: []}
   const directory = dirname(statusTokenPath(home, DEFAULT_CONSUMER))
-  if (!existsSync(directory)) return []
-  return readdirSync(directory)
-    .filter(name => FILE_NAME.test(name))
-    .map(name => join(directory, name))
-    .filter(file => peekAccessor(file) === accessor)
+  if (!existsSync(directory)) return result
+  for (const name of readdirSync(directory).filter(entry => FILE_NAME.test(entry))) {
+    const file = join(directory, name)
+    const record = peekRecord(file)
+    if (record?.accessor !== accessor) continue
+    if (record.origin === origin) result.remove.push(file)
+    else {
+      result.left.push({
+        file,
+        why:
+          record.origin === undefined
+            ? 'it records this accessor but has no recorded vault'
+            : `it records this accessor but was issued by ${record.origin}, not by this vault`,
+      })
+    }
+  }
+  return result
 }
 
 export async function runStatusTokenRevoke(options: RevokeOptions, deps: StatusTokenDeps = {}): Promise<RevokeResult> {
@@ -347,13 +404,17 @@ export async function runStatusTokenRevoke(options: RevokeOptions, deps: StatusT
   let accessor = options.accessor
   if (options.consumer !== undefined) {
     if (!isConsumerName(options.consumer)) return {ok: false, message: 'That is not a consumer name.'}
-    accessor = peekAccessor(statusTokenPath(home, options.consumer))
-    if (accessor === undefined) {
+    const file = statusTokenPath(home, options.consumer)
+    const record = peekRecord(file)
+    if (record === undefined) {
       return {
         ok: false,
         message: `No status token file for ${options.consumer} on this machine. Pass the accessor from \`infra auth status-token list\`.`,
       }
     }
+    const refused = refuseFile(record, file, deps)
+    if (refused !== undefined) return refused
+    accessor = record.accessor
   }
   if (accessor === undefined || !/^[\w-]{1,128}$/.test(accessor)) {
     return {ok: false, message: 'That is not an accessor.'}
@@ -386,10 +447,12 @@ export async function runStatusTokenRevoke(options: RevokeOptions, deps: StatusT
     return {ok: false, message: `${describeReply(looked, 'operator', 'look up the token')} Nothing was changed.`}
   }
 
-  for (const file of localFilesFor(home, accessor)) {
+  const files = localFilesFor(home, accessor, opened.session.origin)
+  for (const file of files.remove) {
     rmSync(file)
     lines.push(`Removed ${file}.`)
   }
+  for (const {file, why} of files.left) lines.push(`Left ${file}: ${why}.`)
   return {ok: true, lines}
 }
 
@@ -435,7 +498,7 @@ export function registerStatusToken(cli: ReturnType<typeof goke>): void {
   cli
     .command(
       'auth status-token issue',
-      `Issue a read-only status token for a consumer and write it to ~/.config/infra/status-token-<consumer>.json (0600). It lives ${STATUS_TOKEN_DAYS} days, is not renewable, and survives the end of your session. It records the vault that issued it, and is refused when VAULT_HOST resolves to another one. It is never printed. Needs the operator session (Touch ID). With --replace: issue, prove, write, then revoke the old token.`,
+      `Issue a read-only status token for a consumer and write it to ~/.config/infra/status-token-<consumer>.json (0600). It lives ${STATUS_TOKEN_DAYS} days, is not renewable, and survives the end of your session. It records the vault that issued it, and is refused when VAULT_HOST resolves to another one. It is never printed. Needs the operator session (Touch ID). With --replace: issue, prove, write, then revoke the old token. A file from another vault (or with no recorded vault) is refused, with nothing sent.`,
     )
     .option('--consumer [name]', z.string().describe(`Who reads the token: workstation (default) or mcp. Lower-case.`))
     .option('--replace', 'Rotate an existing token file: the old token is revoked only after the new one is proven.')
@@ -454,7 +517,7 @@ export function registerStatusToken(cli: ReturnType<typeof goke>): void {
   cli
     .command(
       'auth status-token revoke [accessor]',
-      'Revoke one status token by accessor, or by --consumer using the accessor in its local file. Refuses an accessor that is not a status token. Removes the local file that records it.',
+      'Revoke one status token by accessor, or by --consumer using the accessor in its local file. Refuses an accessor that is not a status token. Removes a local file only when it records this accessor and was issued by the vault that revoked it; a file from another vault, or with no recorded vault, is left alone (by --consumer it is refused, with nothing sent).',
     )
     .option('--consumer [name]', z.string().describe("Revoke the token recorded in this consumer's local file."))
     .action((accessor, options, ctx) => statusTokenRevokeAction({accessor, consumer: options.consumer}, ctx))

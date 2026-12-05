@@ -27,6 +27,10 @@ const UNSEAL_TIMEOUT_MS = 15_000
 /** Base64 or hex, of a length no share falls outside. Anything else is not a share and is not sent. */
 const SHARE_SHAPE = /^[\w+/=-]{16,512}$/
 
+/** The store may have taken the share and the answer did not say so: only `infra vault status` can tell. */
+const UNKNOWN_OUTCOME =
+  'The outcome is unknown: the request may or may not have reached the store, and the answer was lost or unreadable. Run `infra vault status` to see whether the store is sealed or unsealed before you send the share again.'
+
 const NO_SHARE =
   'No unseal share was entered. Run this in a terminal, or pipe the share to its standard input. Nothing was sent.'
 const NOT_A_SHARE = 'That does not look like an unseal share. Nothing was sent.'
@@ -115,16 +119,16 @@ export async function vaultUnsealAction(
     })
   } catch (error) {
     ctx.console.error(
-      failedBeforeSend(error)
-        ? 'The store could not be reached. Nothing was changed.'
-        : 'The outcome is unknown: the request may or may not have reached the store, and the answer was lost (a timeout or a dropped connection). Run `infra vault status` to see whether the store is sealed or unsealed before you send the share again.',
+      failedBeforeSend(error) ? 'The store could not be reached. Nothing was changed.' : UNKNOWN_OUTCOME,
     )
     ctx.process.exit(1)
     return
   }
 
+  // Only a 200 whose body parses proves a state. Any other status (a gateway error, a 5xx, even a 4xx) does not say
+  // whether the store took the share.
   if (response.status !== 200) {
-    ctx.console.error(`The store refused the share (HTTP ${response.status}). It is still sealed.`)
+    ctx.console.error(`The store answered HTTP ${response.status}. ${UNKNOWN_OUTCOME}`)
     ctx.process.exit(1)
     return
   }
@@ -133,7 +137,9 @@ export async function vaultUnsealAction(
   try {
     body = await response.json()
   } catch {
-    body = undefined
+    ctx.console.error(UNKNOWN_OUTCOME)
+    ctx.process.exit(1)
+    return
   }
   const answer = typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : {}
   if (typeof answer.sealed !== 'boolean') {

@@ -187,6 +187,47 @@ describe('vault unseal: the answer', () => {
     }
   })
 
+  it('reports the outcome as unknown, not as still sealed, on a gateway or server error', async () => {
+    for (const status of [500, 502, 503, 504, 400, 403, 429]) {
+      const result = await run({reply: () => new Response('upstream error', {status})})
+      expect(result.output, String(status)).toContain(`HTTP ${status}`)
+      expect(result.output, String(status)).toContain('outcome is unknown')
+      expect(result.output, String(status)).toContain('infra vault status')
+      expect(result.output, String(status)).not.toContain('still sealed')
+      expect(result.output, String(status)).not.toContain('Nothing was changed')
+      expect(result.exit).toBe(1)
+    }
+  })
+
+  it('reports still sealed only when a 200 body parses and says sealed: true', async () => {
+    const result = await run({
+      reply: () => new Response(JSON.stringify({sealed: true, t: 3, n: 5, progress: 2}), {status: 200}),
+    })
+    expect(result.output).toContain('still sealed')
+    expect(result.output).not.toContain('outcome is unknown')
+    expect(result.exit).toBe(1)
+  })
+
+  it('reports the outcome as unknown when a 200 body is truncated, or cannot be read', async () => {
+    const dropped = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"sealed":tr'))
+        controller.error(new Error('connection reset'))
+      },
+    })
+    for (const reply of [
+      () => new Response('{"sealed":tr', {status: 200}),
+      () => new Response(dropped, {status: 200}),
+    ]) {
+      const result = await run({reply})
+      expect(result.output).toContain('outcome is unknown')
+      expect(result.output).toContain('infra vault status')
+      expect(result.output).not.toContain('still sealed')
+      expect(result.output).not.toContain('connection reset')
+      expect(result.exit).toBe(1)
+    }
+  })
+
   it('says nothing was changed only when the request cannot have been sent: the connection was refused or the name did not resolve', async () => {
     for (const error of [
       coded('ECONNREFUSED'),

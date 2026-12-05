@@ -96,7 +96,7 @@
     },
     "packages/cli": {
       "name": "@marcusrbrown/infra",
-      "version": "0.30.11",
+      "version": "0.30.12",
       "bin": {
         "infra": "./dist/cli.js",
       },

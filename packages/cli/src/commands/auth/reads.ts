@@ -118,10 +118,12 @@ interface ParsedAudit {
   restoredAt: number | null
   done: boolean
   records: {time: string; operation: string; path: string}[]
+  /** Lines that name the hash and are not JSON: a truncated or corrupt record, whose request nobody can read. */
+  unparsed: number
 }
 
 function parseAuditOutput(stdout: string, hash: string): ParsedAudit {
-  const parsed: ParsedAudit = {files: [], restoredAt: null, done: false, records: []}
+  const parsed: ParsedAudit = {files: [], restoredAt: null, done: false, records: [], unparsed: 0}
   let current: AuditFile | undefined
   for (const text of stdout.split('\n')) {
     if (text.startsWith('INFRA_AUDIT_FILE ')) {
@@ -137,7 +139,7 @@ function parseAuditOutput(stdout: string, hash: string): ParsedAudit {
       parsed.restoredAt = Number.isNaN(time) ? Number.POSITIVE_INFINITY : time
     } else if (text === 'INFRA_AUDIT_DONE') {
       parsed.done = true
-    } else if (text.startsWith('{')) {
+    } else if (text.includes(hash)) {
       try {
         const record = JSON.parse(text) as {
           time?: unknown
@@ -157,7 +159,9 @@ function parseAuditOutput(stdout: string, hash: string): ParsedAudit {
           parsed.records.push({time: record.time, operation: record.request.operation, path: record.request.path})
         }
       } catch {
-        // A line that is not JSON is not an audit record.
+        // The search matched this line on the hash, so it was a record of this token's request that cannot be read.
+        // Dropping it would make the search look more complete than it is.
+        parsed.unparsed += 1
       }
     }
   }
@@ -304,6 +308,11 @@ export async function runReads(options: ReadsOptions, deps: ReadsDeps = {}): Pro
     )
   } else if (earliest === undefined || earliest > created) {
     reasons.push('the oldest audit record is later than the token was created: older rotated files are missing')
+  }
+  if (parsed.unparsed > 0) {
+    reasons.push(
+      `${parsed.unparsed} matching audit ${parsed.unparsed === 1 ? 'record' : 'records'} could not be parsed`,
+    )
   }
   if (parsed.restoredAt !== null && (created === undefined || parsed.restoredAt > created)) {
     reasons.push(

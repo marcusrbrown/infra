@@ -213,6 +213,36 @@ describe('runReads: a partial search', () => {
     expect(result.ok && result.lines.join('\n')).toContain('could not be read')
   })
 
+  it('is partial when a line that names the accessor hash cannot be parsed, and says how many', async () => {
+    const truncated = `{"time":"2026-11-12T11:00:00Z","type":"request","auth":{"accessor":"${HASH}"},"request":{"operation":"re`
+    const h = harness({
+      remote: {
+        files: [{...COVERING_FILE, lines: [...(COVERING_FILE.lines ?? []), truncated, `garbage ${HASH} garbage`]}],
+      },
+    })
+    const result = await runReads({accessor: ACCESSOR, policies: []}, h.deps)
+    expect(result.ok && result.complete).toBe(false)
+    const text = result.ok ? result.lines.join('\n') : ''
+    expect(text).toContain('2 matching audit records could not be parsed')
+    expect(text).toContain('PARTIAL')
+    // The records that did parse are still listed.
+    expect(text).toContain('kv/data/gateway/discord')
+  })
+
+  it('says "1 matching audit record could not be parsed" for a single line', async () => {
+    const truncated = `{"time":"2026-11-12T11:00:00Z","auth":{"accessor":"${HASH}"},"requ`
+    const h = harness({remote: {files: [{...COVERING_FILE, lines: [...(COVERING_FILE.lines ?? []), truncated]}]}})
+    const result = await runReads({accessor: ACCESSOR, policies: []}, h.deps)
+    expect(result.ok && result.lines.join('\n')).toContain('1 matching audit record could not be parsed')
+  })
+
+  it('does not count lines that parse, whatever their type, or lines for other tokens', async () => {
+    const h = harness({remote: {files: [COVERING_FILE]}})
+    const result = await runReads({accessor: ACCESSOR, policies: []}, h.deps)
+    expect(result.ok && result.complete).toBe(true)
+    expect(result.ok && result.lines.join('\n')).not.toContain('could not be parsed')
+  })
+
   it('is partial when the store was restored from a snapshot after the token was created', async () => {
     const h = harness({remote: {files: [COVERING_FILE], restored: '2026-11-20T00:00:00Z'}})
     const result = await runReads({accessor: ACCESSOR, policies: []}, h.deps)

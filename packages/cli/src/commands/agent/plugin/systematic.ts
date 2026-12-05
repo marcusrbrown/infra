@@ -659,6 +659,10 @@ export function countFailures(result: SystematicSyncResult): number {
   return result.repos.filter(entry => entry.outcome.kind === 'failed').length
 }
 
+export function countSkipped(result: SystematicSyncResult): number {
+  return result.repos.filter(entry => entry.outcome.kind === 'skipped').length
+}
+
 /** One line per repository (plus its wiring lines), then a summary. */
 export function formatSyncReport(result: SystematicSyncResult): string[] {
   const lines: string[] = []
@@ -692,8 +696,9 @@ export function formatSyncReport(result: SystematicSyncResult): string[] {
 
 /**
  * Exit codes follow the CLI's convention (`ctx.process.exit(1)` after the report, as `traces`
- * commands do): 1 for any aborted run or failed repository, 0 otherwise. Skipped repositories are
- * reported but do not fail the run.
+ * commands do): 1 for any aborted run, failed repository or skipped repository, 0 otherwise. A skipped
+ * repository was not updated (an access check failed), so a caller must not read exit 0 as "published".
+ * The report still prints every outcome first.
  */
 export async function agentPluginSystematicAction(
   options: SystematicSyncOptions,
@@ -712,10 +717,12 @@ export async function agentPluginSystematicAction(
   for (const line of formatSyncReport(result)) ctx.console.log(line)
 
   const failed = countFailures(result)
-  if (failed > 0) {
-    ctx.console.error(`${failed} ${failed === 1 ? 'repository' : 'repositories'} failed.`)
-    ctx.process.exit(1)
+  const skipped = countSkipped(result)
+  if (failed > 0) ctx.console.error(`${failed} ${failed === 1 ? 'repository' : 'repositories'} failed.`)
+  if (skipped > 0) {
+    ctx.console.error(`${skipped} ${skipped === 1 ? 'repository' : 'repositories'} skipped and not updated.`)
   }
+  if (failed > 0 || skipped > 0) ctx.process.exit(1)
 }
 
 // ─── Registration ─────────────────────────────────────────────────────────────

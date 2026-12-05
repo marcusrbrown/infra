@@ -26,7 +26,7 @@ Validation covers:
 
 ## Prerequisites
 
-1. `gh` is installed and authenticated as an account that can set variables on every target repository. Run `gh auth status` first. A repository `gh` cannot reach is reported as skipped, not failed.
+1. `gh` is installed and authenticated as an account that can set variables on every target repository. Run `gh auth status` first. A repository `gh` cannot reach is reported as skipped, not failed, and still makes the run exit `1`.
 2. The profile exists in `~/.config/opencode/systematic.jsonc` (or `.json`). Pass `--user-config PATH` to read another file. The file may contain comments and trailing commas.
 3. Bun 1.3.6 or later. The command reads the config with `Bun.JSONC`.
 4. Run from a checkout of `marcusrbrown/infra` so the command finds the mapping file:
@@ -79,7 +79,7 @@ Each repository gets one line, `OWNER/REPO  profile=NAME  <outcome>`, where the 
 | `created` / `would create` | The variable did not exist                                               |
 | `updated` / `would update` | The value differs (a note says when the current value is not valid JSON) |
 | `FAILED: …`                | A listing, write or readback failed                                      |
-| `skipped: …`               | The repository is unreachable; the others proceed                        |
+| `skipped: …`               | The repository is unreachable and was not updated; the others proceed   |
 
 Then sync:
 
@@ -87,7 +87,7 @@ Then sync:
 bun packages/cli/src/cli.ts agent plugin systematic
 ```
 
-The exit code is `1` when any repository failed or the run stopped before writing; skipped repositories do not fail the run. After a partial failure the report says how many variables were written and kept.
+The exit code is `1` when any repository failed or was skipped, or the run stopped before writing. The report still prints every outcome, and the repositories that could be updated are. An exit `0` means every repository is `unchanged`, created or updated. After a partial failure the report says how many variables were written and kept.
 
 Providers default to `anthropic` and `openai`, the providers Fro Bot's CI auth carries. A repository with other credentials needs a wider list, for example `--providers anthropic,openai,opencode-go`. A model whose provider is not on the list is rejected with the agent and model named.
 

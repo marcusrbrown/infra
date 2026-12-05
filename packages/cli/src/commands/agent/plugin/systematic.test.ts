@@ -719,18 +719,53 @@ describe('agentPluginSystematicAction', () => {
     expect(fake.vars.get('acme/one')).toBe(MIXED_JSON)
   })
 
-  it('does not fail the run for a skipped repository', async () => {
+  it('exits 1 after reporting everything when a repository is skipped, still writing the others', async () => {
     const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
     const fake = createFake()
     fake.noAccess.set('acme/one', 'Unable to access acme/one.')
     const {ctx, captured} = createCapturedCtx()
 
-    await agentPluginSystematicAction(baseOptions(map), ctx, depsFor(fake))
+    await expect(agentPluginSystematicAction(baseOptions(map), ctx, depsFor(fake))).rejects.toBeInstanceOf(
+      MockProcessExit,
+    )
 
     const out = captured.stdout.join('\n')
+    expect(captured.exit).toEqual({code: 1})
     expect(out).toContain('acme/one  profile=mixed  skipped: Unable to access acme/one.')
+    expect(out).toContain('acme/two  profile=mixed  created')
     expect(out).toContain('2 repositories: 1 created, 1 skipped.')
-    expect(captured.exit).toBeNull()
+    expect(captured.stderr.join('\n')).toContain('1 repository skipped and not updated.')
+    expect(fake.sets.map(set => set.repo)).toEqual(['acme/two'])
+  })
+
+  it('exits 1 in plan mode when a repository is skipped', async () => {
+    const map = await writeMap({'acme/one': 'mixed'})
+    const fake = createFake()
+    fake.noAccess.set('acme/one', 'Unable to access acme/one.')
+    const {ctx, captured} = createCapturedCtx()
+
+    await expect(
+      agentPluginSystematicAction(baseOptions(map, {plan: true}), ctx, depsFor(fake)),
+    ).rejects.toBeInstanceOf(MockProcessExit)
+
+    expect(captured.exit).toEqual({code: 1})
+    expect(captured.stdout.join('\n')).toContain('skipped: Unable to access acme/one.')
+  })
+
+  it('names both counts on stderr when some repositories failed and others were skipped', async () => {
+    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed', 'acme/three': 'mixed'})
+    const fake = createFake()
+    fake.noAccess.set('acme/one', 'Unable to access acme/one.')
+    fake.failSet.set('acme/two', 'HTTP 403')
+    const {ctx, captured} = createCapturedCtx()
+
+    await expect(agentPluginSystematicAction(baseOptions(map), ctx, depsFor(fake))).rejects.toBeInstanceOf(
+      MockProcessExit,
+    )
+
+    const err = captured.stderr.join('\n')
+    expect(err).toContain('1 repository failed.')
+    expect(err).toContain('1 repository skipped and not updated.')
   })
 
   it('prints an abort to stderr, writes nothing and exits 1', async () => {

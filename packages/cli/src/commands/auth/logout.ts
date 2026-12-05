@@ -5,6 +5,7 @@ import type {FetchFn} from '../../lib/vault/client'
 
 import {createSessionStore} from '../../lib/auth/session-store'
 import {createTransport} from '../../lib/vault/client'
+import {checkOrigin} from '../../lib/vault/origin'
 import {resolveVaultOrigin} from '../vault/host'
 
 declare const process: {
@@ -60,6 +61,17 @@ export async function runLogout(deps: LogoutDeps = {}): Promise<LogoutResult> {
       remote = 'not-done'
       remoteDetail = 'VAULT_HOST is not valid, so remote revocation did not happen.'
     } else {
+      const bound = checkOrigin(released.origin, origin, {kind: 'session'})
+      if (!bound.ok) {
+        // Nothing is sent and nothing is cleared: the token is another vault's, and the item is the only way to end it
+        // there once VAULT_HOST points back at that vault.
+        return {
+          ok: false,
+          remote: 'not-done',
+          cleared: false,
+          message: `${bound.message} The Keychain item was kept.`,
+        }
+      }
       const reply = await createTransport({origin, fetch: deps.fetch})('POST', 'auth/token/revoke-self', {
         token: released.token,
       })
@@ -79,6 +91,11 @@ export async function runLogout(deps: LogoutDeps = {}): Promise<LogoutResult> {
     }
   } else if (released.failure.kind === 'no-session') {
     remote = 'no-session'
+  } else if (released.failure.kind === 'session-unusable') {
+    // The item is not in a format this CLI reads, so it says nowhere it may be sent. It is not sent anywhere: it is
+    // cleared, and the token it held expires on its own.
+    remote = 'not-done'
+    remoteDetail = `${released.failure.message} The token was not revoked remotely: it expires on its own (within 8 hours).`
   } else {
     remote = 'not-done'
     remoteDetail = `${released.failure.message} The token was not revoked remotely: it expires on its own, and \`infra auth revoke-all\` ends it now.`
@@ -119,7 +136,7 @@ export function registerLogout(cli: ReturnType<typeof goke>): void {
   cli
     .command(
       'logout',
-      'Revoke the operator session token and clear it from the Keychain. Takes a Touch ID prompt to read the token for the revoke; the Keychain item is cleared even if that is refused or the store is unreachable, and the output says when the remote revocation did not happen (exit 1).',
+      'Revoke the operator session token and clear it from the Keychain. Takes a Touch ID prompt to read the token for the revoke; the Keychain item is cleared even if that is refused or the store is unreachable, and the output says when the remote revocation did not happen (exit 1). A session issued by another vault than VAULT_HOST resolves to is not sent anywhere and is kept: unset VAULT_HOST and run it again.',
     )
     .example('infra logout')
     .action((_options, ctx) => logoutAction({}, ctx))

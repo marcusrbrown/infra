@@ -85,6 +85,8 @@ export function forbiddenFetch(): {fetch: FetchFn; calls: () => number} {
 }
 
 export const SESSION_TOKEN_TEXT = 'hvs.operator-session-token-for-tests-0001'
+/** The origin the fake Keychain item records, and the one `VAULT_HOST: 'vault.example.test'` resolves to. */
+export const FAKE_ORIGIN = 'https://vault.example.test'
 
 export function sessionToken(text: string = SESSION_TOKEN_TEXT): SessionToken {
   const parsed = parseSessionToken(text)
@@ -98,7 +100,8 @@ export function refusal(kind: HelperFailureKind, message = `helper says ${kind}`
 
 export interface FakeSessionOptions {
   confirm?: ReturnType<typeof refusal> | {ok: true}
-  release?: ReturnType<typeof refusal> | {ok: true; token: SessionToken}
+  /** `origin` is the vault that issued the stored session. Default `FAKE_ORIGIN`. */
+  release?: ReturnType<typeof refusal> | {ok: true; token: SessionToken; origin?: string}
   save?: ReturnType<typeof refusal> | {ok: true}
   clear?: ReturnType<typeof refusal> | {ok: true}
 }
@@ -106,18 +109,23 @@ export interface FakeSessionOptions {
 export function fakeSessionStore(options: FakeSessionOptions = {}) {
   const calls: string[] = []
   const saved: string[] = []
+  const savedOrigins: string[] = []
   const reasons: string[] = []
   const store: SessionStore = {
-    async save(token) {
+    async save(token, origin) {
       calls.push('save')
       const outcome = options.save ?? {ok: true as const}
-      if (outcome.ok) saved.push(token)
+      if (outcome.ok) {
+        saved.push(token)
+        savedOrigins.push(origin)
+      }
       return outcome
     },
     async release(request) {
       calls.push('release')
       reasons.push(`${request.command}${request.target === undefined ? '' : ` on ${request.target}`}`)
-      return options.release ?? {ok: true as const, token: sessionToken()}
+      const outcome = options.release ?? {ok: true as const, token: sessionToken()}
+      return outcome.ok ? {ok: true as const, token: outcome.token, origin: outcome.origin ?? FAKE_ORIGIN} : outcome
     },
     async confirm(request) {
       calls.push('confirm')
@@ -129,5 +137,5 @@ export function fakeSessionStore(options: FakeSessionOptions = {}) {
       return options.clear ?? {ok: true as const}
     },
   }
-  return {store, calls, saved, reasons}
+  return {store, calls, saved, savedOrigins, reasons}
 }

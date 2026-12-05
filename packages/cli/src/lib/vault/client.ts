@@ -5,6 +5,7 @@ import {homedir} from 'node:os'
 import {resolveVaultOrigin} from '../../commands/vault/host'
 import {isPresenceRefusal, needsLogin} from '../auth/helper'
 import {createSessionStore} from '../auth/session-store'
+import {checkOrigin} from './origin'
 import {DEFAULT_CONSUMER, expiryWarning, readStatusToken, statusTokenPath} from './status-token-file'
 
 /**
@@ -18,6 +19,11 @@ import {DEFAULT_CONSUMER, expiryWarning, readStatusToken, statusTokenPath} from 
  *   helper call and no store request.
  *
  * It never falls back from one source to another, and a command with no usable source stops before any network call.
+ *
+ * Both credentials record the origin of the vault that issued them. Before anything is sent the recorded origin is
+ * compared with the vault `VAULT_HOST` resolves to, and a mismatch stops the command with nothing sent: a token is a
+ * bearer secret for one vault, and sending it to another is a leak. (The Touch ID prompt for an operator session has
+ * already happened by then: the origin is inside the Keychain item the prompt releases.)
  */
 
 declare const process: {
@@ -107,6 +113,8 @@ export type Renewal = {state: 'renewed'; seconds: number} | {state: 'failed'} | 
 export interface StoreSession {
   kind: 'store'
   tier: Tier
+  /** The vault this session talks to, which is the one that issued its credential. */
+  origin: string
   /** The credential, for the one hand-off that needs it (the configure child reads it on stdin). Never printed. */
   token: string
   api: VaultApi
@@ -123,6 +131,7 @@ export type Session = StoreSession | {kind: 'actions'}
 export type SessionFailureReason =
   | 'invalid-host'
   | 'login-required'
+  | 'origin-mismatch'
   | 'presence'
   | 'helper'
   | 'no-status-token'
@@ -191,6 +200,8 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
       }
       return {ok: false, reason: 'helper', message: `${failure.message} Nothing was sent.`}
     }
+    const bound = checkOrigin(released.origin, origin, {kind: 'session'})
+    if (!bound.ok) return {ok: false, reason: 'origin-mismatch', message: bound.message}
     const renewal =
       request.renew === false
         ? ({state: 'skipped'} as const)
@@ -211,6 +222,7 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
       session: {
         kind: 'store',
         tier: 'operator',
+        origin,
         token: released.token,
         api: bind(released.token),
         bind,
@@ -232,6 +244,12 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
           reason: 'no-status-token',
           message: `No status token for ${consumer}. ${STATUS_TOKEN_GUIDANCE}`,
         }
+      case 'no-origin':
+        return {
+          ok: false,
+          reason: 'status-token-unusable',
+          message: `The ${consumer} status token file has no recorded origin (it was written before origins were recorded), so it was not used. Issue a new one: \`infra auth status-token issue --consumer ${consumer} --replace\`. ${STATUS_TOKEN_GUIDANCE}`,
+        }
       case 'expired':
         return {
           ok: false,
@@ -246,12 +264,15 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
         }
     }
   }
+  const bound = checkOrigin(file.record.origin, origin, {kind: 'status-token', consumer})
+  if (!bound.ok) return {ok: false, reason: 'origin-mismatch', message: bound.message}
   const warning = expiryWarning(file.record, now)
   return {
     ok: true,
     session: {
       kind: 'store',
       tier: 'status',
+      origin,
       token: file.record.token,
       api: bind(file.record.token),
       bind,

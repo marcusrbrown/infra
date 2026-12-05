@@ -7,6 +7,7 @@ import {
   forbiddenFetch,
   refusal,
   SESSION_TOKEN_TEXT,
+  sessionToken,
   unreachableFetch,
   type FakeSessionOptions,
   type RouteHandler,
@@ -33,6 +34,49 @@ describe('runLogout', () => {
     ])
     expect(h.session.calls).toEqual(['release', 'clear'])
     expect(h.session.reasons).toEqual(['logout'])
+  })
+
+  it('sends nothing, keeps the Keychain item and fails when the session came from another vault', async () => {
+    const h = harness({
+      session: {release: {ok: true, token: sessionToken(), origin: 'https://other.example.test'}},
+    })
+    const result = await runLogout(h.deps)
+    expect(result).toMatchObject({ok: false, remote: 'not-done', cleared: false})
+    expect(result.message).toContain(
+      'session was issued by https://other.example.test, but VAULT_HOST resolves to https://vault.example.test: log in again, or unset VAULT_HOST',
+    )
+    expect(result.message).toContain('The Keychain item was kept')
+    expect(h.store.calls).toEqual([])
+    expect(h.store.renewals).toEqual([])
+    expect(h.session.calls).toEqual(['release'])
+  })
+
+  it('exits 1 through the action when the session came from another vault', async () => {
+    const h = harness({
+      session: {release: {ok: true, token: sessionToken(), origin: 'https://other.example.test'}},
+    })
+    const {ctx, captured} = createCapturedCtx()
+    await expect(logoutAction({}, ctx, h.deps)).rejects.toBeInstanceOf(MockProcessExit)
+    expect(captured.stderr.join('\n')).toContain('log in again, or unset VAULT_HOST')
+    expect(h.store.calls).toEqual([])
+  })
+
+  it('treats an item in a format it does not read as a session it cannot revoke: it is cleared and says so', async () => {
+    const h = harness({
+      session: {
+        release: refusal(
+          'session-unusable',
+          'The stored session is in a format this CLI does not read. Run `infra login`.',
+        ),
+      },
+    })
+    const result = await runLogout(h.deps)
+    expect(result).toMatchObject({ok: false, remote: 'not-done', cleared: true})
+    expect(result.message).toContain('Cleared locally')
+    expect(result.message).toContain('expires on its own')
+    expect(result.message).not.toContain('infra auth revoke-all')
+    expect(h.store.calls).toEqual([])
+    expect(h.session.calls).toEqual(['release', 'clear'])
   })
 
   it('clears locally and says remote revocation did not happen when the store is unreachable', async () => {

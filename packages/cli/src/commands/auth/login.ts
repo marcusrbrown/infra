@@ -298,7 +298,7 @@ export async function runLogin(deps: LoginDeps = {}): Promise<LoginResult> {
         message: `The store issued a token this CLI cannot hold. ${describeCleanup(revoked, (auth as {accessor?: unknown}).accessor, 'It was revoked.')} Nothing was stored.`,
       }
     }
-    const saved = await store.save(token)
+    const saved = await store.save(token, origin)
     if (!saved.ok) {
       const revoked = await revokeIssued(request, token)
       return {
@@ -337,7 +337,7 @@ export function registerLogin(cli: ReturnType<typeof goke>): void {
   cli
     .command(
       'login',
-      "Sign in to the secret store: Touch ID, GitHub (with Dex's approval screen), then the authenticator code. The session goes to the Keychain and is released only after Touch ID. Needs a terminal on the Mac's desktop. Never run it for a sign-in you did not start.",
+      "Sign in to the secret store: Touch ID, GitHub (with Dex's approval screen), then the authenticator code. The session goes to the Keychain with the vault that issued it, and is released only after Touch ID; later commands refuse it when VAULT_HOST resolves to another vault. Needs a terminal on the Mac's desktop. Never run it for a sign-in you did not start.",
     )
     .example('# Sign in, then check the session works')
     .example('infra login')

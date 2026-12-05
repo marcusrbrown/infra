@@ -117,7 +117,7 @@ if (reason === undefined) {
 
   /** A session store that releases one given token, the way the helper releases the Keychain item. */
   const holding = (token: string, options: Parameters<typeof fakeSessionStore>[0] = {}) =>
-    fakeSessionStore({release: {ok: true, token: sessionToken(token)}, ...options})
+    fakeSessionStore({release: {ok: true, token: sessionToken(token), origin: `https://${host}`}, ...options})
 
   const operatorToken = () => issue('auth/token/create', {policies: ['operator'], ttl: '1h', no_parent: true})
 
@@ -235,6 +235,38 @@ if (reason === undefined) {
       expect(existsSync(statusTokenPath(home, 'workstation'))).toBe(false)
       // By accessor: the same.
       expect(await signWith(workstation.token)).toEqual({ok: false, reason: 'denied'})
+    })
+
+    it('records the issuing origin in the status token file, and sends nothing to the store when the origin is another vault', async () => {
+      const operator = await operatorToken()
+      const issued = await runStatusTokenIssue({consumer: 'bound'}, depsFor(holding(operator)))
+      expect(issued.ok, issued.ok ? '' : issued.message).toBe(true)
+      const file = readStatusToken(statusTokenPath(home, 'bound'), new Date())
+      if (!file.ok) throw new Error('expected the bound token file')
+      expect(file.record.origin).toBe(`https://${host}`)
+
+      // Both credentials come from `https://${host}` but VAULT_HOST now resolves to another vault: no request at all.
+      let requests = 0
+      const counting: FetchFn = async () => {
+        requests += 1
+        throw new Error('no request may leave in this test')
+      }
+      const elsewhere = {env: {VAULT_HOST: 'other.example.test'}, fetch: counting, home}
+      const status = await openSession({tier: 'status', command: 'status', consumer: 'bound'}, elsewhere)
+      expect(status).toMatchObject({ok: false, reason: 'origin-mismatch'})
+      const session = holding(operator)
+      const revoked = await runRevokeAll({...elsewhere, session: session.store})
+      expect(revoked.ok).toBe(false)
+      expect(revoked.message).toContain(
+        `was issued by https://${host}, but VAULT_HOST resolves to https://other.example.test`,
+      )
+      const listed = await runStatusTokenList({json: false}, {...elsewhere, session: holding(operator).store})
+      expect(listed.ok).toBe(false)
+      expect(requests).toBe(0)
+      // The token was not touched: it still reads on the vault that issued it.
+      expect((await withToken(file.record.token)('GET', 'kv/data/config/hosts')).status).toBe(200)
+      expect(session.calls).toEqual(['release'])
+      await runStatusTokenRevoke({consumer: 'bound'}, depsFor(holding(operator)))
     })
 
     it('refuses to revoke an operator accessor through status-token revoke, and treats a gone accessor as gone', async () => {
@@ -398,6 +430,8 @@ if (reason === undefined) {
         expect(attempt.session.calls).toEqual(['confirm', 'save'])
         const [saved] = attempt.session.saved
         expect(saved).toBeDefined()
+        // The session is stored with the vault that issued it: the origin the sign-in went to.
+        expect(attempt.session.savedOrigins).toEqual([`https://${host}`])
         const self = await withToken(saved ?? '')('GET', 'auth/token/lookup-self')
         expect((self.body as {data: {policies: string[]}}).data.policies).toContain('operator')
         expect((await withToken(saved ?? '')('GET', 'kv/data/config/hosts')).status).toBe(200)

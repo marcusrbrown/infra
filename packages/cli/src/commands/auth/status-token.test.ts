@@ -72,6 +72,7 @@ function seedFile(consumer: string, accessor: string, expiresInDays: number): vo
     {
       version: 1,
       consumer,
+      origin: 'https://vault.example.test',
       accessor,
       token: OLD_TOKEN,
       issuedAt: new Date(NOW.getTime() - 30 * DAY).toISOString(),

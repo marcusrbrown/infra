@@ -647,10 +647,14 @@ export function describeWiring(wiring: WiringResult): string[] {
       // A composite can hold several agent steps, so each one names its own place in the composite file,
       // and a wired one is printed too: the caller step alone cannot tell the lines apart.
       const inner = step.compositeStep
-      const label =
+      const hops =
         step.composite === undefined || inner === undefined
-          ? caller
-          : `${caller} via ${step.composite} step ${inner.ordinal}${inner.name === undefined ? '' : ` "${inner.name}"`}`
+          ? []
+          : [...(step.via ?? []).map(hop => ({file: hop.composite, ...hop.step})), {file: step.composite, ...inner}]
+      const label = hops.reduce(
+        (text, hop) => `${text} via ${hop.file} step ${hop.ordinal}${hop.name === undefined ? '' : ` "${hop.name}"`}`,
+        caller,
+      )
       if (step.composite !== undefined || step.wiring.state !== 'wired') {
         lines.push(`    - ${label}: ${describeSystematicWiringState(step.wiring)}`)
       }

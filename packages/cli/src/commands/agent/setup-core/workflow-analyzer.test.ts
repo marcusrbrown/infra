@@ -612,6 +612,33 @@ describe('checkSystematicWiring', () => {
         })
       })
 
+      it('records each intermediate call step in `via`, outermost first, and none for a single-level composite', async () => {
+        const gh = createFakeGh({
+          '.github/workflows/fro-bot.yaml': CALLER_OF_WRAPPER,
+          '.github/actions/outer/action.yml': wrapperComposite('middle', FORWARD_INPUT),
+          '.github/actions/middle/action.yml': wrapperComposite('fro-bot-agent', FORWARD_INPUT),
+          '.github/actions/fro-bot-agent/action.yml': COMPOSITE_ACTION,
+        })
+
+        const nested = onlyStep(await checkSystematicWiring('o/r', {runGh: gh.runGh}))
+
+        expect(nested.via).toEqual([
+          {composite: '.github/actions/outer/action.yml', step: {ordinal: 1}},
+          {composite: '.github/actions/middle/action.yml', step: {ordinal: 1}},
+        ])
+        expect(nested.composite).toBe('.github/actions/fro-bot-agent/action.yml')
+
+        const direct = onlyStep(
+          await checkSystematicWiring('o/r', {
+            runGh: createFakeGh({
+              '.github/workflows/fro-bot.yaml': FRO_BOT_VIA_COMPOSITE,
+              '.github/actions/fro-bot-agent/action.yml': COMPOSITE_ACTION,
+            }).runGh,
+          }),
+        )
+        expect(direct.via).toBeUndefined()
+      })
+
       it('reports missing when the wrapper does not pass the input down', async () => {
         const gh = createFakeGh({
           '.github/workflows/fro-bot.yaml': CALLER_OF_WRAPPER,

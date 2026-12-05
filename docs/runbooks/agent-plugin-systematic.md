@@ -150,6 +150,15 @@ Under each repository line the report summarizes the state of every `fro-bot/age
 
 A composite step without a `name:` is identified by its position only (`step 3`).
 
+When the composite reaches the agent through other composites, the line names every hop, outermost first, so a wrapper that calls one action from two steps gives two different lines:
+
+```text
+    - .github/workflows/fro-bot.yaml job fro-bot step 1 "Wrapper" via .github/actions/wrapper/action.yml step 1 "Review" via .github/actions/inner/action.yml step 1 "Run agent": wired
+    - .github/workflows/fro-bot.yaml job fro-bot step 1 "Wrapper" via .github/actions/wrapper/action.yml step 2 "Triage" via .github/actions/inner/action.yml step 1 "Run agent": missing (no systematic-config input)
+```
+
+In `--json`, `composite` and `compositeStep` stay the innermost hop (the file and step that hold the `fro-bot/agent` call), and the optional `via` array lists the hops above it as `{composite, step}` objects. `via` is absent when the workflow step calls that composite directly.
+
 | State | Meaning |
 | --- | --- |
 | `wired` | The step passes `systematic-config` from `vars.FRO_BOT_SYSTEMATIC_CONFIG` |

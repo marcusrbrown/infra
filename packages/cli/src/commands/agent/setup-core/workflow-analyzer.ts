@@ -182,6 +182,12 @@ export type SystematicRepoNote =
   | {kind: 'project-profile-null'; path: string}
   | {kind: 'project-config-unreadable'; path: string; reason: string}
 
+/** One composite step that calls the next local composite down: the file and the calling step in it. */
+export interface SystematicCompositeHop {
+  composite: string
+  step: {ordinal: number; name?: string}
+}
+
 export interface SystematicStepReport {
   workflow: string
   job: string
@@ -201,6 +207,13 @@ export interface SystematicStepReport {
   composite?: string
   /** The agent step's place in that composite file: 1-based position among its steps, and its name. */
   compositeStep?: {ordinal: number; name?: string}
+  /**
+   * The composite steps between the workflow step and `composite`, outermost first: each hop is the
+   * file and the step in it that called the next composite down. Absent when the workflow step calls
+   * `composite` directly. Without it, a wrapper that calls one action from two steps reports the same
+   * `composite` and `compositeStep` twice.
+   */
+  via?: readonly SystematicCompositeHop[]
   wiring: SystematicWiringState
   notes: readonly SystematicWiringNote[]
 }
@@ -503,6 +516,8 @@ interface CompositeAgentResult {
   /** The step's 1-based position in that file and its name. */
   ordinal: number
   name: string | undefined
+  /** Intermediate call steps above `composite`, outermost first; empty for the composite a workflow step calls. */
+  via: readonly SystematicCompositeHop[]
   /** Wiring before the caller's own-config evidence is applied. */
   wiring: SystematicWiringState
   notes: readonly SystematicWiringNote[]
@@ -562,7 +577,7 @@ async function resolveComposite(
 
   const results: CompositeAgentResult[] = []
   for (const {index, step, usesComment} of file.steps) {
-    const location = {composite: file.path, ordinal: index + 1, name: step.name}
+    const location = {composite: file.path, ordinal: index + 1, name: step.name, via: []}
 
     if (isAgentUses(step.uses)) {
       results.push({
@@ -583,7 +598,12 @@ async function resolveComposite(
     if (nested.kind === 'unknown') {
       results.push({...location, wiring: {state: 'unknown', reason: nested.reason}, notes: []})
     } else {
-      results.push(...nested.results)
+      // This call step is a hop for everything found below it.
+      const hop: SystematicCompositeHop = {
+        composite: file.path,
+        step: {ordinal: index + 1, ...(step.name === undefined ? {} : {name: step.name})},
+      }
+      results.push(...nested.results.map(result => ({...result, via: [hop, ...result.via]})))
     }
   }
   return {kind: 'results', results}
@@ -655,6 +675,7 @@ export async function analyzeSystematicWorkflow(
           ...base,
           composite: result.composite,
           compositeStep: {ordinal: result.ordinal, ...(result.name === undefined ? {} : {name: result.name})},
+          ...(result.via.length === 0 ? {} : {via: result.via}),
           wiring,
           notes: [...result.notes, ...unverifiedOwnConfigNotes(own, wiring)],
         })

@@ -1,4 +1,4 @@
-import {existsSync, mkdtempSync, readFileSync, rmSync, statSync} from 'node:fs'
+import {chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
@@ -136,7 +136,19 @@ describe('status-token issue', () => {
 
   it('rotates: issues the new token, verifies it, writes it, and only then revokes the old one', async () => {
     seedFile('workstation', 'acc-old', 60)
-    const h = harness()
+    const fileHeldAtRevoke: unknown[] = []
+    const h = harness({
+      routes: {
+        'POST auth/token/revoke-accessor': call => {
+          // The old token may be revoked only once the file already holds the new one.
+          fileHeldAtRevoke.push({
+            revoking: (call.body as {accessor: string}).accessor,
+            file: JSON.parse(readFileSync(statusTokenPath(home, 'workstation'), 'utf8')).accessor,
+          })
+          return {status: 204}
+        },
+      },
+    })
     const result = await runStatusTokenIssue({consumer: 'workstation', replace: true}, h.deps)
     expect(result.ok).toBe(true)
     expect(h.store.calls.map(call => `${call.method} ${call.path}`)).toEqual([
@@ -146,6 +158,7 @@ describe('status-token issue', () => {
     ])
     expect(h.store.calls[2]?.body).toEqual({accessor: 'acc-old'})
     expect(JSON.parse(readFileSync(statusTokenPath(home, 'workstation'), 'utf8'))).toMatchObject({accessor: 'acc-new'})
+    expect(fileHeldAtRevoke).toEqual([{revoking: 'acc-old', file: 'acc-new'}])
   })
 
   it('rotates over a lapsed file, whose accessor still has to be revoked', async () => {
@@ -169,9 +182,30 @@ describe('status-token issue', () => {
     expect(JSON.parse(readFileSync(statusTokenPath(home, 'workstation'), 'utf8'))).toMatchObject({accessor: 'acc-old'})
   })
 
-  it('accepts a verification that finds no host record, since the policy already allowed the read', async () => {
-    const h = harness({routes: {'GET kv/data/config/hosts': {status: 404}}})
-    expect((await runStatusTokenIssue({consumer: 'workstation', replace: false}, h.deps)).ok).toBe(true)
+  it.each([[404], [500], [204]] as const)(
+    'does not accept an HTTP %s read of config/hosts as proof: the new token is revoked and the old file kept',
+    async status => {
+      seedFile('workstation', 'acc-old', 60)
+      const h = harness({routes: {'GET kv/data/config/hosts': {status}}})
+      const result = await runStatusTokenIssue({consumer: 'workstation', replace: true}, h.deps)
+      expect(result.ok === false && result.message).toContain('did not verify')
+      expect(h.store.calls.at(-1)).toMatchObject({path: 'auth/token/revoke-accessor', body: {accessor: 'acc-new'}})
+      expect(JSON.parse(readFileSync(statusTokenPath(home, 'workstation'), 'utf8'))).toMatchObject({
+        accessor: 'acc-old',
+      })
+    },
+  )
+
+  it('says the new token was revoked only when the store confirmed it, and otherwise how to revoke it', async () => {
+    const confirmed = harness({routes: {'GET kv/data/config/hosts': {status: 404}}})
+    const first = await runStatusTokenIssue({consumer: 'workstation', replace: false}, confirmed.deps)
+    expect(first.ok === false && first.message).toContain('It was revoked')
+    const unconfirmed = harness({
+      routes: {'GET kv/data/config/hosts': {status: 404}, 'POST auth/token/revoke-accessor': {status: 500}},
+    })
+    const second = await runStatusTokenIssue({consumer: 'workstation', replace: false}, unconfirmed.deps)
+    expect(second.ok === false && second.message).not.toContain('It was revoked')
+    expect(second.ok === false && second.message).toContain('infra auth status-token revoke acc-new')
   })
 
   it('refuses a consumer name that is not lower-case letters, digits and hyphens, before any prompt', async () => {
@@ -218,12 +252,107 @@ describe('status-token issue', () => {
   })
 })
 
+describe('status-token issue: partial and failed outcomes', () => {
+  it('keeps the new token and its file, and reports a failed revoke of the old one as a partial result', async () => {
+    seedFile('workstation', 'acc-old', 60)
+    const h = harness({routes: {'POST auth/token/revoke-accessor': {status: 500}}})
+    const result = await runStatusTokenIssue({consumer: 'workstation', replace: true}, h.deps)
+    expect(result.ok).toBe(false)
+    expect('partial' in result && result.partial).toBe(true)
+    const message = result.ok ? '' : result.message
+    expect(message).toContain('acc-new')
+    expect(message).toContain('acc-old')
+    expect(message).toContain('infra auth status-token revoke acc-old')
+    expect(JSON.parse(readFileSync(statusTokenPath(home, 'workstation'), 'utf8'))).toMatchObject({accessor: 'acc-new'})
+    expect(message).not.toContain(NEW_TOKEN)
+  })
+
+  it('exits 1 for the partial result, with the old accessor and the command on stderr', async () => {
+    seedFile('workstation', 'acc-old', 60)
+    const h = harness({routes: {'POST auth/token/revoke-accessor': {status: 500}}})
+    const {ctx, captured} = createCapturedCtx()
+    await expect(statusTokenIssueAction({consumer: 'workstation', replace: true}, ctx, h.deps)).rejects.toBeInstanceOf(
+      MockProcessExit,
+    )
+    expect(captured.stderr.join('\n')).toContain('infra auth status-token revoke acc-old')
+    expect(captured.stdout.join('\n')).not.toContain('acc-old')
+  })
+
+  it('revokes the new token when the file appears between the check and the write (EEXIST), and says nothing was kept', async () => {
+    const h = harness({
+      routes: {
+        'POST auth/token/create/status': () => {
+          seedFile('workstation', 'acc-raced', 60)
+          return {
+            status: 200,
+            body: {auth: {client_token: NEW_TOKEN, accessor: 'acc-new', lease_duration: NINETY_DAYS_SECONDS}},
+          }
+        },
+      },
+    })
+    const result = await runStatusTokenIssue({consumer: 'workstation', replace: false}, h.deps)
+    expect(result.ok).toBe(false)
+    expect(result.ok === false && result.message).toContain('issued then revoked, nothing kept')
+    expect(result.ok === false && result.message).toContain('already exists')
+    expect(h.store.calls.at(-1)).toMatchObject({path: 'auth/token/revoke-accessor', body: {accessor: 'acc-new'}})
+    expect(JSON.parse(readFileSync(statusTokenPath(home, 'workstation'), 'utf8'))).toMatchObject({
+      accessor: 'acc-raced',
+    })
+  })
+
+  it('revokes the new token when the file cannot be written at all, and exits 1 through the action', async () => {
+    // `~/.config` is a file, so the directory for the token file cannot be made.
+    writeFileSync(join(home, '.config'), 'not a directory')
+    const h = harness()
+    const {ctx, captured} = createCapturedCtx()
+    await expect(statusTokenIssueAction({consumer: 'workstation', replace: false}, ctx, h.deps)).rejects.toBeInstanceOf(
+      MockProcessExit,
+    )
+    expect(captured.stderr.join('\n')).toContain('issued then revoked, nothing kept')
+    expect(h.store.calls.at(-1)).toMatchObject({path: 'auth/token/revoke-accessor', body: {accessor: 'acc-new'}})
+    expect(captured.stderr.join('\n')).not.toContain(NEW_TOKEN)
+  })
+
+  it('prints the accessor and the revoke command when the new token cannot be revoked after a failed write', async () => {
+    writeFileSync(join(home, '.config'), 'not a directory')
+    const h = harness({routes: {'POST auth/token/revoke-accessor': {status: 500}}})
+    const result = await runStatusTokenIssue({consumer: 'workstation', replace: false}, h.deps)
+    expect(result.ok).toBe(false)
+    const message = result.ok ? '' : result.message
+    expect(message).not.toContain('issued then revoked')
+    expect(message).toContain('acc-new')
+    expect(message).toContain('infra auth status-token revoke acc-new')
+    expect(message).toContain('may still be valid')
+  })
+
+  it('leaves the old token file untouched, and its token alive, when the rotation cannot write the new file', async () => {
+    seedFile('workstation', 'acc-old', 60)
+    const before = readFileSync(statusTokenPath(home, 'workstation'), 'utf8')
+    const directory = join(home, '.config', 'infra')
+    chmodSync(directory, 0o500)
+    try {
+      const h = harness()
+      const result = await runStatusTokenIssue({consumer: 'workstation', replace: true}, h.deps)
+      expect(result.ok === false && result.message).toContain('issued then revoked, nothing kept')
+      expect(readFileSync(statusTokenPath(home, 'workstation'), 'utf8')).toBe(before)
+      // The new token is revoked and the old one is not touched.
+      expect(
+        h.store.calls.map(call => (call.body as {accessor?: string} | undefined)?.accessor).filter(Boolean),
+      ).toEqual(['acc-new'])
+    } finally {
+      chmodSync(directory, 0o700)
+    }
+  })
+})
+
+const GONE = {status: 400, body: {errors: ['1 error occurred:\n\t* invalid accessor\n\n']}} as const
+
 describe('status-token list', () => {
   const lookup =
     (answers: Record<string, unknown>): RouteHandler =>
     call => {
       const data = answers[(call.body as {accessor: string}).accessor]
-      return data === undefined ? {status: 400} : {status: 200, body: {data}}
+      return data === undefined ? GONE : {status: 200, body: {data}}
     }
 
   it('lists status tokens with age and expiry, and never a token string', async () => {
@@ -285,6 +414,75 @@ describe('status-token list', () => {
         daysLeft: 88,
       },
     ])
+  })
+
+  describe('an incomplete inventory', () => {
+    const keys = {'LIST auth/token/accessors': {status: 200, body: {data: {keys: ['acc-1', 'acc-2', 'acc-3']}}}}
+    const good = {policies: ['status'], meta: {consumer: 'mcp'}, creation_time: 1_700_000_000, expire_time: null}
+    const routes = (second: () => {status: number; body?: unknown}): Record<string, RouteHandler> => ({
+      ...keys,
+      'POST auth/token/lookup-accessor': call => {
+        const accessor = (call.body as {accessor: string}).accessor
+        if (accessor === 'acc-1') return {status: 200, body: {data: good}}
+        return accessor === 'acc-2' ? second() : GONE
+      },
+    })
+
+    it('skips an accessor the store says is gone (invalid accessor) and stays complete', async () => {
+      const h = harness({routes: routes(() => GONE)})
+      const result = await runStatusTokenList({json: true}, h.deps)
+      const parsed = JSON.parse(result.ok ? result.lines.join('\n') : '{}') as Record<string, unknown>
+      expect(parsed).toMatchObject({complete: true, failed: []})
+      expect(result.ok && result.failed).toEqual([])
+    })
+
+    it.each([
+      ['an HTTP 500', () => ({status: 500})],
+      ['an HTTP 403', () => ({status: 403})],
+      ['a 400 that is not an invalid accessor', () => ({status: 400, body: {errors: ['something else']}})],
+      [
+        'a connection that fails',
+        () => {
+          throw new Error('reset')
+        },
+      ],
+    ] as const)(
+      'marks the list incomplete when a lookup gets %s: text names the count and the accessor',
+      async (_n, second) => {
+        const h = harness({routes: routes(second)})
+        const result = await runStatusTokenList({json: false}, h.deps)
+        expect(result.ok && result.failed).toEqual(['acc-2'])
+        const text = result.ok ? result.lines.join('\n') : ''
+        expect(text).toContain('acc-1')
+        expect(text).toContain('INCOMPLETE')
+        expect(text).toContain('1 of 3')
+        expect(text).toContain('acc-2')
+        expect(text).toContain('may be missing')
+      },
+    )
+
+    it('adds complete:false and the failed accessors to --json', async () => {
+      const h = harness({routes: routes(() => ({status: 500}))})
+      const result = await runStatusTokenList({json: true}, h.deps)
+      const parsed = JSON.parse(result.ok ? result.lines.join('\n') : '{}') as {tokens: {accessor: string}[]}
+      expect(parsed).toMatchObject({complete: false, failed: ['acc-2']})
+      expect(parsed.tokens.map(token => token.accessor)).toEqual(['acc-1'])
+    })
+
+    it('prints what it found, then exits 1, when the inventory is incomplete', async () => {
+      const h = harness({routes: routes(() => ({status: 500}))})
+      const {ctx, captured} = createCapturedCtx()
+      await expect(statusTokenListAction({json: false}, ctx, h.deps)).rejects.toBeInstanceOf(MockProcessExit)
+      expect(captured.stdout.join('\n')).toContain('acc-1')
+      expect(captured.stdout.join('\n')).toContain('INCOMPLETE')
+    })
+
+    it('exits 1 for --json too, with the JSON on stdout', async () => {
+      const h = harness({routes: routes(() => ({status: 500}))})
+      const {ctx, captured} = createCapturedCtx()
+      await expect(statusTokenListAction({json: true}, ctx, h.deps)).rejects.toBeInstanceOf(MockProcessExit)
+      expect(JSON.parse(captured.stdout.join('\n'))).toMatchObject({complete: false})
+    })
   })
 
   it('says so when there are none', async () => {

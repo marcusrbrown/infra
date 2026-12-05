@@ -1,0 +1,103 @@
+name: Deploy Vault
+
+permissions:
+  contents: read
+
+# The deploy inputs are exactly the names exported by apps/vault/src/deploy.ts as VAULT_DEPLOY_SECRETS and
+# VAULT_DEPLOY_VARS; packages/cli/src/conventions.test.ts compares them with this file and with the caller in
+# deploy.yaml, so a name can never be added to one place and forgotten in another.
+#
+# Never passed here, by design: the root token, the unseal share, a snapshot token (read by the backup workflow only)
+# and the account-wide DigitalOcean token. The deploy never initialises the store and never needs any of them.
+#
+# Before the first deploy, create the `vault` Environment with a required reviewer and a main-only branch policy, and pin
+# the host keys: the deploy checks them (StrictHostKeyChecking=yes) against .github/known_hosts.
+on:
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      VAULT_SSH_KEY:
+        required: true
+      VAULT_HOST:
+        required: true
+      VAULT_DEX_GITHUB_CLIENT_ID:
+        required: true
+      VAULT_DEX_GITHUB_CLIENT_SECRET:
+        required: true
+      VAULT_OIDC_CLIENT_SECRET:
+        required: true
+      DEPLOY_GATE_DISCORD_WEBHOOK:
+        required: false
+
+concurrency:
+  group: deploy-vault-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 3
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+
+      - name: Post deploy gate notification
+        env:
+          DEPLOY_GATE_DISCORD_WEBHOOK: ${{ secrets.DEPLOY_GATE_DISCORD_WEBHOOK }}
+          DEPLOY_GATE_APP: vault
+          DEPLOY_GATE_COMMIT_SUBJECT: ${{ github.event.head_commit.message }}
+        run: bun run packages/cli/scripts/deploy-gate-notify.ts
+
+  deploy-vault:
+    needs: notify
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    environment: vault
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Validate required secrets
+        env:
+          VAULT_SSH_KEY: ${{ secrets.VAULT_SSH_KEY }}
+          VAULT_HOST: ${{ secrets.VAULT_HOST }}
+          VAULT_DEX_GITHUB_CLIENT_ID: ${{ secrets.VAULT_DEX_GITHUB_CLIENT_ID }}
+          VAULT_DEX_GITHUB_CLIENT_SECRET: ${{ secrets.VAULT_DEX_GITHUB_CLIENT_SECRET }}
+          VAULT_OIDC_CLIENT_SECRET: ${{ secrets.VAULT_OIDC_CLIENT_SECRET }}
+        run: |
+          missing=()
+          [[ -n "${VAULT_SSH_KEY}" ]] || missing+=("VAULT_SSH_KEY")
+          [[ -n "${VAULT_HOST}" ]] || missing+=("VAULT_HOST")
+          [[ -n "${VAULT_DEX_GITHUB_CLIENT_ID}" ]] || missing+=("VAULT_DEX_GITHUB_CLIENT_ID")
+          [[ -n "${VAULT_DEX_GITHUB_CLIENT_SECRET}" ]] || missing+=("VAULT_DEX_GITHUB_CLIENT_SECRET")
+          [[ -n "${VAULT_OIDC_CLIENT_SECRET}" ]] || missing+=("VAULT_OIDC_CLIENT_SECRET")
+          if (( ${#missing[@]} > 0 )); then
+            echo "Missing required secret(s): ${missing[*]}"
+            exit 1
+          fi
+
+      - name: Configure SSH known_hosts
+        run: mkdir -p ~/.ssh && cp .github/known_hosts ~/.ssh/known_hosts
+
+      - name: Deploy vault
+        run: bun run apps/vault/src/deploy.ts
+        env:
+          VAULT_SSH_KEY: ${{ secrets.VAULT_SSH_KEY }}
+          VAULT_HOST: ${{ secrets.VAULT_HOST }}
+          VAULT_DEX_GITHUB_CLIENT_ID: ${{ secrets.VAULT_DEX_GITHUB_CLIENT_ID }}
+          VAULT_DEX_GITHUB_CLIENT_SECRET: ${{ secrets.VAULT_DEX_GITHUB_CLIENT_SECRET }}
+          VAULT_OIDC_CLIENT_SECRET: ${{ secrets.VAULT_OIDC_CLIENT_SECRET }}

@@ -1,0 +1,108 @@
+# Vault Store Deploy Package
+
+The secret store at `vault.fro.bot`: OpenBao (the store), Dex (GitHub sign-in) and Caddy (TLS) in one Docker Compose stack on its own DigitalOcean droplet, with a small attached volume. This unit ships the droplet, the stack, the deploy and the `vault` commands. Store configuration (auth, policies, SSH roles, KV), the backup timer, the sign-in commands and the migration off the repo-root `.env` come in later units of `docs/plans/2026-12-04-001-feat-cli-signin-secret-store-plan.md`. The proof of concept that chose this stack, and every pin and layout rule below, is `docs/solutions/best-practices/openbao-dex-signin-poc-2026-12-04.md`.
+
+## WHERE TO LOOK
+
+| Task | Location | Notes |
+| --- | --- | --- |
+| Docker stack | `docker-compose.yaml` | OpenBao, Dex, Caddy. Images pinned by tag and index digest. Caddy is in the `edge` profile |
+| OpenBao config | `config/openbao.hcl` | Raft, declarative `audit` file device, `max_lease_ttl = "8760h"`, `disable_mlock` |
+| Dex config | `config/dex.yaml` | One GitHub connector, one static client (`openbao`), approval screen always on, sessions off |
+| Caddy config | `config/Caddyfile` | Serves `/dex/*` and `/v1/*` only; every other path is 404 |
+| Provision droplet | `server/provision.ts` | Droplet, volume, cloud firewall, DNS preflight, host hardening, pinned host keys, init |
+| Deploy script | `src/deploy.ts` | Volume check, stack files, compose up, Caddy only after init. Exports the deploy input lists |
+| Host validator and layout | `src/host.ts` | `validateVaultHost`, the data directories, uids, names |
+| Remote runner | `src/remote.ts` | One multiplexed SSH session, sentinel-checked steps, managed files |
+| Stack helpers | `src/stack.ts` | Compose up, store-state probe, volume and data-directory checks |
+| CLI commands | `packages/cli/src/commands/vault/` | `status` (MCP-safe), `unseal` and `deploy` (CLI-only) |
+
+## STACK AND LAYOUT
+
+- Only the service data directories live on the volume, as bind mounts: OpenBao Raft and audit, Dex, and Caddy's data and config. Docker's own state (data root, images, container metadata) stays on the droplet's root disk. With the data root on the volume, a restore brings back container metadata without the images and compose fails on a new droplet (PoC finding 3). Nothing here may relocate Docker's data root.
+- Every bind mount sets `create_host_path: false`, so a missing volume stops a container instead of writing the store to the root disk. The deploy also checks the mount point and a sentinel file before it writes anything.
+- OpenBao listens on the host's loopback only (`127.0.0.1:8200`). Operators and provisioning reach it over SSH; Caddy reaches it on the compose network. Dex has no published port.
+- Caddy aliases the public name on the compose network, because OpenBao validates Dex's issuer URL from inside it.
+- The droplet is `s-1vcpu-1gb` in `nyc1` (the PoC peak was 136 MiB for OpenBao and under 25% of 2 GiB for the whole stack). The volume is 5 GiB.
+- Swap and core dumps are off: the host holds unseal material in memory.
+
+## THE 443 GATE
+
+Docker-published ports bypass UFW, so UFW cannot keep 443 closed, and Caddy cannot get a certificate while 443 is closed. The gate is two parts:
+
+1. The cloud firewall (`vault-fw`) admits 22 only until the store is initialised. Provisioning adds 443 after init and reads the rules back to prove it.
+2. Caddy is in the compose `edge` profile. Without `--profile edge`, compose starts OpenBao and Dex and nothing public. Provisioning and the deploy start the profile only when the store is initialised.
+
+A store that is initialised while 443 is closed is not trusted: this run did not initialise it. The answer is to rebuild the droplet, never to continue.
+
+## PROVISIONING
+
+```bash
+bun run provision:vault
+```
+
+Run it through the root wrapper (it loads the repo-root `.env`; `--cwd apps/vault` would miss it). Prerequisites: `doctl` authenticated, an `fro-bot-vault` SSH key registered with DigitalOcean, `VAULT_HOST`, `VAULT_DEX_GITHUB_CLIENT_ID`, `VAULT_DEX_GITHUB_CLIENT_SECRET` and `VAULT_OIDC_CLIENT_SECRET` in `.env`, and the `vault` GitHub Environment created with a required reviewer and a main-only branch policy before any deploy runs.
+
+Steps:
+
+1. Create the droplet, the volume (proved attached) and the firewall with port 22 only. Every step is safe to repeat.
+2. DNS preflight: `VAULT_HOST` must already resolve to the droplet. Create the A record, then run again.
+3. Pin the host keys into `.github/known_hosts`, then stop until the operator confirms their fingerprints against the DigitalOcean console. Everything after runs with `StrictHostKeyChecking=yes`.
+4. Harden the host, format and mount the volume by UUID, write the sentinel and the data directories, write the stack and start OpenBao and Dex.
+5. If the store is uninitialised: prove 443 is closed, run `bao operator init` (one share, threshold one) over loopback SSH, print the share and the root token once to the operator's terminal, open 443, start Caddy. If anything about init is unexpected (a failed exit, a second share, no root token), 443 stays closed and the answer is to rebuild.
+
+The share and the root token go to the terminal only: never to a log, a file or a child process. The store is left sealed.
+
+After provisioning, commit the updated `.github/known_hosts` and copy it byte-identical to `packages/cli/src/resources/known_hosts`. The vault host did not exist when this unit was written, so neither file carries a vault entry yet, and a CI deploy fails closed until they do.
+
+## DEPLOY FLOW
+
+`bun run apps/vault/src/deploy.ts` (CI: the `Deploy vault` step; local: `infra vault deploy --local`):
+
+1. Validate every input before any SSH argv exists.
+2. Verify the volume is mounted and carries the sentinel, and that every data directory has its owner and mode. A missing volume stops the run.
+3. Write the compose file, the three service configs and the `.env`. The secrets travel over SSH stdin only.
+4. `docker compose up -d` for OpenBao and Dex, then read the store state on the loopback.
+5. Recreate Dex (and Caddy when it runs) if its config changed. An OpenBao config change is not applied: a restart seals the store, so the deploy says so and leaves the restart to the operator.
+6. Start Caddy only when the store is initialised.
+7. Prune unused images (a failure only warns), read the state again, and check the public route answers as OpenBao.
+
+The deploy never initialises the store, never writes store data and never needs the root token. A deploy that restarts OpenBao (an image bump) leaves the store sealed and still succeeds: unsealing needs the operator's share. A sealed store is the expected state after a bump or a reboot.
+
+All SSH calls share one ControlPath socket (the host's UFW limits new connections to 6 per 30 seconds). Each remote probe prints a sentinel; a step needs exit 0 and a recognised sentinel, and anything else fails closed, naming the step and the exit code.
+
+## REQUIRED SECRETS AND VARIABLES
+
+| Name | Kind | Required | Description |
+| --- | --- | --- | --- |
+| `VAULT_SSH_KEY` | secret | ✓ (CI) | Ed25519 private key for the droplet. Local deploys may use `SSH_AUTH_SOCK` instead |
+| `VAULT_HOST` | secret | ✓ | The store's DNS name, `vault.fro.bot` |
+| `VAULT_DEX_GITHUB_CLIENT_ID` | secret | ✓ | Client ID of the GitHub OAuth app Dex signs in with |
+| `VAULT_DEX_GITHUB_CLIENT_SECRET` | secret | ✓ | Client secret of that app |
+| `VAULT_OIDC_CLIENT_SECRET` | secret | ✓ | The secret OpenBao presents to Dex. Also in the offline kit: login after a restore needs it |
+
+All are scoped to the `vault` GitHub Environment. `DEPLOY_GATE_DISCORD_WEBHOOK` is a repository secret read by the `notify` job. The deploy takes no variables. The names are the lists `src/deploy.ts` exports (`VAULT_DEPLOY_SECRETS`, `VAULT_DEPLOY_VARS`); `packages/cli/src/conventions.test.ts` compares them with `.github/workflows/deploy-vault.yaml` and the caller in `deploy.yaml`.
+
+Never passed to the deploy: the root token, the unseal share, a snapshot token and `DIGITALOCEAN_ACCESS_TOKEN`. The GitHub OAuth app's callback URL is `https://<VAULT_HOST>/dex/callback`.
+
+## CLI COMMANDS
+
+| Command | Purpose |
+| --- | --- |
+| `bunx @marcusrbrown/infra vault status` | Reachability, sealed or unsealed, and whether the audit device writes. Public HTTPS, no token. MCP-exposed |
+| `bunx @marcusrbrown/infra vault unseal` | Sends the unseal share over HTTPS. Reads it at a hidden prompt (or stdin with no terminal). CLI-only |
+| `bunx @marcusrbrown/infra vault deploy` | Triggers the Deploy Vault workflow (default) or runs `src/deploy.ts` with `--local`. CLI-only |
+
+`VAULT_HOST` overrides the default name for `status` and `unseal`. There is no `vault logs`: break-glass SSH to the vault host uses the kit key.
+
+## ANTI-PATTERNS
+
+- **Never relocate Docker's data root onto the volume**, and never bind-mount anything else from it. A restore needs the engine state on the root disk.
+- **Never open 443 or start Caddy before init**, and never trust a store this run did not initialise. Rebuild instead.
+- **Never write a share, a root token or a `.env` value to a log, a file or argv.** The kit text goes to the operator's terminal only. Secrets go over SSH stdin.
+- **Never pass the root token, the unseal share, a snapshot token or the account-wide DigitalOcean token to the deploy.**
+- **Never restart OpenBao from the deploy to apply a config change.** A restart seals the store; the operator restarts it and unseals.
+- **Never skip `validateVaultHost`.** It rejects `-`-prefixed values, which ssh would read as options (`-oProxyCommand=`), and anything outside lower-case DNS characters. An IP address is refused too: Caddy needs a name for the certificate and Dex needs one in its issuer URL.
+- **Never turn on Dex sessions or `skipApprovalScreen`.** With sessions on, Dex remembers consent and stops showing the approval screen, which is the click a script-started login cannot give.
+- **Never use `ssh-keyscan` in CI.** Host keys are pinned in `.github/known_hosts` at provision time.
+- **Never run `docker compose down -v` or delete anything under `/mnt/vault`.** That is the store.

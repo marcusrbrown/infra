@@ -1,0 +1,159 @@
+import {describe, expect, it} from 'bun:test'
+
+import {createCapturedCtx, MockProcessExit} from '../../lib/mcp-ctx-fixture'
+import {
+  fakeSessionStore,
+  fakeStore,
+  forbiddenFetch,
+  refusal,
+  SESSION_TOKEN_TEXT,
+  type FakeReply,
+  type RecordedCall,
+} from '../../lib/vault/__fixtures__/fakes'
+import {revokeAllAction, runRevokeAll} from './revoke-all'
+
+const STATUS_TOKEN = 'hvs.status-token-for-tests-00000001'
+const SELF_ACCESSOR = 'acc-self'
+
+/**
+ * A store that remembers which tokens are alive. Each token has an accessor; revoking an accessor kills its token, and
+ * revoking the OIDC prefix kills every token it issued (the caller's included).
+ */
+function statefulStore(options: {failAccessor?: string; selfIsOidc?: boolean} = {}) {
+  const tokens = new Map<string, {accessor: string; oidc: boolean; alive: boolean}>([
+    [SESSION_TOKEN_TEXT, {accessor: SELF_ACCESSOR, oidc: options.selfIsOidc ?? true, alive: true}],
+    [STATUS_TOKEN, {accessor: 'acc-status', oidc: false, alive: true}],
+    ['hvs.other-operator-token-0000001', {accessor: 'acc-other', oidc: true, alive: true}],
+    ['hvs.snapshot-token-for-tests-001', {accessor: 'acc-snapshot', oidc: false, alive: true}],
+  ])
+  const order: string[] = []
+  const live = (call: RecordedCall) => (call.token === undefined ? undefined : tokens.get(call.token))
+  const alive = (call: RecordedCall): boolean => live(call)?.alive === true
+  const denied: FakeReply = {status: 403, body: {errors: ['permission denied']}}
+  const store = fakeStore({
+    'GET auth/token/lookup-self': call =>
+      alive(call) ? {status: 200, body: {data: {accessor: live(call)?.accessor}}} : denied,
+    'LIST auth/token/accessors': call =>
+      alive(call)
+        ? {status: 200, body: {data: {keys: [...tokens.values()].filter(t => t.alive).map(t => t.accessor)}}}
+        : denied,
+    'POST auth/token/revoke-accessor': call => {
+      if (!alive(call)) return denied
+      const accessor = (call.body as {accessor: string}).accessor
+      order.push(`accessor:${accessor}`)
+      if (accessor === options.failAccessor) return {status: 500}
+      for (const token of tokens.values()) if (token.accessor === accessor) token.alive = false
+      return {status: 204}
+    },
+    'POST sys/leases/revoke-prefix/auth/oidc': call => {
+      if (!alive(call)) return denied
+      order.push('prefix')
+      for (const token of tokens.values()) if (token.oidc) token.alive = false
+      return {status: 204}
+    },
+    'POST auth/token/revoke-self': call => {
+      if (!alive(call)) return denied
+      order.push('revoke-self')
+      const token = live(call)
+      if (token !== undefined) token.alive = false
+      return {status: 204}
+    },
+    'GET kv/data/config/hosts': call => (alive(call) ? {status: 200, body: {data: {data: {}}}} : denied),
+    'GET kv/data/gateway/discord': call => (alive(call) ? {status: 200, body: {data: {data: {}}}} : denied),
+  })
+  return {store, order, tokens}
+}
+
+function harness(options: Parameters<typeof statefulStore>[0] = {}) {
+  const state = statefulStore(options)
+  const session = fakeSessionStore()
+  return {
+    ...state,
+    session,
+    deps: {env: {VAULT_HOST: 'vault.example.test'}, fetch: state.store.fetch, session: session.store},
+  }
+}
+
+describe('runRevokeAll', () => {
+  it('revokes the other accessors first, then the OIDC prefix, and the caller last', async () => {
+    const h = harness()
+    const result = await runRevokeAll(h.deps)
+    expect(result.ok).toBe(true)
+    const accessorOrder = h.order.filter(step => step.startsWith('accessor:')).toSorted()
+    expect(accessorOrder).toEqual(['accessor:acc-other', 'accessor:acc-snapshot', 'accessor:acc-status'])
+    expect(h.order.indexOf('prefix')).toBeGreaterThan(h.order.lastIndexOf(accessorOrder.at(-1) ?? ''))
+    expect(h.order.at(-1)).toBe('prefix')
+    expect(h.order).not.toContain(`accessor:${SELF_ACCESSOR}`)
+    expect(h.session.calls).toEqual(['release', 'clear'])
+    expect(h.session.reasons).toEqual(['auth revoke-all'])
+  })
+
+  it('leaves both a status read and a privileged read refused afterwards', async () => {
+    const h = harness()
+    await runRevokeAll(h.deps)
+    const api = (token: string, path: string) =>
+      h.store.fetch(`https://vault.example.test/v1/${path}`, {headers: {'X-Vault-Token': token}})
+    expect((await api(STATUS_TOKEN, 'kv/data/config/hosts')).status).toBe(403)
+    expect((await api(SESSION_TOKEN_TEXT, 'kv/data/gateway/discord')).status).toBe(403)
+  })
+
+  it('ends a caller token that the OIDC prefix does not cover, with revoke-self', async () => {
+    const h = harness({selfIsOidc: false})
+    const result = await runRevokeAll(h.deps)
+    expect(result.ok).toBe(true)
+    expect(h.order.at(-1)).toBe('revoke-self')
+    expect(h.tokens.get(SESSION_TOKEN_TEXT)?.alive).toBe(false)
+  })
+
+  it('stops before the prefix and keeps the session when an accessor cannot be revoked', async () => {
+    const h = harness({failAccessor: 'acc-other'})
+    const result = await runRevokeAll(h.deps)
+    expect(result.ok).toBe(false)
+    expect(result.ok === false && result.message).toContain('1 of 3')
+    expect(h.order).not.toContain('prefix')
+    expect(h.session.calls).toEqual(['release'])
+    expect(h.tokens.get(SESSION_TOKEN_TEXT)?.alive).toBe(true)
+  })
+
+  it('stops with `infra login` guidance and revokes nothing when the session has expired', async () => {
+    const h = harness()
+    const own = h.tokens.get(SESSION_TOKEN_TEXT)
+    if (own !== undefined) own.alive = false
+    const result = await runRevokeAll(h.deps)
+    expect(result.ok === false && result.message).toContain('infra login')
+    expect(h.order).toEqual([])
+    expect(h.store.calls).toHaveLength(1)
+  })
+
+  it('makes no network call when Touch ID is refused', async () => {
+    const network = forbiddenFetch()
+    const h = harness()
+    const session = fakeSessionStore({release: refusal('denied')})
+    const result = await runRevokeAll({...h.deps, session: session.store, fetch: network.fetch})
+    expect(result.ok).toBe(false)
+    expect(network.calls()).toBe(0)
+  })
+
+  it('does not run in GitHub Actions', async () => {
+    const network = forbiddenFetch()
+    const h = harness()
+    const result = await runRevokeAll({...h.deps, env: {GITHUB_ACTIONS: 'true'}, fetch: network.fetch})
+    expect(result.ok).toBe(false)
+    expect(h.session.calls).toEqual([])
+    expect(network.calls()).toBe(0)
+  })
+
+  it('mentions the host snapshot token, which the sweep revokes too', async () => {
+    const result = await runRevokeAll(harness().deps)
+    expect(result.message).toContain('snapshot')
+  })
+})
+
+describe('revokeAllAction', () => {
+  it('exits 1 with the message on failure', async () => {
+    const h = harness({failAccessor: 'acc-other'})
+    const {ctx, captured} = createCapturedCtx()
+    await expect(revokeAllAction({}, ctx, h.deps)).rejects.toBeInstanceOf(MockProcessExit)
+    expect(captured.stderr.join('\n')).toContain('could not be revoked')
+  })
+})

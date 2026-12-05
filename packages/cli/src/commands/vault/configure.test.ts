@@ -3,10 +3,10 @@ import type {ConfigureDeps, SpawnedConfigure, TokenSources} from './configure'
 import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
-import {describe, expect, it} from 'bun:test'
+import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test'
 
 import {RELEASE_INPUT_NAME, runStubDeploy, SENTINEL_NAME} from '../../lib/local-deploy-fixture'
-import {fakeSessionStore, refusal, SESSION_TOKEN_TEXT} from '../../lib/vault/__fixtures__/fakes'
+import {fakeSessionStore, fakeStore, refusal, SESSION_TOKEN_TEXT} from '../../lib/vault/__fixtures__/fakes'
 import {
   CHECKOUT_ONLY_MESSAGE,
   defaultConfigureDeps,
@@ -715,25 +715,53 @@ describe('vaultConfigureAction without --root: a later run', () => {
 })
 
 describe('operatorTokenSource: the operator session behind `vault configure`', () => {
+  // Releasing the session renews it (`auth/token/renew-self`). Every call here gets a fake store, and the real fetch is
+  // watched: no test in this block may reach a network.
+  let realFetch: ReturnType<typeof spyOn<typeof globalThis, 'fetch'>>
+  beforeEach(() => {
+    realFetch = spyOn(globalThis, 'fetch').mockImplementation((async () => {
+      throw new Error('a test reached the network')
+    }) as unknown as typeof fetch)
+  })
+  afterEach(() => {
+    expect(realFetch).not.toHaveBeenCalled()
+    realFetch.mockRestore()
+  })
+  const store = fakeStore({})
+
   it('releases the session after Touch ID, with a reason naming the command, and hands over its token', async () => {
     const session = fakeSessionStore()
-    const result = await operatorTokenSource({env: {VAULT_HOST: 'vault.example.test'}, session: session.store})()
+    const result = await operatorTokenSource({
+      env: {VAULT_HOST: 'vault.example.test'},
+      session: session.store,
+      fetch: store.fetch,
+    })()
     expect(result).toEqual({ok: true, token: SESSION_TOKEN_TEXT})
     expect(session.reasons).toEqual(['vault configure'])
+    // The one request the release makes is the renewal, and it went to the fake store.
+    expect(store.renewals.map(call => call.path)).toEqual(['auth/token/renew-self'])
   })
 
   it('reports why a refused session gave no token, with `infra login` guidance for a missing one', async () => {
     const session = fakeSessionStore({
       release: refusal('no-session', 'No operator session is stored. Run `infra login`.'),
     })
-    const result = await operatorTokenSource({env: {VAULT_HOST: 'vault.example.test'}, session: session.store})()
+    const result = await operatorTokenSource({
+      env: {VAULT_HOST: 'vault.example.test'},
+      session: session.store,
+      fetch: store.fetch,
+    })()
     expect(result.ok).toBe(false)
     expect(!result.ok && result.message).toContain('infra login')
   })
 
   it('has no session in GitHub Actions and never calls the helper', async () => {
     const session = fakeSessionStore()
-    const result = await operatorTokenSource({env: {GITHUB_ACTIONS: 'true'}, session: session.store})()
+    const result = await operatorTokenSource({
+      env: {GITHUB_ACTIONS: 'true'},
+      session: session.store,
+      fetch: store.fetch,
+    })()
     expect(result.ok).toBe(false)
     expect(!result.ok && result.message).toContain('operator session')
     expect(session.calls).toEqual([])

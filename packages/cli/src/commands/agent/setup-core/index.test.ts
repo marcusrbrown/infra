@@ -469,6 +469,94 @@ describe('agent setup: profile validation', () => {
   })
 })
 
+// ─── Providers the current profile uses and setup removes ─────────────────────
+
+describe('agent setup: provider window', () => {
+  const warningText = (world: World) => summary(world)
+
+  it('warns in the plan when the published profile routes to a provider setup drops, before the confirmation', async () => {
+    // MIXED routes categories.review and agents.correctness-reviewer to openai; setup keeps only anthropic.
+    const world = makeWorld({variable: MIXED_JSON, mapping: undefined, picks: [{kind: 'profile', name: 'other'}]})
+
+    await runSetupCommand(OPTIONS, makeDeps(world, ['anthropic']))
+
+    const plan = warningText(world)
+    expect(plan).toContain('WARNING')
+    expect(plan).toContain('"mixed"')
+    expect(plan).toContain('openai')
+    expect(plan).toContain('categories.review')
+    expect(plan).toContain('agents.correctness-reviewer')
+    expect(plan).not.toContain('agents.explorer')
+    expect(plan).toContain('between the credential write and the profile write')
+    expect(plan).toContain('fail')
+    // Setup still goes ahead on the existing confirmation: nothing extra was asked.
+    expect(profileWrites(world)[0]?.value).toBe(OTHER_JSON)
+  })
+
+  it('stays out of GitHub when the profile is skipped', async () => {
+    const world = makeWorld({variable: MIXED_JSON, mapping: undefined, picks: [{kind: 'skip'}]})
+
+    await runSetupCommand(OPTIONS, makeDeps(world, ['anthropic']))
+
+    expect(warningText(world)).not.toContain('WARNING')
+    expect(world.ghCalls).toEqual([])
+  })
+
+  it('adds no warning when setup keeps every provider the published profile uses', async () => {
+    const world = makeWorld({variable: MIXED_JSON, mapping: undefined, picks: [{kind: 'profile', name: 'other'}]})
+
+    await runSetupCommand(OPTIONS, makeDeps(world, ['anthropic', 'openai']))
+
+    expect(warningText(world)).not.toContain('WARNING')
+  })
+
+  it('adds no warning when the published profile only uses providers setup keeps', async () => {
+    const world = makeWorld({variable: OTHER_JSON, mapping: undefined, picks: [{kind: 'profile', name: 'other'}]})
+
+    await runSetupCommand(OPTIONS, makeDeps(world, ['anthropic']))
+
+    expect(warningText(world)).not.toContain('WARNING')
+  })
+
+  it('adds no warning when nothing is published yet, or the value is not a profile', async () => {
+    const none = makeWorld({mapping: undefined, picks: [{kind: 'profile', name: 'other'}]})
+    await runSetupCommand(OPTIONS, makeDeps(none, ['anthropic']))
+    expect(warningText(none)).not.toContain('WARNING')
+
+    const junk = makeWorld({variable: 'not json', mapping: undefined, picks: [{kind: 'profile', name: 'other'}]})
+    await runSetupCommand(OPTIONS, makeDeps(junk, ['anthropic']))
+    expect(warningText(junk)).not.toContain('WARNING')
+  })
+
+  it('says so, instead of staying silent, when the published value cannot be read for the check', async () => {
+    const world = makeWorld({mapping: undefined, picks: [{kind: 'profile', name: 'other'}]})
+    const deps = makeDeps(world, ['anthropic'])
+    const inner = deps.systematic?.runGh
+    let listCalls = 0
+    // The plan's own read succeeds; the check's read, made right after it, fails.
+    const runGh = async (args: string[]) => {
+      listCalls += 1
+      return listCalls === 2 && args[1] === 'list'
+        ? {stdout: '', stderr: 'HTTP 502: Bad Gateway', exitCode: 1}
+        : (inner?.(args) ?? {stdout: '[]', stderr: '', exitCode: 0})
+    }
+
+    await runSetupCommand(OPTIONS, {...deps, systematic: {...deps.systematic, runGh}})
+
+    expect(warningText(world)).toContain('could not be read')
+    expect(warningText(world)).toContain('HTTP 502')
+  })
+
+  it('does not look at the published value when no profile is offered', async () => {
+    const world = makeWorld({variable: MIXED_JSON})
+    const deps = makeDeps(world, ['anthropic'])
+
+    await runSetupCommand(OPTIONS, {...deps, interactive: false})
+
+    expect(world.ghCalls).toEqual([])
+  })
+})
+
 // ─── Failure after the credentials ────────────────────────────────────────────
 
 describe('agent setup: profile write failure', () => {

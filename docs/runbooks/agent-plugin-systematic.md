@@ -191,6 +191,7 @@ Interactive `agent setup` with the OpenCode harness offers the profile for the r
 
 - The profile is validated against the providers setup is installing before the confirmation prompt. A profile that routes to a provider setup is not installing stops the run, naming the agents.
 - The plan shows the variable diff and the wiring status.
+- The plan also warns when the profile currently published on the repository routes agents to a provider this setup removes from its credentials, naming the agents and providers. Setup writes the credentials before the profile, so a Fro Bot run that starts between the two writes fails for those agents, and so does every run if the profile write then fails. The warning adds no prompt and stages nothing: confirm, or cancel and publish a profile that avoids the provider first. It is checked only when a profile is being published; skipping the profile makes no GitHub call.
 - The variable is written only after credentials and `FRO_BOT_MODEL` succeed. A failed profile write reports partial success, points to `agent plugin systematic --repo OWNER/REPO --profile NAME`, exits nonzero, and does not roll back the credentials.
 - A profile that differs from the mapping is a one-off. The next fleet sync restores the mapped profile; setup never edits the mapping.
 

@@ -345,13 +345,16 @@ export function preparePayloads(
 
 const variableListSchema = z.array(z.object({name: z.string(), value: z.string()}))
 
-type VariableRead = {ok: true; value: string | undefined} | {ok: false; reason: string}
+export type VariableRead = {ok: true; value: string | undefined} | {ok: false; reason: string}
 
 /**
  * Read the current value. A failed or malformed listing is a failure, never "absent": an empty
  * answer from a broken listing must not turn an update into a create.
  */
-async function readVariable(repo: string, gh: (args: string[]) => Promise<CommandResult>): Promise<VariableRead> {
+export async function readSystematicVariable(
+  repo: string,
+  gh: (args: string[]) => Promise<CommandResult>,
+): Promise<VariableRead> {
   let result: CommandResult
   try {
     result = await gh(['variable', 'list', '--repo', repo, '--json', 'name,value'])
@@ -446,7 +449,7 @@ async function prepareRepo(
     return {kind: 'done', target, outcome: {kind: 'skipped', reason: errorMessage(error)}}
   }
 
-  const current = await readVariable(target.repo, gh)
+  const current = await readSystematicVariable(target.repo, gh)
   if (!current.ok) return {kind: 'done', target, outcome: {kind: 'failed', reason: current.reason}}
 
   const state = compareCurrent(current.value, desired)
@@ -475,7 +478,7 @@ async function applyRepo(
     writeError = errorMessage(error)
   }
 
-  const readback = await readVariable(target.repo, gh)
+  const readback = await readSystematicVariable(target.repo, gh)
 
   // A call that errored may still have landed (a timeout after GitHub accepted it), so the readback
   // decides: the desired value is a write, the old value is not, and no answer is an unknown outcome.

@@ -40,6 +40,7 @@ The operator, and a short list of the operator's own agents.
 
 - a learning agent in the operator's Systematic repository;
 - an audit run of Fro Bot, the operator's own agent;
+- Fro Bot runs dispatched to its Action repository, `fro-bot/agent`. Their output is pull requests and comments there, which are public, so they are instructed to name or quote only public repositories;
 - agent sessions on the operator's workstation.
 
 The routes are read-only. They allow only the read paths of each store, and the stores' own credentials stay on the host. An agent reads full trace content from Langfuse, and structure and metrics from Tempo and Prometheus.

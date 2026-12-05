@@ -43,7 +43,7 @@ deploy.sh [--nginx]
 
 On `nginx -t` failure, the activation helper restores existing configuration backups and exits nonzero. This does not roll back site content, and a reload failure does not take the configuration-restore path. The deploy user stages files; only the privileged activation helper installs nginx configuration.
 
-The local script includes nginx config only when given `--nginx`. In GitHub Actions, a manual dispatch of the KeeWeb workflow or the deploy router includes nginx config. On a push to `main`, the router requests nginx deployment only when `config/kw.igg.ms.conf` changes; a change to the security headers snippet alone does not trigger that step. Remote deploys require `keeweb` environment approval.
+The local script includes nginx config only when given `--nginx`. In GitHub Actions, a manual dispatch of the KeeWeb workflow or the deploy router includes nginx config. On a push to `main`, the router requests nginx deployment when `config/kw.igg.ms.conf` or `config/kw-security-headers.conf` changes. Remote deploys require `keeweb` environment approval.
 
 ## SERVER
 

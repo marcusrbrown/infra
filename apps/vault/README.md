@@ -32,7 +32,8 @@ bun run deploy:vault                            # root wrapper (loads the repo-r
 bunx @marcusrbrown/infra vault status   # reachable, sealed or unsealed, audit writable (no token)
 bunx @marcusrbrown/infra vault unseal   # share at a hidden prompt, sent over HTTPS only
 # vault configure runs from a marcusrbrown/infra checkout only (the published package does not ship apps/vault):
-bun packages/cli/src/cli.ts vault configure --root           # first run: apply config/, enrol TOTP (root token stays valid)
+bun packages/cli/src/cli.ts vault configure --root           # first run: apply config/, enrol TOTP (root token stays valid); needs VAULT_OIDC_CLIENT_SECRET
+bun packages/cli/src/cli.ts vault configure                  # later runs: the operator session (infra login); no secret needed unless the OIDC config drifted
 bun packages/cli/src/cli.ts vault configure --revoke-root    # once `infra login` works with the TOTP code: revoke the root token
 bun packages/cli/src/cli.ts vault configure --root --reenrol # the seed never arrived: destroy it and make a new one
 ```

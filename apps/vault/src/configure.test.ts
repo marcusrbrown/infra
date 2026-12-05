@@ -640,6 +640,122 @@ describe('applyConfiguration: the OIDC client config', () => {
   })
 })
 
+describe('applyConfiguration: the OIDC client secret is needed only to write the OIDC config', () => {
+  const oidcWrites = (h: Harness) =>
+    h.fake.requests.filter(request => request.path === 'auth/oidc/config' && request.method !== 'GET')
+
+  /** One drifted field each: the ones the apply declares, and the ones nobody should change by hand. */
+  const DRIFTS: readonly (readonly [string, Record<string, unknown>])[] = [
+    ['oidc_client_id', {oidc_client_id: 'someone-else'}],
+    ['default_role', {default_role: 'other'}],
+    ['oidc_discovery_url', {oidc_discovery_url: 'https://elsewhere.example.test/dex'}],
+    ['oidc_discovery_ca_pem', {oidc_discovery_ca_pem: '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----'}],
+    ['jwks_url', {jwks_url: 'https://elsewhere.example.test/keys'}],
+    ['bound_issuer', {bound_issuer: 'https://elsewhere.example.test'}],
+    ['oidc_response_mode', {oidc_response_mode: 'form_post'}],
+    ['provider_config', {provider_config: {provider: 'azure'}}],
+  ]
+
+  it('makes no write on a converged store without the secret, and treats a blank secret as no secret', async () => {
+    for (const secret of [undefined, '']) {
+      const h = await configured()
+      const result = await apply(h, 'operator', {oidcClientSecret: secret})
+      expect(result.writes, JSON.stringify(secret)).toEqual([])
+      expect(h.fake.writes).toEqual([])
+    }
+  })
+
+  it.each(DRIFTS)(
+    'stops, with nothing written, when %s has drifted and there is no secret to repair it with',
+    async (_field, patch) => {
+      const h = await configured()
+      h.fake.oidcConfig = {...h.fake.oidcConfig, ...patch}
+      // Another drift that the apply would normally repair first: nothing may be written before the stop.
+      h.fake.policies.set('status', 'path "kv/data/*" { capabilities = ["read"] }')
+      await expect(apply(h, 'operator', {oidcClientSecret: undefined})).rejects.toThrow(
+        /VAULT_OIDC_CLIENT_SECRET.*rerun|rerun.*VAULT_OIDC_CLIENT_SECRET/i,
+      )
+      expect(h.fake.writes).toEqual([])
+      expect(oidcWrites(h)).toEqual([])
+    },
+  )
+
+  it('says what to do, and that nothing was changed', async () => {
+    const h = await configured()
+    h.fake.oidcConfig = {...h.fake.oidcConfig, oidc_client_id: 'someone-else'}
+    const message = await apply(h, 'operator', {oidcClientSecret: undefined}).then(
+      () => '',
+      (error: unknown) => (error instanceof Error ? error.message : String(error)),
+    )
+    expect(message).toContain('OIDC client config')
+    expect(message).toContain('Nothing was changed')
+    expect(message).not.toContain(OIDC_SECRET)
+  })
+
+  it.each(DRIFTS)('repairs %s in one write when the secret is given', async (field, patch) => {
+    const h = await configured()
+    h.fake.oidcConfig = {...h.fake.oidcConfig, ...patch}
+    const result = await apply(h, 'operator')
+    expect(result.writes).toEqual(['oidc config'])
+    const [written] = oidcWrites(h)
+    expect(written?.body).toMatchObject({oidc_client_secret: OIDC_SECRET})
+    expect((written?.body as Record<string, unknown>)[field]).not.toEqual(Object.values(patch)[0])
+    expect((await apply(h, 'operator', {oidcClientSecret: undefined})).writes).toEqual([])
+  })
+
+  it('declares every non-secret field it writes, so none is left at whatever the store had', async () => {
+    const h = harness()
+    await apply(h, 'root')
+    const [written] = oidcWrites(h)
+    expect(Object.keys(written?.body as Record<string, unknown>).toSorted()).toEqual([
+      'bound_issuer',
+      'default_role',
+      'jwks_ca_pem',
+      'jwks_url',
+      'jwt_supported_algs',
+      'jwt_validation_pubkeys',
+      'namespace_in_state',
+      'oidc_client_id',
+      'oidc_client_secret',
+      'oidc_discovery_ca_pem',
+      'oidc_discovery_url',
+      'oidc_response_mode',
+      'oidc_response_types',
+      'override_allowed_server_names',
+      'provider_config',
+    ])
+  })
+
+  it('never writes the config with an empty secret', async () => {
+    const h = await configured()
+    h.fake.oidcConfig = {...h.fake.oidcConfig, oidc_client_id: 'someone-else'}
+    await expect(apply(h, 'operator', {oidcClientSecret: ''})).rejects.toThrow('VAULT_OIDC_CLIENT_SECRET')
+    expect(oidcWrites(h)).toEqual([])
+  })
+
+  it('still needs the secret for --root, before any request', async () => {
+    for (const secret of [undefined, '']) {
+      const h = harness()
+      h.fake.issue('root')
+      await expect(applyConfiguration(config(), inputs({oidcClientSecret: secret}), 'root', h.deps)).rejects.toThrow(
+        'VAULT_OIDC_CLIENT_SECRET',
+      )
+      expect(h.fake.requests).toEqual([])
+    }
+  })
+
+  it('needs the secret for --rotate-oidc-secret, before any request, whoever runs it', async () => {
+    for (const kind of ['operator', 'root'] as const) {
+      const h = await configured()
+      h.fake.issue(kind)
+      await expect(
+        applyConfiguration(config(), inputs({oidcClientSecret: undefined, rotateOidcSecret: true}), kind, h.deps),
+      ).rejects.toThrow('VAULT_OIDC_CLIENT_SECRET')
+      expect(h.fake.requests, kind).toEqual([])
+    }
+  })
+})
+
 describe('applyConfiguration: MFA is in force before any operator login can exist', () => {
   const indexOf = (h: Harness, key: string): number =>
     h.fake.requests.findIndex(request => `${request.method} ${request.path}` === key)

@@ -11,7 +11,7 @@ import {beforeAll, describe, expect, it} from 'bun:test'
 
 import {applyConfiguration, createBaoApi, loadConfiguration} from '../../../../../apps/vault/src/configure'
 import {fakeSessionStore, sessionToken} from '../../lib/vault/__fixtures__/fakes'
-import {openSession} from '../../lib/vault/client'
+import {createTransport, openSession} from '../../lib/vault/client'
 import {readHosts, readSecret} from '../../lib/vault/secrets'
 import {signCertificate} from '../../lib/vault/ssh-cert'
 import {readStatusToken, statusTokenPath} from '../../lib/vault/status-token-file'
@@ -205,17 +205,36 @@ if (reason === undefined) {
         if (!opened.ok || opened.session.kind !== 'store') throw new Error('expected a status session')
         return signCertificate(opened.session.api, 'status', publicKeyText)
       }
+      /** Signs with a token string kept from before the revocation, not with whatever the file holds now. */
+      const signWith = (token: string) =>
+        signCertificate(
+          (method, path, body) => createTransport({origin: addr})(method, path, {token, body}),
+          'status',
+          publicKeyText,
+        )
+      const keepToken = (consumer: string) => {
+        const file = readStatusToken(statusTokenPath(home, consumer), new Date())
+        if (!file.ok) throw new Error(`expected the ${consumer} token file`)
+        return file.record
+      }
+
+      const survivor = keepToken('survivor')
       expect((await statusRead('survivor')).ok).toBe(true)
+      expect((await signWith(survivor.token)).ok).toBe(true)
       const revoked = await runStatusTokenRevoke({consumer: 'survivor'}, depsFor(holding(operator)))
       expect(revoked.ok, revoked.ok ? '' : revoked.message).toBe(true)
       expect(existsSync(statusTokenPath(home, 'survivor'))).toBe(false)
+      // By consumer: the token that was in the file is now refused, not merely missing from disk.
+      expect(await signWith(survivor.token)).toEqual({ok: false, reason: 'denied'})
 
-      const file = readStatusToken(statusTokenPath(home, 'workstation'), new Date())
-      if (!file.ok) throw new Error('expected the workstation token file')
+      const workstation = keepToken('workstation')
       expect((await statusRead('workstation')).ok).toBe(true)
-      const byAccessor = await runStatusTokenRevoke({accessor: file.record.accessor}, depsFor(holding(operator)))
+      expect((await signWith(workstation.token)).ok).toBe(true)
+      const byAccessor = await runStatusTokenRevoke({accessor: workstation.accessor}, depsFor(holding(operator)))
       expect(byAccessor.ok, byAccessor.ok ? '' : byAccessor.message).toBe(true)
       expect(existsSync(statusTokenPath(home, 'workstation'))).toBe(false)
+      // By accessor: the same.
+      expect(await signWith(workstation.token)).toEqual({ok: false, reason: 'denied'})
     })
 
     it('refuses to revoke an operator accessor through status-token revoke, and treats a gone accessor as gone', async () => {

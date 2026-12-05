@@ -13,11 +13,11 @@
 //
 // The same shape lives in apps/traces/server/provision.ts. This is the second copy; extract a shared module on the third.
 
-import type {MaterializedIdentity, SshExecOptions} from '@marcusrbrown/infra-shared/server/droplet-helpers'
+import type {MaterializedIdentity} from '@marcusrbrown/infra-shared/server/droplet-helpers'
 
 import {chmodSync, mkdtempSync, rmSync} from 'node:fs'
 import {join} from 'node:path'
-import {ssh, SSH_CONTROL_PERSIST} from '@marcusrbrown/infra-shared/server/droplet-helpers'
+import {SSH_CONTROL_PERSIST} from '@marcusrbrown/infra-shared/server/droplet-helpers'
 
 export interface RunResult {
   exitCode: number
@@ -50,29 +50,68 @@ export const spawnRunner: Runner = async (argv, options) => {
 /** Runs a remote command (one string, run by the remote shell) with an optional stdin payload. */
 export type RemoteExec = (command: string, stdin?: string) => Promise<RunResult>
 
-/** Options for every remote step of one run: the identity (if any) and the one shared control socket. */
-function remoteSshOptions(identityFile: string | undefined, controlPath: string): SshExecOptions {
-  return {...(identityFile ? {identityFile} : {}), control: {path: controlPath, persist: SSH_CONTROL_PERSIST}}
+export interface SshTarget {
+  /** A DNS name or an IPv4 address. Checked before it reaches an argv. */
+  host: string
+  user: string
+  /** Private-key file for CI. Unset where the agent carries the identity. */
+  identityFile: string | undefined
+  /** Socket every step shares, so one TCP and auth handshake serves the whole run. */
+  controlPath: string
+  /** The pinned host keys. In CI the workflow copies them to `~/.ssh/known_hosts`, so this is unset there. */
+  knownHostsFile: string | undefined
 }
 
-/** Every step goes through the control socket at `controlPath`, so the whole run is one SSH connection. */
-export function createRemoteExec(
-  run: Runner,
-  host: string,
-  user: string,
-  identityFile: string | undefined,
-  controlPath: string,
-): RemoteExec {
-  return async (command, stdin) => {
-    const argv = ssh(host, command, user, remoteSshOptions(identityFile, controlPath))
-    return stdin === undefined ? run(argv) : run(argv, {stdin})
-  }
+const SSH_HOST_RE = /^[a-z\d][a-z\d.-]*$/i
+
+function assertSshHost(host: string): void {
+  // A host starting with `-` is read by ssh as an option (`-oProxyCommand=` runs a local command).
+  if (!SSH_HOST_RE.test(host)) throw new Error('Invalid SSH host: expected a DNS name or an IPv4 address')
+}
+
+/**
+ * Host keys are always checked (`StrictHostKeyChecking=yes`): the run that initialises the store carries its share and
+ * root token over this connection, so a key that is not pinned must stop it, not be accepted on first use.
+ */
+function baseSshArgs(target: SshTarget): string[] {
+  return [
+    ...(target.identityFile === undefined ? [] : ['-i', target.identityFile, '-o', 'IdentitiesOnly=yes']),
+    '-o',
+    'BatchMode=yes',
+    '-o',
+    'StrictHostKeyChecking=yes',
+    '-o',
+    'ConnectTimeout=10',
+    '-o',
+    'ServerAliveInterval=30',
+    ...(target.knownHostsFile === undefined ? [] : ['-o', `UserKnownHostsFile=${target.knownHostsFile}`]),
+    '-o',
+    'ControlMaster=auto',
+    '-o',
+    `ControlPath=${target.controlPath}`,
+    '-o',
+    `ControlPersist=${SSH_CONTROL_PERSIST}`,
+  ]
+}
+
+/** The ssh argv for one remote command. The host is validated; the command is a fixed script, never a secret. */
+export function sshArgv(target: SshTarget, command: string): string[] {
+  assertSshHost(target.host)
+  return ['ssh', ...baseSshArgs(target), `${target.user}@${target.host}`, command]
 }
 
 /** `ssh -O exit` through the same socket, with the same options as the steps; it opens no new connection. */
-export function closeMasterArgv(host: string, user: string, identityFile: string | undefined, controlPath: string) {
-  const argv = ssh(host, 'unused', user, remoteSshOptions(identityFile, controlPath))
-  return [...argv.slice(0, -2), '-O', 'exit', `${user}@${host}`]
+export function closeMasterArgv(target: SshTarget): string[] {
+  assertSshHost(target.host)
+  return ['ssh', ...baseSshArgs(target), '-O', 'exit', `${target.user}@${target.host}`]
+}
+
+/** Every step goes through the control socket in `target`, so the whole run is one SSH connection. */
+export function createRemoteExec(run: Runner, target: SshTarget): RemoteExec {
+  return async (command, stdin) => {
+    const argv = sshArgv(target, command)
+    return stdin === undefined ? run(argv) : run(argv, {stdin})
+  }
 }
 
 export interface ControlDir {
@@ -102,24 +141,29 @@ export interface RemoteDeps {
  */
 export async function withRemote<T>(
   deps: RemoteDeps,
-  input: {privateKey: string | undefined; remoteUser: string},
+  input: {privateKey: string | undefined; remoteUser: string; knownHostsFile?: string | undefined},
   host: string,
-  fn: (exec: RemoteExec, identityFile: string | undefined) => Promise<T>,
+  fn: (exec: RemoteExec, target: SshTarget) => Promise<T>,
 ): Promise<T> {
   const control = deps.makeControlDir()
-  const controlPath = join(control.path, 'cm')
   let identity: MaterializedIdentity | undefined
-  let started = false
+  let target: SshTarget | undefined
   try {
     identity =
       input.privateKey && input.privateKey.trim().length > 0 ? deps.materializeIdentity(input.privateKey) : undefined
-    started = true
-    return await fn(createRemoteExec(deps.run, host, input.remoteUser, identity?.path, controlPath), identity?.path)
+    target = {
+      host,
+      user: input.remoteUser,
+      identityFile: identity?.path,
+      controlPath: join(control.path, 'cm'),
+      knownHostsFile: input.knownHostsFile,
+    }
+    return await fn(createRemoteExec(deps.run, target), target)
   } finally {
-    if (started) {
+    if (target !== undefined) {
       try {
         // Finds no master when no step got as far as connecting; that is fine, it opens no connection.
-        await deps.run(closeMasterArgv(host, input.remoteUser, identity?.path, controlPath))
+        await deps.run(closeMasterArgv(target))
       } catch {
         // The master also exits on its own after ControlPersist.
       }

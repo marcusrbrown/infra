@@ -1,4 +1,4 @@
-import type {Runner, RunOptions, RunResult} from './remote'
+import type {Runner, RunOptions, RunResult, SshTarget} from './remote'
 
 import {describe, expect, it} from 'bun:test'
 
@@ -77,10 +77,18 @@ describe('expectSentinel', () => {
   })
 })
 
+const TARGET: SshTarget = {
+  host: '203.0.113.10',
+  user: 'root',
+  identityFile: undefined,
+  controlPath: '/tmp/vt-cm-x/cm',
+  knownHostsFile: undefined,
+}
+
 describe('createRemoteExec', () => {
   it('shares one control master and sends stdin outside argv', async () => {
     const {run, calls} = recorder()
-    const exec = createRemoteExec(run, '203.0.113.10', 'root', '/tmp/key', '/tmp/vt-cm-x/cm')
+    const exec = createRemoteExec(run, {...TARGET, identityFile: '/tmp/key'})
 
     await exec('echo hi', 'secret-bytes')
 
@@ -93,15 +101,37 @@ describe('createRemoteExec', () => {
     expect(call?.options).toEqual({stdin: 'secret-bytes'})
   })
 
+  it('never accepts a host key on first use: the key must already be pinned', async () => {
+    const {run, calls} = recorder()
+    await createRemoteExec(run, TARGET)('true')
+    expect(calls[0]?.argv).toContain('StrictHostKeyChecking=yes')
+    expect(calls[0]?.argv.join(' ')).not.toContain('accept-new')
+  })
+
+  it('reads the pinned keys from the given file, and from the default known_hosts when none is given', async () => {
+    const {run, calls} = recorder()
+    await createRemoteExec(run, {...TARGET, knownHostsFile: '/repo/.github/known_hosts'})('true')
+    await createRemoteExec(run, TARGET)('true')
+    expect(calls[0]?.argv).toContain('UserKnownHostsFile=/repo/.github/known_hosts')
+    expect(calls[1]?.argv.join(' ')).not.toContain('UserKnownHostsFile')
+  })
+
   it('sends no options at all when there is no stdin, and no identity flags when the agent is used', async () => {
     const {run, calls} = recorder()
-    await createRemoteExec(run, '203.0.113.10', 'root', undefined, '/tmp/vt-cm-x/cm')('true')
+    await createRemoteExec(run, TARGET)('true')
     expect(calls[0]?.options).toBeUndefined()
     expect(calls[0]?.argv).not.toContain('-i')
   })
 
+  it('refuses a host ssh would read as an option, before any argv is built', async () => {
+    const {run, calls} = recorder()
+    const exec = createRemoteExec(run, {...TARGET, host: '-oProxyCommand=touch-pwned'})
+    await expect(exec('true')).rejects.toThrow('Invalid SSH host')
+    expect(calls).toHaveLength(0)
+  })
+
   it('closes the master with ssh -O exit through the same socket', () => {
-    const argv = closeMasterArgv('203.0.113.10', 'root', undefined, '/tmp/vt-cm-x/cm')
+    const argv = closeMasterArgv(TARGET)
     expect(argv.slice(-3)).toEqual(['-O', 'exit', 'root@203.0.113.10'])
     expect(argv).toContain('ControlPath=/tmp/vt-cm-x/cm')
   })
@@ -136,7 +166,7 @@ describe('managedFileScript', () => {
 
   it('reports whether the file changed, passing the content as stdin only', async () => {
     const {run, calls} = recorder(() => ok('VAULT_FILE_CHANGED\n'))
-    const exec = createRemoteExec(run, '203.0.113.10', 'root', undefined, '/tmp/vt-cm-x/cm')
+    const exec = createRemoteExec(run, TARGET)
     const changed = await applyManagedFile(exec, {path: '/opt/vault/.env', mode: '0600', content: 'TOKEN=hunter2\n'})
     expect(changed).toBe(true)
     expect(calls[0]?.options?.stdin).toBe('TOKEN=hunter2\n')
@@ -146,7 +176,7 @@ describe('managedFileScript', () => {
 
   it('fails closed when the host answers with something else', async () => {
     const {run} = recorder(() => ok('huh\n'))
-    const exec = createRemoteExec(run, '203.0.113.10', 'root', undefined, '/tmp/vt-cm-x/cm')
+    const exec = createRemoteExec(run, TARGET)
     await expect(applyManagedFile(exec, {path: '/opt/vault/x', mode: '0644', content: ''})).rejects.toThrow(
       'unrecognised answer',
     )

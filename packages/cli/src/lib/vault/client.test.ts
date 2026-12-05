@@ -125,6 +125,120 @@ describe('openSession: operator tier', () => {
   })
 })
 
+describe('openSession: renewal on release', () => {
+  const operator = (store: ReturnType<typeof fakeStore>, session = fakeSessionStore(), extra: {renew?: boolean} = {}) =>
+    openSession(
+      {tier: 'operator', command: 'gateway deploy', ...extra},
+      {env: {}, fetch: store.fetch, session: session.store, home, now: () => NOW},
+    )
+
+  it('renews the released token after Touch ID, so the session slides, and writes nothing back to the Keychain', async () => {
+    const store = fakeStore({
+      'POST auth/token/renew-self': {status: 200, body: {auth: {lease_duration: 3600, renewable: true}}},
+    })
+    const session = fakeSessionStore()
+    const outcome = await operator(store, session)
+    expect(outcome.ok && outcome.session.kind === 'store' ? outcome.session.renewal : undefined).toEqual({
+      state: 'renewed',
+      seconds: 3600,
+    })
+    expect(store.renewals).toHaveLength(1)
+    expect(store.renewals[0]?.token).toBe(SESSION_TOKEN_TEXT)
+    // Touch ID first, and renewal leaves the token string alone, so the helper stores nothing.
+    expect(session.calls).toEqual(['release'])
+  })
+
+  it('does not error at the 8-hour maximum: the renewal is capped, and the session says it is nearly over', async () => {
+    const store = fakeStore({
+      'POST auth/token/renew-self': {status: 200, body: {auth: {lease_duration: 240, renewable: true}}},
+    })
+    const outcome = await operator(store)
+    if (!outcome.ok || outcome.session.kind !== 'store') throw new Error('expected a store session')
+    expect(outcome.session.renewal).toEqual({state: 'renewed', seconds: 240})
+    expect(outcome.session.warning).toContain('4 minutes')
+    expect(outcome.session.warning).toContain('infra login')
+  })
+
+  it('says nothing about the session when plenty of time is left', async () => {
+    const outcome = await operator(fakeStore({}))
+    expect(outcome.ok && outcome.session.kind === 'store' ? outcome.session.warning : 'x').toBeUndefined()
+  })
+
+  it.each([
+    ['a 403', {status: 403, body: {errors: ['permission denied']}}],
+    ['a 400 (not renewable)', {status: 400, body: {errors: ['token is not renewable']}}],
+    ['a 500', {status: 500}],
+  ] as const)('keeps using the token when the renewal gets %s, and the command still runs', async (_name, reply) => {
+    const store = fakeStore({
+      'POST auth/token/renew-self': reply,
+      'GET kv/data/config/hosts': {status: 200, body: {data: {data: {}}}},
+    })
+    const outcome = await operator(store)
+    if (!outcome.ok || outcome.session.kind !== 'store') throw new Error('expected a store session')
+    expect(outcome.session.renewal).toEqual({state: 'failed'})
+    expect((await outcome.session.api('GET', 'kv/data/config/hosts')).kind).toBe('reply')
+    expect(store.calls[0]?.token).toBe(SESSION_TOKEN_TEXT)
+  })
+
+  it('keeps using the token when the store cannot be reached for the renewal', async () => {
+    const outcome = await openSession(
+      {tier: 'operator', command: 'gateway deploy'},
+      {env: {}, fetch: unreachableFetch, session: fakeSessionStore().store, home, now: () => NOW},
+    )
+    expect(outcome.ok && outcome.session.kind === 'store' ? outcome.session.renewal : undefined).toEqual({
+      state: 'failed',
+    })
+  })
+
+  it("gives the `infra login` guidance once the token has expired: the command's own call is refused", async () => {
+    const store = fakeStore({
+      'POST auth/token/renew-self': {status: 403},
+      'GET kv/data/config/hosts': {status: 403},
+    })
+    const outcome = await operator(store)
+    if (!outcome.ok || outcome.session.kind !== 'store') throw new Error('expected a store session')
+    const reply = await outcome.session.api('GET', 'kv/data/config/hosts')
+    expect(describeReply(reply, 'operator', 'read the hosts')).toContain('infra login')
+  })
+
+  it('renews nothing when the command ends the session', async () => {
+    const store = fakeStore({})
+    const outcome = await operator(store, fakeSessionStore(), {renew: false})
+    expect(outcome.ok && outcome.session.kind === 'store' ? outcome.session.renewal : undefined).toEqual({
+      state: 'skipped',
+    })
+    expect(store.renewals).toEqual([])
+  })
+
+  it('never renews the status token, which is not renewable', async () => {
+    writeToken('workstation', 60)
+    const store = fakeStore({})
+    const outcome = await openSession(
+      {tier: 'status', command: 'status'},
+      {env: {}, fetch: store.fetch, session: fakeSessionStore().store, home, now: () => NOW},
+    )
+    expect(outcome.ok && outcome.session.kind === 'store' ? outcome.session.renewal : undefined).toEqual({
+      state: 'skipped',
+    })
+    expect(store.renewals).toEqual([])
+  })
+
+  it('does not renew on a presence refusal: no token, no request', async () => {
+    const store = fakeStore({})
+    await openSession(
+      {tier: 'operator', command: 'x'},
+      {
+        env: {},
+        fetch: store.fetch,
+        session: fakeSessionStore({release: refusal('denied')}).store,
+        home,
+        now: () => NOW,
+      },
+    )
+    expect(store.renewals).toEqual([])
+  })
+})
+
 describe('openSession: bind', () => {
   it('sends a request with another token, so a new token can be proven before it is handed on', async () => {
     const store = fakeStore({'GET kv/data/config/hosts': {status: 200, body: {data: {data: {}}}}})

@@ -93,7 +93,16 @@ export interface SessionRequest {
   target?: string | undefined
   /** Which status token file the status tier reads. Default `workstation`. */
   consumer?: string | undefined
+  /** Renew the operator token after releasing it. A command that ends the session passes `false`. Default `true`. */
+  renew?: boolean | undefined
 }
+
+/**
+ * What the renewal on release did. `renewed` carries the new remaining lifetime. `failed` is a refused or unreachable
+ * renewal: the token is used as it is, and a token that has really expired is refused by the command's own request.
+ * `skipped` is a tier or command that does not renew.
+ */
+export type Renewal = {state: 'renewed'; seconds: number} | {state: 'failed'} | {state: 'skipped'}
 
 export interface StoreSession {
   kind: 'store'
@@ -103,7 +112,9 @@ export interface StoreSession {
   api: VaultApi
   /** The same transport with another token, to prove a token just issued before it is handed on. */
   bind: (token: string) => VaultApi
-  /** Set when the status token has 14 days or less left. */
+  /** The renewal on release. Only the operator tier renews. */
+  renewal: Renewal
+  /** Set when the status token has 14 days or less left, or the operator session has under ten minutes left. */
   warning?: string | undefined
 }
 
@@ -129,9 +140,26 @@ export interface ClientDeps {
   timeoutMs?: number | undefined
 }
 
+const RENEW_TIMEOUT_MS = 5000
+const NEARLY_OVER_SECONDS = 600
+
 const LOGIN_GUIDANCE = 'Run `infra login`.'
 const STATUS_TOKEN_GUIDANCE =
   'Run `infra login`, then `infra auth status-token issue` to create one. Status commands need no prompt once it exists.'
+
+/**
+ * Slides the session: every release is followed by `auth/token/renew-self`, which resets the token's remaining lifetime
+ * to its TTL, capped by its maximum (8 hours from login). Renewal keeps the token string, so the Keychain item is not
+ * rewritten. It is best effort by design: a refused or unreachable renewal never stops the command, because a token that
+ * is still valid works as it is, and one that has expired is refused by the command's own request, with `infra login`
+ * guidance. Renewing on every release (not only below half the TTL) costs no lookup request and has no threshold to tune.
+ */
+async function renewSession(transport: Transport, token: string): Promise<Renewal> {
+  const reply = await transport('POST', 'auth/token/renew-self', {token})
+  if (reply.kind !== 'reply' || reply.status !== 200) return {state: 'failed'}
+  const seconds = (reply.body as {auth?: {lease_duration?: unknown}} | null)?.auth?.lease_duration
+  return typeof seconds === 'number' && seconds > 0 ? {state: 'renewed', seconds} : {state: 'failed'}
+}
 
 export async function openSession(request: SessionRequest, deps: ClientDeps = {}): Promise<SessionOutcome> {
   const env = deps.env ?? process.env
@@ -163,9 +191,32 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
       }
       return {ok: false, reason: 'helper', message: `${failure.message} Nothing was sent.`}
     }
+    const renewal =
+      request.renew === false
+        ? ({state: 'skipped'} as const)
+        : await renewSession(
+            createTransport({
+              origin,
+              fetch: deps.fetch,
+              timeoutMs: Math.min(deps.timeoutMs ?? RENEW_TIMEOUT_MS, RENEW_TIMEOUT_MS),
+            }),
+            released.token,
+          )
+    const warning =
+      renewal.state === 'renewed' && renewal.seconds <= NEARLY_OVER_SECONDS
+        ? `The operator session ends in about ${Math.max(1, Math.round(renewal.seconds / 60))} minutes: it has reached its maximum lifetime and cannot be extended. Run \`infra login\` again.`
+        : undefined
     return {
       ok: true,
-      session: {kind: 'store', tier: 'operator', token: released.token, api: bind(released.token), bind},
+      session: {
+        kind: 'store',
+        tier: 'operator',
+        token: released.token,
+        api: bind(released.token),
+        bind,
+        renewal,
+        ...(warning === undefined ? {} : {warning}),
+      },
     }
   }
 
@@ -204,6 +255,7 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
       token: file.record.token,
       api: bind(file.record.token),
       bind,
+      renewal: {state: 'skipped'},
       ...(warning === undefined ? {} : {warning}),
     },
   }

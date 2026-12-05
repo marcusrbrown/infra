@@ -143,6 +143,12 @@ describe('runRevokeAll', () => {
     expect(network.calls()).toBe(0)
   })
 
+  it('does not renew the session it is about to end', async () => {
+    const h = harness()
+    await runRevokeAll(h.deps)
+    expect(h.store.renewals).toEqual([])
+  })
+
   it('mentions the host snapshot token, which the sweep revokes too', async () => {
     const result = await runRevokeAll(harness().deps)
     expect(result.message).toContain('snapshot')

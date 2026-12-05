@@ -30,6 +30,8 @@ export type RouteHandler = FakeReply | ((call: RecordedCall) => FakeReply | Prom
  */
 export function fakeStore(routes: Record<string, RouteHandler>) {
   const calls: RecordedCall[] = []
+  /** Session renewals on release (`auth/token/renew-self`) are recorded here, apart from the command's own calls. */
+  const renewals: RecordedCall[] = []
   const unrouted: string[] = []
   const handlers = new Map(Object.entries(routes))
 
@@ -46,8 +48,14 @@ export function fakeStore(routes: Record<string, RouteHandler>) {
       token: headers.get('x-vault-token') ?? undefined,
       body: typeof init?.body === 'string' && init.body !== '' ? JSON.parse(init.body) : undefined,
     }
-    calls.push(call)
+    const renewal = path === 'auth/token/renew-self' && method === 'POST'
+    ;(renewal ? renewals : calls).push(call)
     const handler = handlers.get(`${method} ${path}`)
+    if (renewal && handler === undefined) {
+      return new Response(JSON.stringify({auth: {client_token: '', lease_duration: 3600, renewable: true}}), {
+        status: 200,
+      })
+    }
     if (handler === undefined) {
       unrouted.push(`${method} ${path}`)
       return new Response(JSON.stringify({errors: ['no route']}), {status: 404})
@@ -56,7 +64,7 @@ export function fakeStore(routes: Record<string, RouteHandler>) {
     return new Response(reply.body === undefined ? null : JSON.stringify(reply.body), {status: reply.status})
   }
 
-  return {fetch, calls, unrouted, set: (key: string, handler: RouteHandler) => handlers.set(key, handler)}
+  return {fetch, calls, renewals, unrouted, set: (key: string, handler: RouteHandler) => handlers.set(key, handler)}
 }
 
 /** A fetch that cannot reach the store. */

@@ -1,4 +1,15 @@
-import {chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync} from 'node:fs'
+import {
+  closeSync,
+  existsSync,
+  fchmodSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+} from 'node:fs'
 import {dirname, join} from 'node:path'
 import {z} from 'zod'
 
@@ -64,18 +75,74 @@ export function readStatusToken(path: string, now: Date): ReadStatusToken {
   return {ok: true, record: parsed.data}
 }
 
+/** The file operations a write uses. A test replaces them to make one step fail. */
+export interface FsIo {
+  openSync: (path: string, flags: string, mode: number) => number
+  writeSync: (fd: number, text: string) => unknown
+  fchmodSync: (fd: number, mode: number) => void
+  closeSync: (fd: number) => void
+  renameSync: (from: string, to: string) => void
+  unlinkSync: (path: string) => void
+}
+
+const nodeIo: FsIo = {openSync, writeSync, fchmodSync, closeSync, renameSync, unlinkSync}
+
+/**
+ * Creates `target` exclusively (`wx`) and writes the body. If the create fails there is nothing of ours to clean up,
+ * and an existing file is never touched. If the create succeeds and a later step fails, the file is ours (the exclusive
+ * create proves it) and is removed, so a failed write leaves no partial token behind.
+ */
+function createExclusive(io: FsIo, target: string, body: string): void {
+  const fd = io.openSync(target, 'wx', 0o600)
+  let closed = false
+  try {
+    io.fchmodSync(fd, 0o600)
+    io.writeSync(fd, body)
+    closed = true
+    io.closeSync(fd)
+  } catch (error) {
+    if (!closed) {
+      try {
+        io.closeSync(fd)
+      } catch {
+        // The original error is the one to report.
+      }
+    }
+    removeQuietly(io, target)
+    throw error
+  }
+}
+
+/** Removes a file this call created. A failure to remove it must not hide the error that made it necessary. */
+function removeQuietly(io: FsIo, target: string): void {
+  try {
+    io.unlinkSync(target)
+  } catch {
+    // Reported by the caller's own error.
+  }
+}
+
 /**
  * Writes the record 0600 in a 0700 directory. Without `replace` an existing file is an error and stays as it was. With
  * it the new file is written beside the old one and renamed over it, so a reader never sees a half-written token.
+ *
+ * A failed write removes the file this call created (the destination without `replace`, the temporary file with it) and
+ * never anything else: a file that existed before, or that another process created, is left alone, and with `replace`
+ * the destination is untouched until the rename succeeds.
  */
-export function writeStatusToken(path: string, record: StatusTokenRecord, options: {replace: boolean}): void {
+export function writeStatusToken(
+  path: string,
+  record: StatusTokenRecord,
+  options: {replace: boolean; io?: FsIo},
+): void {
+  const io = options.io ?? nodeIo
   const checked = recordSchema.parse(record)
   const directory = dirname(path)
   mkdirSync(directory, {recursive: true, mode: 0o700})
   const body = `${JSON.stringify(checked, undefined, 2)}\n`
   if (!options.replace) {
     try {
-      writeFileSync(path, body, {flag: 'wx', mode: 0o600})
+      createExclusive(io, path, body)
     } catch (error) {
       if ((error as {code?: string}).code === 'EEXIST') {
         throw new Error(`${path} already exists. Pass --replace to rotate it.`)
@@ -85,9 +152,13 @@ export function writeStatusToken(path: string, record: StatusTokenRecord, option
     return
   }
   const temporary = `${path}.${crypto.randomUUID()}.tmp`
-  writeFileSync(temporary, body, {flag: 'wx', mode: 0o600})
-  chmodSync(temporary, 0o600)
-  renameSync(temporary, path)
+  createExclusive(io, temporary, body)
+  try {
+    io.renameSync(temporary, path)
+  } catch (error) {
+    removeQuietly(io, temporary)
+    throw error
+  }
 }
 
 /** The warning the client and `status` print when 14 days or less remain. Absent when more remain. */

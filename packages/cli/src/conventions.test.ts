@@ -2503,6 +2503,46 @@ describe('per-app deploy workflows: each has its own workflow-level concurrency 
   }
 })
 
+type PathsFilterQuantifier = 'every' | 'some'
+
+interface PathsFilterSpec {
+  quantifier: PathsFilterQuantifier
+  patterns: string[]
+}
+
+// Reads the `keeweb_nginx` patterns and the step's `predicate-quantifier` from deploy.yaml.
+async function keewebNginxFilter(): Promise<PathsFilterSpec> {
+  const text = await Bun.file(resolve(REPO_ROOT, '.github/workflows/deploy.yaml')).text()
+  const parsed: unknown = parseYaml(text)
+  const jobs = isRecord(parsed) && isRecord(parsed.jobs) ? parsed.jobs : {}
+  const filterStep = stepsOf(jobs['detect-changes']).find(step => step.id === 'filter')
+  const stepWith = isRecord(filterStep?.with) ? filterStep.with : {}
+  if (typeof stepWith.filters !== 'string') throw new Error('Detect changed paths step has no string `filters`')
+  const quantifier = stepWith['predicate-quantifier'] ?? 'some'
+  if (quantifier !== 'every' && quantifier !== 'some')
+    throw new Error(`unsupported predicate-quantifier: ${quantifier}`)
+  const nginx = (parseYaml(stepWith.filters) as Record<string, unknown>).keeweb_nginx
+  if (!Array.isArray(nginx)) throw new Error('keeweb_nginx filter is missing')
+  return {quantifier, patterns: nginx.map(String)}
+}
+
+// Mirrors dorny/paths-filter's per-file predicate: `every` requires all patterns to match one file, `some`
+// requires any. Globs go through Bun.Glob (picomatch is only a transitive dependency here); negated `!`
+// patterns are not modelled, so they throw rather than pass silently.
+function pathsFilterMatchesFile({quantifier, patterns}: PathsFilterSpec, file: string): boolean {
+  const matches = patterns.map(pattern => {
+    if (pattern.startsWith('!')) throw new Error(`negated pattern not modelled: ${pattern}`)
+    return new Bun.Glob(pattern).match(file)
+  })
+  return quantifier === 'every' ? matches.every(Boolean) : matches.some(Boolean)
+}
+
+function nginxFilesInstalledByDeployScript(): string[] {
+  const script = readFileSync(resolve(REPO_ROOT, 'apps/keeweb/deploy.sh'), 'utf8')
+  const installed = [...script.matchAll(/^\s*scp\s+"\$DEPLOY_DIR\/([^"/]+\.conf)"/gm)].map(match => match[1] ?? '')
+  return [...new Set(installed)].sort()
+}
+
 // Inside a reusable workflow `github.event_name` is the caller's event, never `workflow_call`, so the
 // nginx step must key off `inputs.deploy_nginx` (issue #1651).
 describe('deploy-keeweb.yaml: nginx step condition', () => {
@@ -2561,6 +2601,51 @@ describe('deploy-keeweb.yaml: nginx step condition', () => {
     const withInputs = isRecord(job) && isRecord(job.with) ? job.with : {}
     expect(job).toMatchObject({uses: './.github/workflows/deploy-keeweb.yaml'})
     expect(String(withInputs.deploy_nginx)).toContain('needs.detect-changes.outputs.keeweb_nginx')
+  })
+
+  // `deploy.sh --nginx` is the only path that installs nginx files, so a change to any of them must make the
+  // `keeweb_nginx` paths-filter true. This evaluates the filter the way dorny/paths-filter does (per changed
+  // file, with the step's `predicate-quantifier`) instead of checking list membership: under `every`, two
+  // exact filenames can never both match one file, so such a list would never fire.
+  describe('deploy.yaml keeweb_nginx filter', () => {
+    it('installs exactly the .conf files that live in apps/keeweb/config', () => {
+      const configConfs = readdirSync(resolve(REPO_ROOT, 'apps/keeweb/config'))
+        .filter(name => name.endsWith('.conf'))
+        .sort()
+      expect(nginxFilesInstalledByDeployScript()).toEqual(configConfs)
+      expect(configConfs.length).toBeGreaterThan(1)
+    })
+
+    it('is true when any single nginx file deploy.sh --nginx installs changes', async () => {
+      const filter = await keewebNginxFilter()
+      for (const name of nginxFilesInstalledByDeployScript()) {
+        expect([name, pathsFilterMatchesFile(filter, `apps/keeweb/config/${name}`)]).toEqual([name, true])
+      }
+    })
+
+    it('is false for content-only paths', async () => {
+      const filter = await keewebNginxFilter()
+      for (const file of [
+        'apps/keeweb/config/config.json',
+        'apps/keeweb/dist/index.html',
+        'apps/keeweb/dist/kw.igg.ms.conf',
+        'apps/keeweb/deploy.sh',
+      ]) {
+        expect([file, pathsFilterMatchesFile(filter, file)]).toEqual([file, false])
+      }
+    })
+
+    it('would reject the former two-entry list under the every quantifier', async () => {
+      const {quantifier} = await keewebNginxFilter()
+      expect(quantifier).toBe('every')
+      const twoEntries: PathsFilterSpec = {
+        quantifier,
+        patterns: nginxFilesInstalledByDeployScript().map(name => `apps/keeweb/config/${name}`),
+      }
+      for (const name of nginxFilesInstalledByDeployScript()) {
+        expect(pathsFilterMatchesFile(twoEntries, `apps/keeweb/config/${name}`)).toBe(false)
+      }
+    })
   })
 })
 

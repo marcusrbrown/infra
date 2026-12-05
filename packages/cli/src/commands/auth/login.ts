@@ -63,13 +63,40 @@ export type LoginResult = {ok: true; summary: string} | {ok: false; message: str
 const WRONG_CODE =
   'The authenticator code was refused, and no session was created. A code works once, within its 30-second window: wait for the next code from your authenticator, then run `infra login` again. Your previous session is unchanged.'
 
-async function defaultOpenBrowser(url: string): Promise<boolean> {
-  const opener = getOpenerCommand()
-  if (!Bun.which(opener)) return false
-  // Fire and forget: `xdg-open` can block until the browser closes.
-  Bun.spawn([opener, url], {stdout: 'ignore', stderr: 'ignore'})
-  return true
+export interface OpenerDeps {
+  env: Record<string, string | undefined>
+  which: (command: string) => string | null
+  spawn: (command: string[], options: {env: Record<string, string>}) => void
+  opener: string
 }
+
+/**
+ * Opens a URL in the default browser. The launcher runs with PATH, HOME and (when set) LANG only: it has no use for the
+ * operator's tokens, cloud keys or agent socket, and the sign-in URL it opens is the one place a browser is involved.
+ */
+export function createBrowserOpener(deps: OpenerDeps): (url: string) => Promise<boolean> {
+  return async url => {
+    if (!deps.which(deps.opener)) return false
+    const {PATH: path, HOME: home, LANG: lang} = deps.env
+    const env: Record<string, string> = {}
+    if (path !== undefined && path !== '') env.PATH = path
+    if (home !== undefined && home !== '') env.HOME = home
+    if (lang !== undefined && lang !== '') env.LANG = lang
+    deps.spawn([deps.opener, url], {env})
+    return true
+  }
+}
+
+const defaultOpenBrowser = (url: string): Promise<boolean> =>
+  createBrowserOpener({
+    env: process.env,
+    which: command => Bun.which(command),
+    // Fire and forget: `xdg-open` can block until the browser closes.
+    spawn: (command, options) => {
+      Bun.spawn(command, {env: options.env, stdout: 'ignore', stderr: 'ignore'})
+    },
+    opener: getOpenerCommand(),
+  })(url)
 
 /** The state the store embedded in the sign-in URL, when the URL is one the operator's browser may be sent to. */
 function parseSignInUrl(raw: unknown, storeOrigin: string): {url: string; state: string} | undefined {
@@ -106,8 +133,20 @@ function parseMfaRequirement(auth: unknown): MfaMethod | undefined {
   return undefined
 }
 
-async function revokeQuietly(request: Transport, token: string): Promise<void> {
-  await request('POST', 'auth/token/revoke-self', {token})
+/**
+ * Ends a token that must not be kept. Only a 200 or 204 confirms it; a 403, a 5xx or a lost connection leaves a token
+ * that may still be valid, and the caller says so with the accessor.
+ */
+async function revokeIssued(request: Transport, token: string): Promise<boolean> {
+  const reply = await request('POST', 'auth/token/revoke-self', {token})
+  return reply.kind === 'reply' && (reply.status === 200 || reply.status === 204)
+}
+
+/** What to tell the operator about a token that was issued by mistake: revoked, or the accessor to end it by. */
+function describeCleanup(confirmed: boolean, accessor: unknown, revokedText: string): string {
+  if (confirmed) return revokedText
+  const named = typeof accessor === 'string' && accessor !== '' ? `accessor ${accessor}` : 'accessor unknown'
+  return `Cleanup: revoke unconfirmed (${named}); the token may still be valid, and \`infra auth revoke-all\` ends it.`
 }
 
 function minutes(seconds: unknown): string {
@@ -177,6 +216,8 @@ export async function runLogin(deps: LoginDeps = {}): Promise<LoginResult> {
       }
     }
 
+    // Only the callback for this sign-in may end the wait: a stale tab from an earlier attempt must not take its place.
+    listener.arm(signIn.state)
     deps.announce?.(`Opening your browser to sign in. If it does not open, visit:\n${signIn.url}`)
     await (deps.openBrowser ?? defaultOpenBrowser)(signIn.url)
     const arrived = await listener.wait()
@@ -213,11 +254,11 @@ export async function runLogin(deps: LoginDeps = {}): Promise<LoginResult> {
     // The real store sends `client_token: ""` beside an MFA requirement, so only a non-empty token is a token.
     if (typeof callbackAuth?.client_token === 'string' && callbackAuth.client_token !== '') {
       // MFA is enforced on this mount. A token with no code step means the enforcement is gone: do not keep it.
-      await revokeQuietly(request, callbackAuth.client_token)
+      const revoked = await revokeIssued(request, callbackAuth.client_token)
+      const accessor = (callbackAuth as {accessor?: unknown}).accessor
       return {
         ok: false,
-        message:
-          'The store issued a token without asking for the authenticator code. The token was revoked and not stored: check the login MFA enforcement with `vault configure`.',
+        message: `The store issued a token without asking for the authenticator code. It was not stored. ${describeCleanup(revoked, accessor, 'The token was revoked and not stored.')} Check the login MFA enforcement with \`vault configure\`.`,
       }
     }
     const method = parseMfaRequirement(callbackAuth)
@@ -238,7 +279,9 @@ export async function runLogin(deps: LoginDeps = {}): Promise<LoginResult> {
     })
     if (validated.kind !== 'reply') return {ok: false, message: describeReply(validated, 'operator', 'check the code')}
     const auth = (
-      validated.body as {auth?: {client_token?: unknown; policies?: unknown; lease_duration?: unknown}} | null
+      validated.body as {
+        auth?: {client_token?: unknown; policies?: unknown; lease_duration?: unknown; accessor?: unknown}
+      } | null
     )?.auth
     if (validated.status !== 200 || typeof auth?.client_token !== 'string') {
       return {
@@ -249,15 +292,18 @@ export async function runLogin(deps: LoginDeps = {}): Promise<LoginResult> {
 
     const token = parseSessionToken(auth.client_token)
     if (token === undefined) {
-      await revokeQuietly(request, auth.client_token)
-      return {ok: false, message: 'The store issued a token this CLI cannot hold. It was revoked. Nothing was stored.'}
+      const revoked = await revokeIssued(request, auth.client_token)
+      return {
+        ok: false,
+        message: `The store issued a token this CLI cannot hold. ${describeCleanup(revoked, (auth as {accessor?: unknown}).accessor, 'It was revoked.')} Nothing was stored.`,
+      }
     }
     const saved = await store.save(token)
     if (!saved.ok) {
-      await revokeQuietly(request, token)
+      const revoked = await revokeIssued(request, token)
       return {
         ok: false,
-        message: `${saved.failure.message} The new token was revoked. Your previous session is unchanged.`,
+        message: `${saved.failure.message} ${describeCleanup(revoked, (auth as {accessor?: unknown}).accessor, 'The new token was revoked.')} Your previous session is unchanged.`,
       }
     }
 

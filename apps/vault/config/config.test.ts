@@ -134,6 +134,19 @@ describe('Caddyfile', () => {
     expect(caddy).toMatch(/handle \{\s*respond "not found" 404\s*\}/)
   })
 
+  it('refuses the unauthenticated init endpoint, for any method, before anything is proxied under /v1', async () => {
+    const caddy = stripComments(await read('Caddyfile'))
+    expect(caddy).toMatch(/@init path \/v1\/sys\/init \/v1\/sys\/init\/\*/)
+    expect(caddy).toMatch(/handle @init \{\s*respond "forbidden" 403\s*\}/)
+    expect(caddy).not.toMatch(/@init method/)
+    // The deny comes first: ahead of the /v1 proxy, and ahead of every other handle.
+    const deny = caddy.indexOf('handle @init')
+    expect(deny).toBeGreaterThan(-1)
+    expect(deny).toBeLessThan(caddy.indexOf('handle /v1/*'))
+    expect(deny).toBeLessThan(caddy.indexOf('handle /dex/*'))
+    expect(deny).toBeLessThan(caddy.indexOf('reverse_proxy'))
+  })
+
   it('never exposes the Caddy admin API', async () => {
     expect(stripComments(await read('Caddyfile'))).not.toMatch(/admin\s+(?!off)/)
   })

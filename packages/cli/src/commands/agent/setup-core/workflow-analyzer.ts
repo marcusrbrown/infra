@@ -561,7 +561,8 @@ async function readCompositeFile(dir: string, fetchFile: FileFetcher): Promise<C
     const parsed = compositeFileSchema.safeParse(document.toJS())
     if (!parsed.success) return {kind: 'unknown', reason: `${path}: unexpected action shape`}
 
-    const runtime = parsed.data.runs?.using
+    // The runner reads `runs.using` case-insensitively.
+    const runtime = parsed.data.runs?.using?.trim().toLowerCase()
     return {
       kind: 'parsed',
       path,

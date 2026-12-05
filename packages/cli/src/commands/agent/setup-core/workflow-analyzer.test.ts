@@ -969,6 +969,35 @@ runs:
       expect(onlyStep(report)).toMatchObject({composite: 'action.yml', wiring: {state: 'missing'}})
       expect(onlyStep(report).notes).toEqual([])
     })
+
+    it('reads runs.using case-insensitively, so a root composite with `using: Composite` is still followed', async () => {
+      const gh = createFakeGh({
+        '.github/workflows/fro-bot.yaml': selfStep(WIRING_LINE),
+        'action.yml': `name: Wrapper
+inputs:
+  systematic-config:
+    required: false
+runs:
+  using: ' Composite '
+  steps:
+    - name: Run agent
+      uses: fro-bot/agent@v0.161.1
+      with:
+        systematic-config: \${{ inputs.systematic-config }}
+`,
+      })
+
+      const report = await checkSystematicWiring('o/r', {runGh: gh.runGh})
+
+      const workflow = report.workflows[0]
+      if (workflow?.kind !== 'analyzed') throw new Error('expected an analyzed workflow')
+      expect(workflow.steps).toHaveLength(1)
+      expect(workflow.steps[0]).toMatchObject({
+        composite: 'action.yml',
+        compositeStep: {ordinal: 1, name: 'Run agent'},
+        wiring: {state: 'wired'},
+      })
+    })
   })
 
   describe('intentionally separate', () => {

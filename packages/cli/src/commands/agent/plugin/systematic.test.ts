@@ -745,11 +745,11 @@ runs:
 `,
       }
       const runGh = fakeGh(files)
-      const map = await writeMap({'acme/one': 'mixed'})
+      const targets = ['acme/one']
       const deps = {...depsFor(createFake()), checkWiring: (repo: string) => checkSystematicWiring(repo, {runGh})}
       const {ctx, captured} = createCapturedCtx()
 
-      await agentPluginSystematicAction(baseOptions(map), ctx, deps)
+      await agentPluginSystematicAction(baseOptions(targets), ctx, deps)
 
       const lines = captured.stdout.join('\n').split('\n')
       expect(lines).toContain('  wiring: 2 wired, 1 missing')

@@ -42,6 +42,8 @@ const AGENT_MUTATING_COMMANDS = ['agent setup', 'agent storage', 'agent storage 
 //   traces ingest *      — mutating / host-reading: holds or opens the public ingest route
 //   traces sender *      — secret-bearing: mints, lists and revokes live sender tokens
 //   traces reader *      — secret-bearing: mints, lists and revokes reader tokens; installs the gate's backend credentials
+//   vault deploy         — mutating: deploys the secret store stack to a live droplet
+//   vault unseal         — secret-bearing: takes the store's unseal share
 //
 // Defense-in-depth (secondary layer — opencode.jsonc `permission: deny`):
 // Even if MCP_ALLOWLIST were mistakenly re-expanded, opencode's native tool
@@ -83,6 +85,9 @@ const SENSITIVE_MCP_COMMANDS: readonly string[] = [
   'traces reader backend langfuse',
   'traces reader backend grafana',
   'traces reader backend status',
+  // Vault: mutating / secret-bearing — CLI-only. Only `vault status` is in MCP_ALLOWLIST.
+  'vault deploy',
+  'vault unseal',
   'cliproxy monitor',
   'cliproxy reset-quota',
 ]
@@ -2454,7 +2459,7 @@ describe('deploy.yaml: no aggregate-level concurrency (regression guard)', () =>
 })
 
 describe('per-app deploy workflows: each has its own workflow-level concurrency block', () => {
-  const APPS = ['keeweb', 'cliproxy', 'gateway', 'umami', 'vpn', 'dashboard', 'broker', 'traces'] as const
+  const APPS = ['keeweb', 'cliproxy', 'gateway', 'umami', 'vpn', 'dashboard', 'broker', 'traces', 'vault'] as const
 
   for (const app of APPS) {
     it(`deploy-${app}.yaml has workflow-level concurrency group deploy-${app}- with cancel-in-progress: false and no job-level concurrency`, async () => {
@@ -3469,6 +3474,20 @@ describe('deploy-dashboard.yaml: job timeout-minutes', () => {
     const text = await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()
     const parsed = parseYaml(text) as {jobs?: {'deploy-dashboard'?: {'timeout-minutes'?: number}}}
     expect(parsed.jobs?.['deploy-dashboard']?.['timeout-minutes']).toBe(30)
+  })
+})
+
+// ─── deploy-vault.yaml: job timeout-minutes ──────────────────────────────────
+//
+// The deploy job holds an SSH session to the store host. Without a limit a hung remote command holds the
+// `deploy-vault-<ref>` concurrency group (cancel-in-progress is off) for the 6-hour default. 30 matches deploy-dashboard,
+// the closest sibling: several compose waits (90s each, under a 300s remote deadline) plus the public-route check.
+
+describe('deploy-vault.yaml: job timeout-minutes', () => {
+  it('deploy-vault job has timeout-minutes: 30', async () => {
+    const text = await Bun.file(resolve(REPO_ROOT, '.github/workflows/deploy-vault.yaml')).text()
+    const parsed = parseYaml(text) as {jobs?: {'deploy-vault'?: {'timeout-minutes'?: number}}}
+    expect(parsed.jobs?.['deploy-vault']?.['timeout-minutes']).toBe(30)
   })
 })
 
@@ -4646,7 +4665,7 @@ interface DeployNotifyAppSpec {
   readonly extraEnv: Readonly<Record<string, string>>
 }
 
-const SIMPLE_NOTIFY_APPS = ['keeweb', 'cliproxy', 'umami', 'vpn', 'broker'] as const
+const SIMPLE_NOTIFY_APPS = ['keeweb', 'cliproxy', 'umami', 'vpn', 'broker', 'vault'] as const
 
 const DEPLOY_NOTIFY_APPS: readonly DeployNotifyAppSpec[] = [
   ...SIMPLE_NOTIFY_APPS.map((app): DeployNotifyAppSpec => ({
@@ -4911,7 +4930,7 @@ describe('deploy gate notify: live workflow contract', () => {
     })
   }
 
-  it('covers all eight apps the router fans out to', async () => {
+  it('covers all nine apps the router fans out to', async () => {
     const routerText = await Bun.file(resolve(REPO_ROOT, '.github/workflows/deploy.yaml')).text()
     const router = parseYaml(routerText) as {jobs?: Record<string, {uses?: string}>}
     const calleeApps = Object.values(router.jobs ?? {})
@@ -4919,7 +4938,7 @@ describe('deploy gate notify: live workflow contract', () => {
       .filter((app): app is string => app !== undefined)
       .toSorted()
     expect(DEPLOY_NOTIFY_APPS.map(spec => spec.app).toSorted()).toEqual(calleeApps)
-    expect(calleeApps).toHaveLength(8)
+    expect(calleeApps).toHaveLength(9)
   })
 
   it('gateway notify depends on build-images and dashboard notify on validate-inputs', () => {
@@ -7622,5 +7641,145 @@ describe('traces deploy: workflow inputs are one contract', () => {
     expect(normalizeExpression(routerCaller(workflow).if)).toBe(
       "github.event_name == 'workflow_dispatch' || needs.detect-changes.outputs.traces == 'true'",
     )
+  })
+})
+
+const VAULT_CALLEE_FILE = '.github/workflows/deploy-vault.yaml'
+const VAULT_ROUTER_FILE = '.github/workflows/deploy.yaml'
+
+/** The lists `apps/vault/src/deploy.ts` exports. Imported lazily so one missing file fails these tests only. */
+async function vaultExportedInputs(): Promise<{secrets: readonly string[]; vars: readonly string[]}> {
+  const deploy: {VAULT_DEPLOY_SECRETS: readonly string[]; VAULT_DEPLOY_VARS: readonly string[]} =
+    await import('../../../apps/vault/src/deploy')
+  return {secrets: deploy.VAULT_DEPLOY_SECRETS, vars: deploy.VAULT_DEPLOY_VARS}
+}
+
+async function loadVaultWorkflow(file: string): Promise<{text: string; workflow: Record<string, unknown>}> {
+  return {
+    text: await Bun.file(resolve(REPO_ROOT, file)).text(),
+    workflow: await loadWorkflowYaml(resolve(REPO_ROOT, file)),
+  }
+}
+
+describe('vault deploy: workflow inputs are one contract', () => {
+  it('passes the deploy step exactly the names deploy.ts exports: secrets from secrets.*, variables from vars.*', async () => {
+    const {secrets, vars} = await vaultExportedInputs()
+    const {workflow} = await loadVaultWorkflow(VAULT_CALLEE_FILE)
+    const step = stepsOf(workflowJob(workflow, 'deploy-vault')).find(candidate => candidate.name === 'Deploy vault')
+    if (step === undefined || !isRecord(step.env)) throw new Error('deploy-vault has no "Deploy vault" step with env')
+
+    expect(step.env).toEqual({
+      ...Object.fromEntries(secrets.map(name => [name, ghaExpression(`secrets.${name}`)])),
+      ...Object.fromEntries(vars.map(name => [name, ghaExpression(`vars.${name}`)])),
+    })
+  })
+
+  it('declares exactly the exported secrets, plus the gate webhook, under workflow_call.secrets', async () => {
+    const {secrets} = await vaultExportedInputs()
+    const {workflow} = await loadVaultWorkflow(VAULT_CALLEE_FILE)
+    const on = isRecord(workflow.on) ? workflow.on : {}
+    const declared = isRecord(on.workflow_call) && isRecord(on.workflow_call.secrets) ? on.workflow_call.secrets : {}
+
+    expect(Object.keys(declared).toSorted()).toEqual([...secrets, GATE_WEBHOOK].toSorted())
+  })
+
+  it('has the router caller pass exactly the exported secrets, plus the gate webhook, each as its own secret and never inherited', async () => {
+    const {secrets} = await vaultExportedInputs()
+    const {workflow} = await loadVaultWorkflow(VAULT_ROUTER_FILE)
+    const caller = workflowJob(workflow, 'deploy-vault')
+
+    expect(caller.uses).toBe('./.github/workflows/deploy-vault.yaml')
+    expect(caller.secrets).not.toBe('inherit')
+    expect(caller.secrets).toEqual(
+      Object.fromEntries([...secrets, GATE_WEBHOOK].map(name => [name, ghaExpression(`secrets.${name}`)])),
+    )
+    expect(caller.with).toBeUndefined()
+  })
+
+  it('never names a root token, an unseal share, a snapshot token or the account-wide DigitalOcean token in either workflow', async () => {
+    const {secrets, vars} = await vaultExportedInputs()
+    const callee = await loadVaultWorkflow(VAULT_CALLEE_FILE)
+    const router = await loadVaultWorkflow(VAULT_ROUTER_FILE)
+    const routerCallerText = JSON.stringify(workflowJob(router.workflow, 'deploy-vault'))
+
+    for (const name of [...secrets, ...vars]) {
+      expect(name, `${name} reads like a token`).not.toMatch(/ROOT|UNSEAL|SNAPSHOT|DIGITALOCEAN|_TOKEN$/)
+    }
+    for (const forbidden of ['VAULT_SNAPSHOT_DO_TOKEN', 'VAULT_ROOT_TOKEN', 'VAULT_UNSEAL', ACCOUNT_DO_TOKEN]) {
+      expect(callee.text, `${VAULT_CALLEE_FILE} must not name ${forbidden}`).not.toContain(forbidden)
+      expect(routerCallerText, `${VAULT_ROUTER_FILE} deploy-vault must not name ${forbidden}`).not.toContain(forbidden)
+    }
+  })
+
+  it('has exactly a notify job and a deploy job, with no job that can write packages or security events', async () => {
+    const {workflow} = await loadVaultWorkflow(VAULT_CALLEE_FILE)
+    const jobs = isRecord(workflow.jobs) ? workflow.jobs : {}
+
+    expect(Object.keys(jobs).toSorted()).toEqual(['deploy-vault', 'notify'])
+    expect(workflow.permissions).toEqual({contents: 'read'})
+    for (const [id, job] of Object.entries(jobs)) {
+      if (isRecord(job)) expect(JSON.stringify(job.permissions ?? {}), `${id} must not write`).not.toContain('write')
+    }
+  })
+
+  it('gates the deploy on the vault Environment and the notify job, and pins the host keys before it runs', async () => {
+    const {workflow} = await loadVaultWorkflow(VAULT_CALLEE_FILE)
+    const deploy = workflowJob(workflow, 'deploy-vault')
+
+    expect(deploy.environment).toBe('vault')
+    expect(deploy.needs).toBe('notify')
+    expect(normalizeExpression(deploy.if)).toBe('!cancelled()')
+    const names = stepsOf(deploy).map(step => step.name)
+    expect(names.indexOf('Validate required secrets')).toBeLessThan(names.indexOf('Deploy vault'))
+    expect(names.indexOf('Configure SSH known_hosts')).toBeLessThan(names.indexOf('Deploy vault'))
+  })
+
+  it('grants the router caller exactly what the callee jobs request: contents read', async () => {
+    const {workflow} = await loadVaultWorkflow(VAULT_ROUTER_FILE)
+    const caller = workflowJob(workflow, 'deploy-vault')
+    expect(caller.permissions).toBeUndefined()
+    expect(workflow.permissions).toEqual({contents: 'read'})
+  })
+
+  it('has the router path filter match apps/vault and leave out markdown, tests, fixtures and snapshots', async () => {
+    const {workflow} = await loadVaultWorkflow(VAULT_ROUTER_FILE)
+    const detect = workflowJob(workflow, 'detect-changes')
+    const filterStep = stepsOf(detect).find(step => step.id === 'filter')
+    const filters =
+      isRecord(filterStep?.with) && typeof filterStep.with.filters === 'string' ? filterStep.with.filters : ''
+    const parsed: unknown = parseYaml(filters)
+    const vault = isRecord(parsed) ? parsed.vault : undefined
+
+    expect(vault).toEqual([
+      'apps/vault/**',
+      '!apps/vault/**/*.md',
+      '!apps/vault/**/*.test.ts',
+      '!apps/vault/**/__fixtures__/**',
+      '!apps/vault/**/__snapshots__/**',
+    ])
+    const outputs = isRecord(detect.outputs) ? detect.outputs : {}
+    expect(outputs.vault).toBe(ghaExpression('steps.filter.outputs.vault'))
+    expect(normalizeExpression(workflowJob(workflow, 'deploy-vault').if)).toBe(
+      "vars.VAULT_DEPLOY_ENABLED == 'true' && (github.event_name == 'workflow_dispatch' || needs.detect-changes.outputs.vault == 'true')",
+    )
+  })
+
+  it('keeps the dedicated workflow dispatchable, so a first deploy runs before the shared router is enabled', async () => {
+    const {workflow} = await loadVaultWorkflow(VAULT_CALLEE_FILE)
+    const on = isRecord(workflow.on) ? workflow.on : {}
+    expect(Object.keys(on)).toContain('workflow_dispatch')
+    expect(Object.keys(on)).toContain('workflow_call')
+    expect(normalizeExpression(workflowJob(workflow, 'deploy-vault').if)).toBe('!cancelled()')
+  })
+})
+
+describe('vault: the CLI commands are gated like the other sensitive commands', () => {
+  it('exposes only `vault status` over MCP, and keeps `vault deploy` and `vault unseal` CLI-only', () => {
+    expect(MCP_ALLOWLIST.has('vault status')).toBe(true)
+    expect(MCP_ALLOWLIST.has('vault deploy')).toBe(false)
+    expect(MCP_ALLOWLIST.has('vault unseal')).toBe(false)
+    expect(SENSITIVE_MCP_COMMANDS).toContain('vault deploy')
+    expect(SENSITIVE_MCP_COMMANDS).toContain('vault unseal')
+    expect(SENSITIVE_MCP_COMMANDS).not.toContain('vault status')
   })
 })

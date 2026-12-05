@@ -40,6 +40,11 @@
     "scope": ["**/*.md", "**/*.html"]
   },
   {
+    "host": "vault.fro.bot",
+    "reason": "Public secret store hostname: the Caddy route that serves the store's sign-in and API paths, named in the vault operator guide",
+    "scope": ["**/*.md", "**/*.html"]
+  },
+  {
     "host": "langfuse.com",
     "reason": "Langfuse project site: the destination of the update check its web interface makes on load, named in the trace collection operator guide as a known outbound call",
     "scope": ["**/*.md", "**/*.html"]

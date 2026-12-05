@@ -1,0 +1,953 @@
+import type {Runner, RunResult} from '../src/remote'
+import type {ProvisionDeps, ProvisionInput} from './provision'
+
+import {Buffer} from 'node:buffer'
+import {mkdtempSync, rmSync, writeFileSync} from 'node:fs'
+import {afterAll, describe, expect, it} from 'bun:test'
+
+import {readInputs} from '../src/deploy'
+import {VAULT_DATA_DIRS, VAULT_SENTINEL_PATH, VAULT_VOLUME_MOUNT} from '../src/host'
+import {
+  buildProvisionInput,
+  childEnv,
+  chooseRevealSink,
+  FIREWALL_INBOUND_RULES,
+  fsProbeScript,
+  hardeningFiles,
+  hostKeyInstructions,
+  mkfsScript,
+  parseInboundRules,
+  parseInitOutput,
+  parseProvisionArgs,
+  rulePortsCover,
+  runProvision,
+  SIGNATURE_PROBE,
+  validateRequiredEnv,
+} from './provision'
+
+const SHARE = 'c2hhcmUtZm9yLXRlc3RzLW9ubHktMDAwMDAwMDAwMDAwMDAwMA=='
+const ROOT_TOKEN = 's.rootTokenForTestsOnly000000'
+const GITHUB_SECRET = 'github-secret-value-0000000000000000'
+const OIDC_SECRET = 'oidc-secret-value-1111111111111111'
+const IP = '203.0.113.10'
+const HOST = 'vault.example.test'
+
+const ok = (stdout: string): RunResult => ({exitCode: 0, stdout, stderr: ''})
+
+const INIT_OUTPUT = JSON.stringify({unseal_keys_b64: [SHARE], unseal_keys_hex: ['abcd'], root_token: ROOT_TOKEN})
+
+interface WorldOptions {
+  droplet?: 'missing' | 'exists'
+  volume?: 'missing' | 'free' | 'attached' | 'elsewhere'
+  /** Rules the firewall already has: `none` means no firewall yet. */
+  firewall?: 'none' | 'ssh-only' | 'ssh-and-443'
+  /** The store state the host reports after the stack starts. */
+  state?: 'uninitialized' | 'sealed' | 'unsealed' | 'inconclusive'
+  init?: 'ok' | 'fail' | 'two-shares' | 'garbage'
+  filesystem?: 'none' | 'ext4' | 'blkid-error'
+  /** Whether a terminal can show the offline kit. Default: it can. */
+  terminal?: 'ok' | 'none'
+  /** A Caddy container already running when provisioning starts. `stuck` survives its removal. */
+  edge?: 'absent' | 'running' | 'stuck'
+  dns?: string[]
+  confirm?: boolean
+  /** A 443 add-rules that the read-back does not show. */
+  firewallIgnoresOpen?: boolean
+  /** A remove-rules that the read-back does not show. */
+  firewallIgnoresClose?: boolean
+}
+
+function world(options: WorldOptions = {}) {
+  const calls: {argv: readonly string[]; stdin: string | undefined; label: string}[] = []
+  const logs: string[] = []
+  const revealed: string[] = []
+  const events: string[] = []
+  const state = {
+    droplet: (options.droplet ?? 'missing') === 'exists',
+    volume: options.volume ?? 'missing',
+    firewall: options.firewall ?? 'none',
+    store: options.state ?? 'uninitialized',
+    edgeRunning: (options.edge ?? 'absent') !== 'absent',
+  }
+
+  const inboundText = (): string =>
+    state.firewall === 'ssh-and-443'
+      ? 'protocol:tcp,ports:22,address:0.0.0.0/0,address:::/0 protocol:tcp,ports:443,address:0.0.0.0/0,address:::/0'
+      : 'protocol:tcp,ports:22,address:0.0.0.0/0,address:::/0'
+
+  const volumeRows = (): string =>
+    JSON.stringify(
+      state.volume === 'missing'
+        ? []
+        : [
+            {
+              id: 'vol-1',
+              name: 'vault-data',
+              description: '',
+              droplet_ids: state.volume === 'attached' ? [4242] : state.volume === 'elsewhere' ? [7] : [],
+            },
+          ],
+    )
+
+  function doctl(args: readonly string[]): RunResult {
+    const key = args.slice(0, 3).join(' ')
+    switch (key) {
+      case 'compute droplet list':
+        return ok(state.droplet ? 'vault\n' : '')
+      case 'compute droplet create':
+        state.droplet = true
+        return ok('')
+      case 'compute droplet get':
+        return ok(args.includes('ID') ? '4242\n' : `${IP}\n`)
+      case 'compute volume list':
+        return ok(volumeRows())
+      case 'compute volume create':
+        state.volume = 'free'
+        return ok('')
+      case 'compute volume-action attach':
+        state.volume = 'attached'
+        return ok('')
+      case 'compute firewall list':
+        return ok(state.firewall === 'none' ? '' : 'fw-1 vault-fw\n')
+      case 'compute firewall create':
+        state.firewall = 'ssh-only'
+        return ok('')
+      case 'compute firewall list-by-droplet':
+        return ok('fw-1\n')
+      case 'compute firewall get':
+        return ok(`${inboundText()}\n`)
+      case 'compute firewall add-rules':
+        if (options.firewallIgnoresOpen !== true) state.firewall = 'ssh-and-443'
+        return ok('')
+      case 'compute firewall remove-rules':
+        if (options.firewallIgnoresClose !== true) state.firewall = 'ssh-only'
+        return ok('')
+      case 'compute firewall add-droplets':
+        return ok('')
+      default:
+        throw new Error(`unexpected doctl call: ${args.join(' ')}`)
+    }
+  }
+
+  function remote(argv: readonly string[], stdin: string | undefined): RunResult {
+    const script = String(argv.at(-1))
+    if (argv.includes('-O')) return ok('')
+    if (script.includes('# vault-step:swap')) return ok('VAULT_SWAP_UNCHANGED\n')
+    const file = /# vault-step:file:(\S+)/.exec(script)?.[1]
+    if (file !== undefined) return ok('VAULT_FILE_CHANGED\n')
+    if (script.includes('# vault-step:fs-probe')) {
+      if (options.filesystem === 'blkid-error') return {exitCode: 1, stdout: 'VAULT_BLKID_FAILED\n', stderr: ''}
+      return ok(options.filesystem === 'ext4' ? 'VAULT_FS_EXT4\n' : 'VAULT_FS_NONE\n')
+    }
+    if (script.includes('# vault-step:edge-stop')) {
+      if (options.edge === 'stuck') return {exitCode: 1, stdout: 'VAULT_EDGE_STILL_UP\n', stderr: ''}
+      state.edgeRunning = false
+      return ok('VAULT_EDGE_DOWN\n')
+    }
+    if (script.includes('# vault-step:mkfs')) return ok('VAULT_MKFS_DONE\n')
+    if (script.includes('# vault-step:mount')) return ok('VAULT_MOUNT_DONE\n')
+    if (script.includes('# vault-step:sentinel')) return ok('VAULT_SENTINEL_CREATED\n')
+    if (script.includes('# vault-step:data-dirs')) return ok('VAULT_DIRS_OK\n')
+    if (script.includes('# vault-step:docker-check')) return ok('VAULT_DOCKER_OK\n')
+    if (script.includes('# vault-step:compose-up')) return ok('VAULT_COMPOSE_UP\n')
+    if (script.includes('# vault-step:store-state')) {
+      if (state.store === 'inconclusive')
+        return {exitCode: 22, stdout: '', stderr: 'curl: (22) The requested URL returned error'}
+      return ok(
+        `${JSON.stringify({initialized: state.store !== 'uninitialized', sealed: state.store !== 'unsealed'})}\nVAULT_STATE_BODY\n`,
+      )
+    }
+    if (script.includes('# vault-step:init')) {
+      if (options.init === 'fail') return {exitCode: 1, stdout: '', stderr: 'ssh: connection reset'}
+      if (options.init === 'garbage') return ok('not json at all')
+      state.store = 'sealed'
+      if (options.init === 'two-shares') {
+        return ok(JSON.stringify({unseal_keys_b64: [SHARE, SHARE], root_token: ROOT_TOKEN}))
+      }
+      return ok(INIT_OUTPUT)
+    }
+    throw new Error(`unexpected remote call: ${script} (stdin ${stdin === undefined ? 'none' : 'present'})`)
+  }
+
+  const run: Runner = async (argv, runOptions) => {
+    const stdin = runOptions?.stdin
+    const [command] = argv
+    let label: string
+    let result: RunResult
+    if (command === 'doctl') {
+      label = `doctl ${argv.slice(1, 4).join(' ')}`
+      result = doctl(argv.slice(1))
+    } else if (command === 'ssh-keygen') {
+      label = 'ssh-keygen'
+      result = ok('256 SHA256:testfingerprint root@vault (ED25519)\n')
+    } else if (command === 'ssh') {
+      const script = String(argv.at(-1))
+      label = argv.includes('-O') ? 'ssh -O exit' : `ssh ${/# vault-step:(\S+)/.exec(script)?.[1] ?? 'unknown'}`
+      result = remote(argv, stdin)
+    } else {
+      throw new Error(`unexpected command: ${argv.join(' ')}`)
+    }
+    calls.push({argv, stdin, label})
+    events.push(label)
+    return result
+  }
+
+  const deps: ProvisionDeps = {
+    run,
+    materializeIdentity: () => ({path: '/tmp/identity', cleanup: () => events.push('identity-cleanup')}),
+    makeControlDir: () => ({path: '/tmp/vt-cm-test', cleanup: () => events.push('control-cleanup')}),
+    getSshFingerprint: async () => 'aa:bb:cc',
+    waitForSsh: async () => {
+      events.push('wait-for-ssh')
+    },
+    hostKeysPinned: () => false,
+    pinHostKeys: async () => {
+      events.push('pin-host-keys')
+    },
+    readKnownHosts: () => `# vault droplet (${IP} / ${HOST})\nvault.example.test ssh-ed25519 AAAAtest\n`,
+    confirmHostKey: async () => {
+      events.push('confirm-host-key')
+      return options.confirm ?? true
+    },
+    lookupHost: async () => options.dns ?? [IP],
+    sleep: async () => {},
+    log: line => {
+      logs.push(line)
+    },
+    openRevealSink: () => {
+      events.push('open-reveal-sink')
+      if (options.terminal === 'none') return undefined
+      return {
+        write: text => {
+          revealed.push(text)
+          events.push('reveal')
+        },
+        close: () => {
+          events.push('reveal-close')
+        },
+      }
+    },
+  }
+
+  return {deps, calls, logs, revealed, events, state}
+}
+
+const INPUT: ProvisionInput = {
+  host: HOST,
+  privateKey: undefined,
+  knownHostsPath: '/repo/.github/known_hosts',
+  sshKeyName: 'fro-bot-vault',
+  remoteUser: 'root',
+  stack: {githubClientId: 'Iv1.testclientid0001', githubClientSecret: GITHUB_SECRET, oidcClientSecret: OIDC_SECRET},
+}
+
+const labels = (w: ReturnType<typeof world>): string[] => w.calls.map(call => call.label)
+const indexOf = (w: ReturnType<typeof world>, label: string): number => labels(w).indexOf(label)
+
+/** Any ssh that runs a step. Closing a master (`-O exit`) opens no connection, so it does not count. */
+const ranRemoteStep = (w: ReturnType<typeof world>): boolean =>
+  w.calls.some(call => call.argv[0] === 'ssh' && !call.argv.includes('-O'))
+
+describe('arguments and environment', () => {
+  it('runs a provision by default, or reports whether the droplet exists', () => {
+    expect(parseProvisionArgs([])).toEqual({kind: 'provision'})
+    expect(parseProvisionArgs(['--check-exists'])).toEqual({kind: 'check-exists'})
+  })
+
+  it('rejects any other argument: a typo never becomes a mutating run', () => {
+    expect(() => parseProvisionArgs(['--force'])).toThrow('Unknown provision argument(s): --force')
+    expect(() => parseProvisionArgs(['--check-exists', '--nope'])).toThrow('--nope')
+  })
+
+  it('lists the missing inputs by name', () => {
+    expect(validateRequiredEnv({})).toEqual([
+      'DIGITALOCEAN_ACCESS_TOKEN',
+      'VAULT_HOST',
+      'VAULT_DEX_GITHUB_CLIENT_ID',
+      'VAULT_DEX_GITHUB_CLIENT_SECRET',
+      'VAULT_OIDC_CLIENT_SECRET',
+    ])
+    expect(
+      validateRequiredEnv({
+        DIGITALOCEAN_ACCESS_TOKEN: 'x',
+        VAULT_HOST: 'x',
+        VAULT_DEX_GITHUB_CLIENT_ID: 'x',
+        VAULT_DEX_GITHUB_CLIENT_SECRET: 'x',
+        VAULT_OIDC_CLIENT_SECRET: 'x',
+      }),
+    ).toEqual([])
+  })
+})
+
+describe('stack inputs', () => {
+  const env = {
+    VAULT_HOST: HOST,
+    VAULT_DEX_GITHUB_CLIENT_ID: 'Iv1.testclientid0001',
+    VAULT_DEX_GITHUB_CLIENT_SECRET: GITHUB_SECRET,
+    VAULT_OIDC_CLIENT_SECRET: OIDC_SECRET,
+  }
+
+  it('are validated before any cloud resource or host is touched: a $ or a newline stops the run with no call at all', async () => {
+    for (const bad of ['dollar$0000000000000000000000000', 'new\nline0000000000000000000000']) {
+      const w = world()
+      const error = await runProvision({...INPUT, stack: {...INPUT.stack, oidcClientSecret: bad}}, w.deps).catch(
+        (error_: unknown) => error_,
+      )
+      expect(String(error), JSON.stringify(bad)).toContain('VAULT_OIDC_CLIENT_SECRET')
+      expect(String(error), JSON.stringify(bad)).not.toContain(bad)
+      expect(w.calls, JSON.stringify(bad)).toHaveLength(0)
+    }
+  })
+
+  it('are accepted or rejected exactly as the deploy does, value for value', () => {
+    const values = [
+      OIDC_SECRET,
+      'YmFzZTY0LXBhZGRlZC1zZWNyZXQtMDAwMDAwMDA=',
+      `  ${OIDC_SECRET}  `,
+      'dollar$0000000000000000000000000',
+      'new\nline0000000000000000000000',
+      'has space 000000000000000000000',
+      'hash#0000000000000000000000000000',
+      'short',
+      '',
+      'x'.repeat(200),
+    ]
+    for (const value of values) {
+      const vars = {...env, VAULT_OIDC_CLIENT_SECRET: value}
+      const settle = (run: () => string): string => {
+        try {
+          return run()
+        } catch {
+          return 'rejected'
+        }
+      }
+      const provisioned = settle(() => buildProvisionInput(vars).stack.oidcClientSecret)
+      const deployed = settle(() => readInputs({...vars, SSH_AUTH_SOCK: '/tmp/agent.sock'}).oidcClientSecret)
+      expect(provisioned, JSON.stringify(value)).toBe(deployed)
+    }
+    expect(
+      buildProvisionInput({...env, VAULT_OIDC_CLIENT_SECRET: 'YmFzZTY0LXBhZGRlZC1zZWNyZXQtMDAwMDAwMDA='}).stack
+        .oidcClientSecret,
+    ).toBe('YmFzZTY0LXBhZGRlZC1zZWNyZXQtMDAwMDAwMDA=')
+  })
+})
+
+describe('child environments', () => {
+  const env = {
+    PATH: '/usr/bin',
+    HOME: '/home/op',
+    SSH_AUTH_SOCK: '/tmp/agent.sock',
+    XDG_CONFIG_HOME: '/home/op/.config',
+    DIGITALOCEAN_ACCESS_TOKEN: 'placeholder-do',
+    VAULT_OIDC_CLIENT_SECRET: OIDC_SECRET,
+    VAULT_DEX_GITHUB_CLIENT_SECRET: GITHUB_SECRET,
+    VAULT_SSH_KEY: 'key-bytes',
+  }
+
+  it('gives doctl the DigitalOcean token and nothing of the store secrets', () => {
+    const doctl = childEnv('doctl', env)
+    expect(doctl.DIGITALOCEAN_ACCESS_TOKEN).toBe('placeholder-do')
+    expect(Object.keys(doctl).toSorted()).toEqual(['DIGITALOCEAN_ACCESS_TOKEN', 'HOME', 'PATH', 'XDG_CONFIG_HOME'])
+  })
+
+  it('gives ssh and ssh-keygen the agent socket and neither the account token nor a store secret', () => {
+    for (const command of ['ssh', 'ssh-keygen']) {
+      expect(childEnv(command, env), command).toEqual({
+        PATH: '/usr/bin',
+        HOME: '/home/op',
+        SSH_AUTH_SOCK: '/tmp/agent.sock',
+      })
+    }
+  })
+})
+
+describe('the firewall', () => {
+  it('admits port 22 and nothing else at creation: 443 opens only after init', () => {
+    expect(FIREWALL_INBOUND_RULES).toHaveLength(1)
+    const rules = parseInboundRules(FIREWALL_INBOUND_RULES.join(' '))
+    expect(rules.some(rule => rulePortsCover(rule, 22))).toBe(true)
+    expect(rules.some(rule => rulePortsCover(rule, 443))).toBe(false)
+    expect(rules.some(rule => rulePortsCover(rule, 80))).toBe(false)
+  })
+
+  it('reads a rule that covers every port, a range or a bare port as covering 443', () => {
+    expect(rulePortsCover({protocol: 'tcp', ports: 'all'}, 443)).toBe(true)
+    expect(rulePortsCover({protocol: 'tcp', ports: '400-500'}, 443)).toBe(true)
+    expect(rulePortsCover({protocol: 'tcp', ports: '443'}, 443)).toBe(true)
+    expect(rulePortsCover({protocol: 'tcp', ports: '22'}, 443)).toBe(false)
+    expect(rulePortsCover({protocol: 'icmp', ports: ''}, 443)).toBe(false)
+  })
+
+  it('treats a rule it cannot read as an error: unknown means exposed', () => {
+    expect(() => parseInboundRules('garbage')).toThrow('Unrecognised firewall rule')
+  })
+})
+
+describe('parseInitOutput', () => {
+  it('returns the one share and the root token', () => {
+    expect(parseInitOutput(ok(INIT_OUTPUT))).toEqual({share: SHARE, rootToken: ROOT_TOKEN})
+  })
+
+  it('refuses anything but exactly one share, and any output it cannot read, without quoting it', () => {
+    const bad = [
+      ok(JSON.stringify({unseal_keys_b64: [SHARE, SHARE], root_token: ROOT_TOKEN})),
+      ok(JSON.stringify({unseal_keys_b64: [], root_token: ROOT_TOKEN})),
+      ok(JSON.stringify({unseal_keys_b64: [SHARE]})),
+      ok(JSON.stringify({unseal_keys_b64: [''], root_token: ROOT_TOKEN})),
+      ok('not json'),
+      ok(''),
+      {exitCode: 1, stdout: INIT_OUTPUT, stderr: 'boom'},
+    ]
+    for (const result of bad) {
+      let message = ''
+      try {
+        parseInitOutput(result)
+      } catch (error) {
+        message = error instanceof Error ? error.message : String(error)
+      }
+      expect(message.toLowerCase()).toContain('rebuild')
+      expect(message).not.toContain(SHARE)
+      expect(message).not.toContain(ROOT_TOKEN)
+    }
+  })
+})
+
+describe('runProvision: a fresh store', () => {
+  it('creates the droplet, volume and firewall, initialises over loopback ssh, then opens 443 and starts Caddy', async () => {
+    const w = world()
+    await runProvision(INPUT, w.deps)
+
+    const order = labels(w)
+    expect(order.indexOf('doctl compute droplet create')).toBeLessThan(order.indexOf('doctl compute volume create'))
+    expect(order.indexOf('doctl compute volume-action attach')).toBeLessThan(
+      order.indexOf('doctl compute firewall create'),
+    )
+    expect(order.indexOf('doctl compute firewall create')).toBeLessThan(order.indexOf('ssh swap'))
+
+    // Init, then reveal, then 443, then Caddy: in that order and no other.
+    const init = indexOf(w, 'ssh init')
+    const reveal = w.events.indexOf('reveal')
+    const open = indexOf(w, 'doctl compute firewall add-rules')
+    const edgeStart = order.lastIndexOf('ssh compose-up')
+    expect(init).toBeGreaterThan(-1)
+    expect(open).toBeGreaterThan(init)
+    expect(edgeStart).toBeGreaterThan(open)
+    expect(reveal).toBeGreaterThan(w.events.indexOf('ssh init'))
+    expect(reveal).toBeLessThan(w.events.indexOf('doctl compute firewall add-rules'))
+    expect(w.state.firewall).toBe('ssh-and-443')
+    expect(w.state.store).toBe('sealed')
+  })
+
+  it('creates the firewall with port 22 only, and the droplet without backups', async () => {
+    const w = world()
+    await runProvision(INPUT, w.deps)
+    const create = w.calls.find(call => call.label === 'doctl compute firewall create')
+    const inbound = String(create?.argv[create.argv.indexOf('--inbound-rules') + 1])
+    expect(inbound).toContain('ports:22')
+    expect(inbound).not.toContain('443')
+    const droplet = w.calls.find(call => call.label === 'doctl compute droplet create')
+    expect(droplet?.argv).not.toContain('--enable-backups')
+  })
+
+  it('starts Caddy last, with the edge profile, and not before 443 is open', async () => {
+    const w = world()
+    await runProvision(INPUT, w.deps)
+    const starts = w.calls.filter(call => call.label === 'ssh compose-up')
+    expect(starts).toHaveLength(2)
+    expect(String(starts[0]?.argv.at(-1))).not.toContain('--profile')
+    expect(String(starts[1]?.argv.at(-1))).toContain('--profile edge')
+  })
+
+  it('runs every remote step through one multiplexed ssh session with pinned host keys', async () => {
+    const w = world()
+    await runProvision(INPUT, w.deps)
+    const sshCalls = w.calls.filter(call => call.argv[0] === 'ssh')
+    expect(sshCalls.length).toBeGreaterThan(10)
+    for (const call of sshCalls) {
+      expect(call.argv).toContain('ControlPath=/tmp/vt-cm-test/cm')
+      expect(call.argv).toContain('StrictHostKeyChecking=yes')
+      expect(call.argv).toContain('UserKnownHostsFile=/repo/.github/known_hosts')
+      expect(call.argv.join(' ')).toContain(`root@${IP}`)
+    }
+    expect(w.calls.at(-1)?.label).toBe('ssh -O exit')
+  })
+
+  it('prints the unseal share and the root token once, through reveal, and nowhere else', async () => {
+    const w = world()
+    await runProvision(INPUT, w.deps)
+
+    const shown = w.revealed.join('\n')
+    expect(shown).toContain(SHARE)
+    expect(shown).toContain(ROOT_TOKEN)
+    expect(w.revealed.length).toBeGreaterThan(0)
+
+    for (const secret of [SHARE, ROOT_TOKEN, GITHUB_SECRET, OIDC_SECRET]) {
+      expect(w.logs.join('\n'), secret).not.toContain(secret)
+      expect(JSON.stringify(w.calls.map(call => call.argv)), secret).not.toContain(secret)
+    }
+    // The only stdin that carries a stack secret is the .env write.
+    const withSecret = w.calls.filter(call => call.stdin?.includes(GITHUB_SECRET))
+    expect(withSecret).toHaveLength(1)
+    expect(String(withSecret[0]?.argv.at(-1))).toContain('/opt/vault/.env')
+  })
+
+  it('initialises with one share and a threshold of one, on the loopback inside the container', async () => {
+    const w = world()
+    await runProvision(INPUT, w.deps)
+    const script = String(w.calls.find(call => call.label === 'ssh init')?.argv.at(-1))
+    expect(script).toContain(
+      'docker compose exec -T openbao bao operator init -key-shares=1 -key-threshold=1 -format=json',
+    )
+  })
+
+  it('leaves the store sealed: unsealing needs the share, which provisioning never sends', async () => {
+    const w = world()
+    await runProvision(INPUT, w.deps)
+    expect(JSON.stringify(w.calls.map(call => call.argv))).not.toContain('unseal')
+    expect(w.logs.join('\n')).toContain('infra vault unseal')
+  })
+})
+
+describe('runProvision: 443 stays closed until init works', () => {
+  it('a failed init leaves 443 closed, reveals nothing and says to rebuild', async () => {
+    const w = world({init: 'fail'})
+    await expect(runProvision(INPUT, w.deps)).rejects.toThrow(/rebuild/i)
+    expect(labels(w)).not.toContain('doctl compute firewall add-rules')
+    expect(w.revealed).toHaveLength(0)
+    expect(w.state.firewall).toBe('ssh-only')
+  })
+
+  it('an init with two shares leaves 443 closed and reveals nothing', async () => {
+    const w = world({init: 'two-shares'})
+    await expect(runProvision(INPUT, w.deps)).rejects.toThrow(/rebuild/i)
+    expect(labels(w)).not.toContain('doctl compute firewall add-rules')
+    expect(w.revealed).toHaveLength(0)
+  })
+
+  it('an init whose output cannot be read leaves 443 closed, and the error does not quote the output', async () => {
+    const w = world({init: 'garbage'})
+    const error = await runProvision(INPUT, w.deps).catch((error_: unknown) => error_)
+    expect(String(error)).not.toContain('not json at all')
+    expect(labels(w)).not.toContain('doctl compute firewall add-rules')
+  })
+
+  it('an initialised store with 443 closed on a rerun is refused before any init, and the volume is to be preserved, not rebuilt', async () => {
+    const w = world({droplet: 'exists', volume: 'attached', firewall: 'ssh-only', state: 'sealed', filesystem: 'ext4'})
+    const error = String(await runProvision(INPUT, w.deps).catch((error_: unknown) => error_))
+    expect(error).toMatch(/already initialised/i)
+    expect(error).toMatch(/do not (rebuild|delete)/i)
+    expect(error).toContain('only if you know this volume is disposable')
+    expect(error).not.toContain('Rebuild the droplet and its volume')
+    expect(error).toMatch(/unseal/i)
+    expect(labels(w)).not.toContain('ssh init')
+    expect(labels(w)).not.toContain('doctl compute firewall add-rules')
+    expect(w.state.firewall).toBe('ssh-only')
+    expect(w.revealed).toHaveLength(0)
+  })
+
+  it('advises a rebuild of an initialised store only when this run formatted the volume, so the provenance is known', async () => {
+    const w = world({droplet: 'exists', volume: 'attached', firewall: 'ssh-only', state: 'sealed', filesystem: 'none'})
+    const error = String(await runProvision(INPUT, w.deps).catch((error_: unknown) => error_))
+    expect(error).toMatch(/already initialised/i)
+    expect(error).toContain('Rebuild the droplet and its volume')
+    expect(error).not.toContain('only if you know this volume is disposable')
+    expect(labels(w)).not.toContain('ssh init')
+  })
+
+  it('a rerun against a finished store changes nothing: no init, no firewall change', async () => {
+    const w = world({droplet: 'exists', volume: 'attached', firewall: 'ssh-and-443', state: 'unsealed'})
+    await runProvision(INPUT, w.deps)
+    expect(labels(w)).not.toContain('ssh init')
+    expect(labels(w)).not.toContain('doctl compute firewall add-rules')
+    expect(labels(w)).not.toContain('doctl compute firewall remove-rules')
+    expect(w.revealed).toHaveLength(0)
+    expect(w.logs.join('\n')).toContain('already provisioned')
+  })
+
+  it('closes a 443 rule left on a reused firewall before it initialises an empty store, and proves it', async () => {
+    const w = world({droplet: 'exists', volume: 'attached', firewall: 'ssh-and-443', state: 'uninitialized'})
+    await runProvision(INPUT, w.deps)
+    expect(indexOf(w, 'doctl compute firewall remove-rules')).toBeGreaterThan(-1)
+    expect(indexOf(w, 'doctl compute firewall remove-rules')).toBeLessThan(indexOf(w, 'ssh init'))
+    expect(indexOf(w, 'ssh init')).toBeLessThan(indexOf(w, 'doctl compute firewall add-rules'))
+  })
+
+  it('refuses to initialise when the firewall still admits 443 after the removal', async () => {
+    const w = world({
+      droplet: 'exists',
+      volume: 'attached',
+      firewall: 'ssh-and-443',
+      state: 'uninitialized',
+      firewallIgnoresClose: true,
+    })
+    await expect(runProvision(INPUT, w.deps)).rejects.toThrow(/still admits port\(s\) 443/)
+    expect(labels(w)).not.toContain('ssh init')
+  })
+
+  it('fails if the read-back does not show 443 open after the add', async () => {
+    const w = world({firewallIgnoresOpen: true})
+    await expect(runProvision(INPUT, w.deps)).rejects.toThrow(/does not show port 443/)
+    expect(w.calls.filter(call => call.label === 'ssh compose-up')).toHaveLength(1)
+  })
+
+  it('an inconclusive state probe fails closed, naming the step and the exit code, before init and before 443 opens', async () => {
+    const w = world({state: 'inconclusive'})
+    await expect(runProvision(INPUT, w.deps)).rejects.toThrow(/read the store state failed \(exit 22\)/)
+    expect(labels(w)).not.toContain('ssh init')
+    expect(labels(w)).not.toContain('doctl compute firewall add-rules')
+  })
+})
+
+describe('the offline kit', () => {
+  it('aborts before init when no terminal can show it: no init, no kit anywhere, 443 untouched', async () => {
+    const w = world({terminal: 'none'})
+    const error = String(await runProvision(INPUT, w.deps).catch((error_: unknown) => error_))
+    expect(error).toMatch(/terminal/i)
+    expect(error).toMatch(/nothing was initialised/i)
+    expect(labels(w)).not.toContain('ssh init')
+    expect(labels(w)).not.toContain('doctl compute firewall add-rules')
+    expect(w.revealed).toHaveLength(0)
+    expect(w.state.store).toBe('uninitialized')
+  })
+
+  it('holds the sink before init, so the kit cannot be lost to a terminal that goes away after it', async () => {
+    const w = world()
+    await runProvision(INPUT, w.deps)
+    const events = w.events
+    expect(events.indexOf('open-reveal-sink')).toBeGreaterThan(-1)
+    expect(events.indexOf('open-reveal-sink')).toBeLessThan(events.indexOf('ssh init'))
+    expect(events.indexOf('ssh init')).toBeLessThan(events.indexOf('reveal'))
+    expect(events).toContain('reveal-close')
+  })
+
+  it('needs no terminal on a rerun that does not initialise anything', async () => {
+    const w = world({
+      droplet: 'exists',
+      volume: 'attached',
+      firewall: 'ssh-and-443',
+      state: 'unsealed',
+      terminal: 'none',
+    })
+    await runProvision(INPUT, w.deps)
+    expect(w.events).not.toContain('open-reveal-sink')
+  })
+})
+
+function io(options: {stdinIsTty: boolean; stdoutIsTty: boolean; tty: boolean}) {
+  const stdout: string[] = []
+  const tty: string[] = []
+  const sink = chooseRevealSink({
+    stdinIsTty: options.stdinIsTty,
+    stdoutIsTty: options.stdoutIsTty,
+    writeStdout: text => stdout.push(text),
+    openTty: options.tty ? () => ({write: text => tty.push(text), close: () => {}}) : () => undefined,
+  })
+  return {sink, stdout, tty}
+}
+
+describe('chooseRevealSink', () => {
+  it('writes to stdout when both stdin and stdout are terminals', () => {
+    const {sink, stdout, tty} = io({stdinIsTty: true, stdoutIsTty: true, tty: true})
+    sink?.write(`kit ${SHARE}`)
+    expect(stdout).toEqual([`kit ${SHARE}`])
+    expect(tty).toEqual([])
+  })
+
+  it('writes to the controlling terminal, and never to a redirected stdout', () => {
+    for (const flags of [
+      {stdinIsTty: true, stdoutIsTty: false},
+      {stdinIsTty: false, stdoutIsTty: false},
+      {stdinIsTty: false, stdoutIsTty: true},
+    ]) {
+      const {sink, stdout, tty} = io({...flags, tty: true})
+      sink?.write(`kit ${SHARE}`)
+      expect(stdout, JSON.stringify(flags)).toEqual([])
+      expect(tty, JSON.stringify(flags)).toEqual([`kit ${SHARE}`])
+    }
+  })
+
+  it('returns nothing, and writes nothing, when stdout is redirected and there is no controlling terminal', () => {
+    for (const flags of [
+      {stdinIsTty: true, stdoutIsTty: false},
+      {stdinIsTty: false, stdoutIsTty: false},
+      {stdinIsTty: false, stdoutIsTty: true},
+    ]) {
+      const {sink, stdout, tty} = io({...flags, tty: false})
+      expect(sink, JSON.stringify(flags)).toBeUndefined()
+      expect(stdout).toEqual([])
+      expect(tty).toEqual([])
+    }
+  })
+})
+
+describe('runProvision: a running edge', () => {
+  it('stops and removes a running Caddy before OpenBao starts and before init, on a rerun', async () => {
+    const w = world({
+      droplet: 'exists',
+      volume: 'attached',
+      firewall: 'ssh-and-443',
+      state: 'uninitialized',
+      edge: 'running',
+    })
+    await runProvision(INPUT, w.deps)
+    const stop = indexOf(w, 'ssh edge-stop')
+    expect(stop).toBeGreaterThan(-1)
+    expect(stop).toBeGreaterThan(indexOf(w, 'ssh file:/opt/vault/docker-compose.yaml'))
+    expect(stop).toBeLessThan(indexOf(w, 'ssh compose-up'))
+    expect(stop).toBeLessThan(indexOf(w, 'ssh init'))
+    expect(w.state.edgeRunning).toBe(false)
+  })
+
+  it('proves no container publishes 443, not just that Caddy was removed', async () => {
+    const w = world()
+    await runProvision(INPUT, w.deps)
+    const script = String(w.calls.find(call => call.label === 'ssh edge-stop')?.argv.at(-1))
+    expect(script).toMatch(/--profile edge rm -sf caddy|rm -sf caddy/)
+    expect(script).toContain('publish=443')
+  })
+
+  it('fails closed, before OpenBao starts, when a container still publishes 443', async () => {
+    const w = world({droplet: 'exists', volume: 'attached', firewall: 'ssh-and-443', edge: 'stuck'})
+    await expect(runProvision(INPUT, w.deps)).rejects.toThrow(/stop the edge/)
+    expect(labels(w)).not.toContain('ssh compose-up')
+    expect(labels(w)).not.toContain('ssh init')
+  })
+})
+
+describe('host key instructions', () => {
+  it('tells the operator to check every pinned key type, as pinHostKeys pins them all', () => {
+    const text = hostKeyInstructions()
+    expect(text).toContain('ssh_host_*_key.pub')
+    expect(text).toMatch(/every/i)
+    expect(text).not.toContain('ssh_host_ed25519_key.pub')
+  })
+})
+
+// The scripts below run on the droplet. These tests run them here, with `blkid` and `mkfs.ext4` replaced by shell
+// functions, so the real decision logic is what is under test.
+async function runLocalBash(script: string, preamble: string): Promise<{exitCode: number; stdout: string}> {
+  const proc = Bun.spawn(['bash', '-o', 'pipefail', '-c', `${preamble}\n${script}`], {
+    stdin: 'ignore',
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
+  return {exitCode, stdout}
+}
+
+describe('the volume signature probe', () => {
+  const dir = mkdtempSync('/tmp/vault-blk-')
+  const readable = `${dir}/dev`
+  writeFileSync(readable, Buffer.alloc(8192))
+  const stubs = (blkid: {exit: number; out?: string}): string =>
+    `blkid() { ${blkid.out === undefined ? '' : String.raw`printf '%s\n' '${blkid.out}';`} return ${blkid.exit}; }\nmkfs.ext4() { echo MKFS_CALLED; }`
+  const mkfs = (device = readable) => mkfsScript(device)
+  const probe = (device = readable) => `dev=${device}\n${SIGNATURE_PROBE}\necho "fs=[$fs]"`
+
+  afterAll(() => rmSync(dir, {recursive: true, force: true}))
+
+  it('formats a device blkid reports as having no signature (exit 2) that reads back', async () => {
+    const result = await runLocalBash(mkfs(), stubs({exit: 2}))
+    expect(result.exitCode).toBe(0)
+    expect(result.stdout).toContain('MKFS_CALLED')
+    expect(result.stdout).toContain('VAULT_MKFS_DONE')
+  })
+
+  it('does not format on an I/O error, or on any exit but 0 and 2: no mkfs', async () => {
+    for (const exit of [1, 4, 8, 124, 127]) {
+      const result = await runLocalBash(mkfs(), stubs({exit}))
+      expect(result.exitCode, `exit ${exit}`).not.toBe(0)
+      expect(result.stdout, `exit ${exit}`).not.toContain('MKFS_CALLED')
+      expect(result.stdout, `exit ${exit}`).not.toContain('VAULT_MKFS_DONE')
+      expect(result.stdout, `exit ${exit}`).toContain('VAULT_BLKID_FAILED')
+    }
+  })
+
+  it('does not format a device that has a signature but no filesystem type (a partition table), or has a filesystem', async () => {
+    const partitioned = await runLocalBash(mkfs(), stubs({exit: 0}))
+    expect(partitioned.exitCode).not.toBe(0)
+    expect(partitioned.stdout).not.toContain('MKFS_CALLED')
+    expect(partitioned.stdout).toContain('VAULT_FS_AMBIGUOUS')
+
+    const formatted = await runLocalBash(mkfs(), stubs({exit: 0, out: 'ext4'}))
+    expect(formatted.exitCode).not.toBe(0)
+    expect(formatted.stdout).not.toContain('MKFS_CALLED')
+    expect(formatted.stdout).toContain('VAULT_MKFS_REFUSED')
+  })
+
+  it('does not read exit 2 as blank when the device cannot be read', async () => {
+    const result = await runLocalBash(mkfs(`${dir}/missing`), stubs({exit: 2}))
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stdout).not.toContain('MKFS_CALLED')
+    expect(result.stdout).toContain('VAULT_DEVICE_UNREADABLE')
+  })
+
+  it('gives the probe the same decisions: none, a filesystem, or a stop', async () => {
+    expect((await runLocalBash(probe(), stubs({exit: 2}))).stdout).toContain('fs=[]')
+    expect((await runLocalBash(probe(), stubs({exit: 0, out: 'ext4'}))).stdout).toContain('fs=[ext4]')
+    for (const blkid of [{exit: 4}, {exit: 8}, {exit: 0}]) {
+      const result = await runLocalBash(probe(), stubs(blkid))
+      expect(result.exitCode, JSON.stringify(blkid)).not.toBe(0)
+      expect(result.stdout, JSON.stringify(blkid)).not.toContain('fs=[')
+    }
+  })
+
+  it('puts the same probe in the filesystem probe and in the format step, and mkfs after it', () => {
+    expect(fsProbeScript('/dev/disk/by-id/scsi-0DO_Volume_x')).toContain(SIGNATURE_PROBE)
+    const script = mkfs()
+    expect(script).toContain(SIGNATURE_PROBE)
+    expect(script.indexOf(SIGNATURE_PROBE)).toBeLessThan(script.indexOf('mkfs.ext4'))
+  })
+
+  it('stops a run, with no format step, when the filesystem probe fails', async () => {
+    const w = world({filesystem: 'blkid-error'})
+    await expect(runProvision(INPUT, w.deps)).rejects.toThrow(/probe volume filesystem failed/)
+    expect(labels(w)).not.toContain('ssh mkfs')
+    expect(labels(w)).not.toContain('ssh mount')
+  })
+})
+
+describe('runProvision: before the host is touched', () => {
+  it('stops with the A record to create when DNS does not point at the droplet, before any ssh', async () => {
+    const w = world({dns: ['198.51.100.9']})
+    const error = await runProvision(INPUT, w.deps).catch((error_: unknown) => error_)
+    expect(String(error)).toContain(`${HOST}`)
+    expect(String(error)).toContain(IP)
+    expect(String(error)).toContain('A record')
+    expect(ranRemoteStep(w)).toBe(false)
+    expect(w.events).not.toContain('pin-host-keys')
+  })
+
+  it('treats a name that does not resolve at all as DNS not ready', async () => {
+    const w = world()
+    w.deps.lookupHost = async () => {
+      throw new Error('ENOTFOUND')
+    }
+    await expect(runProvision(INPUT, w.deps)).rejects.toThrow('A record')
+  })
+
+  it('stops, before any remote step, when the pinned host key is not confirmed', async () => {
+    const w = world({confirm: false})
+    await expect(runProvision(INPUT, w.deps)).rejects.toThrow(/host key/i)
+    expect(ranRemoteStep(w)).toBe(false)
+    expect(w.events.indexOf('pin-host-keys')).toBeLessThan(w.events.indexOf('confirm-host-key'))
+  })
+
+  it('asks for the confirmation on every run, even when the keys are already pinned', async () => {
+    const w = world()
+    w.deps.hostKeysPinned = () => true
+    await runProvision(INPUT, w.deps)
+    expect(w.events).toContain('confirm-host-key')
+  })
+
+  it('shows the fingerprints of the pinned keys to compare with the provider console', async () => {
+    const w = world()
+    let shown = ''
+    w.deps.confirmHostKey = async fingerprints => {
+      shown = fingerprints
+      return true
+    }
+    await runProvision(INPUT, w.deps)
+    expect(shown).toContain('SHA256:testfingerprint')
+  })
+
+  it('refuses a volume attached to another droplet, before any ssh', async () => {
+    const w = world({droplet: 'exists', volume: 'elsewhere'})
+    await expect(runProvision(INPUT, w.deps)).rejects.toThrow('attached to another droplet')
+    expect(ranRemoteStep(w)).toBe(false)
+  })
+
+  it('does not create a droplet that exists, nor a volume that exists', async () => {
+    const w = world({droplet: 'exists', volume: 'attached', firewall: 'ssh-only', state: 'uninitialized'})
+    await runProvision(INPUT, w.deps)
+    expect(labels(w)).not.toContain('doctl compute droplet create')
+    expect(labels(w)).not.toContain('doctl compute volume create')
+    expect(labels(w)).not.toContain('doctl compute firewall create')
+  })
+})
+
+describe('runProvision: the host', () => {
+  it('formats the volume only when it has no filesystem', async () => {
+    const blank = world()
+    await runProvision(INPUT, blank.deps)
+    expect(labels(blank)).toContain('ssh mkfs')
+
+    const used = world({filesystem: 'ext4'})
+    await runProvision(INPUT, used.deps)
+    expect(labels(used)).not.toContain('ssh mkfs')
+  })
+
+  it('verifies the mount and the sentinel before it creates a directory', async () => {
+    const w = world()
+    await runProvision(INPUT, w.deps)
+    expect(indexOf(w, 'ssh sentinel')).toBeLessThan(indexOf(w, 'ssh data-dirs'))
+    expect(indexOf(w, 'ssh mount')).toBeLessThan(indexOf(w, 'ssh sentinel'))
+  })
+
+  it('relocates nothing of Docker onto the volume: no data root, no containerd root, no daemon.json', async () => {
+    const w = world()
+    await runProvision(INPUT, w.deps)
+    const everything = w.calls.map(call => `${String(call.argv.at(-1))}\n${call.stdin ?? ''}`).join('\n')
+    expect(everything).not.toMatch(/data-root|daemon\.json|containerd|\/var\/lib\/docker/)
+    expect(everything).not.toMatch(/systemctl (restart|stop) docker/)
+  })
+
+  it('writes the compose stack before it starts it, and starts the private services before it asks for the state', async () => {
+    const w = world()
+    await runProvision(INPUT, w.deps)
+    expect(indexOf(w, 'ssh file:/opt/vault/docker-compose.yaml')).toBeLessThan(indexOf(w, 'ssh compose-up'))
+    expect(indexOf(w, 'ssh compose-up')).toBeLessThan(indexOf(w, 'ssh store-state'))
+  })
+
+  it('hardens the host before anything else changes: swap, core dumps, ssh', async () => {
+    const w = world()
+    await runProvision(INPUT, w.deps)
+    expect(indexOf(w, 'ssh swap')).toBeLessThan(indexOf(w, 'ssh fs-probe'))
+    const written = w.calls.filter(call => call.label.startsWith('ssh file:')).map(call => call.label)
+    expect(written.some(label => label.includes('sshd_config.d'))).toBe(true)
+    expect(written.some(label => label.includes('sysctl.d'))).toBe(true)
+  })
+})
+
+describe('hardeningFiles', () => {
+  const files = hardeningFiles()
+  const byPath = (fragment: string) => files.find(file => file.path.includes(fragment))
+
+  it('turns off ssh passwords, and gates the reload on sshd -t with a rollback to .rejected', () => {
+    const sshd = byPath('sshd_config.d')
+    expect(sshd?.content).toContain('PasswordAuthentication no')
+    expect(sshd?.afterChange).toContain('sshd -t')
+    expect(sshd?.afterChange).toContain('.rejected')
+  })
+
+  it('disables core dumps, which could hold unseal material', () => {
+    expect(byPath('sysctl.d')?.content).toContain('fs.suid_dumpable=0')
+    expect(byPath('coredump.conf.d')?.content).toContain('Storage=none')
+  })
+
+  it('rotates the audit file on the volume and asks OpenBao to reopen it (SIGHUP), never truncating it', () => {
+    const rotation = byPath('logrotate.d')
+    expect(rotation?.content).toContain(VAULT_DATA_DIRS.openbaoAudit.path)
+    expect(rotation?.content).toContain('kill -s HUP openbao')
+    expect(rotation?.content).not.toContain('copytruncate')
+    expect(rotation?.content).not.toContain('/dev/null')
+  })
+
+  it('does not swallow a failed audit log reopen in postrotate, so logrotate reports the failure', () => {
+    const content = byPath('logrotate.d')?.content ?? ''
+    const postrotate = content.slice(content.indexOf('postrotate'), content.indexOf('endscript'))
+    expect(postrotate).toContain('kill -s HUP openbao')
+    expect(postrotate).not.toMatch(/\|\|\s*(true|:)/)
+  })
+
+  it('names every file as managed, and installs each outside the volume', () => {
+    for (const file of files) {
+      expect(file.content, file.path).toContain('managed by marcusrbrown/infra apps/vault/server/provision.ts')
+      expect(file.path.startsWith(VAULT_VOLUME_MOUNT), file.path).toBe(false)
+    }
+  })
+
+  it('does not touch the sentinel or the volume mount', () => {
+    for (const file of files) expect(file.path).not.toBe(VAULT_SENTINEL_PATH)
+  })
+})

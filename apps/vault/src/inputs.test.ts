@@ -1,0 +1,83 @@
+import {describe, expect, it} from 'bun:test'
+
+import {readStackSecrets, validateStackSecrets} from './inputs'
+
+const GOOD = {
+  VAULT_DEX_GITHUB_CLIENT_ID: 'Iv1.testclientid0001',
+  VAULT_DEX_GITHUB_CLIENT_SECRET: 'github-secret-value-0000000000000000',
+  VAULT_OIDC_CLIENT_SECRET: 'oidc-secret-value-1111111111111111',
+}
+
+const message = (run: () => unknown): string => {
+  try {
+    run()
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error)
+  }
+  return ''
+}
+
+describe('readStackSecrets', () => {
+  it('returns the three secrets, trimmed', () => {
+    expect(readStackSecrets({...GOOD, VAULT_OIDC_CLIENT_SECRET: `  ${GOOD.VAULT_OIDC_CLIENT_SECRET}\n`})).toEqual({
+      githubClientId: GOOD.VAULT_DEX_GITHUB_CLIENT_ID,
+      githubClientSecret: GOOD.VAULT_DEX_GITHUB_CLIENT_SECRET,
+      oidcClientSecret: GOOD.VAULT_OIDC_CLIENT_SECRET,
+    })
+  })
+
+  it('accepts base64 padding: = is literal in a compose .env value, so it is a safe character', () => {
+    const padded = 'YmFzZTY0LXBhZGRlZC1zZWNyZXQtMDAwMDAwMDA='
+    expect(readStackSecrets({...GOOD, VAULT_OIDC_CLIENT_SECRET: padded}).oidcClientSecret).toBe(padded)
+    expect(readStackSecrets({...GOOD, VAULT_OIDC_CLIENT_SECRET: `${padded}=`}).oidcClientSecret).toBe(`${padded}=`)
+  })
+
+  it('refuses what compose would interpolate or the shell would split, naming the input and never the value', () => {
+    for (const bad of [
+      'dollar$0000000000000000000000000',
+      'new\nline0000000000000000000000',
+      'has space 000000000000000000000',
+      'quote"00000000000000000000000000',
+      "single'0000000000000000000000000",
+      'back`tick0000000000000000000000',
+      'hash#0000000000000000000000000000',
+      String.raw`back\slash00000000000000000000`,
+    ]) {
+      const text = message(() => readStackSecrets({...GOOD, VAULT_OIDC_CLIENT_SECRET: bad}))
+      expect(text, JSON.stringify(bad)).toContain('VAULT_OIDC_CLIENT_SECRET')
+      expect(text, JSON.stringify(bad)).not.toContain(bad)
+    }
+  })
+
+  it('names a missing input, and enforces each length floor and ceiling', () => {
+    expect(message(() => readStackSecrets({...GOOD, VAULT_DEX_GITHUB_CLIENT_ID: ''}))).toContain(
+      'VAULT_DEX_GITHUB_CLIENT_ID is required',
+    )
+    expect(message(() => readStackSecrets({...GOOD, VAULT_OIDC_CLIENT_SECRET: 'short'}))).toContain(
+      'VAULT_OIDC_CLIENT_SECRET must be 32 to 128 characters',
+    )
+    expect(message(() => readStackSecrets({...GOOD, VAULT_DEX_GITHUB_CLIENT_ID: 'x'.repeat(65)}))).toContain(
+      'VAULT_DEX_GITHUB_CLIENT_ID must be 8 to 64 characters',
+    )
+  })
+})
+
+describe('validateStackSecrets', () => {
+  const secrets = readStackSecrets(GOOD)
+
+  it('returns values it accepts, unchanged', () => {
+    expect(validateStackSecrets(secrets)).toEqual(secrets)
+  })
+
+  it('applies the same rules to values already read, and does not trim: what it checks is what is written', () => {
+    expect(
+      message(() => validateStackSecrets({...secrets, oidcClientSecret: `${secrets.oidcClientSecret}\n`})),
+    ).toContain('VAULT_OIDC_CLIENT_SECRET')
+    expect(message(() => validateStackSecrets({...secrets, githubClientSecret: 'dollar$00000000000000000'}))).toContain(
+      'VAULT_DEX_GITHUB_CLIENT_SECRET',
+    )
+    expect(message(() => validateStackSecrets({...secrets, githubClientId: ''}))).toContain(
+      'VAULT_DEX_GITHUB_CLIENT_ID is required',
+    )
+  })
+})

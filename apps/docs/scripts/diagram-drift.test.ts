@@ -1006,6 +1006,12 @@ const composeScopes = (app: string): DiagramEntry['covers'] => [
 
 const DEPLOYED_APPS = ['keeweb', 'cliproxy', 'gateway', 'umami', 'vpn', 'dashboard', 'broker', 'traces'] as const
 
+/**
+ * The vault app deploys through the same generic pipeline, so its jobs map to the same nodes. Its topology node, its
+ * stack diagram and its services page arrive with its status integration; until then the topology lists it as not drawn.
+ */
+const PIPELINE_APPS = [...DEPLOYED_APPS, 'vault'] as const
+
 const ROUTER = workflowPath('deploy.yaml')
 const calleeOf = (app: string): string => workflowPath(`deploy-${app}.yaml`)
 
@@ -1042,7 +1048,7 @@ const GATEWAY_ENTRY: DiagramEntry = {
 const PIPELINE_ENTRY: DiagramEntry = {
   covers: [
     {kind: 'job', file: ROUTER},
-    ...DEPLOYED_APPS.flatMap((app): DiagramEntry['covers'] => [
+    ...PIPELINE_APPS.flatMap((app): DiagramEntry['covers'] => [
       {kind: 'job', file: calleeOf(app)},
       {kind: 'environment', file: calleeOf(app)},
     ]),
@@ -1050,11 +1056,11 @@ const PIPELINE_ENTRY: DiagramEntry = {
   nodes: {
     push: illustrative('A push to main is a trigger, not repo structure.'),
     detect: maps(fact.job(ROUTER, 'detect-changes')),
-    reusable: maps(...DEPLOYED_APPS.map(app => fact.job(ROUTER, `deploy-${app}`))),
-    notify: maps(...DEPLOYED_APPS.map(app => fact.job(calleeOf(app), 'notify'))),
+    reusable: maps(...PIPELINE_APPS.map(app => fact.job(ROUTER, `deploy-${app}`))),
+    notify: maps(...PIPELINE_APPS.map(app => fact.job(calleeOf(app), 'notify'))),
     discord: illustrative('Discord is an external service.'),
-    gate: maps(...DEPLOYED_APPS.map(app => fact.environment(calleeOf(app), `deploy-${app}`, app))),
-    deploy: maps(...DEPLOYED_APPS.map(app => fact.job(calleeOf(app), `deploy-${app}`))),
+    gate: maps(...PIPELINE_APPS.map(app => fact.environment(calleeOf(app), `deploy-${app}`, app))),
+    deploy: maps(...PIPELINE_APPS.map(app => fact.job(calleeOf(app), `deploy-${app}`))),
     host: illustrative('The target host is outside the repo.'),
   },
   notDrawn: [
@@ -1101,6 +1107,12 @@ const TABLE = {
       consumers: illustrative('Agent runs happen in consumer repos outside this repo.'),
       providers: illustrative('Model providers are external services.'),
     },
+    notDrawn: [
+      {
+        fact: fact.app('vault'),
+        reason: 'The secret store is drawn with its status integration, in a later change.',
+      },
+    ],
   },
 
   'apps-broker': {

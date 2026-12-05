@@ -80,6 +80,10 @@
     "infra_traces_reader_backend_langfuse": "deny",
     "infra_traces_reader_backend_grafana": "deny",
     "infra_traces_reader_backend_status": "deny",
+    // Vault: deploy mutates the live store host; unseal handles the unseal share. CLI-only (defense-in-depth backstop).
+    // Only `vault status` is exposed over MCP: it reads public HTTPS and needs no token.
+    "infra_vault_deploy": "deny",
+    "infra_vault_unseal": "deny",
     "infra_cliproxy_monitor": "deny",
     "infra_cliproxy_reset-quota": "deny",
     // Discord MCP (saseq/discord-mcp) exposes 65 guild tools. opencode resolves

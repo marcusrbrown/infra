@@ -1,0 +1,26 @@
+{
+	# Only 443 is open at the cloud firewall, so the certificate comes from the TLS-ALPN challenge.
+	auto_https disable_redirects
+}
+
+{$VAULT_HOST} {
+	# `sys/init` is unauthenticated until the store is initialised, so the public route never carries it, for any method.
+	# Initialisation runs on the droplet's loopback. This stays first: a named matcher with two paths keeps its place in
+	# the file, ahead of the /v1 proxy.
+	@init path /v1/sys/init /v1/sys/init/*
+	handle @init {
+		respond "forbidden" 403
+	}
+
+	handle /dex/* {
+		reverse_proxy dex:5556
+	}
+
+	handle /v1/* {
+		reverse_proxy openbao:8200
+	}
+
+	handle {
+		respond "not found" 404
+	}
+}

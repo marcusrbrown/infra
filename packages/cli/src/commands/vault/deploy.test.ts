@@ -1,0 +1,216 @@
+import type {DeployDeps} from './deploy'
+
+import {describe, expect, it} from 'bun:test'
+
+import {RELEASE_INPUT_NAME, runStubDeploy, SENTINEL_NAME} from '../../lib/local-deploy-fixture'
+import {
+  getLocalDeployCommand,
+  getLocalDeployEnv,
+  resolveLocalDeployScriptPath,
+  validateRemotePreconditions,
+  VAULT_LOCAL_DEPLOY_ENV,
+  vaultDeployAction,
+} from './deploy'
+
+const ROOT = '/work/infra'
+const SCRIPT = `${ROOT}/apps/vault/src/deploy.ts`
+
+interface Recorded {
+  command: string[]
+  env: Record<string, string> | undefined
+}
+
+function makeDeps(
+  overrides: Partial<DeployDeps> = {},
+  exitCode = 0,
+): {deps: DeployDeps; spawned: Recorded[]; lines: string[]} {
+  const spawned: Recorded[] = []
+  const lines: string[] = []
+  const deps: DeployDeps = {
+    env: {PATH: '/usr/bin', HOME: '/home/op', SSH_AUTH_SOCK: '/tmp/agent.sock'},
+    which: command => `/usr/bin/${command}`,
+    spawn: (command, options) => {
+      spawned.push({command, env: options.env})
+      return {exited: Promise.resolve(exitCode)}
+    },
+    exists: path => path === SCRIPT,
+    repoRoot: () => ROOT,
+    log: line => {
+      lines.push(line)
+    },
+    ...overrides,
+  }
+  return {deps, spawned, lines}
+}
+
+describe('the list of local deploy inputs', () => {
+  it('is the exported secrets and variables of apps/vault/src/deploy.ts', async () => {
+    const deploy: {
+      VAULT_DEPLOY_SECRETS: readonly string[]
+      VAULT_DEPLOY_VARS: readonly string[]
+    } = await import('../../../../../apps/vault/src/deploy')
+
+    const local: string[] = [...VAULT_LOCAL_DEPLOY_ENV]
+    expect(local.toSorted()).toEqual([...deploy.VAULT_DEPLOY_SECRETS, ...deploy.VAULT_DEPLOY_VARS].toSorted())
+  })
+
+  it('never carries a root token, a snapshot token, an unseal share or the account-wide DigitalOcean token', () => {
+    for (const name of VAULT_LOCAL_DEPLOY_ENV) {
+      expect(name).not.toMatch(/ROOT|UNSEAL|SNAPSHOT|DIGITALOCEAN|_TOKEN$/)
+    }
+  })
+})
+
+describe('resolveLocalDeployScriptPath', () => {
+  it('points at the deploy script under the repository root', () => {
+    expect(resolveLocalDeployScriptPath(ROOT)).toBe(SCRIPT)
+  })
+})
+
+describe('getLocalDeployEnv', () => {
+  const base = {PATH: '/usr/bin', HOME: '/home/op', SSH_AUTH_SOCK: '/tmp/agent.sock'}
+
+  it('forwards the process basics, the ssh agent and every deploy input that is set', () => {
+    expect(
+      getLocalDeployEnv({...base, VAULT_HOST: 'vault.example.test', VAULT_OIDC_CLIENT_SECRET: 'placeholder'}),
+    ).toEqual({
+      ...base,
+      VAULT_HOST: 'vault.example.test',
+      VAULT_OIDC_CLIENT_SECRET: 'placeholder',
+    })
+  })
+
+  it('forwards nothing outside the list', () => {
+    const env = getLocalDeployEnv({
+      ...base,
+      DIGITALOCEAN_ACCESS_TOKEN: 'placeholder-account',
+      VAULT_ROOT_TOKEN: 'placeholder-root',
+      VAULT_UNSEAL_KEY: 'placeholder-share',
+      GH_TOKEN: 'placeholder-gh',
+    })
+    expect(Object.keys(env).toSorted()).toEqual(['HOME', 'PATH', 'SSH_AUTH_SOCK'])
+  })
+
+  it('accepts VAULT_SSH_KEY instead of an ssh agent', () => {
+    const env = getLocalDeployEnv({PATH: '/usr/bin', HOME: '/home/op', VAULT_SSH_KEY: 'placeholder-key'})
+    expect(env.VAULT_SSH_KEY).toBe('placeholder-key')
+    expect('SSH_AUTH_SOCK' in env).toBe(false)
+  })
+
+  it.each([
+    [{...base, PATH: undefined}, 'PATH is required'],
+    [{...base, HOME: undefined}, 'HOME is required'],
+    [{...base, SSH_AUTH_SOCK: undefined}, 'Local deploy needs an SSH context'],
+  ])('refuses an environment that cannot deploy (%#)', (source, message) => {
+    expect(() => getLocalDeployEnv(source)).toThrow(message)
+  })
+})
+
+describe('validateRemotePreconditions', () => {
+  it('requires the gh CLI', () => {
+    expect(() => validateRemotePreconditions(() => null)).toThrow('gh CLI is required')
+    expect(() => validateRemotePreconditions(() => '/usr/bin/gh')).not.toThrow()
+  })
+})
+
+describe('vaultDeployAction: remote (default)', () => {
+  it('dispatches the Deploy Vault workflow and says to approve the environment', async () => {
+    const {deps, spawned, lines} = makeDeps()
+    await vaultDeployAction({local: false, dryRun: false}, deps)
+    expect(spawned).toEqual([
+      {command: ['gh', 'workflow', 'run', 'Deploy Vault', '--repo', 'marcusrbrown/infra'], env: undefined},
+    ])
+    expect(lines.join('\n')).toContain('deploy-vault.yaml')
+    expect(lines.join('\n')).toContain('Approve the vault environment')
+  })
+
+  it('prints the planned dispatch and spawns nothing on a dry run', async () => {
+    const {deps, spawned, lines} = makeDeps()
+    await vaultDeployAction({local: false, dryRun: true}, deps)
+    expect(spawned).toEqual([])
+    expect(lines.join('\n')).toContain('Dry run: remote vault deploy')
+  })
+
+  it('fails before dispatching when gh is missing, and when the dispatch exits non-zero', async () => {
+    const missing = makeDeps({which: () => null})
+    await expect(vaultDeployAction({local: false, dryRun: false}, missing.deps)).rejects.toThrow('gh CLI is required')
+    expect(missing.spawned).toEqual([])
+
+    await expect(vaultDeployAction({local: false, dryRun: false}, makeDeps({}, 1).deps)).rejects.toThrow(
+      'Failed to trigger',
+    )
+  })
+})
+
+describe('vaultDeployAction: --local', () => {
+  it('runs the deploy script under an empty env file with exactly the filtered environment', async () => {
+    const {deps, spawned} = makeDeps({
+      env: {
+        PATH: '/usr/bin',
+        HOME: '/home/op',
+        SSH_AUTH_SOCK: '/tmp/agent.sock',
+        VAULT_HOST: 'vault.example.test',
+        DIGITALOCEAN_ACCESS_TOKEN: 'placeholder-account',
+      },
+    })
+    await vaultDeployAction({local: true, dryRun: false}, deps)
+    expect(spawned).toEqual([
+      {
+        command: [process.execPath, '--env-file=/dev/null', SCRIPT],
+        env: {PATH: '/usr/bin', HOME: '/home/op', SSH_AUTH_SOCK: '/tmp/agent.sock', VAULT_HOST: 'vault.example.test'},
+      },
+    ])
+  })
+
+  it('prints names but never values on a dry run, and spawns nothing', async () => {
+    const {deps, spawned, lines} = makeDeps({
+      env: {
+        PATH: '/usr/bin',
+        HOME: '/home/op',
+        SSH_AUTH_SOCK: '/tmp/agent.sock',
+        VAULT_OIDC_CLIENT_SECRET: 'placeholder-secret-value',
+      },
+    })
+    await vaultDeployAction({local: true, dryRun: true}, deps)
+    const output = lines.join('\n')
+    expect(spawned).toEqual([])
+    expect(output).toContain('VAULT_OIDC_CLIENT_SECRET')
+    expect(output).not.toContain('placeholder-secret-value')
+  })
+
+  it('fails when the script is missing, when there is no ssh context, and when the script exits non-zero', async () => {
+    const missing = makeDeps({exists: () => false})
+    await expect(vaultDeployAction({local: true, dryRun: false}, missing.deps)).rejects.toThrow(
+      'Local deploy script not found',
+    )
+    expect(missing.spawned).toEqual([])
+
+    const noSsh = makeDeps({env: {PATH: '/usr/bin', HOME: '/home/op'}})
+    await expect(vaultDeployAction({local: true, dryRun: false}, noSsh.deps)).rejects.toThrow('SSH context')
+    expect(noSsh.spawned).toEqual([])
+
+    await expect(vaultDeployAction({local: true, dryRun: false}, makeDeps({}, 3).deps)).rejects.toThrow('exit code 3')
+  })
+})
+
+describe('getLocalDeployCommand', () => {
+  it('runs the script by path under --env-file=/dev/null', () => {
+    expect(getLocalDeployCommand(SCRIPT)).toEqual([process.execPath, '--env-file=/dev/null', SCRIPT])
+  })
+
+  it('does not hand a .env in the working directory to the deploy script', async () => {
+    const report = await runStubDeploy(
+      ({dir, scriptPath}) => ({argv: getLocalDeployCommand(scriptPath), cwd: dir}),
+      getLocalDeployEnv({
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        SSH_AUTH_SOCK: '/tmp/agent.sock',
+        VAULT_HOST: 'vault.example.test',
+      }),
+    )
+    expect(report.exitCode).toBe(0)
+    expect(report.env[SENTINEL_NAME]).toBeUndefined()
+    expect(report.env[RELEASE_INPUT_NAME]).toBeUndefined()
+    expect(report.env.VAULT_HOST).toBe('vault.example.test')
+  })
+})

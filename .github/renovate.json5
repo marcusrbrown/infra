@@ -235,6 +235,17 @@
       automerge: false,
     },
     {
+      // The secret store's images hold every credential the operator keeps. OpenBao's compose definition changes on a
+      // bump, which restarts it and leaves the store sealed; a Dex bump changes the sign-in flow the CLI drives. Either
+      // is a reviewed PR that re-runs the sign-in checks of docs/solutions/best-practices/openbao-dex-signin-poc-2026-12-04.md
+      // before it merges, so neither lands unattended. Caddy is not listed: the Caddy rule above already gates it.
+      description: ['Require dashboard approval and never automerge the vault store images'],
+      matchFileNames: ['apps/vault/docker-compose.yaml'],
+      matchPackageNames: ['ghcr.io/dexidp/dex', 'ghcr.io/openbao/openbao'],
+      automerge: false,
+      dependencyDashboardApproval: true,
+    },
+    {
       // katex is a root override that clears an advisory in the version micromark-extension-math declares
       // (^0.16). 0.18.x already has the fix; a newer minor only moves further from the declared range.
       description: ['Hold the katex override on 0.18.x'],

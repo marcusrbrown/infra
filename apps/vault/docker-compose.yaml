@@ -1,0 +1,138 @@
+# OpenBao (the store), Dex (GitHub sign-in) and Caddy (TLS), one stack on its own droplet.
+# Layout and gates come from docs/solutions/best-practices/openbao-dex-signin-poc-2026-12-04.md:
+#
+#   - Only the service data directories live on the DigitalOcean volume, as bind mounts. Docker's own state (data
+#     root, images, container metadata) stays on the root disk, so a restore needs no state moved aside (finding 3).
+#     `create_host_path: false` makes a missing volume stop the container instead of writing the store to the root disk.
+#   - Caddy is the only public service and sits in the `edge` profile. Docker-published ports bypass UFW, so UFW
+#     cannot hold 443 closed: the gate is the cloud firewall (443 opens after init) plus this profile (Caddy starts
+#     after init). Without `--profile edge`, `docker compose up` starts OpenBao and Dex and nothing public (finding 12).
+#   - Image tags are pinned by index digest. Renovate moves them; a bump re-runs the sign-in checks.
+name: vault
+
+x-logging: &logging # Docker state is on the root disk, so bound the container logs.
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: '3'
+
+services:
+  openbao:
+    image: ghcr.io/openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9
+    command: [server, -config=/openbao/config/openbao.hcl]
+    restart: unless-stopped
+    # The id the host data directories are owned by (apps/vault/src/host.ts: OPENBAO_UID, OPENBAO_GID).
+    user: '100:1000'
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    logging: *logging
+    # Loopback on the host only. Operators reach it by SSH tunnel; Caddy reaches it on the compose network.
+    ports:
+      - '127.0.0.1:8200:8200'
+    environment:
+      # Used by the healthcheck and by `docker compose exec openbao bao ...`.
+      BAO_ADDR: http://127.0.0.1:8200
+    volumes:
+      - type: bind
+        source: ./config/openbao.hcl
+        target: /openbao/config/openbao.hcl
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /mnt/vault/openbao/file
+        target: /openbao/file
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /mnt/vault/openbao/logs
+        target: /openbao/logs
+        bind:
+          create_host_path: false
+    healthcheck:
+      # Healthy means the process answers, even when sealed or uninitialised.
+      test:
+        - CMD-SHELL
+        - wget -q -O /dev/null 'http://127.0.0.1:8200/v1/sys/health?sealedcode=200&uninitcode=200&standbyok=true'
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  dex:
+    image: ghcr.io/dexidp/dex:v2.46.1@sha256:65b72ca0f4b0bf6d4ada84ec21da8851782563404ac7b8f926923d27ceced9ab
+    # The image entrypoint renders any *.yaml argument with gomplate first, which is how dex.yaml reads DEX_ISSUER.
+    # Dex itself expands $VARS in connector config and secretEnv on the client. Dex sessions stay off:
+    # DEX_SESSIONS_ENABLED is never set, so the approval screen shows on every login.
+    command: [dex, serve, /etc/dex/dex.yaml]
+    restart: unless-stopped
+    security_opt: ['no-new-privileges:true']
+    logging: *logging
+    expose: ['5556']
+    environment:
+      DEX_ISSUER: https://${VAULT_HOST:?set VAULT_HOST in .env}/dex
+      # Names only: the values come from the host's .env, which the deploy writes over SSH stdin.
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:?set GITHUB_CLIENT_ID in .env}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:?set GITHUB_CLIENT_SECRET in .env}
+      OPENBAO_OIDC_CLIENT_SECRET: ${OPENBAO_OIDC_CLIENT_SECRET:?set OPENBAO_OIDC_CLIENT_SECRET in .env}
+    volumes:
+      - type: bind
+        source: ./config/dex.yaml
+        target: /etc/dex/dex.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /mnt/vault/dex
+        target: /var/dex
+        bind:
+          create_host_path: false
+    depends_on:
+      openbao:
+        condition: service_healthy
+    healthcheck:
+      # The health route sits under the issuer path (/dex/healthz); /healthz is a 404.
+      test: [CMD-SHELL, 'wget -q -O /dev/null http://127.0.0.1:5556/dex/healthz']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  caddy:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    profiles: [edge]
+    restart: unless-stopped
+    security_opt: ['no-new-privileges:true']
+    logging: *logging
+    ports:
+      - '443:443'
+    environment:
+      VAULT_HOST: ${VAULT_HOST:?set VAULT_HOST in .env}
+    volumes:
+      - type: bind
+        source: ./config/Caddyfile
+        target: /etc/caddy/Caddyfile
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /mnt/vault/caddy/data
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /mnt/vault/caddy/config
+        target: /config
+        bind:
+          create_host_path: false
+    networks:
+      default:
+        # OpenBao validates Dex's issuer URL (https://<vault-host>/dex) from inside the compose network. The alias
+        # makes that name resolve to Caddy, which holds the real certificate, so the connection never leaves the host
+        # and needs no hairpin through the public address.
+        aliases: ['${VAULT_HOST}']
+    depends_on:
+      openbao:
+        condition: service_healthy
+      dex:
+        condition: service_healthy

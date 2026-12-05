@@ -18,8 +18,13 @@
  *        uninitialised  → prove 443 is closed, `bao operator init` with one share over loopback SSH, print the share
  *                         and the root token once, open 443 in the cloud firewall, start Caddy (the `edge` profile)
  *        initialised, 443 open   → already provisioned: nothing changes
- *        initialised, 443 closed → refuse: rebuild the droplet. Init did not happen in this run, so nothing about the
- *                                  store can be trusted. The store is empty at this point, so a rebuild loses nothing
+ *        initialised, 443 closed → refuse, and change nothing. Init did not happen in this run, so nothing about the
+ *                                  store can be trusted, but the volume holds an initialised store: it is to be
+ *                                  preserved and inspected, never rebuilt on this evidence alone
+ *
+ * Before OpenBao starts, a running Caddy is stopped and removed and nothing may publish 443 (step 4): a rerun must
+ * never initialise a store behind a public route. The offline kit goes to a terminal only (the sink is opened before
+ * init), so a run with output redirected to a file or a pipe stops before it initialises anything.
  *
  * The 443 gate is the cloud firewall plus the `edge` compose profile. UFW cannot hold it: Docker-published ports
  * bypass UFW, and Caddy cannot get a certificate while 443 is closed (PoC findings 12 and A7).
@@ -31,7 +36,7 @@ import type {WaitForSshOptions} from '@marcusrbrown/infra-shared/server/droplet-
 import type {ManagedFile, RemoteDeps, RemoteExec, Runner, RunResult} from '../src/remote'
 import type {StackInputs} from '../src/stack'
 
-import {readFileSync} from 'node:fs'
+import {closeSync, openSync, readFileSync, writeSync} from 'node:fs'
 import {resolve} from 'node:path'
 import process from 'node:process'
 import {createInterface} from 'node:readline/promises'
@@ -67,7 +72,7 @@ import {
   safePath,
   withRemote,
 } from '../src/remote'
-import {composeUp, createDataDirs, loadStackFiles, probeStoreState, syncStack} from '../src/stack'
+import {composeUp, createDataDirs, loadStackFiles, probeStoreState, stopEdge, syncStack} from '../src/stack'
 
 export const DROPLET_IMAGE = 'docker-20-04'
 /** Peak OpenBao RSS in the proof of concept was 136 MiB, and the whole stack stayed under 25% of 2 GiB. */
@@ -84,7 +89,10 @@ export const INGRESS_PORT = 443
 
 const APP_ROOT = resolve(import.meta.dir, '..')
 
-/** What a rebuild means, in every message that asks for one. The store holds nothing until its first configuration. */
+/**
+ * What a rebuild means, in a message that asks for one: this run knows the store held nothing before it (it initialised
+ * the store itself, or it formatted the volume).
+ */
 const REBUILD =
   'Rebuild the droplet and its volume (the store holds no data yet), then run provisioning again. Nothing was revealed and 443 stays closed.'
 
@@ -108,9 +116,48 @@ export interface ProvisionDeps extends RemoteDeps {
   log: (message: string) => void
   /**
    * The one channel the unseal share and the root token leave through: the operator's terminal. Never `log`, never a
-   * file, never a child process.
+   * file, never a child process, never a redirected stdout. Opened before init, so a run with no terminal stops before
+   * it initialises anything. `undefined` means there is no terminal that can show the kit.
    */
-  reveal: (text: string) => void
+  openRevealSink: () => RevealSink | undefined
+}
+
+export interface RevealSink {
+  write: (text: string) => void
+  close: () => void
+}
+
+export interface RevealEnv {
+  stdinIsTty: boolean
+  stdoutIsTty: boolean
+  writeStdout: (text: string) => void
+  /** The controlling terminal (`/dev/tty`), or nothing when the process has none. */
+  openTty: () => RevealSink | undefined
+}
+
+/**
+ * Stdout when both stdin and stdout are terminals; otherwise the controlling terminal; otherwise nothing. A redirected
+ * stdout (a file, a pipe, a CI log) never receives the kit.
+ */
+export function chooseRevealSink(env: RevealEnv): RevealSink | undefined {
+  if (env.stdinIsTty && env.stdoutIsTty) return {write: env.writeStdout, close: () => {}}
+  return env.openTty()
+}
+
+function openControllingTerminal(): RevealSink | undefined {
+  try {
+    const fd = openSync('/dev/tty', 'w')
+    return {
+      write: text => {
+        writeSync(fd, text)
+      },
+      close: () => {
+        closeSync(fd)
+      },
+    }
+  } catch {
+    return undefined
+  }
 }
 
 /**
@@ -150,13 +197,23 @@ export function createProvisionRunner(env: Readonly<Record<string, string | unde
   }
 }
 
+/**
+ * `pinHostKeys` pins every key type the host offers (ed25519, ecdsa and rsa, as for the other droplets), and ssh may
+ * connect with any of them, so the operator checks all of them.
+ */
+export function hostKeyInstructions(): string {
+  return [
+    'Compare every pinned key with the DigitalOcean console: open the droplet, Access, Launch Droplet Console, then run',
+    '  for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf "$f"; done',
+    'Every key type listed above must match its console fingerprint. The keys were scanned over the network, so a mismatch means someone sits between you and the droplet.',
+  ].join('\n')
+}
+
 async function promptConfirm(fingerprints: string): Promise<boolean> {
   if (process.stdin.isTTY !== true) return false
   console.log('\nPinned host keys:')
   console.log(fingerprints)
-  console.log(
-    '\nCompare them with the DigitalOcean console: open the droplet, Access, Launch Droplet Console, then run\n  ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub\nThe keys were scanned over the network, so a mismatch means someone sits between you and the droplet.',
-  )
+  console.log(`\n${hostKeyInstructions()}`)
   const rl = createInterface({input: process.stdin, output: process.stdout})
   try {
     return (await rl.question('Type "yes" if every fingerprint matches: ')).trim() === 'yes'
@@ -180,7 +237,15 @@ export function defaultDeps(env: Readonly<Record<string, string | undefined>> = 
     lookupHost: async host => (await Bun.dns.lookup(host)).map(answer => answer.address),
     sleep,
     log: message => console.log(message),
-    reveal: text => process.stdout.write(`${text}\n`),
+    openRevealSink: () =>
+      chooseRevealSink({
+        stdinIsTty: process.stdin.isTTY === true,
+        stdoutIsTty: process.stdout.isTTY === true,
+        writeStdout: text => {
+          process.stdout.write(text)
+        },
+        openTty: openControllingTerminal,
+      }),
   }
 }
 
@@ -625,6 +690,28 @@ export const MOUNT_OPTIONS = 'defaults,nofail,noatime,x-systemd.device-timeout=1
 
 const FS_PROBE_SENTINELS = ['VAULT_FS_NONE', 'VAULT_FS_EXT4'] as const
 
+/**
+ * Reads the signature of `$dev` and sets `fs` to its filesystem type, or to nothing for a device with no signature at
+ * all. A format step runs only on that second answer, so anything else stops the step before it. `blkid(8)` (util-linux,
+ * low-level probing) answers:
+ *   exit 0  something was found. `-s TYPE` filters the output, not the exit status, so an empty type means a signature
+ *           that is no filesystem (a partition table, RAID): not blank
+ *   exit 2  nothing could be identified. It also covers a device that cannot be read, so the read is proved
+ *   exit 4  usage or other errors (an I/O error)
+ *   exit 8  an ambivalent result (colliding signatures)
+ * and any other status (a missing binary, a kill) is a failure as well.
+ */
+export const SIGNATURE_PROBE = `rc=0
+fs=$(blkid -p -o value -s TYPE "$dev") || rc=$?
+if [ "$rc" = 0 ]; then
+  if [ -z "$fs" ]; then echo VAULT_FS_AMBIGUOUS; exit 1; fi
+elif [ "$rc" = 2 ]; then
+  fs=''
+  if [ "$(head -c 4096 "$dev" | wc -c | tr -d ' ')" != 4096 ]; then echo VAULT_DEVICE_UNREADABLE; exit 1; fi
+else
+  echo VAULT_BLKID_FAILED; exit 1
+fi`
+
 export function fsProbeScript(device: string): string {
   const dev = safePath(device)
   return `set -eu
@@ -632,17 +719,17 @@ export function fsProbeScript(device: string): string {
 dev=${dev}
 for i in $(seq 1 30); do if [ -b "$dev" ]; then break; fi; sleep 2; done
 if [ ! -b "$dev" ]; then echo VAULT_DEVICE_MISSING; exit 1; fi
-fs=$(blkid -p -o value -s TYPE "$dev" || true)
+${SIGNATURE_PROBE}
 if [ -z "$fs" ]; then echo VAULT_FS_NONE; elif [ "$fs" = ext4 ]; then echo VAULT_FS_EXT4; else echo VAULT_FS_OTHER; exit 1; fi`
 }
 
-/** Formats only a device with no filesystem signature at all; re-checks inside the same command. */
+/** Formats only a device with no signature at all; re-checks inside the same command. */
 export function mkfsScript(device: string): string {
   const dev = safePath(device)
   return `set -eu
 # vault-step:mkfs
 dev=${dev}
-fs=$(blkid -p -o value -s TYPE "$dev" || true)
+${SIGNATURE_PROBE}
 if [ -n "$fs" ]; then echo VAULT_MKFS_REFUSED; exit 1; fi
 mkfs.ext4 -q -L ${VAULT_VOLUME_NAME} "$dev"
 echo VAULT_MKFS_DONE`
@@ -769,6 +856,20 @@ export function parseInitOutput(result: RunResult): InitResult {
   if (typeof share !== 'string' || share === '') throw fail('the unseal share is not a string')
   if (typeof rootToken !== 'string' || rootToken === '') throw fail('no root token')
   return {share, rootToken}
+}
+
+const NO_TERMINAL =
+  'The offline kit (the unseal share and the root token) can only be shown on a terminal, and this run has none: standard input and output are not both terminals, and /dev/tty cannot be opened. Nothing was initialised and 443 stays closed. Run provisioning from an interactive terminal, without redirecting its output.'
+
+/**
+ * The store is initialised and 443 is closed, and this run did not initialise it. The volume holds a store, so the
+ * message never says to rebuild unless this run formatted the volume itself (the one provenance provisioning knows).
+ */
+export function initialisedButClosed(formattedThisRun: boolean): string {
+  const head =
+    'The store is already initialised, but 443 is closed, so this run did not initialise it and cannot vouch for it. 443 stays closed and nothing was changed.'
+  if (formattedThisRun) return `${head} ${REBUILD}`
+  return `${head} The volume holds an initialised store: do not rebuild or delete it. Inspect it first (over SSH, in /opt/vault: docker compose exec openbao bao status). If an earlier run of this script stopped after init and you still hold its unseal share, unseal it over the loopback and open 443 deliberately: add the 443 rule to the cloud firewall, then start Caddy with docker compose --profile edge up -d. Rebuild the droplet and volume only if you know this volume is disposable.`
 }
 
 function kitText(init: InitResult): string {
@@ -940,6 +1041,8 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
 
       log('Writing the stack and starting OpenBao and Dex')
       await syncStack(exec, loadStackFiles(APP_ROOT, {host, ...input.stack}))
+      // A rerun may find the store uninitialised behind a public route: Caddy goes down before OpenBao is touched.
+      await stopEdge(exec)
       await composeUp(exec, {edge: false})
 
       const changes = [...hardened, ...volumeResult.changed]
@@ -947,11 +1050,18 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
 
       const state = await probeStoreState(exec)
       if (state === 'uninitialized') {
-        await closeIngress(run, dropletId, firewallId)
+        // Before anything changes: the kit has one chance to reach the operator, and only a terminal may carry it.
+        const sink = deps.openRevealSink()
+        if (sink === undefined) throw new Error(NO_TERMINAL)
+        try {
+          await closeIngress(run, dropletId, firewallId)
 
-        log('Initialising the store on the loopback (one share, threshold one)')
-        const init = parseInitOutput(await exec(bashCommand(INIT_SCRIPT)))
-        deps.reveal(kitText(init))
+          log('Initialising the store on the loopback (one share, threshold one)')
+          const init = parseInitOutput(await exec(bashCommand(INIT_SCRIPT)))
+          sink.write(kitText(init))
+        } finally {
+          sink.close()
+        }
 
         await openIngress(run, dropletId, firewallId)
         log('443 is open in the cloud firewall; starting Caddy')
@@ -960,9 +1070,7 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
       }
 
       if (!(await ingressAdmitted(run, dropletId))) {
-        throw new Error(
-          `The store is already initialised, but 443 is closed, so this run did not initialise it and cannot vouch for it. ${REBUILD}`,
-        )
+        throw new Error(initialisedButClosed(volumeResult.formatted))
       }
       log('The store is already provisioned (initialised, 443 open); nothing to do')
       await composeUp(exec, {edge: true})

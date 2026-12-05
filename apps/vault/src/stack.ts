@@ -107,6 +107,25 @@ echo VAULT_COMPOSE_UP`,
   )
 }
 
+/**
+ * Stops and removes a running Caddy, then proves no container publishes 443. Docker-published ports bypass UFW, so
+ * this is what keeps a store that may be uninitialised from sitting behind a public route during a provisioning rerun.
+ * Safe on a host that never had Caddy.
+ */
+export async function stopEdge(exec: RemoteExec): Promise<void> {
+  await runStep(
+    exec,
+    'stop the edge',
+    `set -eu
+# vault-step:edge-stop
+cd ${safePath(VAULT_APP_DIR)}
+docker compose --profile ${EDGE_PROFILE} rm -sf caddy
+if [ -n "$(docker ps -q --filter publish=443)" ]; then echo VAULT_EDGE_STILL_UP; exit 1; fi
+echo VAULT_EDGE_DOWN`,
+    ['VAULT_EDGE_DOWN'],
+  )
+}
+
 // ─── The store ────────────────────────────────────────────────────────────────
 
 export type StoreState = 'uninitialized' | 'sealed' | 'unsealed'

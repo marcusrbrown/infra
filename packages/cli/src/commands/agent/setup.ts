@@ -1,5 +1,6 @@
 import type {goke} from 'goke'
 
+import {registerAgentPluginCommands} from './plugin'
 import {registerSetupCommand, runSetupCommand, type RunSetupDeps, type SetupOptions} from './setup-core'
 import {
   applyStorageSetup,
@@ -24,6 +25,7 @@ export interface RunAgentSetupDeps extends RunSetupDeps {
 export function registerAgentSetup(cli: ReturnType<typeof goke>): void {
   registerSetupCommand(cli, 'agent setup')
   registerAgentStorageCommand(cli)
+  registerAgentPluginCommands(cli)
 }
 
 export async function runAgentSetupCommand(options: AgentSetupOptions, deps: RunAgentSetupDeps = {}): Promise<void> {

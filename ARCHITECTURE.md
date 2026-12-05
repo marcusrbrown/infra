@@ -51,7 +51,7 @@ Role → path. Reference symbols and files; no line numbers (they rot).
 | Trace privacy page | `apps/docs/src/content/docs/trace-privacy.md` |
 | Agent AWS provisioner (operator-run, no deploy) | `apps/agent/server/provision.ts` (IAM + S3 convergence, readback verification, handoff manifest, `--teardown`) |
 | Agent action key layout | `apps/agent/src/key-layout.ts` (S3 session/coordination-lock paths the Action uses, independent of the Action version) |
-| Agent CLI command group | `packages/cli/src/commands/agent/` (`index.ts` → `registerAgentCommands` → `registerAgentSetup` (`agent setup`, wraps shared `setup-core`) + `registerAgentStorageCommand` (`agent storage`, `agent storage teardown`)) |
+| Agent CLI command group | `packages/cli/src/commands/agent/` (`index.ts` → `registerAgentCommands` → `registerAgentSetup` (`agent setup`, wraps shared `setup-core`) + `registerAgentStorageCommand` (`agent storage`, `agent storage teardown`) + `registerAgentPluginCommands` (`agent plugin systematic`, in `plugin/`)) |
 | Agent workflow verifier | `packages/cli/src/commands/agent/workflow-verify.ts` (`verifyWorkflow` — validates `fro-bot.yaml` job-split, `fro-bot-storage` environment gate, and reachability before wiring storage vars) |
 | Per-app host validators | `apps/<name>/src/host.ts` and `packages/cli/src/commands/<app>/host.ts` |
 | Deploy pipeline | `.github/workflows/deploy.yaml` (router) + `deploy-<app>.yaml` |

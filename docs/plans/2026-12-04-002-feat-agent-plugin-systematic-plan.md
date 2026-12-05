@@ -335,7 +335,7 @@ flowchart TD
 **Verification:**
 - Help snapshot and conventions tests pass; the command stays out of the MCP allowlist.
 
-- [ ] **Unit 6: Pilot rollout**
+- [x] **Unit 6: Pilot rollout**
 
 **Goal:** Prove routing end to end on two repositories.
 

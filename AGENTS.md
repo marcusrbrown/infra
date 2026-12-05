@@ -81,6 +81,10 @@ Bun workspace monorepo for personal infrastructure — KeeWeb deploy automation,
 | Teardown agent storage | `bunx @marcusrbrown/infra agent storage teardown --repo OWNER/REPO --manifest FILE` | Unwire variables and remove repo-scoped resources; retain state by default |
 | Publish a Systematic routing profile | `bun packages/cli/src/cli.ts agent plugin systematic --repo OWNER/REPO --profile NAME [--plan]` | Publishes a profile from `~/.config/opencode/systematic.jsonc` as `FRO_BOT_SYSTEMATIC_CONFIG` to the named repositories; reports `systematic-config` wiring |
 | Agent Systematic runbook | `docs/runbooks/agent-plugin-systematic.md` | `--repo` and `--profile`, `--plan` first, one-line wiring, routed-run check, removing a repository |
+| Sign in to the secret store | `bunx @marcusrbrown/infra login` | Touch ID, GitHub through Dex, then the authenticator code; the session goes to the Keychain. `logout` revokes it. Never run it for a sign-in you did not start |
+| Manage status tokens | `bunx @marcusrbrown/infra auth status-token issue\|list\|revoke` | 90-day read-only token in `~/.config/infra/status-token-<consumer>.json` (0600), never printed; `issue --replace` rotates |
+| Revoke every store token | `bunx @marcusrbrown/infra auth revoke-all` | Sweeps every other accessor, then the `auth/oidc` prefix; also revokes the host snapshot token |
+| Which paths did a token read | `bunx @marcusrbrown/infra auth reads <accessor>` | Audit-log search over an operator-certificate SSH session to the vault host (live use needs the host cut over); a partial result says to rotate everything the token's policies could read |
 | Unified status | `bunx @marcusrbrown/infra status` | Table of typed observations per app; `--json` emits `{schemaVersion, generatedAt, apps[{app, observations, facts}]}` (gateway workspace memory is `facts.workspace`). Exit code is always 0 |
 | Docs site | `apps/docs/AGENTS.md` | Build pipeline, adding diagrams and sources, anti-patterns; published at `https://mrbro.dev/infra/` by `.github/workflows/site.yaml` |
 | Docs site runbook | `docs/runbooks/docs-site.md` | Pages enablement, history bootstrap and reset, emergency takedown, 60-day schedule disable |
@@ -193,6 +197,11 @@ bunx @marcusrbrown/infra agent setup              # Generalized fro-bot/agent mo
 bunx @marcusrbrown/infra agent storage --repo OWNER/REPO --manifest FILE  # Wire non-secret S3 vars + verify workflow
 bunx @marcusrbrown/infra agent storage teardown --repo OWNER/REPO --manifest FILE  # Unwire + remove repo resources
 bunx @marcusrbrown/infra agent plugin systematic --repo OWNER/REPO --profile NAME --plan  # Report Systematic profile drift and wiring (drop --plan to write)
+bunx @marcusrbrown/infra login                    # Sign in to the secret store (Touch ID, GitHub, authenticator code)
+bunx @marcusrbrown/infra logout                   # Revoke the operator session and clear the Keychain item
+bunx @marcusrbrown/infra auth revoke-all          # Revoke every token in the store, this session last
+bunx @marcusrbrown/infra auth status-token issue  # Issue a 90-day read-only token to a 0600 file (also: list, revoke; --replace rotates)
+bunx @marcusrbrown/infra auth reads <accessor>    # List what a token read, from the audit log (--policy NAME when the token is gone)
 bunx @marcusrbrown/infra status                   # Unified status (all deployments)
 bunx @marcusrbrown/infra status --json            # Schema-versioned typed observations per app
 bunx @marcusrbrown/infra mcp                      # Start MCP server

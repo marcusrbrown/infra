@@ -265,6 +265,41 @@ if (reason === undefined) {
       expect(result.writes).toEqual([])
     })
 
+    it('checks the whole OIDC client config without the secret, stops on drift with nothing written, and repairs it with the secret', async () => {
+      const operator = withToken(await issue('auth/token/create', {policies: ['operator'], ttl: '10m'}))
+      const run = (inputs: {oidcClientSecret?: string}) =>
+        applyConfiguration(config, {host, ...inputs}, 'operator', {
+          api: operator,
+          log: () => {},
+          showEnrolment: () => {},
+          enrolmentTerminal: false,
+        })
+      expect((await run({})).writes).toEqual([])
+      expect((await run({oidcClientSecret: ''})).writes).toEqual([])
+
+      const readConfig = async () =>
+        ((await parent('GET', 'auth/oidc/config')).body as {data: Record<string, unknown>}).data
+      await parent('POST', 'auth/oidc/config', {
+        oidc_discovery_url: `https://${host}/dex`,
+        oidc_client_id: 'openbao',
+        oidc_client_secret: 'integration-oidc-client-secret-0000000000',
+        default_role: 'operator',
+        bound_issuer: 'https://elsewhere.example.test',
+      })
+      await parent('PUT', 'sys/policies/acl/status', {policy: 'path "kv/data/*" { capabilities = ["read"] }'})
+      const drifted = await readConfig()
+      await expect(run({})).rejects.toThrow('Rerun with VAULT_OIDC_CLIENT_SECRET set')
+      // Nothing was written, not even the policy that is also out of date.
+      expect(await readConfig()).toEqual(drifted)
+      const status = (await parent('GET', 'sys/policies/acl/status')).body as {data: {policy: string}}
+      expect(status.data.policy).toContain('"kv/data/*"')
+
+      const repaired = await run({oidcClientSecret: 'integration-oidc-client-secret-0000000000'})
+      expect(repaired.writes).toContain('oidc config')
+      expect((await readConfig()).bound_issuer).toBe('')
+      expect((await run({})).writes).toEqual([])
+    })
+
     it('lets an operator token repair drift in a policy, an SSH role and config/hosts, and then makes no writes', async () => {
       await parent('PUT', 'sys/policies/acl/status', {policy: 'path "kv/data/*" { capabilities = ["read"] }'})
       await parent('POST', 'ssh/roles/status', {...config.sshRoles.status, allowed_users: '*'})

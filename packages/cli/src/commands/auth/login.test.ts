@@ -278,6 +278,21 @@ describe('runLogin', () => {
     },
   )
 
+  it('treats the empty client_token the real store sends with an MFA requirement as no token', async () => {
+    const h = harness({
+      routes: {
+        'GET auth/oidc/oidc/callback': {
+          status: 200,
+          body: {auth: {client_token: '', accessor: '', policies: null, mfa_requirement: MFA_REQUIREMENT}},
+        },
+      },
+    })
+    const result = await runLogin(h.deps)
+    expect(result.ok).toBe(true)
+    expect(h.session.saved).toEqual([NEW_TOKEN])
+    expect(h.store.calls.map(call => call.path)).not.toContain('auth/token/revoke-self')
+  })
+
   it('refuses a token the callback issues without the code step, and revokes it', async () => {
     const h = harness({routes: {'GET auth/oidc/oidc/callback': {status: 200, body: ISSUED}}})
     const result = await runLogin(h.deps)

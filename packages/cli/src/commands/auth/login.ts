@@ -210,7 +210,8 @@ export async function runLogin(deps: LoginDeps = {}): Promise<LoginResult> {
     }
     const callbackAuth = (callback.body as {auth?: {client_token?: unknown; mfa_requirement?: unknown}} | null)?.auth
 
-    if (typeof callbackAuth?.client_token === 'string') {
+    // The real store sends `client_token: ""` beside an MFA requirement, so only a non-empty token is a token.
+    if (typeof callbackAuth?.client_token === 'string' && callbackAuth.client_token !== '') {
       // MFA is enforced on this mount. A token with no code step means the enforcement is gone: do not keep it.
       await revokeQuietly(request, callbackAuth.client_token)
       return {

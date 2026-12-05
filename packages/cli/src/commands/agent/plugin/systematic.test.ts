@@ -1,6 +1,7 @@
 /// <reference types="bun" />
 
-import type {SystematicWiringReport} from '../setup-core/workflow-analyzer'
+import type {CommandResult} from '../setup-core/gh'
+import type {SystematicStepReport, SystematicWiringReport} from '../setup-core/workflow-analyzer'
 import type {SystematicSyncDeps, SystematicSyncOptions} from './systematic'
 
 import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises'
@@ -11,6 +12,7 @@ import {afterAll, afterEach, beforeAll, describe, expect, it, mock, spyOn} from 
 import {goke, GokeError, GokeProcessExit} from 'goke'
 
 import {createCapturedCtx, MockProcessExit} from '../../../lib/mcp-ctx-fixture'
+import {checkSystematicWiring} from '../setup-core/workflow-analyzer'
 import {
   agentPluginSystematicAction,
   countFailures,
@@ -682,6 +684,214 @@ describe('agentPluginSystematicAction', () => {
     expect(captured.stderr).toEqual([])
   })
 
+  describe('steps reached through a composite', () => {
+    const WORKFLOW = '.github/workflows/fro-bot.yaml'
+    const COMPOSITE = '.github/actions/two-agents/action.yml'
+    const viaComposite = (
+      stepOrdinal: number,
+      compositeStep: {ordinal: number; name?: string},
+      wiring: SystematicStepReport['wiring'],
+      notes: SystematicStepReport['notes'] = [],
+    ): SystematicStepReport => ({
+      workflow: WORKFLOW,
+      job: 'fro-bot',
+      stepOrdinal,
+      stepName: 'Wrapper',
+      uses: './.github/actions/two-agents',
+      composite: COMPOSITE,
+      compositeStep,
+      wiring,
+      notes,
+    })
+    /** Serves `gh api .../contents/<path>` from a path -> content map; `.github/workflows` lists `fro-bot.yaml`. */
+    const fakeGh =
+      (files: Record<string, string>) =>
+      async (args: string[]): Promise<CommandResult> => {
+        const path = (args.at(-1) ?? '').replace(/^\/repos\/[^/]+\/[^/]+\/contents\//, '').replace(/\?ref=.*$/, '')
+        if (path === '.github/workflows') {
+          return {stdout: JSON.stringify([{name: 'fro-bot.yaml', type: 'file'}]), stderr: '', exitCode: 0}
+        }
+        const content = files[path]
+        if (content === undefined) return {stdout: '', stderr: 'gh: Not Found (HTTP 404)', exitCode: 1}
+        return {stdout: content, stderr: '', exitCode: 0}
+      }
+    const reportOf = (...steps: SystematicStepReport[]): SystematicWiringReport => ({
+      repo: 'acme/one',
+      listing: {kind: 'listed'},
+      workflows: [{kind: 'analyzed', path: WORKFLOW, steps}],
+      repoNotes: [],
+    })
+
+    it('prints every agent step in the composite with the composite file and step, wired ones included', async () => {
+      const map = await writeMap({'acme/one': 'mixed'})
+      const fake = createFake()
+      fake.wiring.set(
+        'acme/one',
+        reportOf(
+          viaComposite(1, {ordinal: 1, name: 'Review'}, {state: 'wired'}),
+          viaComposite(1, {ordinal: 2, name: 'Triage'}, {state: 'missing'}),
+        ),
+      )
+      const {ctx, captured} = createCapturedCtx()
+
+      await agentPluginSystematicAction(baseOptions(map), ctx, depsFor(fake))
+
+      const lines = captured.stdout.join('\n').split('\n')
+      expect(lines).toContain('  wiring: 1 wired, 1 missing')
+      expect(lines).toContain(`    - ${WORKFLOW} job fro-bot step 1 "Wrapper" via ${COMPOSITE} step 1 "Review": wired`)
+      expect(lines).toContain(
+        `    - ${WORKFLOW} job fro-bot step 1 "Wrapper" via ${COMPOSITE} step 2 "Triage": missing (no systematic-config input)`,
+      )
+    })
+
+    it('renders what the analyzer emits for one wrapper step that runs a wired and an unwired agent step', async () => {
+      const files: Record<string, string> = {
+        [WORKFLOW]: `name: Fro Bot
+on: [issues]
+jobs:
+  fro-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wrapper
+        uses: ./.github/actions/two-agents
+        with:
+          systematic-config: \${{ vars.FRO_BOT_SYSTEMATIC_CONFIG }}
+`,
+        [COMPOSITE]: `name: Two agents
+inputs:
+  systematic-config:
+    required: false
+runs:
+  using: composite
+  steps:
+    - name: Review
+      uses: fro-bot/agent@v0.161.1
+      with:
+        systematic-config: \${{ inputs.systematic-config }}
+    - name: Triage
+      uses: fro-bot/agent@v0.161.1
+`,
+      }
+      const runGh = fakeGh(files)
+      const map = await writeMap({'acme/one': 'mixed'})
+      const fake = createFake()
+      const deps = {...depsFor(fake), checkWiring: (repo: string) => checkSystematicWiring(repo, {runGh})}
+      const {ctx, captured} = createCapturedCtx()
+
+      await agentPluginSystematicAction(baseOptions(map), ctx, deps)
+
+      const lines = captured.stdout.join('\n').split('\n')
+      expect(lines).toContain('  wiring: 1 wired, 1 missing')
+      expect(lines).toContain(`    - ${WORKFLOW} job fro-bot step 1 "Wrapper" via ${COMPOSITE} step 1 "Review": wired`)
+      expect(lines).toContain(
+        `    - ${WORKFLOW} job fro-bot step 1 "Wrapper" via ${COMPOSITE} step 2 "Triage": missing (no systematic-config input)`,
+      )
+    })
+
+    describe('a wrapper that calls the same nested action twice', () => {
+      const WRAPPER = '.github/actions/wrapper/action.yml'
+      const INNER = '.github/actions/inner/action.yml'
+      const files: Record<string, string> = {
+        [WORKFLOW]: `name: Fro Bot
+on: [issues]
+jobs:
+  fro-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wrapper
+        uses: ./.github/actions/wrapper
+        with:
+          systematic-config: \${{ vars.FRO_BOT_SYSTEMATIC_CONFIG }}
+`,
+        [WRAPPER]: `name: Wrapper
+inputs:
+  systematic-config:
+    required: false
+runs:
+  using: composite
+  steps:
+    - name: Review
+      uses: ./.github/actions/inner
+      with:
+        systematic-config: \${{ inputs.systematic-config }}
+    - name: Triage
+      uses: ./.github/actions/inner
+`,
+        [INNER]: `name: Inner
+inputs:
+  systematic-config:
+    required: false
+runs:
+  using: composite
+  steps:
+    - name: Run agent
+      uses: fro-bot/agent@v0.161.1
+      with:
+        systematic-config: \${{ inputs.systematic-config }}
+`,
+      }
+      const checkWiring = (repo: string) => checkSystematicWiring(repo, {runGh: fakeGh(files)})
+
+      it('prints the call chain, so the wired and the unwired call site are different lines', async () => {
+        const map = await writeMap({'acme/one': 'mixed'})
+        const deps = {...depsFor(createFake()), checkWiring}
+        const {ctx, captured} = createCapturedCtx()
+
+        await agentPluginSystematicAction(baseOptions(map), ctx, deps)
+
+        const lines = captured.stdout.join('\n').split('\n')
+        expect(lines).toContain('  wiring: 1 wired, 1 missing')
+        expect(lines).toContain(
+          `    - ${WORKFLOW} job fro-bot step 1 "Wrapper" via ${WRAPPER} step 1 "Review" via ${INNER} step 1 "Run agent": wired`,
+        )
+        expect(lines).toContain(
+          `    - ${WORKFLOW} job fro-bot step 1 "Wrapper" via ${WRAPPER} step 2 "Triage" via ${INNER} step 1 "Run agent": missing (no systematic-config input)`,
+        )
+      })
+
+      it('carries the call chain in --json and keeps composite and compositeStep on the innermost hop', async () => {
+        const map = await writeMap({'acme/one': 'mixed'})
+        const deps = {...depsFor(createFake()), checkWiring}
+        const {ctx, captured} = createCapturedCtx()
+
+        await agentPluginSystematicAction(baseOptions(map, {plan: true, json: true}), ctx, deps)
+
+        const repos = parseStdout(captured).repos as {wiring: {report: SystematicWiringReport}}[]
+        const workflow = repos[0]?.wiring.report.workflows[0]
+        if (workflow?.kind !== 'analyzed') throw new Error('expected an analyzed workflow')
+        expect(workflow.steps).toHaveLength(2)
+        expect(workflow.steps[0]).toMatchObject({
+          composite: INNER,
+          compositeStep: {ordinal: 1, name: 'Run agent'},
+          via: [{composite: WRAPPER, step: {ordinal: 1, name: 'Review'}}],
+          wiring: {state: 'wired'},
+        })
+        expect(workflow.steps[1]).toMatchObject({
+          composite: INNER,
+          compositeStep: {ordinal: 1, name: 'Run agent'},
+          via: [{composite: WRAPPER, step: {ordinal: 2, name: 'Triage'}}],
+          wiring: {state: 'missing'},
+        })
+      })
+    })
+
+    it('names an unnamed composite step by its ordinal and prints its notes', async () => {
+      const map = await writeMap({'acme/one': 'mixed'})
+      const fake = createFake()
+      fake.wiring.set(
+        'acme/one',
+        reportOf(viaComposite(1, {ordinal: 3}, {state: 'wired'}, [{kind: 'pin-unverified', pin: 'abc1234'}])),
+      )
+      const {ctx, captured} = createCapturedCtx()
+
+      await agentPluginSystematicAction(baseOptions(map), ctx, depsFor(fake))
+
+      const lines = captured.stdout.join('\n').split('\n')
+      expect(lines).toContain(`    - ${WORKFLOW} job fro-bot step 1 "Wrapper" via ${COMPOSITE} step 3: wired`)
+      expect(lines.some(line => line.includes(`via ${COMPOSITE} step 3: fro-bot/agent pinned to abc1234`))).toBe(true)
+    })
+  })
+
   it('reports --plan with "would" wording and exits 0', async () => {
     const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
     const fake = createFake({'acme/two': OTHER_JSON})
@@ -719,18 +929,53 @@ describe('agentPluginSystematicAction', () => {
     expect(fake.vars.get('acme/one')).toBe(MIXED_JSON)
   })
 
-  it('does not fail the run for a skipped repository', async () => {
+  it('exits 1 after reporting everything when a repository is skipped, still writing the others', async () => {
     const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
     const fake = createFake()
     fake.noAccess.set('acme/one', 'Unable to access acme/one.')
     const {ctx, captured} = createCapturedCtx()
 
-    await agentPluginSystematicAction(baseOptions(map), ctx, depsFor(fake))
+    await expect(agentPluginSystematicAction(baseOptions(map), ctx, depsFor(fake))).rejects.toBeInstanceOf(
+      MockProcessExit,
+    )
 
     const out = captured.stdout.join('\n')
+    expect(captured.exit).toEqual({code: 1})
     expect(out).toContain('acme/one  profile=mixed  skipped: Unable to access acme/one.')
+    expect(out).toContain('acme/two  profile=mixed  created')
     expect(out).toContain('2 repositories: 1 created, 1 skipped.')
-    expect(captured.exit).toBeNull()
+    expect(captured.stderr.join('\n')).toContain('1 repository skipped and not updated.')
+    expect(fake.sets.map(set => set.repo)).toEqual(['acme/two'])
+  })
+
+  it('exits 1 in plan mode when a repository is skipped', async () => {
+    const map = await writeMap({'acme/one': 'mixed'})
+    const fake = createFake()
+    fake.noAccess.set('acme/one', 'Unable to access acme/one.')
+    const {ctx, captured} = createCapturedCtx()
+
+    await expect(
+      agentPluginSystematicAction(baseOptions(map, {plan: true}), ctx, depsFor(fake)),
+    ).rejects.toBeInstanceOf(MockProcessExit)
+
+    expect(captured.exit).toEqual({code: 1})
+    expect(captured.stdout.join('\n')).toContain('skipped: Unable to access acme/one.')
+  })
+
+  it('names both counts on stderr when some repositories failed and others were skipped', async () => {
+    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed', 'acme/three': 'mixed'})
+    const fake = createFake()
+    fake.noAccess.set('acme/one', 'Unable to access acme/one.')
+    fake.failSet.set('acme/two', 'HTTP 403')
+    const {ctx, captured} = createCapturedCtx()
+
+    await expect(agentPluginSystematicAction(baseOptions(map), ctx, depsFor(fake))).rejects.toBeInstanceOf(
+      MockProcessExit,
+    )
+
+    const err = captured.stderr.join('\n')
+    expect(err).toContain('1 repository failed.')
+    expect(err).toContain('1 repository skipped and not updated.')
   })
 
   it('prints an abort to stderr, writes nothing and exits 1', async () => {
@@ -745,6 +990,179 @@ describe('agentPluginSystematicAction', () => {
     expect(captured.exit).toEqual({code: 1})
     expect(captured.stderr.join('\n')).toContain('Profile "nope" not found')
     expect(captured.stdout).toEqual([])
+    expect(fake.sets).toEqual([])
+  })
+})
+
+function parseStdout(captured: {stdout: string[]}): Record<string, unknown> {
+  expect(captured.stdout).toHaveLength(1)
+  const parsed: unknown = JSON.parse(captured.stdout[0] ?? '')
+  if (typeof parsed !== 'object' || parsed === null) throw new Error('expected a JSON object')
+  return parsed as Record<string, unknown>
+}
+
+describe('agentPluginSystematicAction --json', () => {
+  const analyzed = (repo: string): SystematicWiringReport => ({
+    repo,
+    listing: {kind: 'listed'},
+    workflows: [
+      {
+        kind: 'analyzed',
+        path: '.github/workflows/fro-bot.yaml',
+        steps: [
+          {
+            workflow: '.github/workflows/fro-bot.yaml',
+            job: 'fro-bot',
+            stepOrdinal: 1,
+            stepName: 'Run Fro Bot',
+            uses: './.github/actions/fro-bot-agent',
+            composite: '.github/actions/fro-bot-agent/action.yml',
+            compositeStep: {ordinal: 1, name: 'Run the agent'},
+            wiring: {state: 'missing'},
+            notes: [{kind: 'pin-unverified', pin: 'abc1234'}],
+          },
+        ],
+      },
+    ],
+    repoNotes: [{kind: 'project-profile', path: '.systematic.jsonc'}],
+  })
+
+  it('prints one JSON object for a plan, with outcome, profile and wiring, and nothing else on stdout', async () => {
+    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
+    const fake = createFake({'acme/two': OTHER_JSON})
+    fake.wiring.set('acme/one', analyzed('acme/one'))
+    const {ctx, captured} = createCapturedCtx()
+
+    await agentPluginSystematicAction(baseOptions(map, {plan: true, json: true}), ctx, depsFor(fake))
+
+    const json = parseStdout(captured)
+    expect(json).toEqual({
+      version: 1,
+      mode: 'plan',
+      repos: [
+        {
+          repo: 'acme/one',
+          profile: 'mixed',
+          outcome: {kind: 'created', applied: false},
+          wiring: {
+            kind: 'checked',
+            summary: {wired: 0, missing: 1, 'other-value': 0, 'intentionally-separate': 0, unknown: 0},
+            report: analyzed('acme/one'),
+          },
+        },
+        {
+          repo: 'acme/two',
+          profile: 'mixed',
+          outcome: {kind: 'updated', applied: false},
+          wiring: {
+            kind: 'checked',
+            summary: {wired: 0, missing: 0, 'other-value': 0, 'intentionally-separate': 0, unknown: 0},
+            report: {repo: 'acme/two', listing: {kind: 'listed'}, workflows: [], repoNotes: []},
+          },
+        },
+      ],
+    })
+    expect(captured.stderr).toEqual([])
+    expect(captured.exit).toBeNull()
+    expect(fake.sets).toEqual([])
+  })
+
+  it('carries the composite file and composite step on each step of the wiring report', async () => {
+    const map = await writeMap({'acme/one': 'mixed'})
+    const fake = createFake()
+    fake.wiring.set('acme/one', analyzed('acme/one'))
+    const {ctx, captured} = createCapturedCtx()
+
+    await agentPluginSystematicAction(baseOptions(map, {plan: true, json: true}), ctx, depsFor(fake))
+
+    const repos = parseStdout(captured).repos as {wiring: {report: SystematicWiringReport}}[]
+    const workflow = repos[0]?.wiring.report.workflows[0]
+    if (workflow?.kind !== 'analyzed') throw new Error('expected an analyzed workflow')
+    expect(workflow.steps[0]).toMatchObject({
+      composite: '.github/actions/fro-bot-agent/action.yml',
+      compositeStep: {ordinal: 1, name: 'Run the agent'},
+    })
+  })
+
+  it('reports an applied write and an unchanged repository in apply mode', async () => {
+    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
+    const fake = createFake({'acme/two': MIXED_JSON})
+    const {ctx, captured} = createCapturedCtx()
+
+    await agentPluginSystematicAction(baseOptions(map, {json: true}), ctx, depsFor(fake))
+
+    const json = parseStdout(captured)
+    expect(json.mode).toBe('apply')
+    expect((json.repos as {outcome: unknown}[]).map(entry => entry.outcome)).toEqual([
+      {kind: 'created', applied: true},
+      {kind: 'unchanged'},
+    ])
+    expect(captured.exit).toBeNull()
+  })
+
+  it('keeps the failure in the JSON, writes the count to stderr and exits 1 when a write fails', async () => {
+    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
+    const fake = createFake()
+    fake.failSet.set('acme/two', 'HTTP 403')
+    const {ctx, captured} = createCapturedCtx()
+
+    await expect(
+      agentPluginSystematicAction(baseOptions(map, {json: true}), ctx, depsFor(fake)),
+    ).rejects.toBeInstanceOf(MockProcessExit)
+
+    const json = parseStdout(captured)
+    const repos = json.repos as {outcome: Record<string, unknown>}[]
+    expect(repos[0]?.outcome).toEqual({kind: 'created', applied: true})
+    expect(repos[1]?.outcome.kind).toBe('failed')
+    expect(String(repos[1]?.outcome.reason)).toContain('HTTP 403')
+    expect(captured.exit).toEqual({code: 1})
+    expect(captured.stderr.join('\n')).toContain('1 repository failed.')
+  })
+
+  it('exits 1 for a skipped repository, with its reason in the JSON', async () => {
+    const map = await writeMap({'acme/one': 'mixed'})
+    const fake = createFake()
+    fake.noAccess.set('acme/one', 'Unable to access acme/one.')
+    const {ctx, captured} = createCapturedCtx()
+
+    await expect(
+      agentPluginSystematicAction(baseOptions(map, {plan: true, json: true}), ctx, depsFor(fake)),
+    ).rejects.toBeInstanceOf(MockProcessExit)
+
+    const repos = parseStdout(captured).repos as {outcome: unknown}[]
+    expect(repos[0]?.outcome).toEqual({kind: 'skipped', reason: 'Unable to access acme/one.'})
+    expect(captured.exit).toEqual({code: 1})
+  })
+
+  it('records a wiring check that failed as a failed wiring entry', async () => {
+    const map = await writeMap({'acme/one': 'mixed'})
+    const fake = createFake()
+    const deps = {
+      ...depsFor(fake),
+      checkWiring: async (): Promise<SystematicWiringReport> => {
+        throw new Error('gh CLI not found')
+      },
+    }
+    const {ctx, captured} = createCapturedCtx()
+
+    await agentPluginSystematicAction(baseOptions(map, {plan: true, json: true}), ctx, deps)
+
+    const repos = parseStdout(captured).repos as {wiring: unknown}[]
+    expect(repos[0]?.wiring).toEqual({kind: 'failed', reason: 'gh CLI not found'})
+  })
+
+  it('prints nothing on stdout when the run aborts, and still exits 1', async () => {
+    const map = await writeMap({'acme/one': 'nope'})
+    const fake = createFake()
+    const {ctx, captured} = createCapturedCtx()
+
+    await expect(
+      agentPluginSystematicAction(baseOptions(map, {json: true}), ctx, depsFor(fake)),
+    ).rejects.toBeInstanceOf(MockProcessExit)
+
+    expect(captured.stdout).toEqual([])
+    expect(captured.stderr.join('\n')).toContain('Profile "nope" not found')
+    expect(captured.exit).toEqual({code: 1})
     expect(fake.sets).toEqual([])
   })
 })
@@ -970,6 +1388,50 @@ describe('agent plugin systematic (goke command)', () => {
     expect(run.stderr).toContain('--profile')
     expect(run.stderr).toContain('needs a value')
     expect(run.ghCalls).toEqual([])
+    expect(run.sets).toEqual([])
+  })
+
+  // `--map [map]` would let goke read a bare `--map` as omitted and quietly use the checkout's default mapping.
+  it.each([
+    ['at the end of argv', ['--map']],
+    ['before another flag', ['--map', '--plan']],
+  ])('rejects a bare --map %s with a nonzero exit and no gh call', async (_label, tail) => {
+    const run = await runCli(['--user-config', userConfigPath, '--schema-file', SCHEMA_FILE, ...tail])
+
+    expect(run.exitCode).toBe(1)
+    expect(run.stderr).toContain('--map')
+    expect(run.stderr).toContain('needs a value')
+    expect(run.ghCalls).toEqual([])
+    expect(run.sets).toEqual([])
+  })
+
+  it('uses the checkout default mapping when --map is omitted', async () => {
+    const run = await runCli(['--user-config', userConfigPath, '--schema-file', SCHEMA_FILE, '--plan'])
+
+    const committed = parseMapping(
+      await Bun.file(
+        join(import.meta.dir, '..', '..', '..', '..', '..', '..', 'apps', 'agent', 'systematic-profiles.json'),
+      ).text(),
+      'apps/agent/systematic-profiles.json',
+    )
+    expect(run.exitCode).toBeNull()
+    expect(run.listed.toSorted()).toEqual([...committed.values()].map(entry => entry.repo).toSorted())
+  })
+
+  it('prints exactly one JSON document with --json, and none of the text report', async () => {
+    const flags = await offlineFlags(FLEET)
+
+    const run = await runCli([...flags, '--repo', 'acme/one', '--plan', '--json'])
+
+    expect(run.exitCode).toBeNull()
+    const json: unknown = JSON.parse(run.stdout)
+    expect(json).toMatchObject({
+      version: 1,
+      mode: 'plan',
+      repos: [{repo: 'acme/one', profile: 'mixed', outcome: {kind: 'created', applied: false}}],
+    })
+    expect(json).not.toHaveProperty('payloads')
+    expect(run.stdout).not.toContain('Plan only')
     expect(run.sets).toEqual([])
   })
 

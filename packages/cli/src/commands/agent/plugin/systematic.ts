@@ -75,6 +75,8 @@ export interface SystematicSyncOptions {
   schemaFile?: string | undefined
   plan?: boolean | undefined
   dryRun?: boolean | undefined
+  /** Print one JSON document on stdout instead of the text report. */
+  json?: boolean | undefined
 }
 
 export interface SystematicSyncDeps {
@@ -343,13 +345,16 @@ export function preparePayloads(
 
 const variableListSchema = z.array(z.object({name: z.string(), value: z.string()}))
 
-type VariableRead = {ok: true; value: string | undefined} | {ok: false; reason: string}
+export type VariableRead = {ok: true; value: string | undefined} | {ok: false; reason: string}
 
 /**
  * Read the current value. A failed or malformed listing is a failure, never "absent": an empty
  * answer from a broken listing must not turn an update into a create.
  */
-async function readVariable(repo: string, gh: (args: string[]) => Promise<CommandResult>): Promise<VariableRead> {
+export async function readSystematicVariable(
+  repo: string,
+  gh: (args: string[]) => Promise<CommandResult>,
+): Promise<VariableRead> {
   let result: CommandResult
   try {
     result = await gh(['variable', 'list', '--repo', repo, '--json', 'name,value'])
@@ -444,7 +449,7 @@ async function prepareRepo(
     return {kind: 'done', target, outcome: {kind: 'skipped', reason: errorMessage(error)}}
   }
 
-  const current = await readVariable(target.repo, gh)
+  const current = await readSystematicVariable(target.repo, gh)
   if (!current.ok) return {kind: 'done', target, outcome: {kind: 'failed', reason: current.reason}}
 
   const state = compareCurrent(current.value, desired)
@@ -473,7 +478,7 @@ async function applyRepo(
     writeError = errorMessage(error)
   }
 
-  const readback = await readVariable(target.repo, gh)
+  const readback = await readSystematicVariable(target.repo, gh)
 
   // A call that errored may still have landed (a timeout after GitHub accepted it), so the readback
   // decides: the desired value is a write, the old value is not, and no answer is an unknown outcome.
@@ -638,8 +643,21 @@ export function describeWiring(wiring: WiringResult): string[] {
       continue
     }
     for (const step of workflow.steps) {
-      const label = `${workflow.path} job ${step.job} step ${step.stepOrdinal}${step.stepName === undefined ? '' : ` "${step.stepName}"`}`
-      if (step.wiring.state !== 'wired') lines.push(`    - ${label}: ${describeSystematicWiringState(step.wiring)}`)
+      const caller = `${workflow.path} job ${step.job} step ${step.stepOrdinal}${step.stepName === undefined ? '' : ` "${step.stepName}"`}`
+      // A composite can hold several agent steps, so each one names its own place in the composite file,
+      // and a wired one is printed too: the caller step alone cannot tell the lines apart.
+      const inner = step.compositeStep
+      const hops =
+        step.composite === undefined || inner === undefined
+          ? []
+          : [...(step.via ?? []).map(hop => ({file: hop.composite, ...hop.step})), {file: step.composite, ...inner}]
+      const label = hops.reduce(
+        (text, hop) => `${text} via ${hop.file} step ${hop.ordinal}${hop.name === undefined ? '' : ` "${hop.name}"`}`,
+        caller,
+      )
+      if (step.composite !== undefined || step.wiring.state !== 'wired') {
+        lines.push(`    - ${label}: ${describeSystematicWiringState(step.wiring)}`)
+      }
       for (const note of step.notes) lines.push(`    - ${label}: ${describeSystematicNote(note)}`)
     }
   }
@@ -657,6 +675,43 @@ const SUMMARY_ORDER: readonly {kind: RepoOutcome['kind']; label: string}[] = [
 
 export function countFailures(result: SystematicSyncResult): number {
   return result.repos.filter(entry => entry.outcome.kind === 'failed').length
+}
+
+export function countSkipped(result: SystematicSyncResult): number {
+  return result.repos.filter(entry => entry.outcome.kind === 'skipped').length
+}
+
+/** Bump when a field of `formatSyncJson` is renamed, retyped or removed; adding fields does not need it. */
+export const SYNC_JSON_VERSION = 1
+
+type JsonWiring =
+  | {kind: 'checked'; summary: ReturnType<typeof summarizeSystematicWiring>; report: SystematicWiringReport}
+  | {kind: 'failed'; reason: string}
+
+export interface SystematicSyncJson {
+  version: typeof SYNC_JSON_VERSION
+  mode: SystematicSyncResult['mode']
+  repos: readonly {repo: string; profile: string; outcome: RepoOutcome; wiring: JsonWiring}[]
+}
+
+/**
+ * The `--json` document: the sync result without the prepared payloads (a `Map`, and not part of the
+ * report), plus a wiring summary per repository. Outcomes are the same values the text report renders.
+ */
+export function formatSyncJson(result: SystematicSyncResult): SystematicSyncJson {
+  return {
+    version: SYNC_JSON_VERSION,
+    mode: result.mode,
+    repos: result.repos.map(entry => ({
+      repo: entry.repo,
+      profile: entry.profile,
+      outcome: entry.outcome,
+      wiring:
+        entry.wiring.kind === 'checked'
+          ? {kind: 'checked', summary: summarizeSystematicWiring(entry.wiring.report), report: entry.wiring.report}
+          : entry.wiring,
+    })),
+  }
 }
 
 /** One line per repository (plus its wiring lines), then a summary. */
@@ -692,8 +747,11 @@ export function formatSyncReport(result: SystematicSyncResult): string[] {
 
 /**
  * Exit codes follow the CLI's convention (`ctx.process.exit(1)` after the report, as `traces`
- * commands do): 1 for any aborted run or failed repository, 0 otherwise. Skipped repositories are
- * reported but do not fail the run.
+ * commands do): 1 for any aborted run, failed repository or skipped repository, 0 otherwise. A skipped
+ * repository was not updated (an access check failed), so a caller must not read exit 0 as "published".
+ * The report still prints every outcome first. `--json` prints the same outcomes as one JSON document
+ * on stdout in place of the text report; the exit-code rules are unchanged, and a run that aborts
+ * prints nothing on stdout.
  */
 export async function agentPluginSystematicAction(
   options: SystematicSyncOptions,
@@ -709,13 +767,16 @@ export async function agentPluginSystematicAction(
     return
   }
 
-  for (const line of formatSyncReport(result)) ctx.console.log(line)
+  if (options.json) ctx.console.log(JSON.stringify(formatSyncJson(result), null, 2))
+  else for (const line of formatSyncReport(result)) ctx.console.log(line)
 
   const failed = countFailures(result)
-  if (failed > 0) {
-    ctx.console.error(`${failed} ${failed === 1 ? 'repository' : 'repositories'} failed.`)
-    ctx.process.exit(1)
+  const skipped = countSkipped(result)
+  if (failed > 0) ctx.console.error(`${failed} ${failed === 1 ? 'repository' : 'repositories'} failed.`)
+  if (skipped > 0) {
+    ctx.console.error(`${skipped} ${skipped === 1 ? 'repository' : 'repositories'} skipped and not updated.`)
   }
+  if (failed > 0 || skipped > 0) ctx.process.exit(1)
 }
 
 // ─── Registration ─────────────────────────────────────────────────────────────
@@ -727,7 +788,8 @@ export function registerAgentPluginSystematic(cli: ReturnType<typeof goke>): voi
       `Publish a Systematic routing profile from your user config as each repository's ${SYSTEMATIC_VARIABLE_NAME} variable, driven by ${SYSTEMATIC_MAPPING_PATH}. Validates every payload before the first write and reports whether each fro-bot/agent step passes the variable. Run one at a time.`,
     )
     .option(
-      '--map [map]',
+      // `<map>`, not `[map]`: goke reads a bare `[value]` flag as omitted, which would quietly use the default mapping.
+      '--map <map>',
       z
         .string()
         .describe(
@@ -764,10 +826,21 @@ export function registerAgentPluginSystematic(cli: ReturnType<typeof goke>): voi
     )
     .option('--plan', z.boolean().optional().describe('Validate and report what would change without writing.'))
     .option('--dry-run', z.boolean().optional().describe('Alias for --plan.'))
+    .option(
+      '--json',
+      z
+        .boolean()
+        .optional()
+        .describe(
+          'Print one JSON object ({"version": 1, "mode", "repos": [{repo, profile, outcome, wiring}]}) on stdout instead of the text report. Errors go to stderr; exit codes are unchanged.',
+        ),
+    )
     .example('# Show what a sync would change')
     .example('infra agent plugin systematic --plan')
     .example('# Sync every repository in the mapping')
     .example('infra agent plugin systematic')
+    .example('# Machine-readable plan')
+    .example('infra agent plugin systematic --plan --json')
     .example('# Publish a profile to a repository that is not in the mapping')
     .example('infra agent plugin systematic --repo owner/repo --profile mixed')
     .action(async (options, ctx) => {

@@ -26,7 +26,7 @@ Validation covers:
 
 ## Prerequisites
 
-1. `gh` is installed and authenticated as an account that can set variables on every target repository. Run `gh auth status` first. A repository `gh` cannot reach is reported as skipped, not failed.
+1. `gh` is installed and authenticated as an account that can set variables on every target repository. Run `gh auth status` first. A repository `gh` cannot reach is reported as skipped, not failed, and still makes the run exit `1`.
 2. The profile exists in `~/.config/opencode/systematic.jsonc` (or `.json`). Pass `--user-config PATH` to read another file. The file may contain comments and trailing commas.
 3. Bun 1.3.6 or later. The command reads the config with `Bun.JSONC`.
 4. Run from a checkout of `marcusrbrown/infra` so the command finds the mapping file:
@@ -35,7 +35,7 @@ Validation covers:
    bun packages/cli/src/cli.ts agent plugin systematic --help
    ```
 
-   The published bundle cannot locate a checkout, so `bunx @marcusrbrown/infra agent plugin systematic` needs `--map FILE`.
+   The published bundle cannot locate a checkout, so `bunx @marcusrbrown/infra agent plugin systematic` needs `--map FILE`. `--map` takes a value: a bare `--map` exits `1` before any `gh` call, and omitting it uses the checkout's mapping.
 
 The command fetches the schema over HTTPS on every run and fails if it cannot. Pass `--schema-file PATH` with a local copy to work offline. Validation cannot be skipped.
 
@@ -79,7 +79,7 @@ Each repository gets one line, `OWNER/REPO  profile=NAME  <outcome>`, where the 
 | `created` / `would create` | The variable did not exist                                               |
 | `updated` / `would update` | The value differs (a note says when the current value is not valid JSON) |
 | `FAILED: …`                | A listing, write or readback failed                                      |
-| `skipped: …`               | The repository is unreachable; the others proceed                        |
+| `skipped: …`               | The repository is unreachable and was not updated; the others proceed   |
 
 Then sync:
 
@@ -87,11 +87,43 @@ Then sync:
 bun packages/cli/src/cli.ts agent plugin systematic
 ```
 
-The exit code is `1` when any repository failed or the run stopped before writing; skipped repositories do not fail the run. After a partial failure the report says how many variables were written and kept.
+The exit code is `1` when any repository failed or was skipped, or the run stopped before writing. The report still prints every outcome, and the repositories that could be updated are. An exit `0` means every repository is `unchanged`, created or updated. After a partial failure the report says how many variables were written and kept.
 
 Providers default to `anthropic` and `openai`, the providers Fro Bot's CI auth carries. A repository with other credentials needs a wider list, for example `--providers anthropic,openai,opencode-go`. A model whose provider is not on the list is rejected with the agent and model named.
 
 **Run one sync at a time.** GitHub variables have no lock or compare-and-swap, so concurrent runs against the same repository resolve last-write-wins.
+
+### Machine-readable output
+
+`--json` prints one JSON object on stdout in place of the text report, for agents and scripts. It works with `--plan` and with a real sync:
+
+```bash
+bun packages/cli/src/cli.ts agent plugin systematic --plan --json
+```
+
+```json
+{
+  "version": 1,
+  "mode": "plan",
+  "repos": [
+    {
+      "repo": "OWNER/REPO",
+      "profile": "mixed",
+      "outcome": {"kind": "updated", "applied": false},
+      "wiring": {
+        "kind": "checked",
+        "summary": {"wired": 1, "missing": 0, "other-value": 0, "intentionally-separate": 0, "unknown": 0},
+        "report": {"repo": "OWNER/REPO", "listing": {"kind": "listed"}, "workflows": [], "repoNotes": []}
+      }
+    }
+  ]
+}
+```
+
+- `outcome.kind` is `unchanged`, `created`, `updated`, `failed` or `skipped`. `created` and `updated` carry `applied` (`false` in plan mode) and an optional `note`; `failed` and `skipped` carry `reason`, and `failed` may add `outcomeUnknown: true` when a write may have landed.
+- `wiring.kind` is `checked` (with the per-workflow, per-step `report` and a `summary` of counts by state) or `failed` (with `reason`).
+- `version` changes only when a field is renamed, retyped or removed.
+- Stdout holds the JSON and nothing else. A run that stops before any write (a bad flag, a profile that does not validate) prints its message on stderr, prints nothing on stdout and exits `1`. The exit code follows the same rules as the text report, so a failed or skipped repository still exits `1` after the JSON is printed.
 
 ---
 
@@ -105,11 +137,27 @@ The variable does nothing until a `fro-bot/agent` step passes it. The command on
     systematic-config: ${{ vars.FRO_BOT_SYSTEMATIC_CONFIG }}
 ```
 
-A workflow that calls the Action through a local composite (`uses: ./.github/actions/...`) must declare a `systematic-config` input on the composite and forward it to `fro-bot/agent`. The report follows local composites.
+A workflow that calls the Action through a local composite (`uses: ./.github/actions/...`) must declare a `systematic-config` input on the composite and forward it to `fro-bot/agent`. The report follows local composites, including composites in nested directories (`./.github/actions/team/inner`) and composites that call other local composites (up to four levels, with cycle detection). A composite that calls the Action more than once gets one report line per `fro-bot/agent` step, each naming the workflow step, the composite file and the composite step. A local path that cannot be followed (it climbs out of the repository or carries an `@ref`), a composite that cannot be read, repeats an earlier one or nests deeper than four levels is `unknown`, never "no agent step".
 
 ### Reading the wiring report
 
-Under each repository line the report summarizes the state of every `fro-bot/agent` step, direct or through a local composite, and lists each step that is not `wired`:
+Under each repository line the report summarizes the state of every `fro-bot/agent` step, direct or through a local composite. It lists each direct step that is not `wired`, and every step reached through a composite, wired or not, because the caller step alone cannot tell a composite's steps apart:
+
+```text
+    - .github/workflows/fro-bot.yaml job fro-bot step 1 "Wrapper" via .github/actions/two-agents/action.yml step 1 "Review": wired
+    - .github/workflows/fro-bot.yaml job fro-bot step 1 "Wrapper" via .github/actions/two-agents/action.yml step 2 "Triage": missing (no systematic-config input)
+```
+
+A composite step without a `name:` is identified by its position only (`step 3`).
+
+When the composite reaches the agent through other composites, the line names every hop, outermost first, so a wrapper that calls one action from two steps gives two different lines:
+
+```text
+    - .github/workflows/fro-bot.yaml job fro-bot step 1 "Wrapper" via .github/actions/wrapper/action.yml step 1 "Review" via .github/actions/inner/action.yml step 1 "Run agent": wired
+    - .github/workflows/fro-bot.yaml job fro-bot step 1 "Wrapper" via .github/actions/wrapper/action.yml step 2 "Triage" via .github/actions/inner/action.yml step 1 "Run agent": missing (no systematic-config input)
+```
+
+In `--json`, `composite` and `compositeStep` stay the innermost hop (the file and step that hold the `fro-bot/agent` call), and the optional `via` array lists the hops above it as `{composite, step}` objects. `via` is absent when the workflow step calls that composite directly.
 
 | State | Meaning |
 | --- | --- |
@@ -117,7 +165,7 @@ Under each repository line the report summarizes the state of every `fro-bot/age
 | `missing` | The step has no `systematic-config` input. Add the line above |
 | `other-value` | The step passes something else; the report prints it. Confirm that is intended |
 | `intentionally-separate` | The workflow writes its own Systematic config before the agent step (as `connect.yaml` in `marcusrbrown/systematic` does). The variable is not meant to apply there |
-| `unknown` | A workflow or the listing could not be fetched. This is not evidence of `missing`; re-run |
+| `unknown` | A workflow, the listing or a composite could not be fetched, or composites nest in a cycle or deeper than four levels. The reason is printed. This is not evidence of `missing`; re-run |
 
 Notes attach to a step or repository:
 
@@ -159,6 +207,7 @@ Interactive `agent setup` with the OpenCode harness offers the profile for the r
 
 - The profile is validated against the providers setup is installing before the confirmation prompt. A profile that routes to a provider setup is not installing stops the run, naming the agents.
 - The plan shows the variable diff and the wiring status.
+- The plan also warns when the profile currently published on the repository routes agents to a provider this setup removes from its credentials, naming the agents and providers. Setup writes the credentials before the profile, so a Fro Bot run that starts between the two writes fails for those agents, and so does every run if the profile write then fails. The warning adds no prompt and stages nothing: confirm, or cancel and publish a profile that avoids the provider first. It is checked only when a profile is being published; skipping the profile makes no GitHub call.
 - The variable is written only after credentials and `FRO_BOT_MODEL` succeed. A failed profile write reports partial success, points to `agent plugin systematic --repo OWNER/REPO --profile NAME`, exits nonzero, and does not roll back the credentials.
 - A profile that differs from the mapping is a one-off. The next fleet sync restores the mapped profile; setup never edits the mapping.
 
@@ -171,6 +220,7 @@ Non-interactive setup, `--dry-run` and `cliproxy setup` do not offer the picker.
 | Command | Purpose |
 | --- | --- |
 | `bun packages/cli/src/cli.ts agent plugin systematic --plan` | Validate and report drift and wiring without writing |
+| `bun packages/cli/src/cli.ts agent plugin systematic --plan --json` | The same plan as one JSON object on stdout |
 | `bun packages/cli/src/cli.ts agent plugin systematic` | Sync every repository in the mapping |
 | `bun packages/cli/src/cli.ts agent plugin systematic --repo OWNER/REPO --profile NAME` | Publish a profile to one repository, mapped or not |
 | `bunx @marcusrbrown/infra agent setup` | Configure model credentials; offers the profile interactively |

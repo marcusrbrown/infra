@@ -182,16 +182,38 @@ export type SystematicRepoNote =
   | {kind: 'project-profile-null'; path: string}
   | {kind: 'project-config-unreadable'; path: string; reason: string}
 
+/** One composite step that calls the next local composite down: the file and the calling step in it. */
+export interface SystematicCompositeHop {
+  composite: string
+  step: {ordinal: number; name?: string}
+}
+
 export interface SystematicStepReport {
   workflow: string
   job: string
-  /** 1-based position among the workflow's agent steps (direct or composite), in document order. */
+  /**
+   * 1-based position of the workflow step among those that run the agent (directly or through a local
+   * composite), in document order. Every report from one composite step shares it; `compositeStep`
+   * tells them apart.
+   */
   stepOrdinal: number
   stepName?: string
   /** The step's `uses:` as written. */
   uses: string
-  /** Path of the local composite action file the agent step was found in, when reached through one. */
+  /**
+   * Path of the local composite action file the agent step was found in, when reached through one;
+   * for a nested composite this is the innermost file. `stepName` and `uses` stay the workflow's caller step.
+   */
   composite?: string
+  /** The agent step's place in that composite file: 1-based position among its steps, and its name. */
+  compositeStep?: {ordinal: number; name?: string}
+  /**
+   * The composite steps between the workflow step and `composite`, outermost first: each hop is the
+   * file and the step in it that called the next composite down. Absent when the workflow step calls
+   * `composite` directly. Without it, a wrapper that calls one action from two steps reports the same
+   * `composite` and `compositeStep` twice.
+   */
+  via?: readonly SystematicCompositeHop[]
   wiring: SystematicWiringState
   notes: readonly SystematicWiringNote[]
 }
@@ -306,11 +328,43 @@ function isAgentUses(uses: string | undefined): uses is string {
   return uses !== undefined && uses.startsWith('fro-bot/agent@')
 }
 
-/** `./.github/actions/<dir>` or `./<checkout path>/.github/actions/<dir>`; returns the in-repo directory. */
-function localCompositeDir(uses: string | undefined): string | undefined {
-  if (uses === undefined) return undefined
-  const match = /^\.\/(?:[^@]*\/)?\.github\/actions\/([^/@]+)\/?$/.exec(uses)
-  return match?.[1] === undefined ? undefined : `.github/actions/${match[1]}`
+/** A step's `uses:` read as a local action: not local, an in-repo directory, or a local path that cannot be followed. */
+type LocalAction = {kind: 'none'} | {kind: 'dir'; dir: string} | {kind: 'unknown'; reason: string}
+
+/**
+ * Normalizes `parts` the way a filesystem path resolves: drops `.` and empty segments and applies `..`.
+ * Returns undefined when a `..` climbs above the first segment, i.e. out of the repository.
+ */
+function normalizeRepoPath(parts: readonly string[]): string | undefined {
+  const resolved: string[] = []
+  for (const part of parts) {
+    if (part === '' || part === '.') continue
+    if (part === '..') {
+      if (resolved.pop() === undefined) return undefined
+      continue
+    }
+    resolved.push(part)
+  }
+  return resolved.length === 0 ? '.' : resolved.join('/')
+}
+
+/**
+ * `uses: ./<path>` as an in-repo action directory. A path through `.github/actions/` may carry a
+ * checkout-path prefix (`./<checkout path>/.github/actions/<dir>`), which is dropped; any other local
+ * path is read from the repository root. The directory may be nested and is normalized. A local path
+ * that cannot be resolved (it carries an `@ref`, or climbs out of the repository) is `unknown`,
+ * never `none`: it may run the agent.
+ */
+function localAction(uses: string | undefined): LocalAction {
+  if (uses === undefined || !uses.startsWith('./')) return {kind: 'none'}
+  if (uses.includes('@')) return {kind: 'unknown', reason: `local action path ${uses} has an @ref`}
+
+  const path = uses.slice(2)
+  const inActions = /^(?:.*?\/)?(\.github\/actions\/.*)$/.exec(path)
+  const prefix = inActions === null ? '' : path.slice(0, path.length - (inActions[1] ?? '').length)
+  const dir = prefix.split('/').includes('..') ? undefined : normalizeRepoPath((inActions?.[1] ?? path).split('/'))
+  if (dir === undefined) return {kind: 'unknown', reason: `local action path ${uses} points outside the repository`}
+  return {kind: 'dir', dir}
 }
 
 function parseSteps(
@@ -348,16 +402,26 @@ function evaluateInputValue(value: unknown): SystematicWiringState {
   return {state: 'other-value', value: text}
 }
 
+/** A composite step's `with:` value as the composite sees it: `${{ inputs.x }}` becomes what the caller passed for `x`. */
+function resolveInputValue(value: unknown, callerWith: Record<string, unknown>): unknown {
+  if (value === undefined || value === null) return undefined
+  const forwarded = /^\$\{\{\s*inputs\.([\w-]+)\s*\}\}$/.exec(stringifyInputValue(value))
+  return forwarded?.[1] === undefined ? value : callerWith[forwarded[1]]
+}
+
 /** Wiring of one agent step inside a composite, given the caller's `with:` values. */
 function evaluateCompositeStep(compositeStep: Step, callerWith: Record<string, unknown>): SystematicWiringState {
-  const value = compositeStep.with?.[SYSTEMATIC_CONFIG_INPUT]
-  if (value === undefined || value === null) return {state: 'missing'}
+  return evaluateInputValue(resolveInputValue(compositeStep.with?.[SYSTEMATIC_CONFIG_INPUT], callerWith))
+}
 
-  const text = stringifyInputValue(value)
-  const forwarded = /^\$\{\{\s*inputs\.([\w-]+)\s*\}\}$/.exec(text)
-  if (forwarded?.[1] !== undefined) return evaluateInputValue(callerWith[forwarded[1]])
-
-  return evaluateInputValue(text)
+/** The `with:` values a composite passes to a nested composite, resolved against its own caller's values. */
+function resolveNestedWith(step: Step, callerWith: Record<string, unknown>): Record<string, unknown> {
+  const resolved: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(step.with ?? {})) {
+    const next = resolveInputValue(value, callerWith)
+    if (next !== undefined) resolved[key] = next
+  }
+  return resolved
 }
 
 /**
@@ -442,19 +506,33 @@ function pinNotes(uses: string, comment: string | undefined): SystematicWiringNo
   return []
 }
 
-interface CompositeAnalysis {
-  path: string
-  agentSteps: readonly ParsedStep[]
+/** Nested local composites followed below the one a workflow step calls; a deeper chain is `unknown`. */
+const MAX_COMPOSITE_DEPTH = 4
+
+/** One agent step reached through a local composite, or a nested composite that could not be followed. */
+interface CompositeAgentResult {
+  /** The composite file holding the step. */
+  composite: string
+  /** The step's 1-based position in that file and its name. */
+  ordinal: number
+  name: string | undefined
+  /** Intermediate call steps above `composite`, outermost first; empty for the composite a workflow step calls. */
+  via: readonly SystematicCompositeHop[]
+  /** Wiring before the caller's own-config evidence is applied. */
+  wiring: SystematicWiringState
+  notes: readonly SystematicWiringNote[]
 }
 
-type CompositeLookup =
-  {kind: 'found'; analysis: CompositeAnalysis} | {kind: 'no-agent'} | {kind: 'unknown'; reason: string}
+type CompositeResolution =
+  {kind: 'results'; results: readonly CompositeAgentResult[]} | {kind: 'unknown'; reason: string}
 
-async function lookupComposite(dir: string, fetchFile: FileFetcher): Promise<CompositeLookup> {
+type CompositeFile = {kind: 'parsed'; path: string; steps: ParsedStep[]} | {kind: 'unknown'; reason: string}
+
+async function readCompositeFile(dir: string, fetchFile: FileFetcher): Promise<CompositeFile> {
   const attempted: string[] = []
 
   for (const file of ['action.yml', 'action.yaml']) {
-    const path = `${dir}/${file}`
+    const path = dir === '.' ? file : `${dir}/${file}`
     const outcome = await fetchFile(path)
     if (outcome.kind === 'missing') {
       attempted.push(path)
@@ -469,12 +547,66 @@ async function lookupComposite(dir: string, fetchFile: FileFetcher): Promise<Com
     const parsed = compositeFileSchema.safeParse(document.toJS())
     if (!parsed.success) return {kind: 'unknown', reason: `${path}: unexpected action shape`}
 
-    const rawSteps = parsed.data.runs?.steps ?? []
-    const agentSteps = parseSteps(document, ['runs', 'steps'], rawSteps).filter(({step}) => isAgentUses(step.uses))
-    return agentSteps.length === 0 ? {kind: 'no-agent'} : {kind: 'found', analysis: {path, agentSteps}}
+    return {kind: 'parsed', path, steps: parseSteps(document, ['runs', 'steps'], parsed.data.runs?.steps ?? [])}
   }
 
   return {kind: 'unknown', reason: `composite action not found (${attempted.join(', ')})`}
+}
+
+/**
+ * Every `fro-bot/agent` step reachable from the local composite in `dir`, following nested local
+ * composites. `callerWith` is what the caller passes in; each level resolves `${{ inputs.x }}` against
+ * it before passing values down, so the result says whether the config input survives every hop.
+ * `trail` is the chain of composites already entered: a repeat is a cycle, and a chain past
+ * `MAX_COMPOSITE_DEPTH` stops. Both, and any composite that cannot be read, are `unknown`: they are
+ * never reported as having no agent step.
+ */
+async function resolveComposite(
+  dir: string,
+  callerWith: Record<string, unknown>,
+  fetchFile: FileFetcher,
+  trail: readonly string[],
+): Promise<CompositeResolution> {
+  if (trail.includes(dir)) return {kind: 'unknown', reason: `composite cycle: ${[...trail, dir].join(' -> ')}`}
+  if (trail.length >= MAX_COMPOSITE_DEPTH) {
+    return {kind: 'unknown', reason: `composite nesting deeper than ${MAX_COMPOSITE_DEPTH} levels at ${dir}`}
+  }
+
+  const file = await readCompositeFile(dir, fetchFile)
+  if (file.kind === 'unknown') return file
+
+  const results: CompositeAgentResult[] = []
+  for (const {index, step, usesComment} of file.steps) {
+    const location = {composite: file.path, ordinal: index + 1, name: step.name, via: []}
+
+    if (isAgentUses(step.uses)) {
+      results.push({
+        ...location,
+        wiring: evaluateCompositeStep(step, callerWith),
+        notes: pinNotes(step.uses, usesComment),
+      })
+      continue
+    }
+
+    const action = localAction(step.uses)
+    if (action.kind === 'none') continue
+
+    const nested =
+      action.kind === 'unknown'
+        ? action
+        : await resolveComposite(action.dir, resolveNestedWith(step, callerWith), fetchFile, [...trail, dir])
+    if (nested.kind === 'unknown') {
+      results.push({...location, wiring: {state: 'unknown', reason: nested.reason}, notes: []})
+    } else {
+      // This call step is a hop for everything found below it.
+      const hop: SystematicCompositeHop = {
+        composite: file.path,
+        step: {ordinal: index + 1, ...(step.name === undefined ? {} : {name: step.name})},
+      }
+      results.push(...nested.results.map(result => ({...result, via: [hop, ...result.via]})))
+    }
+  }
+  return {kind: 'results', results}
 }
 
 /**
@@ -494,6 +626,8 @@ export async function analyzeSystematicWorkflow(
   if (!parsed.success) return {kind: 'unknown', path, reason: 'unexpected workflow shape'}
 
   const reports: SystematicStepReport[] = []
+  // Workflow steps that run the agent so far; a composite with several agent steps is still one.
+  let callerOrdinal = 0
 
   for (const [job, jobBody] of Object.entries(parsed.data.jobs ?? {})) {
     const steps = parseSteps(document, ['jobs', job, 'steps'], jobBody.steps ?? [])
@@ -503,7 +637,7 @@ export async function analyzeSystematicWorkflow(
       const base = {
         workflow: path,
         job,
-        stepOrdinal: reports.length + 1,
+        stepOrdinal: callerOrdinal + 1,
         uses: step.uses ?? '',
         ...(step.name === undefined ? {} : {stepName: step.name}),
       }
@@ -518,33 +652,35 @@ export async function analyzeSystematicWorkflow(
           wiring,
           notes: [...pinNotes(step.uses, usesComment), ...unverifiedOwnConfigNotes(own, wiring)],
         })
+        callerOrdinal += 1
         continue
       }
 
-      const dir = localCompositeDir(step.uses)
-      if (dir === undefined) continue
+      const action = localAction(step.uses)
+      if (action.kind === 'none') continue
 
-      const lookup = await lookupComposite(dir, fetchFile)
-      if (lookup.kind === 'no-agent') continue
-      if (lookup.kind === 'unknown') {
-        reports.push({...base, wiring: {state: 'unknown', reason: lookup.reason}, notes: []})
+      const resolution =
+        action.kind === 'unknown' ? action : await resolveComposite(action.dir, callerWith, fetchFile, [])
+      if (resolution.kind === 'unknown') {
+        reports.push({...base, wiring: {state: 'unknown', reason: resolution.reason}, notes: []})
+        callerOrdinal += 1
         continue
       }
 
+      // One report per agent step the composite runs, each keeping the caller step and the composite step.
       const own = findOwnConfigStep(steps, index)
-      const results = lookup.analysis.agentSteps.map(agent => ({
-        wiring: resolveSeparate(evaluateCompositeStep(agent.step, callerWith), own),
-        notes: isAgentUses(agent.step.uses) ? pinNotes(agent.step.uses, agent.usesComment) : [],
-      }))
-      // One state per caller step: the first agent step that is not wired decides it.
-      const decisive = results.find(result => result.wiring.state !== 'wired') ?? results[0]
-      const wiring = decisive?.wiring ?? {state: 'missing'}
-      reports.push({
-        ...base,
-        composite: lookup.analysis.path,
-        wiring,
-        notes: [...results.flatMap(result => result.notes), ...unverifiedOwnConfigNotes(own, wiring)],
-      })
+      for (const result of resolution.results) {
+        const wiring = result.wiring.state === 'unknown' ? result.wiring : resolveSeparate(result.wiring, own)
+        reports.push({
+          ...base,
+          composite: result.composite,
+          compositeStep: {ordinal: result.ordinal, ...(result.name === undefined ? {} : {name: result.name})},
+          ...(result.via.length === 0 ? {} : {via: result.via}),
+          wiring,
+          notes: [...result.notes, ...unverifiedOwnConfigNotes(own, wiring)],
+        })
+      }
+      if (resolution.results.length > 0) callerOrdinal += 1
     }
   }
 

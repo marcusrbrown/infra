@@ -11,12 +11,14 @@ import {z} from 'zod'
 
 import {
   describeWiring,
+  readSystematicVariable,
   resolveTargets,
   runSystematicSync,
   SYSTEMATIC_VARIABLE_NAME,
   SystematicSyncAbort,
 } from '../plugin/systematic'
 import {
+  collectModelRefs,
   DEFAULT_PROVIDER_ALLOWLIST,
   describeProfileError,
   listProfileNames,
@@ -31,6 +33,7 @@ import {
   createManagementApiKey,
   deleteManagementApiKey,
   listExistingGhNames,
+  runGh,
   withGhRetry,
   withSpinner,
 } from './gh'
@@ -543,6 +546,71 @@ function profileSummaryLines(offer: ProfileOffer): string[] {
   }
 }
 
+const publishedConfigSchema = z.object({
+  profile: z.string().optional(),
+  profiles: z.record(z.string(), z.record(z.string(), z.unknown())),
+})
+
+/**
+ * Plan lines warning that the profile published today routes to a provider this setup removes.
+ *
+ * Setup rewrites the repository's credentials to the selected providers first and the profile after.
+ * A run that starts between the two writes still reads the old profile but no longer has its
+ * provider's credentials, and so does every run if the profile write then fails. This only reports
+ * it: there is no staging and no extra prompt, the operator decides on the existing confirm. It runs
+ * only when a profile is being published (skip stays free of GitHub calls).
+ */
+async function describeDroppedProviderRouting(
+  {repo, providers, sync}: ProfileOfferContext,
+  offer: Extract<ProfileOffer, {kind: 'publish'}>,
+): Promise<string[]> {
+  const current = await readSystematicVariable(repo, sync.runGh ?? runGh)
+  if (!current.ok) {
+    return [
+      `- ${SYSTEMATIC_VARIABLE_NAME} could not be read (${current.reason}), so the providers the published profile routes to were not checked against this setup.`,
+    ]
+  }
+  if (current.value === undefined) return []
+
+  let json: unknown
+  try {
+    json = JSON.parse(current.value)
+  } catch {
+    return []
+  }
+  const published = publishedConfigSchema.safeParse(json)
+  if (!published.success) return []
+
+  // The published payload holds the active profile; fall back to every profile it carries if it names none.
+  const activeName = published.data.profile
+  const names =
+    activeName !== undefined && activeName in published.data.profiles
+      ? [activeName]
+      : Object.keys(published.data.profiles)
+
+  const installed: readonly string[] = providers
+  const dropped = new Map<string, Set<string>>()
+  for (const name of names) {
+    for (const {path, value} of collectModelRefs(published.data.profiles[name] ?? {})) {
+      if (typeof value !== 'string' || !value.includes('/')) continue
+      const provider = value.slice(0, value.indexOf('/'))
+      if (installed.includes(provider)) continue
+      const routed = dropped.get(provider) ?? new Set<string>()
+      routed.add(path.replace(/(?:\.opencode|\.pi)?\.model$/, ''))
+      dropped.set(provider, routed)
+    }
+  }
+  if (dropped.size === 0) return []
+
+  const label = activeName === undefined ? '' : ` (profile "${activeName}")`
+  const consequence = `Setup writes the credentials first and publishes "${offer.profile}" after, so runs that start between the credential write and the profile write fail for these agents.`
+  return [
+    `WARNING: ${SYSTEMATIC_VARIABLE_NAME} on ${repo}${label} currently routes to providers this setup removes from the repository's credentials:`,
+    ...[...dropped].map(([provider, paths]) => `  - ${provider}: ${[...paths].join(', ')}`),
+    consequence,
+  ]
+}
+
 type ProfileWrite = {ok: true; change: ProfileChange} | {ok: false; reason: string; outcomeUnknown: boolean}
 
 /**
@@ -812,6 +880,10 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
           }
         : undefined
     const profileOffer: ProfileOffer = profileContext ? await offerSystematicProfile(profileContext) : {kind: 'none'}
+    const droppedRoutingLines =
+      profileContext !== undefined && profileOffer.kind === 'publish'
+        ? await describeDroppedProviderRouting(profileContext, profileOffer)
+        : []
 
     if (
       profileOffer.kind === 'publish' &&
@@ -834,6 +906,7 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
           'GitHub values to write:',
           formatTemplateSummary(plan.template),
           ...profileSummaryLines(profileOffer),
+          ...droppedRoutingLines,
         ].join('\n'),
         'Setup summary',
       )

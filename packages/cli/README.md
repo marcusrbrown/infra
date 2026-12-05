@@ -4,7 +4,7 @@
 
 Infrastructure management CLI — deploy automation, health checks, and MCP bridge.
 
-> **Requires [Bun](https://bun.sh) 1.0.31 or later** — this package ships TypeScript source with a `#!/usr/bin/env bun` shebang.
+> **Requires [Bun](https://bun.sh) 1.3.6 or later** — this package ships TypeScript source with a `#!/usr/bin/env bun` shebang.
 
 ## Install
 
@@ -40,13 +40,14 @@ bunx @marcusrbrown/infra keeweb open
 
 ### Agent
 
-Configure model credentials for the Fro Bot agent and wire the optional S3 durable-storage handoff.
+Configure model credentials for the Fro Bot agent, wire the optional S3 durable-storage handoff, and publish Systematic routing profiles.
 
 | Subcommand | Description |
 | --- | --- |
 | `agent setup` | Interactive wizard to configure generalized agent model-credential secrets/variables |
 | `agent storage --repo OWNER/REPO --manifest FILE` | Verify the provisioned S3 handoff and wire non-secret GitHub storage variables |
 | `agent storage teardown --repo OWNER/REPO --manifest FILE` | Unwire S3 variables and remove the repo-scoped storage resources |
+| `agent plugin systematic` | Publish a Systematic routing profile from your user config as each mapped repository's `FRO_BOT_SYSTEMATIC_CONFIG` variable, and report whether each `fro-bot/agent` step passes it |
 
 ```bash
 bunx @marcusrbrown/infra agent setup
@@ -54,6 +55,8 @@ bunx @marcusrbrown/infra agent setup --repo owner/repo --harness opencode --key 
 bunx @marcusrbrown/infra agent storage --repo owner/repo --manifest handoff.json
 bunx @marcusrbrown/infra agent storage --repo owner/repo --manifest handoff.json --plan  # report without mutating
 bunx @marcusrbrown/infra agent storage teardown --repo owner/repo --manifest handoff.json
+bunx @marcusrbrown/infra agent plugin systematic --map profiles.json --plan  # validate and report without writing
+bunx @marcusrbrown/infra agent plugin systematic --repo owner/repo --profile mixed  # a repository outside the mapping
 ```
 
 ### CLIProxyAPI

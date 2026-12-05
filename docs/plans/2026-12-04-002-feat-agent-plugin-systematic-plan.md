@@ -233,7 +233,7 @@ flowchart TD
 **Verification:**
 - Running the report against the systematic repository shows its Fro Bot workflow wired and Connect separate.
 
-- [ ] **Unit 3: `agent plugin systematic` command**
+- [x] **Unit 3: `agent plugin systematic` command**
 
 **Goal:** Sync mapped repositories with prepare, plan and apply phases.
 
@@ -275,7 +275,7 @@ flowchart TD
 **Verification:**
 - `--plan` against the real mapping lists the pilot repositories with correct current state.
 
-- [ ] **Unit 4: Offer the profile from `agent setup`**
+- [x] **Unit 4: Offer the profile from `agent setup`**
 
 **Goal:** Let interactive setup publish a profile for the repository being set up.
 
@@ -310,7 +310,7 @@ flowchart TD
 **Verification:**
 - Existing setup tests pass unchanged; new tests cover the picker paths.
 
-- [ ] **Unit 5: Registration, docs and runbook**
+- [x] **Unit 5: Registration, docs and runbook**
 
 **Goal:** Register the command everywhere the repository requires and document operation.
 

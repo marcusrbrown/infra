@@ -86,6 +86,8 @@
     "infra_vault_unseal": "deny",
     "infra_cliproxy_monitor": "deny",
     "infra_cliproxy_reset-quota": "deny",
+    // Agent: mutating — CLI-only (defense-in-depth backstop). Writes a repository variable for each mapped repository.
+    "infra_agent_plugin_systematic": "deny",
     // Discord MCP (saseq/discord-mcp) exposes 65 guild tools. opencode resolves
     // the LAST matching permission rule, so the wildcard baseline comes first and
     // the explicit denies below it win for destructive tools. Tool ids use the

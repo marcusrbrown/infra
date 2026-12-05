@@ -15,7 +15,12 @@ import {MCP_ALLOWLIST} from './commands/mcp'
 const REPO_ROOT = resolve(import.meta.dir, '../../..')
 const INTERNAL_ORGS = new Set(['marcusrbrown'])
 const ALLOWED_SHELL_SCRIPTS = new Set(['apps/keeweb/deploy.sh', 'apps/umami/retention.sh'])
-const AGENT_MUTATING_COMMANDS = ['agent setup', 'agent storage', 'agent storage teardown'] as const
+const AGENT_MUTATING_COMMANDS = [
+  'agent setup',
+  'agent storage',
+  'agent storage teardown',
+  'agent plugin systematic',
+] as const
 
 // ---------------------------------------------------------------------------
 // MCP drift-guard: sensitive tool set (two-layer security model)
@@ -44,6 +49,7 @@ const AGENT_MUTATING_COMMANDS = ['agent setup', 'agent storage', 'agent storage 
 //   traces reader *      — secret-bearing: mints, lists and revokes reader tokens; installs the gate's backend credentials
 //   vault deploy         — mutating: deploys the secret store stack to a live droplet
 //   vault unseal         — secret-bearing: takes the store's unseal share
+//   agent plugin systematic — mutating: writes FRO_BOT_SYSTEMATIC_CONFIG repository variables across repositories
 //
 // Defense-in-depth (secondary layer — opencode.jsonc `permission: deny`):
 // Even if MCP_ALLOWLIST were mistakenly re-expanded, opencode's native tool
@@ -90,6 +96,8 @@ const SENSITIVE_MCP_COMMANDS: readonly string[] = [
   'vault unseal',
   'cliproxy monitor',
   'cliproxy reset-quota',
+  // Agent: mutating — CLI-only. Writes a repository variable for each mapped repository.
+  'agent plugin systematic',
 ]
 
 // Accepted version-comment forms on SHA-pinned `uses:` lines:
@@ -479,6 +487,7 @@ describe('repo conventions', () => {
     expect(cli.helpText()).toContain('agent setup')
     expect(cli.helpText()).toContain('agent storage')
     expect(cli.helpText()).toContain('agent storage teardown')
+    expect(cli.helpText()).toContain('agent plugin systematic')
   })
 
   it('keeps every mutating agent command out of the MCP allowlist', () => {

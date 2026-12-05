@@ -15,7 +15,9 @@ The secret store at `vault.fro.bot`: OpenBao (the store), Dex (GitHub sign-in) a
 | Host validator and layout | `src/host.ts` | `validateVaultHost`, the data directories, uids, names |
 | Remote runner | `src/remote.ts` | One multiplexed SSH session, sentinel-checked steps, managed files |
 | Stack helpers | `src/stack.ts` | Compose up, store-state probe, volume and data-directory checks |
-| CLI commands | `packages/cli/src/commands/vault/` | `status` (MCP-safe), `unseal` and `deploy` (CLI-only) |
+| Store configuration | `config/policies/*.hcl`, `config/roles/*.json`, `config/hosts.json` | Policies, the OIDC role, the TOTP method, SSH CA roles, token roles, and the host names seeded to `config/hosts` |
+| Apply configuration | `src/configure.ts` | Idempotent apply, the TOTP enrolment and the root revocation. Run by `infra vault configure` |
+| CLI commands | `packages/cli/src/commands/vault/` | `status` (MCP-safe), `unseal`, `deploy` and `configure` (CLI-only) |
 
 ## STACK AND LAYOUT
 
@@ -99,6 +101,7 @@ Never passed to the deploy: the root token, the unseal share, a snapshot token a
 | `bunx @marcusrbrown/infra vault status` | Reachability, sealed or unsealed, and whether the audit device writes. Public HTTPS, no token. MCP-exposed |
 | `bunx @marcusrbrown/infra vault unseal` | Sends the unseal share over HTTPS. Reads it at a hidden prompt (or stdin with no terminal). CLI-only |
 | `bunx @marcusrbrown/infra vault deploy` | Triggers the Deploy Vault workflow (default) or runs `src/deploy.ts` with `--local`. CLI-only |
+| `bunx @marcusrbrown/infra vault configure --root` | First run: reads the init root token at a hidden prompt, applies `config/`, enrols the operator's TOTP (seed shown once, terminal only), revokes the root token and requires a 403. Later runs need the operator session (`infra login`, not built yet). CLI-only |
 
 `VAULT_HOST` overrides the default name for `status` and `unseal`. There is no `vault logs`: break-glass SSH to the vault host uses the kit key.
 
@@ -113,3 +116,14 @@ Never passed to the deploy: the root token, the unseal share, a snapshot token a
 - **Never turn on Dex sessions or `skipApprovalScreen`.** With sessions on, Dex remembers consent and stops showing the approval screen, which is the click a script-started login cannot give.
 - **Never use `ssh-keyscan` in CI.** Host keys are pinned in `.github/known_hosts` at provision time.
 - **Never run `docker compose down -v` or delete anything under `/mnt/vault`.** That is the store.
+
+## STORE CONFIGURATION
+
+`infra vault configure` runs `src/configure.ts` as a child with `--env-file=/dev/null`, the token on stdin and only `VAULT_HOST` and `VAULT_OIDC_CLIENT_SECRET` in its environment. The apply reads each item and writes it only when it differs from the declared one, so a second run on a converged store makes no writes.
+
+- **First run** (`--root`): needs a terminal, the init root token, and `VAULT_OIDC_CLIENT_SECRET` (the value `vault deploy` wrote to the host). It mounts, writes policies, the OIDC client and role, the TOTP method and its login enforcement, the SSH CA and roles, the token roles and `config/hosts`; then creates the operator entity and alias, enrols the TOTP and shows the seed once; then revokes the root token with `revoke-self` and requires a 403 on a follow-up request. Any failure before that leaves the root token valid, so the same token can finish the work. The enrolment is the last write before the revocation.
+- **OIDC client secret**: OpenBao cannot read it back. The apply writes the OIDC config when it is new or its readable fields changed, and not otherwise. A rotated secret needs `--rotate-oidc-secret`.
+- **`config/hosts`**: the keys in `config/hosts.json` are authoritative; keys the operator added (`VPN_HOST` is set by hand, never in a tracked file) are kept. Names only: the validator refuses an address.
+- **Audit**: the device is declared in `config/openbao.hcl`; the apply only verifies it and stops before any write when it is missing.
+- **The operator policy has no path to TOTP enrolment, mount creation or the SSH CA key.** Those stay with the root token. It reads secrets under per-app paths only; Unit 10 adds writes when the migration needs them.
+- **Tests**: `config/configuration.test.ts` pins the checked-in files; `src/configure.test.ts` runs the apply against a stateful stand-in for the API; `src/configure.integration.test.ts` runs against a local store when `VAULT_INTEGRATION_ADDR`, `VAULT_INTEGRATION_ROOT_TOKEN` and `VAULT_INTEGRATION_HOST` are set, and skips otherwise.

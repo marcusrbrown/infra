@@ -31,6 +31,7 @@ bun run deploy:vault                            # root wrapper (loads the repo-r
 ```bash
 bunx @marcusrbrown/infra vault status   # reachable, sealed or unsealed, audit writable (no token)
 bunx @marcusrbrown/infra vault unseal   # share at a hidden prompt, sent over HTTPS only
+bunx @marcusrbrown/infra vault configure --root   # first run: apply config/, enrol TOTP, revoke the root token
 ```
 
 ## Configuration

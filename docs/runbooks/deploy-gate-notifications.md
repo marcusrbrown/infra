@@ -6,7 +6,7 @@ Each app deploy waits at a required-reviewer GitHub Environment gate. Every `dep
 
 ## What posts and when
 
-- **One message per gated run**, posted by the `notify` job of `deploy-keeweb`, `deploy-cliproxy`, `deploy-gateway`, `deploy-umami`, `deploy-vpn`, `deploy-dashboard`, `deploy-broker`, and `deploy-traces`. It runs before the gated deploy job pauses for approval.
+- **One message per gated run**, posted by the `notify` job of `deploy-keeweb`, `deploy-cliproxy`, `deploy-gateway`, `deploy-umami`, `deploy-vpn`, `deploy-dashboard`, `deploy-broker`, `deploy-traces`, and `deploy-vault`. It runs before the gated deploy job pauses for approval.
 - **Content:** app, trigger, the change waiting to deploy, and the run link.
   - Push: commit subject and short SHA.
   - Dashboard dispatch with a version: version and short digest.
@@ -50,7 +50,7 @@ On Linux, substitute `xclip -o -selection clipboard` for `pbpaste`. Clear the cl
 
 ### 4. Verify
 
-Dispatch `deploy.yaml` on a branch. Expect every app's jobs to be created (no startup failure), each `notify` job skipped by its main-only condition with nothing posted, and each gated job still attempted. After the next merge to `main` that triggers a deploy, confirm the message content, the run link, a phone push, and GitHub's pending-deployment notification.
+Dispatch `deploy.yaml` on a branch. Expect jobs for each app the router invokes to be created (no startup failure), each `notify` job skipped by its main-only condition with nothing posted, and each job that targets an environment rejected by that environment's `main`-only deployment branch policy (see [Branch dispatches](#branch-dispatches)). The router skips the vault callee while `VAULT_DEPLOY_ENABLED` is not `true`, so vault then has no `notify` job and no environment rejection. After the next merge to `main` that triggers a deploy, confirm the message content, the run link, a phone push, and GitHub's pending-deployment notification.
 
 ---
 
@@ -83,7 +83,7 @@ If the `notify` job itself fails before its first step (runner failure) or is sk
 
 ## Branch dispatches
 
-The `notify` job runs only on the `main` ref (under `workflow_call`, `github.ref` is the caller's ref). A `workflow_dispatch` of a deploy workflow (or the router) from any other branch skips `notify`: nothing posts and the secret is never bound to a branch run. The deploy job is still attempted and waits at its own environment gate as usual. This is expected, and it is how the branch verification in setup step 4 exercises notify-skip tolerance.
+The `notify` job runs only on the `main` ref (under `workflow_call`, `github.ref` is the caller's ref). A `workflow_dispatch` of a deploy workflow (or the router) from any other branch skips `notify`: nothing posts and the webhook is not injected into a `notify` step on a branch run. The router still passes the repository secret to the reusable workflows it calls; the environment branch policy protects the deploy, not the webhook. All nine environments (`keeweb`, `cliproxy`, `gateway`, `dashboard`, `umami`, `vpn`, `broker`, `traces`, `vault`) allow deployments from `main` only. A deploy job that targets one of them from another branch is rejected by the branch policy at once and never waits for a reviewer. `deploy-traces` has no such job on a branch: its `build-collector` job is main-only, so the deploy job is skipped. This is how the branch verification in setup step 4 exercises notify-skip tolerance.
 
 ---
 
@@ -111,9 +111,9 @@ To disable notifications without removing the feature, delete the webhook and th
 
 ## Known behaviors
 
-- **Manual router dispatch posts seven messages.** `deploy.yaml` with `workflow_dispatch` fans out to every app, and each run reaches a real gate.
+- **Manual router dispatch from `main` posts nine messages.** `deploy.yaml` with `workflow_dispatch` fans out to every app, and each run reaches a real gate. The `deploy-vault` job also requires the repository variable `VAULT_DEPLOY_ENABLED` to be `true`; while it is unset or any other value, the router posts eight messages and `infra vault deploy` dispatches `deploy-vault.yaml` directly.
 - **Rare duplicate message.** The sender retries up to 3 times on 429, 5xx, network errors, and timeouts. An ambiguous failure (Discord accepted the post but the response was lost) can produce two messages for one run.
-- **Queued runs post when next in line.** All seven deploy workflows hold their concurrency group at workflow level with `cancel-in-progress: false`. A run queued behind a deploy waiting for approval starts no jobs, so its message posts only once the earlier run clears. For gateway, a queued run builds its images only after the previous gateway deploy clears.
+- **Queued runs post when next in line.** All nine deploy workflows hold their concurrency group at workflow level with `cancel-in-progress: false`. A run queued behind a deploy waiting for approval starts no jobs, so its message posts only once the earlier run clears. For gateway, a queued run builds its images only after the previous gateway deploy clears.
 - **No coverage for `fro-bot-storage`.** That environment has no reviewer gate.
 - **Daily report.** A deploy whose job never ran a step (waiting at its gate, or cancelled before its first step) appears as a Deploy Pipeline Health table row only. A deploy that ran and then failed, and any down-app check, still opens an issue.
 - **Un-notified gates.** For each at-gate deploy the daily report reads the run's `notify` job summary line. If the outcome is not `sent`, the summary is missing, or the notify job did not succeed, the row reads `⏸ At gate — not notified (<outcome>)` (`no summary` when there is no outcome). It is still a table row only, never an issue.

@@ -153,7 +153,9 @@ function world(options: WorldOptions = {}) {
     if (script.includes('# vault-step:store-state')) {
       if (state.store === 'inconclusive')
         return {exitCode: 22, stdout: '', stderr: 'curl: (22) The requested URL returned error'}
-      return ok(`VAULT_STATE_${state.store.toUpperCase()}\n`)
+      return ok(
+        `${JSON.stringify({initialized: state.store !== 'uninitialized', sealed: state.store !== 'unsealed'})}\nVAULT_STATE_BODY\n`,
+      )
     }
     if (script.includes('# vault-step:init')) {
       if (options.init === 'fail') return {exitCode: 1, stdout: '', stderr: 'ssh: connection reset'}

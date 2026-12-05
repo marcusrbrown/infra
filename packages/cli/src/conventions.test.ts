@@ -3477,6 +3477,20 @@ describe('deploy-dashboard.yaml: job timeout-minutes', () => {
   })
 })
 
+// ─── deploy-vault.yaml: job timeout-minutes ──────────────────────────────────
+//
+// The deploy job holds an SSH session to the store host. Without a limit a hung remote command holds the
+// `deploy-vault-<ref>` concurrency group (cancel-in-progress is off) for the 6-hour default. 30 matches deploy-dashboard,
+// the closest sibling: several compose waits (90s each, under a 300s remote deadline) plus the public-route check.
+
+describe('deploy-vault.yaml: job timeout-minutes', () => {
+  it('deploy-vault job has timeout-minutes: 30', async () => {
+    const text = await Bun.file(resolve(REPO_ROOT, '.github/workflows/deploy-vault.yaml')).text()
+    const parsed = parseYaml(text) as {jobs?: {'deploy-vault'?: {'timeout-minutes'?: number}}}
+    expect(parsed.jobs?.['deploy-vault']?.['timeout-minutes']).toBe(30)
+  })
+})
+
 // ─── cancel-superseded-dashboard-deploys.yaml ────────────────────────────────
 //
 // Issue #1487: an older dashboard dispatch parked at the environment approval gate holds the

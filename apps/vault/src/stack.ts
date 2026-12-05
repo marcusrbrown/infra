@@ -17,7 +17,7 @@ import {
   VAULT_SENTINEL_PATH,
   VAULT_VOLUME_MOUNT,
 } from './host'
-import {applyManagedFile, runStep, safePath} from './remote'
+import {applyManagedFile, bashCommand, expectSentinel, nonEmptyLines, runStep, safePath} from './remote'
 
 export interface StackInputs {
   host: string
@@ -46,6 +46,13 @@ export interface StackFile extends ManagedFile {
   touches: Touch
 }
 
+/** The config file each service reads at start. A change to one is applied only by a restart of its service. */
+export const SERVICE_CONFIG_PATH = {
+  openbao: `${VAULT_APP_DIR}/config/openbao.hcl`,
+  dex: `${VAULT_APP_DIR}/config/dex.yaml`,
+  caddy: `${VAULT_APP_DIR}/config/Caddyfile`,
+} as const satisfies Record<VaultService, string>
+
 /** The files of the stack, read from the app directory of this repository. Only `.env` holds a secret. */
 export function loadStackFiles(appRoot: string, inputs: StackInputs): StackFile[] {
   const local = (relative: string): string => readFileSync(join(appRoot, relative), 'utf8')
@@ -56,14 +63,9 @@ export function loadStackFiles(appRoot: string, inputs: StackInputs): StackFile[
       content: local('docker-compose.yaml'),
       touches: 'compose',
     },
-    {
-      path: `${VAULT_APP_DIR}/config/openbao.hcl`,
-      mode: '0644',
-      content: local('config/openbao.hcl'),
-      touches: 'openbao',
-    },
-    {path: `${VAULT_APP_DIR}/config/dex.yaml`, mode: '0644', content: local('config/dex.yaml'), touches: 'dex'},
-    {path: `${VAULT_APP_DIR}/config/Caddyfile`, mode: '0644', content: local('config/Caddyfile'), touches: 'caddy'},
+    {path: SERVICE_CONFIG_PATH.openbao, mode: '0644', content: local('config/openbao.hcl'), touches: 'openbao'},
+    {path: SERVICE_CONFIG_PATH.dex, mode: '0644', content: local('config/dex.yaml'), touches: 'dex'},
+    {path: SERVICE_CONFIG_PATH.caddy, mode: '0644', content: local('config/Caddyfile'), touches: 'caddy'},
     {path: `${VAULT_APP_DIR}/.env`, mode: '0600', content: buildEnvFile(inputs), touches: 'compose'},
   ]
 }
@@ -80,6 +82,12 @@ export async function syncStack(exec: RemoteExec, files: readonly StackFile[]): 
 // ─── Compose ──────────────────────────────────────────────────────────────────
 
 const COMPOSE_WAIT = '--wait --wait-timeout 90'
+
+/**
+ * A remote deadline above the compose wait, which covers the image pull as well: a hung compose must not hold the SSH
+ * session until the job's limit. Same shape as the `timeout` wrapper on the traces compose steps.
+ */
+const COMPOSE_DEADLINE_SECONDS = 300
 
 export interface ComposeUpOptions {
   /** Adds the `edge` profile, which is what starts Caddy, the only public service. */
@@ -101,10 +109,46 @@ export async function composeUp(exec: RemoteExec, options: ComposeUpOptions): Pr
     `set -eu
 # vault-step:compose-up
 cd ${safePath(VAULT_APP_DIR)}
-docker compose ${profile}up -d ${COMPOSE_WAIT}${recreate}
+timeout ${COMPOSE_DEADLINE_SECONDS} docker compose ${profile}up -d ${COMPOSE_WAIT}${recreate}
 echo VAULT_COMPOSE_UP`,
     ['VAULT_COMPOSE_UP'],
   )
+}
+
+/**
+ * Whether a service's config file was installed after the running container started, so the container has not read
+ * it. This is read from the host on every run and not inferred from what this run wrote: a run that installed the file
+ * and then failed leaves it installed, and the retry finds nothing to write but must still apply it.
+ *
+ * `false` for a service that is not running: its next start reads the installed file. Never changes anything.
+ */
+export async function configPending(exec: RemoteExec, service: VaultService): Promise<boolean> {
+  const label = `read the ${service} config state`
+  const result = await exec(
+    bashCommand(`set -eu
+# vault-step:config-state:${service}
+cd ${safePath(VAULT_APP_DIR)}
+id=$(docker compose --profile ${EDGE_PROFILE} ps -q ${service})
+if [ -z "$id" ]; then echo VAULT_CONFIG_NOT_RUNNING; exit 0; fi
+echo "started=$(docker inspect -f '{{.State.StartedAt}}' "$id")"
+echo "mtime=$(stat -c %.3Y ${safePath(SERVICE_CONFIG_PATH[service])})"
+echo VAULT_CONFIG_FACTS`),
+  )
+  if (
+    expectSentinel(result, ['VAULT_CONFIG_FACTS', 'VAULT_CONFIG_NOT_RUNNING'], label) === 'VAULT_CONFIG_NOT_RUNNING'
+  ) {
+    return false
+  }
+  const fact = (name: string): string | undefined =>
+    nonEmptyLines(result.stdout)
+      .find(line => line.startsWith(`${name}=`))
+      ?.slice(name.length + 1)
+  const startedMs = Date.parse(fact('started') ?? '')
+  const mtimeMs = Number(fact('mtime') ?? '') * 1000
+  if (!Number.isFinite(startedMs) || !Number.isFinite(mtimeMs)) {
+    throw new TypeError(`${label}: unrecognised answer from the host (the start time or the file time did not parse)`)
+  }
+  return mtimeMs > startedMs
 }
 
 /**
@@ -130,30 +174,45 @@ echo VAULT_EDGE_DOWN`,
 
 export type StoreState = 'uninitialized' | 'sealed' | 'unsealed'
 
-const STATE_SENTINELS = ['VAULT_STATE_UNINITIALIZED', 'VAULT_STATE_SEALED', 'VAULT_STATE_UNSEALED'] as const
+/**
+ * Classifies the body of `sys/seal-status`. A state is claimed only when the body proves it: both `initialized` and
+ * `sealed` are booleans, a sealed or unsealed store is `initialized: true`, and an uninitialised one is `initialized:
+ * false` and sealed (OpenBao reports it so). Anything else, including a body that is not JSON, is `unknown`.
+ */
+export function classifySealStatus(body: string): StoreState | 'unknown' {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body)
+  } catch {
+    return 'unknown'
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return 'unknown'
+  const {initialized, sealed} = parsed as Record<string, unknown>
+  if (typeof initialized !== 'boolean' || typeof sealed !== 'boolean') return 'unknown'
+  if (!initialized) return sealed ? 'uninitialized' : 'unknown'
+  return sealed ? 'sealed' : 'unsealed'
+}
 
 /**
- * Reads `sys/seal-status` on the droplet's loopback. An uninitialised store also reports `sealed: true`, so the
- * `initialized` check comes first. An unreachable store, or an answer that is neither, fails the step.
+ * Reads `sys/seal-status` on the droplet's loopback and classifies it here, where it can be tested: the host prints the
+ * body and a sentinel. An unreachable store, or a body that does not prove a state, fails the step: the callers start
+ * the public route on `initialized`, so they never act on a guess.
  */
 export async function probeStoreState(exec: RemoteExec): Promise<StoreState> {
-  const sentinel = await runStep(
-    exec,
-    'read the store state',
-    `set -eu
+  const label = 'read the store state'
+  const result = await exec(
+    bashCommand(`set -eu
 # vault-step:store-state
-body=$(curl -fsS --max-time 10 ${VAULT_LOOPBACK_URL}/v1/sys/seal-status)
-if printf '%s' "$body" | grep -Eq '"initialized"[[:space:]]*:[[:space:]]*false'; then echo VAULT_STATE_UNINITIALIZED
-elif printf '%s' "$body" | grep -Eq '"sealed"[[:space:]]*:[[:space:]]*true'; then echo VAULT_STATE_SEALED
-elif printf '%s' "$body" | grep -Eq '"sealed"[[:space:]]*:[[:space:]]*false'; then echo VAULT_STATE_UNSEALED
-else echo VAULT_STATE_UNKNOWN; exit 1; fi`,
-    STATE_SENTINELS,
+curl -fsS --max-time 10 ${VAULT_LOOPBACK_URL}/v1/sys/seal-status
+echo
+echo VAULT_STATE_BODY`),
   )
-  return sentinel === 'VAULT_STATE_UNINITIALIZED'
-    ? 'uninitialized'
-    : sentinel === 'VAULT_STATE_SEALED'
-      ? 'sealed'
-      : 'unsealed'
+  expectSentinel(result, ['VAULT_STATE_BODY'], label)
+  const state = classifySealStatus(nonEmptyLines(result.stdout).slice(0, -1).join('\n'))
+  if (state === 'unknown') {
+    throw new Error(`${label}: unrecognised store state (the answer did not prove initialized and sealed)`)
+  }
+  return state
 }
 
 // ─── The volume ───────────────────────────────────────────────────────────────

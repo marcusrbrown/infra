@@ -1,4 +1,5 @@
 import type {DeployDeps} from './deploy'
+import type {VaultService} from './host'
 import type {Runner, RunResult} from './remote'
 import type {StoreState} from './stack'
 
@@ -31,19 +32,36 @@ interface Call {
 interface HostOptions {
   /** The store state, in order: the probe after the first start, then the final read. The last value repeats. */
   states?: StoreState[]
+  /** File names that differ on the host at the first write. A write installs the file: the next one finds it equal. */
   changed?: string[]
   volume?: 'ok' | 'missing'
   prune?: 'ok' | 'fail'
+  /** Steps (by their `# vault-step:` name) that fail once, in the run that reaches them first. */
+  failOnce?: string[]
+  /** Caddy is already running from an earlier deploy. A fresh start of it reads the installed file. Default: true. */
+  caddyRunning?: boolean
+}
+
+const SERVICE_OF_FILE: Record<string, VaultService> = {
+  'openbao.hcl': 'openbao',
+  'dex.yaml': 'dex',
+  Caddyfile: 'caddy',
 }
 
 function fakeHost(options: HostOptions = {}) {
   const calls: Call[] = []
   const states = [...(options.states ?? ['sealed', 'sealed'])]
-  const changed = options.changed ?? []
+  const stale = new Set(options.changed ?? [])
+  const failOnce = new Set(options.failOnce ?? [])
+  /** Services whose config file was installed after they last started: what `docker inspect` and `stat` would show. */
+  const pending = new Set<VaultService>()
+  let caddyRunning = options.caddyRunning ?? true
   const run: Runner = async (argv, runOptions) => {
     const script = String(argv.at(-1))
     calls.push({script, argv, stdin: runOptions?.stdin})
     if (argv.includes('-O')) return ok('')
+    const step = /# vault-step:(\S+)/.exec(script)?.[1]
+    if (step !== undefined && failOnce.delete(step)) return {exitCode: 1, stdout: '', stderr: `${step} failed`}
     if (script.includes('# vault-step:verify-volume')) {
       return options.volume === 'missing'
         ? {exitCode: 1, stdout: 'VAULT_NOT_MOUNTED\n', stderr: ''}
@@ -51,23 +69,50 @@ function fakeHost(options: HostOptions = {}) {
     }
     if (script.includes('# vault-step:verify-dirs')) return ok('VAULT_DIRS_OK\n')
     const file = /# vault-step:file:(\S+)/.exec(script)?.[1]
-    if (file !== undefined)
-      return ok(changed.some(name => file.endsWith(name)) ? 'VAULT_FILE_CHANGED\n' : 'VAULT_FILE_UNCHANGED\n')
-    if (script.includes('# vault-step:compose-up')) return ok('VAULT_COMPOSE_UP\n')
+    if (file !== undefined) {
+      const name = [...stale].find(candidate => file.endsWith(candidate))
+      if (name === undefined) return ok('VAULT_FILE_UNCHANGED\n')
+      stale.delete(name)
+      const service = SERVICE_OF_FILE[name]
+      if (service !== undefined) pending.add(service)
+      return ok('VAULT_FILE_CHANGED\n')
+    }
+    if (script.includes('# vault-step:compose-up')) {
+      const recreated = /--force-recreate --no-deps (\w+)/.exec(script)?.[1] as VaultService | undefined
+      if (recreated !== undefined) pending.delete(recreated)
+      if (script.includes('--profile edge') && !caddyRunning) {
+        caddyRunning = true
+        pending.delete('caddy')
+      }
+      return ok('VAULT_COMPOSE_UP\n')
+    }
+    const configService = /# vault-step:config-state:(\w+)/.exec(script)?.[1] as VaultService | undefined
+    if (configService !== undefined) {
+      if (configService === 'caddy' && !caddyRunning) return ok('VAULT_CONFIG_NOT_RUNNING\n')
+      const mtime = pending.has(configService) ? 1_796_378_500.25 : 1_796_378_300.25
+      return ok(`started=2026-12-04T10:00:00.123456789Z\nmtime=${mtime}\nVAULT_CONFIG_FACTS\n`)
+    }
     if (script.includes('# vault-step:store-state')) {
       const state = states.length > 1 ? states.shift() : states[0]
-      return ok(`VAULT_STATE_${String(state).toUpperCase()}\n`)
+      return ok(
+        `${JSON.stringify({initialized: state !== 'uninitialized', sealed: state !== 'unsealed'})}\nVAULT_STATE_BODY\n`,
+      )
     }
     if (script.includes('# vault-step:prune')) {
       return options.prune === 'fail' ? {exitCode: 1, stdout: '', stderr: 'prune failed'} : ok('VAULT_PRUNED\n')
     }
     throw new Error(`unexpected remote call: ${script}`)
   }
-  return {run, calls}
+  /** The operator restarts or recreates a service by hand: it starts again, and reads the installed file. */
+  const restart = (service: VaultService): void => {
+    pending.delete(service)
+  }
+  return {run, calls, restart}
 }
 
 interface Harness {
   deps: Partial<DeployDeps>
+  restart: (service: VaultService) => void
   calls: Call[]
   logs: string[]
   fetched: string[]
@@ -75,7 +120,7 @@ interface Harness {
 }
 
 function harness(options: HostOptions & {fetch?: (url: string) => Promise<Response>} = {}): Harness {
-  const {run, calls} = fakeHost(options)
+  const {run, calls, restart} = fakeHost(options)
   const logs: string[] = []
   const fetched: string[] = []
   const events: string[] = []
@@ -98,7 +143,7 @@ function harness(options: HostOptions & {fetch?: (url: string) => Promise<Respon
     makeControlDir: () => ({path: '/tmp/vt-cm-test', cleanup: () => events.push('control-cleanup')}),
     knownHostsFile: undefined,
   }
-  return {deps, calls, logs, fetched, events}
+  return {deps, restart, calls, logs, fetched, events}
 }
 
 const steps = (calls: readonly Call[]): string[] =>
@@ -227,8 +272,11 @@ describe('deploy: order and gates', () => {
       'file:/opt/vault/config/Caddyfile',
       'file:/opt/vault/.env',
       'compose-up',
+      'config-state:dex',
+      'config-state:openbao',
       'store-state',
       'compose-up',
+      'config-state:caddy',
       'prune',
       'store-state',
     ])
@@ -365,7 +413,7 @@ describe('deploy: changed files and restarts', () => {
     expect(h.calls.some(call => call.script.includes('--force-recreate'))).toBe(false)
     expect(h.calls.some(call => /restart\s+openbao/.test(call.script))).toBe(false)
     expect(result.openbaoConfigPending).toBe(true)
-    expect(h.logs.join('\n')).toMatch(/openbao\.hcl changed.*seal/i)
+    expect(h.logs.join('\n')).toMatch(/openbao\.hcl on the host is newer.*seal/i)
   })
 
   it('reports no pending OpenBao config when the file is unchanged', async () => {
@@ -373,10 +421,87 @@ describe('deploy: changed files and restarts', () => {
     expect(result.openbaoConfigPending).toBe(false)
   })
 
+  it('puts a remote deadline on the image prune too', async () => {
+    const h = harness()
+    await deploy({env: ENV, deps: h.deps})
+    expect(h.calls.find(call => call.script.includes('# vault-step:prune'))?.script).toContain(
+      'timeout 120 docker image prune -af',
+    )
+  })
+
   it('treats a failed image prune as a warning, not a failure', async () => {
     const h = harness({prune: 'fail'})
     await deploy({env: ENV, deps: h.deps})
     expect(h.logs.join('\n')).toContain('Image prune failed')
+  })
+})
+
+describe('deploy: a retry applies what an earlier run installed', () => {
+  const recreations = (calls: readonly Call[], service: string): number =>
+    calls.filter(call => call.script.includes(`--force-recreate --no-deps ${service}`)).length
+
+  it('recreates Dex on the retry, with unchanged files, when the first run failed after installing dex.yaml', async () => {
+    const h = harness({states: ['sealed', 'sealed'], changed: ['dex.yaml'], failOnce: ['compose-up']})
+    await expect(deploy({env: ENV, deps: h.deps})).rejects.toThrow('start the stack failed')
+    expect(recreations(h.calls, 'dex')).toBe(0)
+
+    const first = h.calls.length
+    await deploy({env: ENV, deps: h.deps})
+    const retry = h.calls.slice(first)
+    // Nothing changed on the host this time, and the config is still applied.
+    expect(retry.some(call => /vault-step:file:\S+/.test(call.script))).toBe(true)
+    expect(recreations(retry, 'dex')).toBe(1)
+  })
+
+  it('recreates Caddy on the retry when the first run failed between installing the Caddyfile and recreating Caddy', async () => {
+    const h = harness({states: ['sealed', 'sealed'], changed: ['Caddyfile'], failOnce: ['store-state']})
+    await expect(deploy({env: ENV, deps: h.deps})).rejects.toThrow('read the store state failed')
+    expect(recreations(h.calls, 'caddy')).toBe(0)
+
+    const first = h.calls.length
+    await deploy({env: ENV, deps: h.deps})
+    expect(recreations(h.calls.slice(first), 'caddy')).toBe(1)
+  })
+
+  it('does not recreate again once the recreation has happened: an unchanged, applied config is left alone', async () => {
+    const h = harness({states: ['sealed', 'sealed'], changed: ['dex.yaml', 'Caddyfile']})
+    await deploy({env: ENV, deps: h.deps})
+    expect(recreations(h.calls, 'dex')).toBe(1)
+    expect(recreations(h.calls, 'caddy')).toBe(1)
+
+    const first = h.calls.length
+    await deploy({env: ENV, deps: h.deps})
+    expect(recreations(h.calls.slice(first), 'dex')).toBe(0)
+    expect(recreations(h.calls.slice(first), 'caddy')).toBe(0)
+  })
+
+  it('does not recreate Caddy for a Caddyfile it has just started with', async () => {
+    const h = harness({states: ['sealed', 'sealed'], changed: ['Caddyfile'], caddyRunning: false})
+    await deploy({env: ENV, deps: h.deps})
+    expect(recreations(h.calls, 'caddy')).toBe(0)
+  })
+
+  it('keeps warning about openbao.hcl on every run until OpenBao has been restarted, and never restarts it itself', async () => {
+    const h = harness({states: ['unsealed', 'unsealed'], changed: ['openbao.hcl']})
+    const warned = (from: number): boolean =>
+      h.logs.slice(from).some(line => /openbao\.hcl/.test(line) && /seal/i.test(line))
+
+    expect((await deploy({env: ENV, deps: h.deps})).openbaoConfigPending).toBe(true)
+    expect(warned(0)).toBe(true)
+
+    // The retry: the file is already installed and unchanged, and the running OpenBao has still not loaded it.
+    let mark = h.logs.length
+    expect((await deploy({env: ENV, deps: h.deps})).openbaoConfigPending).toBe(true)
+    expect(warned(mark)).toBe(true)
+
+    // The operator restarts OpenBao: the warning stops.
+    h.restart('openbao')
+    mark = h.logs.length
+    expect((await deploy({env: ENV, deps: h.deps})).openbaoConfigPending).toBe(false)
+    expect(warned(mark)).toBe(false)
+
+    expect(recreations(h.calls, 'openbao')).toBe(0)
+    expect(h.calls.some(call => /restart\s+openbao/.test(call.script))).toBe(false)
   })
 })
 

@@ -41,7 +41,15 @@ import {materializeIdentityFile} from '@marcusrbrown/infra-shared/server/droplet
 import {validateVaultHost} from './host'
 import {readStackSecrets} from './inputs'
 import {makeControlDir, runStep, withRemote} from './remote'
-import {composeUp, loadStackFiles, probeStoreState, syncStack, verifyDataDirs, verifyVolume} from './stack'
+import {
+  composeUp,
+  configPending,
+  loadStackFiles,
+  probeStoreState,
+  syncStack,
+  verifyDataDirs,
+  verifyVolume,
+} from './stack'
 
 // ─── Inputs ───────────────────────────────────────────────────────────────────
 
@@ -170,7 +178,7 @@ export interface DeployResult {
   state: StoreState
   /** Caddy was started (the store is initialised). */
   edgeStarted: boolean
-  /** `openbao.hcl` changed on the host and is not applied: OpenBao has not restarted. */
+  /** `openbao.hcl` on the host is newer than the running OpenBao, which has not restarted since: it is not applied. */
   openbaoConfigPending: boolean
 }
 
@@ -218,22 +226,25 @@ export async function deploy(options: {env?: EnvLike; deps?: Partial<DeployDeps>
       await verifyDataDirs(exec)
 
       log('Writing the stack files')
-      const touched = new Set(await syncStack(exec, loadStackFiles(APP_ROOT, inputs)))
+      await syncStack(exec, loadStackFiles(APP_ROOT, inputs))
 
+      // What a service still has to pick up is read from the host, never from what this run wrote: a run that installed
+      // a file and stopped before recreating leaves the file installed, and the retry writes nothing.
       log('Starting OpenBao and Dex')
       await composeUp(exec, {edge: false})
-      if (touched.has('dex')) {
-        log('dex.yaml changed: recreating Dex')
+      if (await configPending(exec, 'dex')) {
+        log('dex.yaml is newer than the running Dex: recreating Dex')
         await composeUp(exec, {edge: false, recreate: 'dex'})
       }
+      const openbaoConfigPending = await configPending(exec, 'openbao')
 
       let state = await probeStoreState(exec)
       const edgeStarted = state !== 'uninitialized'
       if (edgeStarted) {
         log('Starting Caddy (the edge profile)')
         await composeUp(exec, {edge: true})
-        if (touched.has('caddy')) {
-          log('Caddyfile changed: recreating Caddy')
+        if (await configPending(exec, 'caddy')) {
+          log('The Caddyfile is newer than the running Caddy: recreating Caddy')
           await composeUp(exec, {edge: true, recreate: 'caddy'})
         }
       } else {
@@ -246,7 +257,7 @@ export async function deploy(options: {env?: EnvLike; deps?: Partial<DeployDeps>
           'prune unused images',
           `set -eu
 # vault-step:prune
-docker image prune -af
+timeout 120 docker image prune -af
 echo VAULT_PRUNED`,
           ['VAULT_PRUNED'],
         )
@@ -255,7 +266,7 @@ echo VAULT_PRUNED`,
       }
 
       state = await probeStoreState(exec)
-      return {state, edgeStarted, openbaoConfigPending: touched.has('openbao')} satisfies DeployResult
+      return {state, edgeStarted, openbaoConfigPending} satisfies DeployResult
     },
   )
 
@@ -263,7 +274,7 @@ echo VAULT_PRUNED`,
 
   if (result.openbaoConfigPending) {
     log(
-      'openbao.hcl changed on the host and is not applied: OpenBao was not restarted, because a restart seals the store. It takes effect at the next restart; unseal afterwards with `infra vault unseal`.',
+      'openbao.hcl on the host is newer than the running OpenBao, and is not applied: OpenBao was not restarted, because a restart seals the store. It takes effect at the next restart; unseal afterwards with `infra vault unseal`. This warning repeats until then.',
     )
   }
   if (result.state === 'sealed') {

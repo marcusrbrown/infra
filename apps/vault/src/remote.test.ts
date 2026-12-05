@@ -1,6 +1,7 @@
 import type {Runner, RunOptions, RunResult, SshTarget} from './remote'
 
-import {describe, expect, it} from 'bun:test'
+import {mkdtempSync, rmSync, writeFileSync} from 'node:fs'
+import {afterAll, describe, expect, it} from 'bun:test'
 
 import {
   applyManagedFile,
@@ -137,11 +138,70 @@ describe('createRemoteExec', () => {
   })
 })
 
+// The script runs on the droplet. These tests run it here, with `stat` and `install` replaced by shell functions (they
+// are GNU-only), so the real decision logic is what is under test.
+describe('managedFileScript: owner and mode', () => {
+  const dir = mkdtempSync('/tmp/vault-mf-')
+  const path = `${dir}/.env`
+  afterAll(() => rmSync(dir, {recursive: true, force: true}))
+
+  async function run(options: {
+    existing: string | undefined
+    stat: string
+  }): Promise<{exitCode: number; stdout: string}> {
+    if (options.existing === undefined) rmSync(path, {force: true})
+    else writeFileSync(path, options.existing)
+    const preamble = `stat() { echo '${options.stat}'; }\ninstall() { echo "INSTALL $*"; }`
+    const script = managedFileScript({path, mode: '0600', content: 'A=1\n'})
+    const proc = Bun.spawn(['bash', '-o', 'pipefail', '-c', `${preamble}\n${script}`], {
+      stdin: new TextEncoder().encode('A=1\n'),
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
+    return {exitCode, stdout}
+  }
+
+  it('leaves a file alone when bytes, mode and owner all match', async () => {
+    const result = await run({existing: 'A=1\n', stat: '600:0:0'})
+    expect(result.stdout).toContain('VAULT_FILE_UNCHANGED')
+    expect(result.stdout).not.toContain('INSTALL')
+  })
+
+  it('repairs a file whose bytes match but whose mode is wrong', async () => {
+    const result = await run({existing: 'A=1\n', stat: '644:0:0'})
+    expect(result.stdout).toContain('INSTALL -D -m 0600 -o 0 -g 0')
+    expect(result.stdout).toContain('VAULT_FILE_CHANGED')
+  })
+
+  it('repairs a file whose bytes match but whose owner or group is wrong', async () => {
+    for (const stat of ['600:1000:0', '600:0:1000', '600:1000:1000']) {
+      const result = await run({existing: 'A=1\n', stat})
+      expect(result.stdout, stat).toContain('INSTALL -D -m 0600 -o 0 -g 0')
+      expect(result.stdout, stat).toContain('VAULT_FILE_CHANGED')
+    }
+  })
+
+  it('writes a file whose bytes differ, or that is missing, with the right mode and owner', async () => {
+    for (const existing of ['A=2\n', undefined]) {
+      const result = await run({existing, stat: '600:0:0'})
+      expect(result.stdout, String(existing)).toContain('INSTALL -D -m 0600 -o 0 -g 0')
+      expect(result.stdout, String(existing)).toContain('VAULT_FILE_CHANGED')
+    }
+  })
+
+  it('compares the mode written without its leading zero, as stat prints it, and refuses a mode it cannot read', () => {
+    expect(managedFileScript({path: '/opt/vault/x', mode: '0644', content: ''})).toContain("= '644:0:0'")
+    expect(managedFileScript({path: '/opt/vault/x', mode: '0600', content: ''})).toContain("= '600:0:0'")
+    expect(() => managedFileScript({path: '/opt/vault/x', mode: '0600; rm', content: ''})).toThrow('Unsafe file mode')
+  })
+})
+
 describe('managedFileScript', () => {
   it('reads the content from stdin, installs it with the given mode, and answers with a sentinel', () => {
     const script = managedFileScript({path: '/opt/vault/.env', mode: '0600', content: 'A=1\n'})
     expect(script).toContain('cat > "$t"')
-    expect(script).toContain('install -D -m 0600 "$t" /opt/vault/.env')
+    expect(script).toContain('install -D -m 0600 -o 0 -g 0 "$t" /opt/vault/.env')
     expect(script).toContain('VAULT_FILE_CHANGED')
     expect(script).toContain('VAULT_FILE_UNCHANGED')
     expect(script).not.toContain('A=1')

@@ -242,18 +242,29 @@ export interface ManagedFile {
 
 export const FILE_SENTINELS = ['VAULT_FILE_CHANGED', 'VAULT_FILE_UNCHANGED'] as const
 
-/** Writes stdin to `path` with `mode`, only when it differs. The content never appears in the script or argv. */
+/** Managed files belong to root: the provisioning and the deploy both connect as root. */
+const MANAGED_OWNER = {uid: 0, gid: 0}
+
+/**
+ * Writes stdin to `path` with `mode` and root as owner, unless the file already has the same bytes, mode and owner. A
+ * file with the right bytes and the wrong mode or owner is rewritten: the `.env` holds secrets, and its mode is what
+ * keeps them from other users. The content never appears in the script or argv.
+ */
 export function managedFileScript(file: ManagedFile): string {
   const path = safePath(file.path)
+  if (!/^[0-7]{3,4}$/.test(file.mode)) throw new Error(`Unsafe file mode: ${file.mode}`)
+  const {uid, gid} = MANAGED_OWNER
+  // `stat -c %a` prints the mode without its leading zero.
+  const wanted = `${file.mode.replace(/^0+(?=\d)/, '')}:${uid}:${gid}`
   return `set -eu
 # vault-step:file:${path}
 t=$(mktemp /tmp/vault-prov.XXXXXX)
 cat > "$t"
-if [ -e ${path} ] && cmp -s "$t" ${path}; then
+if [ -e ${path} ] && cmp -s "$t" ${path} && [ "$(stat -c '%a:%u:%g' ${path})" = '${wanted}' ]; then
   rm -f "$t"
   echo VAULT_FILE_UNCHANGED
 else
-  install -D -m ${file.mode} "$t" ${path}
+  install -D -m ${file.mode} -o ${uid} -g ${gid} "$t" ${path}
   rm -f "$t"
   ${file.afterChange ?? ':'}
   echo VAULT_FILE_CHANGED

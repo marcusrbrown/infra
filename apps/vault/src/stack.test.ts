@@ -7,7 +7,9 @@ import {VAULT_DATA_DIRS, VAULT_SENTINEL_CONTENT, VAULT_SENTINEL_PATH, VAULT_VOLU
 import {createRemoteExec} from './remote'
 import {
   buildEnvFile,
+  classifySealStatus,
   composeUp,
+  configPending,
   dataDirsScript,
   loadStackFiles,
   probeStoreState,
@@ -152,6 +154,12 @@ describe('composeUp', () => {
     expect(calls[0]?.command).toContain('up -d --wait --wait-timeout 90 --force-recreate --no-deps caddy')
   })
 
+  it('runs under a remote deadline longer than the compose wait, so a hung compose cannot hold the session', async () => {
+    const {exec, calls} = remote(() => ok('VAULT_COMPOSE_UP\n'))
+    await composeUp(exec, {edge: false})
+    expect(calls[0]?.command).toContain('timeout 300 docker compose up -d --wait --wait-timeout 90')
+  })
+
   it('runs from the app directory and fails closed on a missing sentinel or a non-zero exit', async () => {
     const {exec, calls} = remote(() => ok('compose said something else\n'))
     await expect(composeUp(exec, {edge: false})).rejects.toThrow('unrecognised answer')
@@ -162,25 +170,82 @@ describe('composeUp', () => {
   })
 })
 
+/** What the host prints: the body OpenBao answered, then the sentinel. */
+const sealStatusAnswer = (body: string): RunResult => ok(`${body}\nVAULT_STATE_BODY\n`)
+
+describe('classifySealStatus', () => {
+  it('reads a sealed, an unsealed and an uninitialised store', () => {
+    expect(classifySealStatus('{"initialized":true,"sealed":true,"t":1,"n":1,"progress":0}')).toBe('sealed')
+    expect(classifySealStatus('{"initialized":true,"sealed":false}')).toBe('unsealed')
+    expect(classifySealStatus('{"type":"shamir","initialized":false,"sealed":true}')).toBe('uninitialized')
+  })
+
+  it('reads a pretty-printed body and surrounding whitespace', () => {
+    expect(classifySealStatus('\n{\n  "initialized": true,\n  "sealed": true\n}\n')).toBe('sealed')
+  })
+
+  it('answers unknown, so a caller fails closed, for anything it cannot prove', () => {
+    for (const body of [
+      // sealed or unsealed only when the store says it is initialised
+      '{"sealed":true}',
+      '{"sealed":false}',
+      // missing fields
+      '{"initialized":true}',
+      '{"initialized":false}',
+      '{}',
+      // not booleans
+      '{"initialized":"true","sealed":true}',
+      '{"initialized":true,"sealed":"false"}',
+      '{"initialized":1,"sealed":0}',
+      '{"initialized":null,"sealed":null}',
+      // contradictory: an uninitialised store cannot be unsealed
+      '{"initialized":false,"sealed":false}',
+      // not an object, or not JSON
+      '[]',
+      'null',
+      '"initialized"',
+      'true',
+      '',
+      'not json',
+      '<html>502 Bad Gateway</html>',
+      '{"initialized": true, "sealed": true',
+    ]) {
+      expect(classifySealStatus(body), JSON.stringify(body)).toBe('unknown')
+    }
+  })
+})
+
 describe('probeStoreState', () => {
-  it('maps the three answers the host can give', async () => {
-    for (const [sentinel, state] of [
-      ['VAULT_STATE_UNINITIALIZED', 'uninitialized'],
-      ['VAULT_STATE_SEALED', 'sealed'],
-      ['VAULT_STATE_UNSEALED', 'unsealed'],
+  it('maps the answers the host can give', async () => {
+    for (const [body, state] of [
+      ['{"initialized":false,"sealed":true}', 'uninitialized'],
+      ['{"initialized":true,"sealed":true}', 'sealed'],
+      ['{"initialized":true,"sealed":false}', 'unsealed'],
     ] as const) {
-      const {exec} = remote(() => ok(`${sentinel}\n`))
-      expect(await probeStoreState(exec)).toBe(state)
+      const {exec} = remote(() => sealStatusAnswer(body))
+      expect(await probeStoreState(exec), body).toBe(state)
     }
   })
 
-  it('reads OpenBao on the droplet loopback over plain HTTP, and decides the order of the checks in the script', async () => {
-    const {exec, calls} = remote(() => ok('VAULT_STATE_SEALED\n'))
+  it('reads OpenBao on the droplet loopback over plain HTTP, and prints the body for the caller to classify', async () => {
+    const {exec, calls} = remote(() => sealStatusAnswer('{"initialized":true,"sealed":true}'))
     await probeStoreState(exec)
     const script = calls[0]?.command ?? ''
     expect(script).toContain('http://127.0.0.1:8200/v1/sys/seal-status')
-    // An uninitialised store also reports sealed, so the initialised check must come first.
-    expect(script.indexOf('VAULT_STATE_UNINITIALIZED')).toBeLessThan(script.indexOf('VAULT_STATE_SEALED'))
+    expect(script).toContain('curl -fsS')
+  })
+
+  it('fails closed on a body that does not prove a state, including a sealed store that is not initialised-true', async () => {
+    for (const body of [
+      '{"sealed":true}',
+      '{"initialized":"yes","sealed":true}',
+      'not json',
+      '',
+      '{"initialized":false}',
+    ]) {
+      const {exec} = remote(() => sealStatusAnswer(body))
+      await expect(probeStoreState(exec), JSON.stringify(body)).rejects.toThrow('unrecognised store state')
+    }
   })
 
   it('fails closed, naming the exit code, when the host cannot answer', async () => {
@@ -188,9 +253,67 @@ describe('probeStoreState', () => {
     await expect(probeStoreState(exec)).rejects.toThrow(/exit 7/)
   })
 
-  it('fails closed on an inconclusive answer', async () => {
-    const {exec} = remote(() => ok('VAULT_STATE_UNKNOWN\n'))
+  it('fails closed when the host does not end with its sentinel', async () => {
+    const {exec} = remote(() => ok('{"initialized":true,"sealed":true}\n'))
     await expect(probeStoreState(exec)).rejects.toThrow('unrecognised answer')
+  })
+
+  it('never echoes the body in the error', async () => {
+    const {exec} = remote(() => sealStatusAnswer('secret-looking-body'))
+    const error = await probeStoreState(exec).catch((error_: unknown) => String(error_))
+    expect(error).not.toContain('secret-looking-body')
+  })
+})
+
+describe('configPending', () => {
+  const facts = (started: string, mtime: string): RunResult =>
+    ok(`started=${started}\nmtime=${mtime}\nVAULT_CONFIG_FACTS\n`)
+
+  it('is true when the config file is newer than the running container, to the millisecond', async () => {
+    // 1796378400.124 s is 2026-12-04T10:00:00.124Z
+    const {exec} = remote(() => facts('2026-12-04T10:00:00.123456789Z', '1796378400.124'))
+    expect(await configPending(exec, 'dex')).toBe(true)
+  })
+
+  it('is false when the container started after the file was installed', async () => {
+    const {exec} = remote(() => facts('2026-12-04T10:00:00.125000000Z', '1796378400.124'))
+    expect(await configPending(exec, 'dex')).toBe(false)
+  })
+
+  it('is false when the service is not running: a start reads the installed file', async () => {
+    const {exec} = remote(() => ok('VAULT_CONFIG_NOT_RUNNING\n'))
+    expect(await configPending(exec, 'caddy')).toBe(false)
+  })
+
+  it('fails closed on facts it cannot read', async () => {
+    for (const answer of [
+      facts('not a time', '1796378400.124'),
+      facts('2026-12-04T10:00:00Z', 'x'),
+      ok('VAULT_CONFIG_FACTS\n'),
+      ok('nonsense\n'),
+      {exitCode: 1, stdout: '', stderr: 'no such container'},
+    ]) {
+      const {exec} = remote(() => answer)
+      await expect(configPending(exec, 'dex')).rejects.toThrow()
+    }
+  })
+
+  it("reads the container's start and the installed file's modification time, for the service's own file", async () => {
+    const expected = {
+      openbao: '/opt/vault/config/openbao.hcl',
+      dex: '/opt/vault/config/dex.yaml',
+      caddy: '/opt/vault/config/Caddyfile',
+    } as const
+    for (const [service, path] of Object.entries(expected)) {
+      const {exec, calls} = remote(() => ok('VAULT_CONFIG_NOT_RUNNING\n'))
+      await configPending(exec, service as keyof typeof expected)
+      const script = calls[0]?.command ?? ''
+      expect(script).toContain(`# vault-step:config-state:${service}`)
+      expect(script).toContain(`--profile edge ps -q ${service}`)
+      expect(script).toContain('.State.StartedAt')
+      expect(script).toContain(`stat -c %.3Y ${path}`)
+      expect(script).not.toMatch(/--force-recreate|restart|compose up/)
+    }
   })
 })
 

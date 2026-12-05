@@ -7,7 +7,7 @@ This page describes what happens to data that agent runs send to the self-hosted
 
 **Ingest is open.** The public ingest route accepts traces only from senders that hold a token for their sender group. Tokens are issued one group at a time, and a group with no token accepts nothing. This page was published before any token was issued, and it will be updated if anything below changes.
 
-This is a single-operator deployment. The person who runs the stack and the person who reads the traces are the same party. There are no end users, no analytics and no advertising. Two kinds of third party can receive trace content: the model provider behind the operator's proxy while Langfuse Topics or a Langfuse evaluator is in use (see [Topics](#topics-summaries-of-traces)), and the model providers of the operator's own agents that read traces (see [Who can read it](#who-can-read-it)).
+This is a single-operator deployment. The person who runs the stack and the person who reads the traces are the same party. There are no end users, no analytics and no advertising. Two kinds of third party can receive trace content: the model provider behind the operator's proxy while [Langfuse Topics](#topics-summaries-of-traces) or a [Langfuse evaluator](#langfuse-evaluators) is in use, and the model providers of the operator's own agents that read traces (see [Who can read it](#who-can-read-it)).
 
 ## Who sends traces
 
@@ -25,7 +25,7 @@ The Fro Bot Action can also send a second trace for the same run that records th
 
 On one self-hosted host, in two stores:
 
-- **Langfuse** holds every trace in full, content included. If Topics is in use, it also holds the summaries and topic labels described under [Topics](#topics-summaries-of-traces). If an evaluator is in use, it also holds its scores and execution traces.
+- **Langfuse** holds every trace in full, content included. If Topics is in use, it also holds the summaries and topic labels described under [Topics](#topics-summaries-of-traces). If an evaluator is in use, it also holds its scores and execution traces, described under [Langfuse evaluators](#langfuse-evaluators).
 - **Tempo** holds structure only: the operation, provider and model, token counts (including cache-write tokens), finish reasons, tool names and call IDs, the outcome of each tool call, whether the tool was offered, the request kind, the number of tool definitions per request, the agent and session names, the run identity fields, the trace name and, on background sessions and the deploy check, an environment label (`automation` or `canary`), the Fro Bot Action's step outcome and reason codes, whether it saw recent repository activity by the bot account during the run, cache tier, invocation ID, the ID of the session a subagent runs in, agent role and gate decisions, error types, the sender group, the sender's version, span names, status messages and exception messages. Span names and messages are free text. A tool's error can quote a command line, a path or part of a prompt, so Tempo is not content-free. Attributes on span links are kept as sent, up to Tempo's per-attribute size limit. If a sender puts content in a link attribute, Tempo holds that content.
 
 The data volume is encrypted at rest by the hosting provider. The provider holds the keys. That protects lost or reused disks. It does not protect against someone who has control of the running host.
@@ -49,7 +49,7 @@ A reading agent sends what it reads to the model it runs on, as part of its own 
 
 What an agent concludes from traces goes into issues and pull requests in the operator's repositories, which can be public. The agents treat recorded text as data, not instructions.
 
-The other public endpoints are the ingest path, which accepts traces and reads nothing back, and a health path that answers one word. Apart from these agents, Topics and Langfuse evaluators (below), no third-party service receives trace data. The alert notifications described under "Calls the software makes on its own" go to Discord and hold no trace data.
+The other public endpoints are the ingest path, which accepts traces and reads nothing back, and a health path that answers one word. Apart from these agents, [Topics](#topics-summaries-of-traces) and [Langfuse evaluators](#langfuse-evaluators), no third-party service receives trace data. The alert notifications described under "Calls the software makes on its own" go to Discord and hold no trace data.
 
 ## How long it is kept
 
@@ -70,7 +70,6 @@ When it runs:
 - **A summary model reads trace content.** For each trace in a map, Langfuse renders the trace as a transcript and sends it to a summary model. Each block of the transcript (system, user and assistant messages, reasoning, tool calls and results, errors, the run's input and output) is cut to a fixed number of characters, from 120 to 10,000, and the whole request is capped at 500,000 characters. The request goes through the operator's own CLIProxyAPI proxy to an OpenCode Go model. The operator uses only a model whose provider agreement is zero retention and no training. The proxy lists a Go model only after a reviewed privacy snapshot clears it. That provider is the one third party that receives trace content, and it keeps nothing under that agreement.
 - **The summaries go on to two places.** A local embedder on the same host turns each summary into numbers. The embedder has no published port and no route from outside, and it sends no trace data out. The summaries, and groups of them, also go to the same proxy and model route so that a model can name each topic.
 - **The embedder model is downloaded once.** The embedder reads its model (BAAI/bge-small-en-v1.5, pinned to one commit) from `huggingface.co` the first time it starts, and keeps it on its own volume. That is an outbound call that carries no trace data. Later starts use the stored copy. Each start also asks `huggingface.co` whether two optional weight files exist; the hub sees the host's address and the model name, and no trace data is sent.
-- **Langfuse evaluators read trace content too.** An LLM-as-a-judge evaluator sends each selected observation's input, output and mapped fields to a model through the same proxy and OpenCode Go route, under the same zero-retention and no-training rule. An evaluator runs only on the observations an evaluation rule selects, or on observations the operator picks for a manual test. Langfuse stores the score an evaluator produces, with the judge's reasoning, and the scores go on the same 30-day clock as traces, counted from the score's own time. Each run also creates an execution trace in the `langfuse-llm-as-a-judge` environment that holds the prompt sent to the judge, which includes the selected trace content, and the judge's reply. That trace is stored and expires like any other trace. Each score also adds a row to the usage ledger described above.
 
 How long it is kept:
 
@@ -80,9 +79,19 @@ How long it is kept:
 
 Disabling Topics stops new summaries. It does not remove what was stored; the runbook says how to purge it.
 
+## Langfuse evaluators
+
+A Langfuse evaluator scores traces with a model. It does not depend on Topics: disabling Topics does not stop evaluators, and the Topics setup above is not needed for them to run.
+
+- **What it sends, and where.** An LLM-as-a-judge evaluator sends each selected observation's input, output and mapped fields to a model through the operator's own CLIProxyAPI proxy and OpenCode Go route. The operator uses only a model whose provider agreement is zero retention and no training. The proxy lists a Go model only after a reviewed privacy snapshot clears it.
+- **What it runs on.** An evaluator runs only on the observations an evaluation rule selects, or on observations the operator picks for a manual test.
+- **What is stored.** Langfuse stores the score an evaluator produces, with the judge's reasoning. Scores go on the same 30-day clock as traces, counted from the score's own time. Each run also creates an execution trace in the `langfuse-llm-as-a-judge` environment. It holds the prompt sent to the judge, which includes the selected trace content, and the judge's reply. That trace is stored and expires like any other trace. Each score also adds a row to the usage ledger described above.
+
 ## Deleting data
 
 The operator can delete a trace from Langfuse on request. Tempo has no way to delete one trace. Its copy (structure, names, error text and link attributes) expires with the 30-day retention, unless the operator wipes the whole Tempo store. A quarantined Tempo block (see above) does not expire by itself; the operator deletes it. A snapshot that contains the data ages out within 8 days of the deletion.
+
+An evaluator's execution trace (see [Langfuse evaluators](#langfuse-evaluators)) holds copied trace content and is a separate trace. When the operator deletes a trace on request, the operator also deletes its execution traces, which are found in the `langfuse-llm-as-a-judge` environment by the `target_trace_id` metadata.
 
 ## Calls the software makes on its own
 

@@ -788,6 +788,51 @@ runs:
       )
     })
 
+    it('renders a repository that runs its own action (uses: ./) as agent steps, noting the local action when unwired', async () => {
+      const files: Record<string, string> = {
+        [WORKFLOW]: `name: Fro Bot
+on: [issues]
+jobs:
+  fro-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run Fro Bot
+        uses: ./
+        with:
+          systematic-config: \${{ vars.FRO_BOT_SYSTEMATIC_CONFIG }}
+      - name: Test main action
+        uses: ./
+      - name: Run Fro Bot (cross-repo dispatch)
+        uses: fro-bot/agent@f69d2efdd346531825749faea71d2462c01ef263 # v0.161.1
+        with:
+          systematic-config: \${{ vars.FRO_BOT_SYSTEMATIC_CONFIG }}
+`,
+        'action.yaml': `name: Fro Bot Agent
+inputs:
+  systematic-config:
+    required: false
+runs:
+  using: node24
+  main: dist/main.js
+`,
+      }
+      const runGh = fakeGh(files)
+      const map = await writeMap({'acme/one': 'mixed'})
+      const deps = {...depsFor(createFake()), checkWiring: (repo: string) => checkSystematicWiring(repo, {runGh})}
+      const {ctx, captured} = createCapturedCtx()
+
+      await agentPluginSystematicAction(baseOptions(map), ctx, deps)
+
+      const lines = captured.stdout.join('\n').split('\n')
+      expect(lines).toContain('  wiring: 2 wired, 1 missing')
+      expect(lines).toContain(
+        `    - ${WORKFLOW} job fro-bot step 2 "Test main action": missing (no systematic-config input)`,
+      )
+      expect(lines).toContain(
+        `    - ${WORKFLOW} job fro-bot step 2 "Test main action": runs the repository's own action (a local action, so there is no pin to check)`,
+      )
+    })
+
     describe('a wrapper that calls the same nested action twice', () => {
       const WRAPPER = '.github/actions/wrapper/action.yml'
       const INNER = '.github/actions/inner/action.yml'

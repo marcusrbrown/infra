@@ -173,6 +173,8 @@ export type SystematicWiringState =
 export type SystematicWiringNote =
   | {kind: 'old-pin'; pin: string; version: string; minimum: string}
   | {kind: 'pin-unverified'; pin: string}
+  /** The step runs the repository's own root action (`uses: ./`), so there is no pin to check. */
+  | {kind: 'local-action'}
   /** An earlier step names the user's Systematic config but nothing shows it writing it. */
   | {kind: 'own-config-unverified'; evidence: string}
 
@@ -250,7 +252,8 @@ const workflowFileSchema = z.object({
   jobs: z.record(z.string(), z.object({steps: z.array(z.unknown()).nullish()})).nullish(),
 })
 const compositeFileSchema = z.object({
-  runs: z.object({steps: z.array(z.unknown()).nullish()}).nullish(),
+  inputs: z.record(z.string(), z.unknown()).nullish(),
+  runs: z.object({using: z.string().optional(), steps: z.array(z.unknown()).nullish()}).nullish(),
 })
 const stepSchema = z.object({
   name: z.string().optional(),
@@ -526,7 +529,18 @@ interface CompositeAgentResult {
 type CompositeResolution =
   {kind: 'results'; results: readonly CompositeAgentResult[]} | {kind: 'unknown'; reason: string}
 
-type CompositeFile = {kind: 'parsed'; path: string; steps: ParsedStep[]} | {kind: 'unknown'; reason: string}
+type CompositeFile =
+  | {
+      kind: 'parsed'
+      path: string
+      steps: ParsedStep[]
+      /**
+       * A JavaScript or Docker action (`runs.using` is not `composite`) that itself declares the
+       * `systematic-config` input: the agent action, not a wrapper around it.
+       */
+      agentAction: boolean
+    }
+  | {kind: 'unknown'; reason: string}
 
 async function readCompositeFile(dir: string, fetchFile: FileFetcher): Promise<CompositeFile> {
   const attempted: string[] = []
@@ -547,7 +561,14 @@ async function readCompositeFile(dir: string, fetchFile: FileFetcher): Promise<C
     const parsed = compositeFileSchema.safeParse(document.toJS())
     if (!parsed.success) return {kind: 'unknown', reason: `${path}: unexpected action shape`}
 
-    return {kind: 'parsed', path, steps: parseSteps(document, ['runs', 'steps'], parsed.data.runs?.steps ?? [])}
+    const runtime = parsed.data.runs?.using
+    return {
+      kind: 'parsed',
+      path,
+      steps: parseSteps(document, ['runs', 'steps'], parsed.data.runs?.steps ?? []),
+      agentAction:
+        runtime !== undefined && runtime !== 'composite' && SYSTEMATIC_CONFIG_INPUT in (parsed.data.inputs ?? {}),
+    }
   }
 
   return {kind: 'unknown', reason: `composite action not found (${attempted.join(', ')})`}
@@ -610,6 +631,18 @@ async function resolveComposite(
 }
 
 /**
+ * Whether `uses` is `./` and the repository's root action is the agent action itself. A repository
+ * that runs its own checkout this way (fro-bot/agent testing its `action.yaml`) has an agent step,
+ * not a composite to recurse into. A root composite is never this: it is followed like any other.
+ */
+async function isRootAgentAction(uses: string | undefined, fetchFile: FileFetcher): Promise<boolean> {
+  const action = localAction(uses)
+  if (action.kind !== 'dir' || action.dir !== '.') return false
+  const root = await readCompositeFile('.', fetchFile)
+  return root.kind === 'parsed' && root.agentAction
+}
+
+/**
  * Wiring report for one workflow file. `fetchFile` reads sibling files (composite
  * actions) from the same repository and ref.
  */
@@ -643,15 +676,18 @@ export async function analyzeSystematicWorkflow(
       }
       const callerWith = step.with ?? {}
 
-      if (isAgentUses(step.uses)) {
+      const ownAction = !isAgentUses(step.uses) && (await isRootAgentAction(step.uses, fetchFile))
+      if (isAgentUses(step.uses) || ownAction) {
         const own = findOwnConfigStep(steps, index)
         const direct = evaluateInputValue(callerWith[SYSTEMATIC_CONFIG_INPUT])
         const wiring = resolveSeparate(direct, own)
-        reports.push({
-          ...base,
-          wiring,
-          notes: [...pinNotes(step.uses, usesComment), ...unverifiedOwnConfigNotes(own, wiring)],
-        })
+        // The own action has no pin; the note only helps where the step needs a change.
+        const sourceNotes: SystematicWiringNote[] = isAgentUses(step.uses)
+          ? pinNotes(step.uses, usesComment)
+          : wiring.state === 'wired'
+            ? []
+            : [{kind: 'local-action'}]
+        reports.push({...base, wiring, notes: [...sourceNotes, ...unverifiedOwnConfigNotes(own, wiring)]})
         callerOrdinal += 1
         continue
       }
@@ -876,6 +912,8 @@ export function describeSystematicNote(note: SystematicWiringNote | SystematicRe
       return `fro-bot/agent pin ${note.version} predates ${note.minimum}, the first release with the systematic-config input`
     case 'pin-unverified':
       return `fro-bot/agent pinned to ${note.pin} with no version comment; cannot confirm it has the systematic-config input`
+    case 'local-action':
+      return "runs the repository's own action (a local action, so there is no pin to check)"
     case 'own-config-unverified':
       return `${note.evidence} mentions the user's systematic.json(c) but no write to it was found; not treated as intentionally separate`
     case 'project-profile':

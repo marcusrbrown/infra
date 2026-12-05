@@ -78,14 +78,35 @@ export function readStatusToken(path: string, now: Date): ReadStatusToken {
 /** The file operations a write uses. A test replaces them to make one step fail. */
 export interface FsIo {
   openSync: (path: string, flags: string, mode: number) => number
-  writeSync: (fd: number, text: string) => unknown
+  /** Writes `bytes` from `offset` to the end and returns how many bytes it took, which can be fewer than asked. */
+  writeSync: (fd: number, bytes: Uint8Array, offset: number) => number
   fchmodSync: (fd: number, mode: number) => void
   closeSync: (fd: number) => void
   renameSync: (from: string, to: string) => void
   unlinkSync: (path: string) => void
 }
 
-const nodeIo: FsIo = {openSync, writeSync, fchmodSync, closeSync, renameSync, unlinkSync}
+const nodeIo: FsIo = {
+  openSync,
+  writeSync: (fd, bytes, offset) => writeSync(fd, bytes, offset, bytes.length - offset),
+  fchmodSync,
+  closeSync,
+  renameSync,
+  unlinkSync,
+}
+
+/** Writes every byte. A write can take less than it was given; one that takes nothing will not take the rest. */
+function writeAll(io: FsIo, fd: number, body: string): void {
+  const bytes = new TextEncoder().encode(body)
+  let offset = 0
+  while (offset < bytes.length) {
+    const written = io.writeSync(fd, bytes, offset)
+    if (!Number.isInteger(written) || written <= 0) {
+      throw new Error(`The token file write made no progress after ${offset} of ${bytes.length} bytes.`)
+    }
+    offset += written
+  }
+}
 
 /**
  * Creates `target` exclusively (`wx`) and writes the body. If the create fails there is nothing of ours to clean up,
@@ -97,7 +118,7 @@ function createExclusive(io: FsIo, target: string, body: string): void {
   let closed = false
   try {
     io.fchmodSync(fd, 0o600)
-    io.writeSync(fd, body)
+    writeAll(io, fd, body)
     closed = true
     io.closeSync(fd)
   } catch (error) {

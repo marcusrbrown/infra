@@ -1,3 +1,4 @@
+import {Buffer} from 'node:buffer'
 import {
   chmodSync,
   closeSync,
@@ -155,7 +156,7 @@ describe('peekAccessor', () => {
 describe('writeStatusToken: a failed write leaves no partial file', () => {
   const real = {
     openSync: (path: string, flags: string, mode: number) => openSync(path, flags, mode),
-    writeSync: (fd: number, text: string) => writeSync(fd, text),
+    writeSync: (fd: number, bytes: Uint8Array, offset: number) => writeSync(fd, bytes, offset, bytes.length - offset),
     fchmodSync: (fd: number, mode: number) => fchmodSync(fd, mode),
     closeSync: (fd: number) => closeSync(fd),
     renameSync: (from: string, to: string) => renameSync(from, to),
@@ -259,6 +260,84 @@ describe('writeStatusToken: a failed write leaves no partial file', () => {
     expect(() => writeStatusToken(path, record(90), {replace: false, io})).toThrow('writeSync failed')
   })
 
+  describe('short writes', () => {
+    /** A write that takes at most `limit` bytes per call, the way a pipe or a full disk can. */
+    const shortWrites = (limit: number, calls: number[] = []) => ({
+      ...real,
+      writeSync: (fd: number, bytes: Uint8Array, offset: number) => {
+        const count = Math.min(limit, bytes.length - offset)
+        calls.push(count)
+        return writeSync(fd, bytes, offset, count)
+      },
+    })
+    /** A write that makes some progress and then none. */
+    const stallsAfter = (first: number) => {
+      let calls = 0
+      return {
+        ...real,
+        writeSync: (fd: number, bytes: Uint8Array, offset: number) => {
+          calls += 1
+          return calls === 1 ? writeSync(fd, bytes, offset, Math.min(first, bytes.length - offset)) : 0
+        },
+      }
+    }
+
+    it('writes the whole record when the OS takes it in pieces, on a fresh issue', () => {
+      const path = statusTokenPath(home, 'workstation')
+      const calls: number[] = []
+      writeStatusToken(path, record(90), {replace: false, io: shortWrites(7, calls)})
+      expect(calls.length).toBeGreaterThan(3)
+      const read = readStatusToken(path, NOW)
+      expect(read.ok && read.record).toEqual(record(90))
+    })
+
+    it('writes the whole record when the OS takes it in pieces, on a rotation', () => {
+      const path = statusTokenPath(home, 'workstation')
+      writeStatusToken(path, record(90, {accessor: 'old'}), {replace: false})
+      writeStatusToken(path, record(90, {accessor: 'new'}), {replace: true, io: shortWrites(5)})
+      const read = readStatusToken(path, NOW)
+      expect(read.ok && read.record.accessor).toBe('new')
+      expect(readdirSync(directory())).toEqual(['status-token-workstation.json'])
+    })
+
+    it('fails, and leaves no file, when a write makes no progress during a fresh issue', () => {
+      const path = statusTokenPath(home, 'workstation')
+      expect(() => writeStatusToken(path, record(90), {replace: false, io: stallsAfter(10)})).toThrow('no progress')
+      expect(readdirSync(directory())).toEqual([])
+    })
+
+    it('fails before the rename when a write makes no progress during a rotation: the old file and its token stay', () => {
+      const path = statusTokenPath(home, 'workstation')
+      writeStatusToken(path, record(90, {accessor: 'old'}), {replace: false})
+      const before = readFileSync(path, 'utf8')
+      const renamed: string[] = []
+      const io = {
+        ...stallsAfter(10),
+        renameSync: (from: string, to: string) => {
+          renamed.push(to)
+          real.renameSync(from, to)
+        },
+      }
+      expect(() => writeStatusToken(path, record(90, {accessor: 'new'}), {replace: true, io})).toThrow('no progress')
+      expect(renamed).toEqual([])
+      expect(readFileSync(path, 'utf8')).toBe(before)
+      expect(readdirSync(directory())).toEqual(['status-token-workstation.json'])
+    })
+
+    it('fails when the first write takes nothing at all', () => {
+      const path = statusTokenPath(home, 'workstation')
+      const io = {...real, writeSync: () => 0}
+      expect(() => writeStatusToken(path, record(90), {replace: false, io})).toThrow('no progress')
+      expect(readdirSync(directory())).toEqual([])
+    })
+
+    it('counts bytes, not characters', () => {
+      const path = statusTokenPath(home, 'workstation')
+      const calls: number[] = []
+      writeStatusToken(path, record(90), {replace: false, io: shortWrites(1024, calls)})
+      expect(calls.reduce((a, b) => a + b, 0)).toBe(Buffer.byteLength(readFileSync(path, 'utf8')))
+    })
+  })
   it('writes the same 0600 file as before on success, with or without replace', () => {
     const path = statusTokenPath(home, 'workstation')
     writeStatusToken(path, record(90), {replace: false})

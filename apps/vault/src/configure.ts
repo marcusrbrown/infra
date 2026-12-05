@@ -1,0 +1,771 @@
+#!/usr/bin/env bun
+
+// ─── Vault configuration as code ──────────────────────────────────────────────
+//
+// Brings a store to the configured state this repository describes: auth, policies, SSH roles, host names, login MFA.
+// It is the entry point `infra vault configure` spawns. It reads the token on stdin, never from argv or the environment.
+//
+// Every item is read first and written only when it differs, so a second run on a converged store makes no writes.
+// Order, with the checks that must pass before the first write:
+//   1. validate the checked-in files (an OIDC role with no GitHub-ID binding, a weakened status policy, a bad host name)
+//   2. a root run needs a terminal for the seed and the OIDC client secret: both are checked before any request
+//   3. the store is initialised and unsealed, the token is the kind the caller says, the audit device exists
+//   4. mounts, policies, OIDC config and role, TOTP method and login MFA enforcement, SSH CA and roles, token roles, hosts
+//   5. a root run only: the operator entity and alias, then TOTP enrolment (the seed is shown once, to the terminal),
+//      then `revoke-self`, then a request with the same token that must come back 403
+//
+// Rules this file keeps:
+//   - the token, the OIDC client secret and the TOTP seed appear in no log line, no error message and no file. The seed
+//     reaches the terminal through `showEnrolment` and nowhere else
+//   - the TOTP enrolment is the last write before the revocation, so a failure earlier leaves no seed behind, and a
+//     failed run never revokes the root token: the same token can finish the work
+//   - a request is refused or it is not: nothing here retries a write
+//   - OpenBao cannot create an audit device over the API (2.7.3), so the device is declared in config/openbao.hcl and
+//     this only verifies it
+//
+// The read side of OpenBao differs from the write side (durations come back as seconds, every read carries fields that
+// were never written), so a comparison looks only at the keys the repository declares and normalises both sides.
+
+import {readFileSync} from 'node:fs'
+import {join} from 'node:path'
+
+import {validateVaultHost, VAULT_DEFAULT_HOST} from './host'
+import {readOidcClientSecret} from './inputs'
+
+type Rec = Record<string, unknown>
+
+// ─── The API seam ─────────────────────────────────────────────────────────────
+
+export type BaoMethod = 'GET' | 'POST' | 'PUT' | 'LIST'
+
+export interface BaoReply {
+  status: number
+  /** The parsed JSON body, or `null` when the answer had none (or was not JSON). */
+  body: unknown
+}
+
+/** One call to the store, with the token already attached. Never throws on a refusal: the caller reads the status. */
+export type BaoApi = (method: BaoMethod, path: string, body?: unknown) => Promise<BaoReply>
+
+type FetchFn = (url: string | URL | Request, init?: RequestInit) => Promise<Response>
+
+export interface BaoApiOptions {
+  origin: string
+  token: string
+  fetch?: FetchFn
+  timeoutMs?: number
+}
+
+const API_TIMEOUT_MS = 20_000
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
+
+/**
+ * An API function over `fetch`. HTTPS only, except on loopback for a local store. The token goes in a header and
+ * nowhere else; a redirect is never followed, because it would carry the token to wherever it points. An error from
+ * here names the method and path and never the token, the body or the text of the underlying error.
+ */
+export function createBaoApi(options: BaoApiOptions): BaoApi {
+  const origin = new URL(options.origin)
+  const secure = origin.protocol === 'https:'
+  if (!secure && !(origin.protocol === 'http:' && LOOPBACK_HOSTS.has(origin.hostname))) {
+    throw new Error('The store origin must be https (plain http is accepted on loopback only).')
+  }
+  const fetchFn = options.fetch ?? ((url, init) => globalThis.fetch(url, init))
+  const base = `${origin.protocol}//${origin.host}`
+
+  return async (method, path, body) => {
+    const url = `${base}/v1/${path}${method === 'LIST' ? '?list=true' : ''}`
+    let response: Response
+    try {
+      response = await fetchFn(url, {
+        method: method === 'LIST' ? 'GET' : method,
+        headers: {'X-Vault-Token': options.token, 'content-type': 'application/json'},
+        ...(body === undefined ? {} : {body: JSON.stringify(body)}),
+        signal: AbortSignal.timeout(options.timeoutMs ?? API_TIMEOUT_MS),
+        redirect: 'manual',
+      })
+    } catch {
+      throw new Error(`${method} ${path}: the request to the store failed (network error or timeout)`)
+    }
+    const text = await response.text()
+    let parsed: unknown = null
+    if (text !== '') {
+      try {
+        parsed = JSON.parse(text)
+      } catch {
+        parsed = null
+      }
+    }
+    return {status: response.status, body: parsed}
+  }
+}
+
+// ─── The configuration files ──────────────────────────────────────────────────
+
+export interface Configuration {
+  /** ACL policy name → HCL text. */
+  policies: Record<string, string>
+  oidcRole: Rec
+  mfaMethod: Rec
+  sshRoles: {operator: Rec; status: Rec}
+  tokenRoles: {status: Rec; snapshot: Rec}
+  /** Host names, by the variable that names them today. Never an address, never `VPN_HOST`. */
+  hosts: Record<string, string>
+  /** The numeric GitHub user ID the OIDC role binds, which is also the operator entity alias. */
+  githubUserId: string
+}
+
+const USER_ID_POINTER = '/federated_claims/user_id'
+const CONNECTOR_POINTER = '/federated_claims/connector_id'
+
+const DEFAULT_CONFIG_DIR = join(import.meta.dir, '..', 'config')
+
+const POLICY_NAMES = ['operator', 'status', 'snapshot'] as const
+
+function readJson(dir: string, name: string): Rec {
+  const parsed: unknown = JSON.parse(readFileSync(join(dir, name), 'utf8'))
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed))
+    throw new Error(`${name} is not an object`)
+  return parsed as Rec
+}
+
+/** Reads `apps/vault/config`: policies, role files and the host names. Throws on a missing or malformed file. */
+export function loadConfiguration(configDir: string = DEFAULT_CONFIG_DIR): Configuration {
+  const policies: Record<string, string> = {}
+  for (const name of POLICY_NAMES) policies[name] = readFileSync(join(configDir, 'policies', `${name}.hcl`), 'utf8')
+  const oidcRole = readJson(configDir, 'roles/oidc-operator.json')
+  const bound = (oidcRole.bound_claims ?? {}) as Rec
+  const hosts = readJson(configDir, 'hosts.json') as Record<string, string>
+  return {
+    policies,
+    oidcRole,
+    mfaMethod: readJson(configDir, 'roles/mfa-totp.json'),
+    sshRoles: {
+      operator: readJson(configDir, 'roles/ssh-operator.json'),
+      status: readJson(configDir, 'roles/ssh-status.json'),
+    },
+    tokenRoles: {
+      status: readJson(configDir, 'roles/token-status.json'),
+      snapshot: readJson(configDir, 'roles/token-snapshot.json'),
+    },
+    hosts,
+    githubUserId: String(bound[USER_ID_POINTER] ?? ''),
+  }
+}
+
+const STATUS_DENIED_PARAMETERS = ['critical_options', 'extensions', 'valid_principals', 'ttl', 'key_id'] as const
+
+const stripComments = (text: string): string =>
+  text
+    .split('\n')
+    .filter(line => !/^\s*#/.test(line))
+    .join('\n')
+
+/**
+ * Refuses a configuration the apply must never push: an OIDC role that does not bind the login to the numeric GitHub
+ * user ID, one that asks Dex for `offline_access`, a status policy that lost a denied parameter, a host name that is
+ * an address or the VPN box. Runs before any request.
+ */
+export function validateConfiguration(config: Configuration): void {
+  const role = config.oidcRole
+  if (role.user_claim !== USER_ID_POINTER || role.user_claim_json_pointer !== true) {
+    throw new Error(
+      `The OIDC role must set user_claim to ${USER_ID_POINTER} with user_claim_json_pointer: true, so the entity is the numeric GitHub user ID.`,
+    )
+  }
+  const bound = (typeof role.bound_claims === 'object' && role.bound_claims !== null ? role.bound_claims : {}) as Rec
+  const connector = bound[CONNECTOR_POINTER]
+  if (typeof connector !== 'string' || connector === '') {
+    throw new Error(`The OIDC role must bind ${CONNECTOR_POINTER} to the Dex connector ID.`)
+  }
+  const userId = bound[USER_ID_POINTER]
+  if (typeof userId !== 'string' || !/^[1-9]\d{0,19}$/.test(userId)) {
+    throw new Error(
+      `The OIDC role must bind ${USER_ID_POINTER} to the numeric GitHub user ID (not the login name): without it any account Dex signs in could pass.`,
+    )
+  }
+  const scopes = Array.isArray(role.oidc_scopes) ? role.oidc_scopes : []
+  if (scopes.includes('offline_access')) {
+    throw new Error('The OIDC role must not request offline_access: Dex would keep a GitHub refresh token.')
+  }
+  if (!scopes.includes('federated:id')) {
+    throw new Error(
+      'The OIDC role must request federated:id: without it the numeric GitHub ID never reaches the token.',
+    )
+  }
+
+  const status = stripComments(config.policies.status ?? '')
+  for (const name of STATUS_DENIED_PARAMETERS) {
+    if (!new RegExp(String.raw`"${name}"\s*=\s*\[\]`).test(status)) {
+      throw new Error(`The status policy must deny the ${name} parameter at any value ("${name}" = []).`)
+    }
+  }
+
+  for (const [key, value] of Object.entries(config.hosts)) {
+    if (!/^[A-Z][A-Z0-9_]*$/.test(key)) throw new Error(`hosts.json: ${key} is not an environment variable name`)
+    if (key === 'VPN_HOST') {
+      throw new Error('hosts.json: VPN_HOST must never be in a tracked file; the operator sets it in the store.')
+    }
+    try {
+      validateVaultHost(value)
+    } catch {
+      throw new Error(`hosts.json: ${key} is not a DNS name (an address must never be in a tracked file)`)
+    }
+  }
+}
+
+// ─── Comparison ───────────────────────────────────────────────────────────────
+
+const DURATION = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/
+
+/**
+ * One form for a value, so what the repository writes and what OpenBao reads back compare equal: durations as seconds
+ * (`5m`, `5m0s` and `300` are the same), numeric strings as numbers, comma lists and arrays as sorted lists, and a list
+ * of one as the value itself.
+ */
+function canon(value: unknown): unknown {
+  if (typeof value === 'string') {
+    if (/^\d+$/.test(value)) return Number(value)
+    const duration = DURATION.exec(value)
+    if (value !== '' && duration !== null) {
+      return Number(duration[1] ?? 0) * 3600 + Number(duration[2] ?? 0) * 60 + Number(duration[3] ?? 0)
+    }
+    if (value.includes(',')) {
+      return canonList(
+        value
+          .split(',')
+          .map(part => part.trim())
+          .filter(part => part !== ''),
+      )
+    }
+    return value
+  }
+  if (Array.isArray(value)) return canonList(value)
+  if (typeof value === 'object' && value !== null) {
+    return Object.fromEntries(
+      Object.entries(value as Rec)
+        .toSorted(([a], [b]) => a.localeCompare(b))
+        .map(([key, inner]) => [key, canon(inner)]),
+    )
+  }
+  return value
+}
+
+function canonList(items: unknown[]): unknown {
+  const mapped = items.map(canon)
+  if (mapped.length === 1) return mapped[0]
+  return mapped.every(item => typeof item === 'string' || typeof item === 'number')
+    ? mapped.toSorted((a, b) => String(a).localeCompare(String(b)))
+    : mapped
+}
+
+/** Nothing set: unset, null, `''`, `false`, an empty list or an empty map. OpenBao omits or nulls these on read. */
+function isEmpty(value: unknown): boolean {
+  if (value === undefined || value === null || value === '' || value === false) return true
+  if (Array.isArray(value)) return value.length === 0
+  if (typeof value === 'object') return Object.keys(value as Rec).length === 0
+  return false
+}
+
+/** Every declared key reads back with the same value. Extra keys on the read side are not drift. */
+function matches(desired: Rec, current: Rec | undefined, ignore: readonly string[] = []): boolean {
+  if (current === undefined) return false
+  for (const [key, want] of Object.entries(desired)) {
+    if (ignore.includes(key)) continue
+    const have = current[key]
+    if (isEmpty(want)) {
+      if (!isEmpty(have)) return false
+      continue
+    }
+    if (JSON.stringify(canon(want)) !== JSON.stringify(canon(have))) return false
+  }
+  return true
+}
+
+const sameText = (a: string, b: string): boolean =>
+  a.replaceAll('\r\n', '\n').trim() === b.replaceAll('\r\n', '\n').trim()
+
+// ─── The apply ────────────────────────────────────────────────────────────────
+
+export type TokenKind = 'root' | 'operator'
+
+export interface ConfigureInputs {
+  /** The store's public name. The OIDC discovery URL is derived from it. */
+  host: string
+  /** Needed to write the OIDC client config. OpenBao cannot read it back, so it is written only on change. */
+  oidcClientSecret?: string | undefined
+  /** Write the OIDC client config even when nothing else changed, to apply a rotated secret. */
+  rotateOidcSecret?: boolean | undefined
+}
+
+export interface ConfigureDeps {
+  api: BaoApi
+  /** One progress line. Names and counts only: never a token, a secret or a seed. */
+  log: (line: string) => void
+  /** Shows the TOTP seed and URI to the operator, once. The only route the seed has. */
+  showEnrolment: (enrolment: {seed: string; uri: string}) => void
+  /** Whether `showEnrolment` reaches a terminal. A root run refuses without one, before any request. */
+  enrolmentTerminal: boolean
+}
+
+export interface ApplyResult {
+  /** What was written, by name. Empty on a converged store. */
+  writes: string[]
+  /** The seed was generated and shown in this run. */
+  enrolled: boolean
+  rootRevoked: boolean
+}
+
+const OIDC_CLIENT_ID = 'openbao'
+const OIDC_DEFAULT_ROLE = 'operator'
+const ENFORCEMENT_PATH = 'identity/mfa/login-enforcement/oidc-operator'
+const HOSTS_PATH = 'kv/data/config/hosts'
+
+function errorText(body: unknown): string {
+  const errors = typeof body === 'object' && body !== null ? (body as {errors?: unknown}).errors : undefined
+  if (!Array.isArray(errors)) return ''
+  const text = errors.filter((entry): entry is string => typeof entry === 'string').join('; ')
+  return text === '' ? '' : `: ${text.slice(0, 200)}`
+}
+
+function dataOf(reply: BaoReply): Rec | undefined {
+  const body = reply.body
+  if (typeof body !== 'object' || body === null) return undefined
+  const data = (body as {data?: unknown}).data
+  return typeof data === 'object' && data !== null && !Array.isArray(data) ? (data as Rec) : undefined
+}
+
+/**
+ * Applies `config` to the store behind `deps.api`. `kind` says what token the caller holds. A root run also enrols the
+ * operator's TOTP and revokes the root token at the end. An operator run converges what it can and fails, naming the
+ * step, where only the root token may act.
+ */
+export async function applyConfiguration(
+  config: Configuration,
+  inputs: ConfigureInputs,
+  kind: TokenKind,
+  deps: ConfigureDeps,
+): Promise<ApplyResult> {
+  validateConfiguration(config)
+  if (kind === 'root') {
+    if (!deps.enrolmentTerminal) {
+      throw new Error(
+        'A root run shows the TOTP seed once and needs a terminal for it. Run it in a terminal, with stderr not redirected. Nothing was changed.',
+      )
+    }
+    if (inputs.oidcClientSecret === undefined) {
+      throw new Error(
+        'VAULT_OIDC_CLIENT_SECRET is required for a root run (it goes into the OIDC client config). Nothing was changed.',
+      )
+    }
+  }
+
+  const {api, log} = deps
+  const writes: string[] = []
+
+  const call = async (method: BaoMethod, path: string, body?: unknown, accept: readonly number[] = [200, 204]) => {
+    const reply = await api(method, path, body)
+    if (!accept.includes(reply.status)) {
+      const hint = reply.status === 403 ? " (the token's policy does not allow it)" : ''
+      throw new Error(`${method} ${path} -> HTTP ${reply.status}${hint}${errorText(reply.body)}`)
+    }
+    return reply
+  }
+  /** A read. `undefined` for a 404: the item does not exist yet. */
+  const read = async (path: string, method: BaoMethod = 'GET'): Promise<Rec | undefined> => {
+    const reply = await call(method, path, undefined, [200, 404])
+    return reply.status === 404 ? undefined : (dataOf(reply) ?? {})
+  }
+  const write = async (label: string, method: BaoMethod, path: string, body: unknown): Promise<BaoReply> => {
+    const reply = await call(method, path, body)
+    writes.push(label)
+    log(`  wrote ${label}`)
+    return reply
+  }
+  const needRoot = (what: string): never => {
+    throw new Error(
+      `${what} needs the root token: it is written once, by the first run. Run \`infra vault configure --root\` with a root token (the init token, or one recovered from the unseal share).`,
+    )
+  }
+  const step = (message: string): void => log(`==> ${message}`)
+
+  // 3. The server, the token, the audit device.
+  step('checking the server and the token')
+  const health = await api('GET', 'sys/health')
+  const healthBody = (typeof health.body === 'object' && health.body !== null ? health.body : {}) as Rec
+  if (healthBody.sealed === true || health.status === 503) {
+    throw new Error('The store is sealed. Unseal it with `infra vault unseal`, then run this again.')
+  }
+  if (health.status !== 200 || healthBody.initialized !== true) {
+    throw new Error(`The store is not ready (HTTP ${health.status}). Check it with \`infra vault status\`.`)
+  }
+  log(`  version ${String(healthBody.version ?? 'unknown')}`)
+
+  const self = await api('GET', 'auth/token/lookup-self')
+  if (self.status !== 200) {
+    throw new Error(`The store refused the token (HTTP ${self.status}). Nothing was changed.`)
+  }
+  const policies = dataOf(self)?.policies
+  const isRoot = Array.isArray(policies) && policies.includes('root')
+  if (kind === 'root' && !isRoot) {
+    throw new Error('The token is not a root token, and --root was given. Nothing was changed.')
+  }
+  if (kind === 'operator' && isRoot) {
+    throw new Error(
+      'The token is a root token. Pass it with --root, so that it is revoked when the apply is done. Nothing was changed.',
+    )
+  }
+
+  const audit = await call('GET', 'sys/audit')
+  const devices = dataOf(audit) ?? {}
+  const file = devices['file/']
+  if (typeof file !== 'object' || file === null || (file as {type?: unknown}).type !== 'file') {
+    throw new Error(
+      'The audit device "file" is missing. OpenBao 2.7.3 cannot create one over the API: declare it in apps/vault/config/openbao.hcl and restart OpenBao. Nothing was changed.',
+    )
+  }
+  log('  audit device "file" present')
+
+  // 4. Mounts.
+  step('mounts')
+  const listing = async (path: string): Promise<Record<string, Rec>> => {
+    const data = dataOf(await call('GET', path)) ?? {}
+    return Object.fromEntries(Object.entries(data).filter(([key]) => key.endsWith('/'))) as Record<string, Rec>
+  }
+  let authMounts = await listing('sys/auth')
+  const mounts = await listing('sys/mounts')
+  if (authMounts['oidc/'] === undefined) {
+    if (kind !== 'root') needRoot('Mounting the OIDC auth method')
+    await write('mount auth/oidc', 'POST', 'sys/auth/oidc', {type: 'oidc', description: 'Dex sign-in'})
+    authMounts = await listing('sys/auth')
+  } else if (authMounts['oidc/']?.type !== 'oidc') {
+    throw new Error('auth/oidc/ is mounted as a different type of auth method. Nothing was changed.')
+  }
+  const oidcAccessor = authMounts['oidc/']?.accessor
+  if (typeof oidcAccessor !== 'string' || oidcAccessor === '')
+    throw new Error('Could not read the OIDC mount accessor.')
+
+  if (mounts['ssh/'] === undefined) {
+    if (kind !== 'root') needRoot('Mounting the SSH secrets engine')
+    await write('mount ssh', 'POST', 'sys/mounts/ssh', {type: 'ssh'})
+  } else if (mounts['ssh/']?.type !== 'ssh') {
+    throw new Error('ssh/ is mounted as a different secrets engine. Nothing was changed.')
+  }
+  const kv = mounts['kv/']
+  if (kv === undefined) {
+    if (kind !== 'root') needRoot('Mounting the KV engine')
+    await write('mount kv', 'POST', 'sys/mounts/kv', {type: 'kv', options: {version: '2'}})
+  } else {
+    const options = (typeof kv.options === 'object' && kv.options !== null ? kv.options : {}) as Rec
+    if (kv.type !== 'kv' || String(options.version) !== '2') {
+      throw new Error(
+        'kv/ is not a KV version 2 mount, and an existing mount cannot be converted here. Nothing was changed.',
+      )
+    }
+  }
+
+  // Policies.
+  step('policies')
+  for (const name of POLICY_NAMES) {
+    const text = config.policies[name] ?? ''
+    const current = await read(`sys/policies/acl/${name}`)
+    if (current === undefined || typeof current.policy !== 'string' || !sameText(current.policy, text)) {
+      await write(`policy ${name}`, 'PUT', `sys/policies/acl/${name}`, {policy: text})
+    }
+  }
+
+  // OIDC client and role.
+  step('OIDC sign-in against Dex')
+  const desiredOidc = {
+    oidc_discovery_url: `https://${validateVaultHost(inputs.host)}/dex`,
+    oidc_client_id: OIDC_CLIENT_ID,
+    default_role: OIDC_DEFAULT_ROLE,
+  }
+  const currentOidc = await read('auth/oidc/config')
+  if (inputs.rotateOidcSecret === true || !matches(desiredOidc, currentOidc)) {
+    if (inputs.oidcClientSecret === undefined) {
+      throw new Error(
+        'VAULT_OIDC_CLIENT_SECRET is required: the OIDC client config has to be written (it is new, it changed, or a rotation was asked for), and OpenBao cannot read the secret back.',
+      )
+    }
+    await write('oidc config', 'POST', 'auth/oidc/config', {
+      ...desiredOidc,
+      oidc_client_secret: inputs.oidcClientSecret,
+    })
+  }
+  if (!matches(config.oidcRole, await read('auth/oidc/role/operator'))) {
+    await write('oidc role operator', 'POST', 'auth/oidc/role/operator', config.oidcRole)
+  }
+
+  // Login MFA: the TOTP method, enforced on the OIDC mount.
+  step('login MFA (TOTP) on the OIDC mount')
+  const methodName = String(config.mfaMethod.method_name)
+  let methodId: string | undefined
+  let currentMethod: Rec | undefined
+  const methodList = await read('identity/mfa/method/totp', 'LIST')
+  for (const id of (Array.isArray(methodList?.keys) ? methodList.keys : []) as string[]) {
+    const candidate = await read(`identity/mfa/method/totp/${id}`)
+    if (candidate !== undefined && (candidate.name === methodName || candidate.method_name === methodName)) {
+      methodId = id
+      currentMethod = candidate
+    }
+  }
+  if (methodId === undefined) {
+    const created = await write(`totp method ${methodName}`, 'POST', 'identity/mfa/method/totp', config.mfaMethod)
+    const data = dataOf(created)
+    const id = data?.method_id ?? data?.id
+    if (typeof id !== 'string' || id === '')
+      throw new Error('Could not read the ID of the TOTP method that was created.')
+    methodId = id
+  } else if (!matches(config.mfaMethod, currentMethod, ['method_name'])) {
+    await write(`totp method ${methodName}`, 'POST', `identity/mfa/method/totp/${methodId}`, config.mfaMethod)
+  }
+
+  const desiredEnforcement = {mfa_method_ids: [methodId], auth_method_accessors: [oidcAccessor]}
+  if (!matches(desiredEnforcement, await read(ENFORCEMENT_PATH))) {
+    await write('login MFA enforcement', 'POST', ENFORCEMENT_PATH, desiredEnforcement)
+  }
+  const enforced = await read(ENFORCEMENT_PATH)
+  const enforcedAccessors = canon(enforced?.auth_method_accessors)
+  const enforcedMethods = canon(enforced?.mfa_method_ids)
+  if (enforced === undefined || enforcedAccessors !== oidcAccessor || enforcedMethods !== methodId) {
+    throw new Error(
+      'Login MFA enforcement is not in force on the OIDC mount (the store did not keep it, or it targets another mount or method). Nothing further was changed.',
+    )
+  }
+  log('  enforcement verified on the OIDC mount')
+
+  // SSH CA and roles.
+  step('SSH CA and roles')
+  const ca = await call('GET', 'ssh/config/ca', undefined, [200, 400, 404, 500])
+  const caKey = dataOf(ca)?.public_key
+  const caMissing =
+    ca.status === 400 || ca.status === 404 || (ca.status === 500 && /configured/i.test(errorText(ca.body)))
+  if (ca.status === 500 && !caMissing) {
+    throw new Error(`GET ssh/config/ca -> HTTP 500${errorText(ca.body)}`)
+  }
+  if (caMissing || typeof caKey !== 'string' || caKey === '') {
+    if (kind !== 'root') needRoot('Generating the SSH CA key')
+    await write('ssh ca', 'POST', 'ssh/config/ca', {generate_signing_key: true, key_type: 'ssh-ed25519'})
+  }
+  for (const name of ['operator', 'status'] as const) {
+    const desired = config.sshRoles[name]
+    if (!matches(desired, await read(`ssh/roles/${name}`)))
+      await write(`ssh role ${name}`, 'POST', `ssh/roles/${name}`, desired)
+  }
+
+  // Token roles for status and snapshot tokens.
+  step('token roles')
+  for (const name of ['status', 'snapshot'] as const) {
+    const desired = config.tokenRoles[name]
+    if (!matches(desired, await read(`auth/token/roles/${name}`))) {
+      await write(`token role ${name}`, 'POST', `auth/token/roles/${name}`, desired)
+    }
+  }
+
+  // Host names: the declared keys are authoritative, keys the operator added are kept.
+  step('host names')
+  const hostsReply = await call('GET', HOSTS_PATH, undefined, [200, 404])
+  const currentHosts = (dataOf(hostsReply)?.data ?? {}) as Rec satisfies Rec
+  const declared = config.hosts as Rec
+  const hostsMatch =
+    hostsReply.status === 200 && Object.entries(declared).every(([key, value]) => currentHosts[key] === value)
+  if (!hostsMatch) await write('config/hosts', 'POST', HOSTS_PATH, {data: {...currentHosts, ...declared}})
+
+  // 5. A root run only: the operator entity, the enrolment, the revocation.
+  let enrolled = false
+  let rootRevoked = false
+  if (kind === 'root') {
+    step('operator entity and TOTP enrolment')
+    let entityId = (await read('identity/entity/name/operator'))?.id
+    if (entityId === undefined) {
+      const created = await write('entity operator', 'POST', 'identity/entity', {
+        name: 'operator',
+        metadata: {role: 'operator'},
+      })
+      entityId = dataOf(created)?.id
+    }
+    if (typeof entityId !== 'string' || entityId === '')
+      throw new Error('Could not read the ID of the operator entity.')
+
+    const alias = await call(
+      'POST',
+      'identity/lookup/entity',
+      {alias_name: config.githubUserId, alias_mount_accessor: oidcAccessor},
+      [200, 204, 400, 404],
+    )
+    const aliasEntity = dataOf(alias)?.id
+    if (typeof aliasEntity === 'string' && aliasEntity !== entityId) {
+      throw new Error('The GitHub ID is already an alias of a different entity. Nothing further was changed.')
+    }
+    if (typeof aliasEntity !== 'string') {
+      await write('entity alias', 'POST', 'identity/entity-alias', {
+        name: config.githubUserId,
+        canonical_id: entityId,
+        mount_accessor: oidcAccessor,
+      })
+    }
+
+    const generated = await api('POST', 'identity/mfa/method/totp/admin-generate', {
+      method_id: methodId,
+      entity_id: entityId,
+    })
+    if (generated.status === 200) {
+      const url = dataOf(generated)?.url
+      let seed = ''
+      try {
+        const parsed = new URL(String(url))
+        if (parsed.protocol === 'otpauth:') seed = parsed.searchParams.get('secret') ?? ''
+      } catch {
+        seed = ''
+      }
+      if (seed === '' || typeof url !== 'string') {
+        throw new Error(
+          'The TOTP enrolment answer was not an otpauth URL with a secret. The root token was not revoked.',
+        )
+      }
+      deps.showEnrolment({seed, uri: url})
+      enrolled = true
+      log('  TOTP secret generated; it was shown on the terminal and is not stored anywhere else')
+    } else if (generated.status === 400 && /already has a secret/i.test(errorText(generated.body))) {
+      log('  TOTP is already enrolled for the operator; no new seed was made')
+    } else {
+      throw new Error(
+        `TOTP enrolment failed (HTTP ${generated.status})${errorText(generated.body)}. The root token was not revoked.`,
+      )
+    }
+
+    step('revoking the root token')
+    await call('POST', 'auth/token/revoke-self')
+    const after = await api('LIST', 'sys/policies/acl')
+    if (after.status === 403) {
+      rootRevoked = true
+      log('  the root token is revoked: a follow-up request with it got HTTP 403')
+    } else if (after.status === 200) {
+      throw new Error(
+        'The root token is still valid after revoke-self. Revoke it now (`bao token revoke -self`, or by accessor) before anything else.',
+      )
+    } else {
+      throw new Error(
+        `Could not confirm the revocation: a follow-up request with the root token got HTTP ${after.status}, not 403. Treat the root token as live until it is confirmed.`,
+      )
+    }
+  } else {
+    log('  skipped: the operator entity, the TOTP enrolment and the root revocation belong to a root run')
+  }
+
+  log(writes.length === 0 ? 'No changes: the store already matches.' : `Done: ${writes.length} change(s) applied.`)
+  return {writes, enrolled, rootRevoked}
+}
+
+// ─── The entry point ──────────────────────────────────────────────────────────
+
+export interface RunDeps {
+  argv: readonly string[]
+  env: Readonly<Record<string, string | undefined>>
+  /** The whole of stdin: the token, one line. */
+  readStdin: () => Promise<string>
+  stderrIsTty: boolean
+  /** A progress line or an error, to the operator. Never a secret. */
+  write: (line: string) => void
+  /** Text that carries a secret: the terminal only. */
+  writeSecret: (text: string) => void
+  createApi?: (origin: string, token: string) => BaoApi
+  configDir?: string
+}
+
+/** A store token: letters, digits and the separators OpenBao uses. Anything else is not sent anywhere. */
+const TOKEN_SHAPE = /^[\w.-]{8,512}$/
+
+function parseArgs(argv: readonly string[]): {kind: TokenKind; rotate: boolean} | string {
+  let kind: string | undefined
+  let rotate = false
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index] ?? ''
+    if (arg === '--token-kind') {
+      kind = argv[index + 1]
+      index += 1
+    } else if (arg.startsWith('--token-kind=')) {
+      kind = arg.slice('--token-kind='.length)
+    } else if (arg === '--rotate-oidc-secret') {
+      rotate = true
+    } else {
+      return `Unknown argument: ${arg}`
+    }
+  }
+  if (kind !== 'root' && kind !== 'operator') return '--token-kind root|operator is required.'
+  return {kind, rotate}
+}
+
+export function formatEnrolment(enrolment: {seed: string; uri: string}): string {
+  return [
+    '',
+    '================ TOTP ENROLMENT: shown once ================',
+    'Save this secret in your phone authenticator AND in the offline kit before you do anything else.',
+    "It is not written to a file, a log or the store's KV, and it cannot be shown again.",
+    '',
+    `Secret (manual entry):  ${enrolment.seed}`,
+    `otpauth URI:            ${enrolment.uri}`,
+    '',
+    'When both copies are saved, clear this terminal and its scrollback.',
+    '=============================================================',
+    '',
+  ].join('\n')
+}
+
+/** Reads the token from stdin, applies the configuration, and returns the exit code. */
+export async function runConfigure(deps: RunDeps): Promise<number> {
+  const parsed = parseArgs(deps.argv)
+  if (typeof parsed === 'string') {
+    deps.write(parsed)
+    return 1
+  }
+
+  let origin: string
+  let oidcClientSecret: string | undefined
+  try {
+    origin = `https://${validateVaultHost(deps.env.VAULT_HOST?.trim() || VAULT_DEFAULT_HOST)}`
+    oidcClientSecret = readOidcClientSecret(deps.env)
+  } catch (error) {
+    deps.write(error instanceof Error ? error.message : String(error))
+    return 1
+  }
+
+  const token = (await deps.readStdin()).trim()
+  if (token === '' || !TOKEN_SHAPE.test(token)) {
+    deps.write('No usable token on standard input (one line: the token). Nothing was sent.')
+    return 1
+  }
+
+  try {
+    const config = loadConfiguration(deps.configDir)
+    const api = (deps.createApi ?? ((url, secret) => createBaoApi({origin: url, token: secret})))(origin, token)
+    const host = new URL(origin).hostname
+    await applyConfiguration(config, {host, oidcClientSecret, rotateOidcSecret: parsed.rotate}, parsed.kind, {
+      api,
+      log: line => deps.write(line),
+      showEnrolment: enrolment => deps.writeSecret(formatEnrolment(enrolment)),
+      enrolmentTerminal: deps.stderrIsTty,
+    })
+    return 0
+  } catch (error) {
+    deps.write(error instanceof Error ? error.message : String(error))
+    return 1
+  }
+}
+
+if (import.meta.main) {
+  runConfigure({
+    argv: process.argv.slice(2),
+    env: process.env,
+    readStdin: () => Bun.stdin.text(),
+    stderrIsTty: process.stderr.isTTY === true,
+    write: line => process.stdout.write(`${line}\n`),
+    writeSecret: text => process.stderr.write(text),
+  })
+    .then(code => process.exit(code))
+    .catch((error: unknown) => {
+      console.error(error instanceof Error ? error.message : 'configure failed')
+      process.exit(1)
+    })
+}

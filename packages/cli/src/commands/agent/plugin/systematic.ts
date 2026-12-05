@@ -735,7 +735,8 @@ export function registerAgentPluginSystematic(cli: ReturnType<typeof goke>): voi
         ),
     )
     .option(
-      '--repo [repo]',
+      // `<repo>`, not `[repo]`: goke reads a bare `[value]` flag as omitted, which would sync the whole mapping.
+      '--repo <repo>',
       z
         .array(z.string())
         .describe(
@@ -743,7 +744,8 @@ export function registerAgentPluginSystematic(cli: ReturnType<typeof goke>): voi
         ),
     )
     .option(
-      '--profile [profile]',
+      // `<profile>` for the same reason: a bare `--profile` must not fall back to the mapped profile.
+      '--profile <profile>',
       z.string().describe('Profile to publish to every --repo target; overrides the mapping. Requires --repo.'),
     )
     .option(

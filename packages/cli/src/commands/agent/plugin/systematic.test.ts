@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
 import {afterAll, afterEach, beforeAll, describe, expect, it, mock, spyOn} from 'bun:test'
-import {goke, GokeProcessExit} from 'goke'
+import {goke, GokeError, GokeProcessExit} from 'goke'
 
 import {createCapturedCtx, MockProcessExit} from '../../../lib/mcp-ctx-fixture'
 import {
@@ -849,7 +849,14 @@ describe('agent plugin systematic (goke command)', () => {
       },
     })
     registerAgentPluginSystematic(cli)
-    cli.parse(['bun', 'infra', 'agent', 'plugin', 'systematic', ...argv], {run: false})
+    try {
+      await cli.parse(['bun', 'infra', 'agent', 'plugin', 'systematic', ...argv], {run: false})
+    } catch (error) {
+      // On a flag-parsing failure `parse` prints the error, calls `exit(1)` (recorded above) and rejects; with the
+      // real `process.exit` the rejection never surfaces.
+      if (!(error instanceof GokeError)) throw error
+      return {stdout, stderr, exitCode, ghCalls, sets, listed: [...listed]}
+    }
     try {
       await cli.runMatchedCommand()
     } catch (error) {
@@ -935,6 +942,56 @@ describe('agent plugin systematic (goke command)', () => {
     expect(run.stderr).toContain('--repo names no repository')
     expect(run.ghCalls).toEqual([])
     expect(run.sets).toEqual([])
+  })
+
+  // goke reads a bare `[value]` flag as omitted, so a bare `--repo` would have synced the whole mapping.
+  // `<value>` keeps omission meaning "every mapped repository" and makes a supplied flag need a value.
+  it.each([
+    ['at the end of argv', ['--repo']],
+    ['before another flag', ['--repo', '--plan']],
+  ])('rejects a bare --repo %s with a nonzero exit and no gh call', async (_label, tail) => {
+    const flags = await offlineFlags(FLEET)
+
+    const run = await runCli([...flags, ...tail])
+
+    expect(run.exitCode).toBe(1)
+    expect(run.stderr).toContain('--repo')
+    expect(run.stderr).toContain('needs a value')
+    expect(run.ghCalls).toEqual([])
+    expect(run.sets).toEqual([])
+  })
+
+  it('rejects a bare --profile with --repo, instead of falling back to the mapped profile', async () => {
+    const flags = await offlineFlags(FLEET)
+
+    const run = await runCli([...flags, '--repo', 'acme/one', '--profile'])
+
+    expect(run.exitCode).toBe(1)
+    expect(run.stderr).toContain('--profile')
+    expect(run.stderr).toContain('needs a value')
+    expect(run.ghCalls).toEqual([])
+    expect(run.sets).toEqual([])
+  })
+
+  it('syncs the whole mapping when --repo is omitted in apply mode', async () => {
+    const flags = await offlineFlags(FLEET)
+
+    const run = await runCli(flags)
+
+    expect(run.exitCode).toBeNull()
+    expect(run.sets.toSorted()).toEqual(['acme/one', 'acme/three', 'acme/two'])
+  })
+
+  it('still takes repeated and comma-separated --repo values after the declaration change', async () => {
+    const flags = await offlineFlags(FLEET)
+
+    const repeated = await runCli([...flags, '--repo', 'acme/one', '--repo', 'acme/two'])
+    expect(repeated.exitCode).toBeNull()
+    expect(repeated.sets.toSorted()).toEqual(['acme/one', 'acme/two'])
+
+    const comma = await runCli([...flags, '--repo', 'acme/one,acme/three'])
+    expect(comma.exitCode).toBeNull()
+    expect(comma.sets.toSorted()).toEqual(['acme/one', 'acme/three'])
   })
 
   it('rejects --profile without --repo before any gh call', async () => {

@@ -41,8 +41,8 @@ Commands:
 
   agent plugin systematic                        Publish a Systematic routing profile from your user config as each repository's FRO_BOT_SYSTEMATIC_CONFIG variable, driven by apps/agent/systematic-profiles.json. Validates every payload before the first write and reports whether each fro-bot/agent step passes the variable. Run one at a time.
     --map [map]                                  Repository → profile mapping file. Default apps/agent/systematic-profiles.json in a source checkout; required elsewhere.
-    --repo [repo]                                Limit the run to OWNER/REPO (repeatable, or a comma list). An unmapped repository also needs --profile.
-    --profile [profile]                          Profile to publish to every --repo target; overrides the mapping. Requires --repo.
+    --repo <repo>                                Limit the run to OWNER/REPO (repeatable, or a comma list). An unmapped repository also needs --profile.
+    --profile <profile>                          Profile to publish to every --repo target; overrides the mapping. Requires --repo.
     --user-config [path]                         Systematic user config. Default ~/.config/opencode/systematic.jsonc, then .json.
     --providers [providers]                      Comma-separated providers a model may use. Default: anthropic,openai.
     --schema-file [path]                         Local copy of Systematic's config JSON Schema, for offline use. Validation cannot be skipped.

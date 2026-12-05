@@ -177,7 +177,10 @@ export type SystematicWiringNote =
   | {kind: 'own-config-unverified'; evidence: string}
 
 export type SystematicRepoNote =
-  {kind: 'project-profile'; path: string} | {kind: 'project-config-unreadable'; path: string; reason: string}
+  | {kind: 'project-profile'; path: string}
+  /** `"profile": null` is an explicit pick of the base config, distinct from an absent key. */
+  | {kind: 'project-profile-null'; path: string}
+  | {kind: 'project-config-unreadable'; path: string; reason: string}
 
 export interface SystematicStepReport {
   workflow: string
@@ -578,17 +581,35 @@ function stripJsonc(text: string): string {
   return out.replaceAll(/,(\s*[}\]])/g, '$1')
 }
 
-/** Whether a committed Systematic project config sets a top-level `profile`. */
-export function projectConfigSetsProfile(content: string): boolean {
+/** A project config's top-level `profile`: a name, an explicit `null`, or neither. */
+type ProjectProfile = 'named' | 'null' | 'absent'
+
+function projectConfigProfile(content: string): ProjectProfile {
   const stripped = stripJsonc(content)
   try {
     const parsed: unknown = JSON.parse(stripped)
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return false
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return 'absent'
     const profile = (parsed as Record<string, unknown>).profile
-    return typeof profile === 'string' && profile.trim() !== ''
+    if (profile === null) return 'null'
+    return typeof profile === 'string' && profile.trim() !== '' ? 'named' : 'absent'
   } catch {
-    return /"profile"\s*:\s*"[^"]+"/.test(stripped)
+    if (/"profile"\s*:\s*"[^"]+"/.test(stripped)) return 'named'
+    return /"profile"\s*:\s*null\b/.test(stripped) ? 'null' : 'absent'
   }
+}
+
+/** Whether a committed Systematic project config sets a top-level `profile`. */
+export function projectConfigSetsProfile(content: string): boolean {
+  return projectConfigProfile(content) === 'named'
+}
+
+/**
+ * Whether a committed Systematic project config sets a top-level `"profile": null`. Systematic's
+ * schema reads that as an explicit choice of the base config, which overrides a lower-priority
+ * profile selection, so it is not the same as leaving the key out.
+ */
+export function projectConfigNullsProfile(content: string): boolean {
+  return projectConfigProfile(content) === 'null'
 }
 
 async function readProjectConfigNotes(fetchFile: FileFetcher): Promise<SystematicRepoNote[]> {
@@ -597,8 +618,10 @@ async function readProjectConfigNotes(fetchFile: FileFetcher): Promise<Systemati
     const outcome = await fetchFile(path)
     if (outcome.kind === 'unreachable') {
       notes.push({kind: 'project-config-unreadable', path, reason: outcome.reason})
-    } else if (outcome.kind === 'ok' && projectConfigSetsProfile(outcome.content)) {
-      notes.push({kind: 'project-profile', path})
+    } else if (outcome.kind === 'ok') {
+      const profile = projectConfigProfile(outcome.content)
+      if (profile === 'named') notes.push({kind: 'project-profile', path})
+      else if (profile === 'null') notes.push({kind: 'project-profile-null', path})
     }
   }
   return notes
@@ -721,6 +744,8 @@ export function describeSystematicNote(note: SystematicWiringNote | SystematicRe
       return `${note.evidence} mentions the user's systematic.json(c) but no write to it was found; not treated as intentionally separate`
     case 'project-profile':
       return `${note.path} sets \`profile\`; check it is not overriding the published profile`
+    case 'project-profile-null':
+      return `${note.path} sets \`"profile": null\`, which selects the base config and disables the published profile`
     case 'project-config-unreadable':
       return `${note.path} could not be read (${note.reason})`
   }

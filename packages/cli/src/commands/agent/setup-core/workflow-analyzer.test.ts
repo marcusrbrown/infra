@@ -8,6 +8,7 @@ import {
   analyzeFroBotWorkflow,
   checkSystematicWiring,
   describeSystematicNote,
+  projectConfigNullsProfile,
   projectConfigSetsProfile,
   summarizeSystematicWiring,
   SYSTEMATIC_CONFIG_MIN_AGENT_VERSION,
@@ -758,6 +759,33 @@ jobs:
       expect(describeSystematicNote(report.repoNotes[0] as never)).toContain('.opencode/systematic.json')
     })
 
+    it('flags an explicit null profile as its own note, and an absent key as nothing', async () => {
+      const gh = createFakeGh({
+        '.github/workflows/fro-bot.yaml': DIRECT_WITH_INPUT,
+        '.opencode/systematic.jsonc': '{\n  // base config on purpose\n  "profile": null,\n}\n',
+        '.systematic.json': '{"disabled_skills": ["a"]}',
+      })
+
+      const report = await checkSystematicWiring('o/r', {runGh: gh.runGh})
+
+      expect(report.repoNotes).toEqual([{kind: 'project-profile-null', path: '.opencode/systematic.jsonc'}])
+      const text = describeSystematicNote(report.repoNotes[0] as never)
+      expect(text).toContain('.opencode/systematic.jsonc')
+      expect(text).toContain('"profile": null')
+      expect(text).toContain('disables the published profile')
+    })
+
+    it('reports no project note when no project config sets or nulls profile', async () => {
+      const gh = createFakeGh({
+        '.github/workflows/fro-bot.yaml': DIRECT_WITH_INPUT,
+        '.systematic.json': '{"disabled_skills": ["a"]}',
+      })
+
+      const report = await checkSystematicWiring('o/r', {runGh: gh.runGh})
+
+      expect(report.repoNotes).toEqual([])
+    })
+
     it('notes a project config it cannot read instead of assuming it is absent', async () => {
       const gh = createFakeGh({
         '.github/workflows/fro-bot.yaml': DIRECT_WITH_INPUT,
@@ -822,6 +850,24 @@ jobs:
       const compositeFetches = gh.calls.filter(args => args.at(-1)?.endsWith('fro-bot-agent/action.yml'))
       expect(compositeFetches).toHaveLength(1)
     })
+  })
+})
+
+describe('projectConfigNullsProfile', () => {
+  it('accepts an explicit null in JSONC', () => {
+    expect(projectConfigNullsProfile('{\n  // base\n  "profile": null, /* y */\n}')).toBe(true)
+  })
+
+  it('is distinct from a string profile and an absent key', () => {
+    expect(projectConfigNullsProfile('{"profile": "mixed"}')).toBe(false)
+    expect(projectConfigNullsProfile('{"disabled_skills": []}')).toBe(false)
+    expect(projectConfigSetsProfile('{"profile": null}')).toBe(false)
+  })
+
+  it('ignores a commented-out null, a nested null and a profile-looking string', () => {
+    expect(projectConfigNullsProfile('{\n  // "profile": null\n}')).toBe(false)
+    expect(projectConfigNullsProfile('{"agents": {"a": {"profile": null}}}')).toBe(false)
+    expect(projectConfigNullsProfile(String.raw`{"note": "\"profile\": null"}`)).toBe(false)
   })
 })
 

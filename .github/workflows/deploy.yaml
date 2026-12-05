@@ -42,6 +42,7 @@ jobs:
               - '!apps/keeweb/**/__snapshots__/**'
             keeweb_nginx:
               - 'apps/keeweb/config/kw.igg.ms.conf'
+              - 'apps/keeweb/config/kw-security-headers.conf'
             cliproxy:
               - '{apps/cliproxy,packages/shared/cliproxy,packages/shared/opencode-go}/**'
               - '!**/*.md'

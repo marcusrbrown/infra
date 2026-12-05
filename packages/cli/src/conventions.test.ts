@@ -2489,6 +2489,25 @@ describe('per-app deploy workflows: each has its own workflow-level concurrency 
   }
 })
 
+async function keewebNginxFilter(): Promise<string[]> {
+  const text = await Bun.file(resolve(REPO_ROOT, '.github/workflows/deploy.yaml')).text()
+  const parsed: unknown = parseYaml(text)
+  const jobs = isRecord(parsed) && isRecord(parsed.jobs) ? parsed.jobs : {}
+  const detect = jobs['detect-changes']
+  const filterStep = stepsOf(detect).find(step => step.id === 'filter')
+  const filters = isRecord(filterStep?.with) ? filterStep.with.filters : undefined
+  if (typeof filters !== 'string') throw new Error('Detect changed paths step has no string `filters`')
+  const nginx = (parseYaml(filters) as Record<string, unknown>).keeweb_nginx
+  if (!Array.isArray(nginx)) throw new Error('keeweb_nginx filter is missing')
+  return nginx.map(String)
+}
+
+function nginxFilesInstalledByDeployScript(): string[] {
+  const script = readFileSync(resolve(REPO_ROOT, 'apps/keeweb/deploy.sh'), 'utf8')
+  const installed = [...script.matchAll(/^\s*scp\s+"\$DEPLOY_DIR\/([^"/]+\.conf)"/gm)].map(match => match[1] ?? '')
+  return [...new Set(installed)].sort()
+}
+
 // Inside a reusable workflow `github.event_name` is the caller's event, never `workflow_call`, so the
 // nginx step must key off `inputs.deploy_nginx` (issue #1651).
 describe('deploy-keeweb.yaml: nginx step condition', () => {
@@ -2547,6 +2566,31 @@ describe('deploy-keeweb.yaml: nginx step condition', () => {
     const withInputs = isRecord(job) && isRecord(job.with) ? job.with : {}
     expect(job).toMatchObject({uses: './.github/workflows/deploy-keeweb.yaml'})
     expect(String(withInputs.deploy_nginx)).toContain('needs.detect-changes.outputs.keeweb_nginx')
+  })
+
+  // `deploy.sh --nginx` is the only path that installs nginx files, so the `keeweb_nginx` paths-filter must
+  // cover every file it installs. Derive both sides from the repo so a third nginx file cannot drift.
+  describe('deploy.yaml keeweb_nginx filter', () => {
+    it('installs exactly the .conf files that live in apps/keeweb/config', () => {
+      const configConfs = readdirSync(resolve(REPO_ROOT, 'apps/keeweb/config'))
+        .filter(name => name.endsWith('.conf'))
+        .sort()
+      expect(nginxFilesInstalledByDeployScript()).toEqual(configConfs)
+      expect(configConfs.length).toBeGreaterThan(1)
+    })
+
+    it('covers every nginx file deploy.sh --nginx installs', async () => {
+      const filter = await keewebNginxFilter()
+      for (const name of nginxFilesInstalledByDeployScript()) {
+        expect(filter).toContain(`apps/keeweb/config/${name}`)
+      }
+    })
+
+    it('does not match content-only paths', async () => {
+      const filter = await keewebNginxFilter()
+      expect(filter.every(pattern => pattern.endsWith('.conf'))).toBe(true)
+      expect(filter.some(pattern => /config\.json|dist/.test(pattern))).toBe(false)
+    })
   })
 })
 

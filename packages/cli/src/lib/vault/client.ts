@@ -1,0 +1,221 @@
+import type {SessionStore} from '../auth/session-store'
+
+import {homedir} from 'node:os'
+
+import {resolveVaultOrigin} from '../../commands/vault/host'
+import {isPresenceRefusal, needsLogin} from '../auth/helper'
+import {createSessionStore} from '../auth/session-store'
+import {DEFAULT_CONSUMER, expiryWarning, readStatusToken, statusTokenPath} from './status-token-file'
+
+/**
+ * The store client every command goes through. It owns three things: the HTTP transport to OpenBao, the choice of
+ * credential for a command, and the plain-language text for a failed call.
+ *
+ * Credential per command:
+ * - status tier: the status token file. No prompt, no helper.
+ * - operator tier: the Keychain session, released by the Touch ID helper for this one command.
+ * - GitHub Actions (`GITHUB_ACTIONS=true`): neither. The caller uses the env Actions injected, and this module makes no
+ *   helper call and no store request.
+ *
+ * It never falls back from one source to another, and a command with no usable source stops before any network call.
+ */
+
+declare const process: {
+  env: Record<string, string | undefined>
+}
+
+/** Minimal fetch signature, without the `preconnect` property Bun adds to the global. */
+export type FetchFn = (url: string | URL | Request, init?: RequestInit) => Promise<Response>
+
+export type VaultMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'LIST'
+
+/** `unreachable` covers a refused connection, a timeout and a reset: the request may or may not have arrived. */
+export type VaultReply = {kind: 'reply'; status: number; body: unknown} | {kind: 'unreachable'}
+
+export interface TransportOptions {
+  origin: string
+  fetch?: FetchFn | undefined
+  timeoutMs?: number | undefined
+}
+
+export interface RequestOptions {
+  token?: string | undefined
+  body?: unknown
+}
+
+export type Transport = (method: VaultMethod, path: string, options: RequestOptions) => Promise<VaultReply>
+
+const DEFAULT_TIMEOUT_MS = 15_000
+
+/** The path is relative to `/v1/`. A body that is not JSON comes back as `null`; its text is never kept. */
+export function createTransport(options: TransportOptions): Transport {
+  const fetchFn = options.fetch ?? ((url, init) => globalThis.fetch(url, init))
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  return async (method, path, request) => {
+    const list = method === 'LIST'
+    const url = `${options.origin}/v1/${path}${list ? '?list=true' : ''}`
+    const headers: Record<string, string> = {}
+    if (request.body !== undefined) headers['content-type'] = 'application/json'
+    if (request.token !== undefined) headers['X-Vault-Token'] = request.token
+    let response: Response
+    try {
+      response = await fetchFn(url, {
+        method: list ? 'GET' : method,
+        headers,
+        ...(request.body === undefined ? {} : {body: JSON.stringify(request.body)}),
+        signal: AbortSignal.timeout(timeoutMs),
+        redirect: 'manual',
+      })
+    } catch {
+      return {kind: 'unreachable'}
+    }
+    let body: unknown = null
+    try {
+      const text = await response.text()
+      body = text === '' ? null : JSON.parse(text)
+    } catch {
+      body = null
+    }
+    return {kind: 'reply', status: response.status, body}
+  }
+}
+
+/** A transport with the token bound in. Commands hold this, not the token. */
+export type VaultApi = (method: VaultMethod, path: string, body?: unknown) => Promise<VaultReply>
+
+export type Tier = 'status' | 'operator'
+
+export interface SessionRequest {
+  tier: Tier
+  /** The infra command, without `infra`. It names the Touch ID prompt. */
+  command: string
+  /** What it acts on. Never a secret. */
+  target?: string | undefined
+  /** Which status token file the status tier reads. Default `workstation`. */
+  consumer?: string | undefined
+}
+
+export interface StoreSession {
+  kind: 'store'
+  tier: Tier
+  /** The credential, for the one hand-off that needs it (the configure child reads it on stdin). Never printed. */
+  token: string
+  api: VaultApi
+  /** Set when the status token has 14 days or less left. */
+  warning?: string | undefined
+}
+
+export type Session = StoreSession | {kind: 'actions'}
+
+export type SessionFailureReason =
+  | 'invalid-host'
+  | 'login-required'
+  | 'presence'
+  | 'helper'
+  | 'no-status-token'
+  | 'status-token-expired'
+  | 'status-token-unusable'
+
+export type SessionOutcome = {ok: true; session: Session} | {ok: false; reason: SessionFailureReason; message: string}
+
+export interface ClientDeps {
+  env?: Record<string, string | undefined>
+  fetch?: FetchFn | undefined
+  session?: SessionStore | undefined
+  home?: string | undefined
+  now?: (() => Date) | undefined
+  timeoutMs?: number | undefined
+}
+
+const LOGIN_GUIDANCE = 'Run `infra login`.'
+const STATUS_TOKEN_GUIDANCE =
+  'Run `infra login`, then `infra auth status-token issue` to create one. Status commands need no prompt once it exists.'
+
+export async function openSession(request: SessionRequest, deps: ClientDeps = {}): Promise<SessionOutcome> {
+  const env = deps.env ?? process.env
+  if (env.GITHUB_ACTIONS === 'true') return {ok: true, session: {kind: 'actions'}}
+
+  let origin: string
+  try {
+    origin = resolveVaultOrigin(env)
+  } catch (error) {
+    return {ok: false, reason: 'invalid-host', message: error instanceof Error ? error.message : String(error)}
+  }
+  const transport = createTransport({origin, fetch: deps.fetch, timeoutMs: deps.timeoutMs})
+  const bind =
+    (token: string): VaultApi =>
+    (method, path, body) =>
+      transport(method, path, {token, body})
+
+  if (request.tier === 'operator') {
+    const store = deps.session ?? createSessionStore()
+    const released = await store.release({
+      command: request.command,
+      ...(request.target === undefined ? {} : {target: request.target}),
+    })
+    if (!released.ok) {
+      const {failure} = released
+      if (needsLogin(failure)) return {ok: false, reason: 'login-required', message: failure.message}
+      if (isPresenceRefusal(failure)) {
+        return {ok: false, reason: 'presence', message: `${failure.message} Nothing was sent.`}
+      }
+      return {ok: false, reason: 'helper', message: `${failure.message} Nothing was sent.`}
+    }
+    return {ok: true, session: {kind: 'store', tier: 'operator', token: released.token, api: bind(released.token)}}
+  }
+
+  const home = deps.home ?? homedir()
+  const consumer = request.consumer ?? DEFAULT_CONSUMER
+  const now = (deps.now ?? (() => new Date()))()
+  const file = readStatusToken(statusTokenPath(home, consumer), now)
+  if (!file.ok) {
+    switch (file.reason) {
+      case 'missing':
+        return {
+          ok: false,
+          reason: 'no-status-token',
+          message: `No status token for ${consumer}. ${STATUS_TOKEN_GUIDANCE}`,
+        }
+      case 'expired':
+        return {
+          ok: false,
+          reason: 'status-token-expired',
+          message: `The ${consumer} status token has expired. ${STATUS_TOKEN_GUIDANCE}`,
+        }
+      default:
+        return {
+          ok: false,
+          reason: 'status-token-unusable',
+          message: `The ${consumer} status token file is not usable (${file.reason}). Delete it and issue a new one. ${STATUS_TOKEN_GUIDANCE}`,
+        }
+    }
+  }
+  const warning = expiryWarning(file.record, now)
+  return {
+    ok: true,
+    session: {
+      kind: 'store',
+      tier: 'status',
+      token: file.record.token,
+      api: bind(file.record.token),
+      ...(warning === undefined ? {} : {warning}),
+    },
+  }
+}
+
+/**
+ * One sentence for a call that did not succeed. It carries the status code and fixed text only: never the response
+ * body, which can quote what was asked. A 403 is ambiguous (expired, revoked, or not allowed by the policy), and the
+ * text says so.
+ */
+export function describeReply(reply: VaultReply, tier: Tier, doing: string): string {
+  if (reply.kind === 'unreachable') {
+    return `The store could not be reached while trying to ${doing}. Check \`infra vault status\`.`
+  }
+  if (reply.status === 403) {
+    return tier === 'operator'
+      ? `The store refused to ${doing} (HTTP 403): the session has expired or been revoked, or the policy does not allow it. ${LOGIN_GUIDANCE}`
+      : `The store refused to ${doing} (HTTP 403): the status token has expired or been revoked. Issue a new one with \`infra auth status-token issue\`.`
+  }
+  return `The store answered HTTP ${reply.status} while trying to ${doing}.`
+}

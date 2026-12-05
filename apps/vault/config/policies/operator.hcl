@@ -2,10 +2,15 @@
 #
 # What it leaves out on purpose:
 #   - TOTP enrolment and destruction (admin-generate, admin-destroy). The first run enrols with the init root token, and
-#     a recovered root token re-enrols. A token that could regenerate its own second factor would make it worthless.
+#     a recovered root token re-enrols.
 #   - mount creation and the SSH CA key. Both are written once, by the first run, and later runs only read them.
 #   - the root token, raw storage, init, seal, rekey and generate-root.
 #   - writing secrets. Unit 10 adds create and update on the app paths when the migration needs them.
+#
+# Known limit: this policy can rewrite itself (`sys/policies/acl/operator` below), because a later `infra vault
+# configure` run has to be able to change it. So the omissions above are a barrier against a mistake and a record in the
+# audit log, not against a holder of a live operator token who rewrites the policy first. Making that one path root-only
+# is the stricter choice, and it costs a root recovery for every change to this file.
 
 # ─── Declared secret reads: one block per app, never a wildcard over the mount ───
 

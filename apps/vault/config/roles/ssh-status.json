@@ -1,0 +1,12 @@
+{
+  "key_type": "ca",
+  "allow_user_certificates": true,
+  "allow_user_key_ids": false,
+  "allowed_users": "infra-status",
+  "default_user": "infra-status",
+  "default_extensions": {},
+  "ttl": "5m",
+  "max_ttl": "5m",
+  "not_before_duration": "30s",
+  "key_id_format": "infra-{{role_name}}-{{token_display_name}}"
+}

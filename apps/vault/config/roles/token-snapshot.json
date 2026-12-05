@@ -1,0 +1,8 @@
+{
+  "allowed_policies": ["snapshot"],
+  "orphan": true,
+  "renewable": false,
+  "token_no_default_policy": true,
+  "token_explicit_max_ttl": "8760h",
+  "token_type": "service"
+}

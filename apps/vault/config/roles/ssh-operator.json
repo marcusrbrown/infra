@@ -1,0 +1,13 @@
+{
+  "key_type": "ca",
+  "allow_user_certificates": true,
+  "allow_user_key_ids": false,
+  "allowed_users": "root",
+  "default_user": "root",
+  "allowed_extensions": "permit-pty,permit-port-forwarding",
+  "default_extensions": {"permit-pty": "", "permit-port-forwarding": ""},
+  "ttl": "5m",
+  "max_ttl": "5m",
+  "not_before_duration": "30s",
+  "key_id_format": "infra-{{role_name}}-{{token_display_name}}"
+}

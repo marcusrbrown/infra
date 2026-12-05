@@ -1,0 +1,16 @@
+{
+  "role_type": "oidc",
+  "user_claim": "/federated_claims/user_id",
+  "user_claim_json_pointer": true,
+  "bound_claims": {
+    "/federated_claims/connector_id": "github",
+    "/federated_claims/user_id": "831617"
+  },
+  "bound_claims_type": "string",
+  "oidc_scopes": ["federated:id"],
+  "allowed_redirect_uris": ["http://localhost:8250/oidc/callback"],
+  "token_policies": ["operator"],
+  "token_ttl": "1h",
+  "token_max_ttl": "8h",
+  "token_type": "service"
+}

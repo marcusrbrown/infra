@@ -1,0 +1,183 @@
+# Operator tier. A token carries this policy only after the OIDC login and the TOTP code both succeed.
+#
+# What it leaves out on purpose:
+#   - TOTP enrolment and destruction (admin-generate, admin-destroy). The first run enrols with the init root token, and
+#     a recovered root token re-enrols. A token that could regenerate its own second factor would make it worthless.
+#   - mount creation and the SSH CA key. Both are written once, by the first run, and later runs only read them.
+#   - the root token, raw storage, init, seal, rekey and generate-root.
+#   - writing secrets. Unit 10 adds create and update on the app paths when the migration needs them.
+
+# ─── Declared secret reads: one block per app, never a wildcard over the mount ───
+
+path "kv/data/broker/*" {
+  capabilities = ["read"]
+}
+
+path "kv/data/cliproxy/*" {
+  capabilities = ["read"]
+}
+
+path "kv/data/dashboard/*" {
+  capabilities = ["read"]
+}
+
+path "kv/data/gateway/*" {
+  capabilities = ["read"]
+}
+
+path "kv/data/keeweb/*" {
+  capabilities = ["read"]
+}
+
+path "kv/data/traces/*" {
+  capabilities = ["read"]
+}
+
+path "kv/data/umami/*" {
+  capabilities = ["read"]
+}
+
+path "kv/data/vault/*" {
+  capabilities = ["read"]
+}
+
+path "kv/data/vpn/*" {
+  capabilities = ["read"]
+}
+
+# Names and versions only, never values.
+path "kv/metadata/*" {
+  capabilities = ["list", "read"]
+}
+
+# Non-secret host names. The configure command keeps them in step with apps/vault/config/hosts.json.
+path "kv/data/config/hosts" {
+  capabilities = ["create", "read", "update"]
+}
+
+# ─── Short-lived operator certificates ───
+
+path "ssh/sign/operator" {
+  capabilities = ["update"]
+}
+
+# ─── Audit: hash an accessor to search the log (infra auth reads), and read the device list ───
+
+path "sys/audit-hash/*" {
+  capabilities = ["update"]
+}
+
+path "sys/audit" {
+  capabilities = ["read", "sudo"]
+}
+
+# ─── Status and snapshot tokens: issued through their roles only ───
+
+path "auth/token/create/status" {
+  capabilities = ["update"]
+}
+
+path "auth/token/create/snapshot" {
+  capabilities = ["update"]
+}
+
+path "auth/token/lookup-accessor" {
+  capabilities = ["update"]
+}
+
+path "auth/token/revoke-accessor" {
+  capabilities = ["update"]
+}
+
+path "auth/token/accessors" {
+  capabilities = ["list", "sudo"]
+}
+
+# ─── Revoke-all: every token the OIDC mount ever issued. Goes last, because it revokes the caller too ───
+
+path "sys/leases/revoke-prefix/auth/oidc" {
+  capabilities = ["update", "sudo"]
+}
+
+path "sys/leases/revoke-prefix/auth/oidc/*" {
+  capabilities = ["update", "sudo"]
+}
+
+# ─── Admin paths `infra vault configure` needs to converge the store on a later run ───
+
+path "sys/auth" {
+  capabilities = ["read"]
+}
+
+path "sys/mounts" {
+  capabilities = ["read"]
+}
+
+path "sys/policies/acl/operator" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "sys/policies/acl/status" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "sys/policies/acl/snapshot" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "auth/oidc/config" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "auth/oidc/role/operator" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "identity/mfa/method/totp" {
+  capabilities = ["create", "list", "update"]
+}
+
+path "identity/mfa/method/totp/*" {
+  capabilities = ["read", "update"]
+}
+
+# `identity/mfa/method/totp/*` also matches these two. The more specific path wins, so they are denied outright.
+path "identity/mfa/method/totp/admin-generate" {
+  capabilities = ["deny"]
+}
+
+path "identity/mfa/method/totp/admin-destroy" {
+  capabilities = ["deny"]
+}
+
+path "identity/mfa/login-enforcement/oidc-operator" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "identity/entity/name/operator" {
+  capabilities = ["read"]
+}
+
+path "identity/lookup/entity" {
+  capabilities = ["update"]
+}
+
+path "ssh/config/ca" {
+  capabilities = ["read"]
+}
+
+path "ssh/roles/operator" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "ssh/roles/status" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "auth/token/roles/status" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "auth/token/roles/snapshot" {
+  capabilities = ["create", "read", "update"]
+}

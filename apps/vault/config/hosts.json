@@ -1,0 +1,10 @@
+{
+  "BROKER_DOMAIN": "broker.fro.bot",
+  "CLIPROXY_DOMAIN": "cliproxy.fro.bot",
+  "DASHBOARD_DOMAIN": "dashboard.fro.bot",
+  "GATEWAY_HOST": "gateway.fro.bot",
+  "TRACES_DOMAIN": "traces.fro.bot",
+  "TRACES_HOST": "traces.fro.bot",
+  "UMAMI_DOMAIN": "metrics.fro.bot",
+  "VAULT_HOST": "vault.fro.bot"
+}

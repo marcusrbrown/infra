@@ -247,6 +247,18 @@ export async function vaultConfigureAction(options: ConfigureOptions, deps: Conf
     return
   }
 
+  // The secret is written into the OIDC client config, which OpenBao never returns. A first run and a rotation write it,
+  // so they need it before any token is asked for. A later run needs it only when the script finds the config drifted,
+  // and then says so itself, with nothing written.
+  if (
+    ((options.root && !options.revokeRoot) || options.rotateOidcSecret) &&
+    (env.VAULT_OIDC_CLIENT_SECRET ?? '').trim() === ''
+  ) {
+    throw new Error(
+      `${options.rotateOidcSecret ? '--rotate-oidc-secret' : '--root'} needs VAULT_OIDC_CLIENT_SECRET: it is the secret being written to the OIDC client config, and the store cannot return it. Nothing was sent.`,
+    )
+  }
+
   const result = await resolveToken(options, deps)
   if (!result.ok) throw new Error(result.message)
   if (!TOKEN_SHAPE.test(result.token)) {
@@ -329,7 +341,7 @@ export function registerVaultConfigure(
         .boolean()
         .default(false)
         .describe(
-          'Write the OIDC client secret (VAULT_OIDC_CLIENT_SECRET) again even if nothing else changed. OpenBao cannot read it back, so a rotated secret needs this.',
+          'Write the OIDC client secret (VAULT_OIDC_CLIENT_SECRET, required with this flag) again even if nothing else changed. OpenBao cannot read it back, so a rotated secret needs this.',
         ),
     )
     .option(

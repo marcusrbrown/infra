@@ -369,7 +369,9 @@ export async function runStatusTokenRevoke(options: RevokeOptions, deps: StatusT
       return {ok: false, message: `${describeReply(revoked, 'operator', 'revoke the token')} The local file was kept.`}
     }
     lines.push(`Revoked the status token with accessor ${accessor}.`)
-  } else if (looked.kind === 'reply' && (looked.status === 400 || looked.status === 404)) {
+  } else if (looked.kind === 'reply' && looked.status === 400 && isInvalidAccessor(looked.body)) {
+    // Only the store's own "invalid accessor" proves the token is gone. A 404 or any other 400 proves nothing, so the
+    // file stays and the command fails, as it does for any other unreadable answer.
     lines.push(`The store no longer knows accessor ${accessor}: it has already been revoked or has expired.`)
   } else {
     return {ok: false, message: `${describeReply(looked, 'operator', 'look up the token')} Nothing was changed.`}

@@ -10,6 +10,7 @@ import {
   forbiddenFetch,
   refusal,
   SESSION_TOKEN_TEXT,
+  unreachableFetch,
   type FakeSessionOptions,
   type RouteHandler,
 } from '../../lib/vault/__fixtures__/fakes'
@@ -20,6 +21,7 @@ import {
   runStatusTokenRevoke,
   statusTokenIssueAction,
   statusTokenListAction,
+  statusTokenRevokeAction,
 } from './status-token'
 
 const NOW = new Date('2026-12-05T12:00:00Z')
@@ -676,6 +678,56 @@ describe('status-token revoke', () => {
     expect(result.ok && result.lines.join('\n')).toContain('already')
     expect(existsSync(statusTokenPath(home, 'mcp'))).toBe(false)
     expect(h.store.calls.map(call => call.path)).not.toContain('auth/token/revoke-accessor')
+  })
+
+  describe('a lookup that does not prove the token is gone', () => {
+    it.each([
+      ['a 404', {status: 404}],
+      ['a 404 whose body says invalid accessor', {status: 404, body: {errors: ['invalid accessor']}}],
+      ['an unrelated 400', {status: 400, body: {errors: ['something else']}}],
+      ['a 400 with no body', {status: 400}],
+      ['a 500', {status: 500}],
+      ['a 403', {status: 403}],
+    ] as const)('keeps the local file, revokes nothing and fails on %s', async (_name, reply) => {
+      seedFile('mcp', 'acc-1', 60)
+      const h = harness({routes: {'POST auth/token/lookup-accessor': reply}})
+      const result = await runStatusTokenRevoke({consumer: 'mcp'}, h.deps)
+      expect(result.ok).toBe(false)
+      expect(result.ok === false && result.message).toContain('Nothing was changed')
+      expect(existsSync(statusTokenPath(home, 'mcp'))).toBe(true)
+      expect(h.store.calls.map(call => call.path)).not.toContain('auth/token/revoke-accessor')
+    })
+
+    it('keeps the file and fails when the store cannot be reached for the lookup', async () => {
+      seedFile('mcp', 'acc-1', 60)
+      const h = harness()
+      const result = await runStatusTokenRevoke({consumer: 'mcp'}, {...h.deps, fetch: unreachableFetch})
+      expect(result.ok).toBe(false)
+      expect(existsSync(statusTokenPath(home, 'mcp'))).toBe(true)
+    })
+
+    it('exits 1 through the action for an unrelated 400', async () => {
+      seedFile('mcp', 'acc-1', 60)
+      const h = harness({routes: {'POST auth/token/lookup-accessor': {status: 400, body: {errors: ['nope']}}}})
+      const {ctx} = createCapturedCtx()
+      await expect(statusTokenRevokeAction({consumer: 'mcp'}, ctx, h.deps)).rejects.toBeInstanceOf(MockProcessExit)
+      expect(existsSync(statusTokenPath(home, 'mcp'))).toBe(true)
+    })
+
+    it('still treats "invalid accessor" as gone: the file is removed and the exit is 0', async () => {
+      seedFile('mcp', 'acc-gone', 60)
+      const h = harness({
+        routes: {
+          'POST auth/token/lookup-accessor': {
+            status: 400,
+            body: {errors: ['1 error occurred:\n\t* invalid accessor\n\n']},
+          },
+        },
+      })
+      const {ctx} = createCapturedCtx()
+      await statusTokenRevokeAction({consumer: 'mcp'}, ctx, h.deps)
+      expect(existsSync(statusTokenPath(home, 'mcp'))).toBe(false)
+    })
   })
 
   it('needs exactly one of an accessor or --consumer, and a local file for --consumer', async () => {

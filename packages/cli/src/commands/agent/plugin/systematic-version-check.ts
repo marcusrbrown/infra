@@ -15,13 +15,15 @@ import {compileSchema, SystematicProfileError} from './systematic-profile'
  * older Systematic rejects keys a newer one added, the plugin fails to load, and the Fro Bot run dies
  * with "Required OpenCode plugin(s) not active: systematic (failed)". The chain, per agent step:
  *
- *   pin -> agent release (`# vX.Y.Z` comment, `@vX.Y.Z` tag, or a SHA matched to a tag)
- *       -> `DEFAULT_SYSTEMATIC_VERSION` in the agent's constants file at that tag
+ *   pin (the exact ref after `@` in `uses:`: a full SHA, a tag or a branch)
+ *       -> `DEFAULT_SYSTEMATIC_VERSION` in the agent's constants file at that ref
  *       -> Systematic's config schema at that version's tag -> parse the payload.
  *
- * Every link can be unknown (an unlabelled SHA, a floating tag, a tag that predates the constants
- * file or the schema). Unknown never blocks; only a schema that was read and rejected the payload does.
- * Each read is cached for the run, so a hundred repositories pinned to one release cost three reads.
+ * The ref that runs is the only input. A trailing `# vX.Y.Z` comment is a display label and can be
+ * stale, so nothing resolves from it. Every link can be unknown (an abbreviated SHA, a ref that
+ * predates the constants file or the schema, a failed read). Unknown never blocks; only a schema that
+ * was read and rejected the payload does. Each read is cached for the run, so a hundred repositories
+ * pinned to one commit cost two reads.
  */
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -33,6 +35,9 @@ const SYSTEMATIC_SCHEMA_PATH = 'docs/public/schemas/v3/systematic-config.schema.
 
 /** Issues listed per step before the rest are counted; a stray top-level key can repeat across agents. */
 const MAX_ISSUES_SHOWN = 5
+
+const FULL_SHA = /^[\da-f]{40}$/i
+const ANY_SHA = /^[\da-f]{7,40}$/i
 
 export const VERSION_CHECK_FIX = 'Update fro-bot/agent to a release that loads a newer Systematic.'
 
@@ -53,6 +58,9 @@ export type VersionVerdict =
 export interface StepVersionCheck {
   /** The step, worded like the wiring report: workflow, job, step, and the composite hops when there are any. */
   label: string
+  /** The exact ref the constants were read at: the pin from `uses:`, unchanged. Absent for a step with no agent pin. */
+  agentRef?: string
+  /** Release label for display (the tag, or the trailing comment on a SHA pin). Never used to resolve. */
   agentVersion?: string
   systematicVersion?: string
   verdict: VersionVerdict
@@ -97,42 +105,6 @@ async function readRepoFile(gh: Gh, repo: string, path: string, ref: string): Pr
   return failed(outcome.kind === 'missing' ? `${path} not found at ${repo}@${ref}` : outcome.reason)
 }
 
-const RELEASE_TAG = /^refs\/tags\/(v\d+\.\d+\.\d+)$/
-
-/** Release tag per commit SHA. Annotated tags point at a tag object, not a commit, and are skipped. */
-async function readAgentTags(gh: Gh): Promise<Resolved<ReadonlyMap<string, string>>> {
-  const result = await ghSafely(gh, [
-    'api',
-    '--paginate',
-    `/repos/${AGENT_REPO}/git/matching-refs/tags`,
-    '--jq',
-    '.[] | [.ref, .object.sha, .object.type] | @tsv',
-  ])
-  if (result.exitCode !== 0) {
-    return failed(result.stderr.trim() || `gh api exited with code ${result.exitCode}`)
-  }
-
-  const bySha = new Map<string, string>()
-  for (const line of result.stdout.split('\n')) {
-    const [ref, sha, type] = line.trim().split('\t')
-    const tag = ref === undefined ? undefined : RELEASE_TAG.exec(ref)?.[1]
-    if (tag === undefined || sha === undefined || type !== 'commit') continue
-    const key = sha.toLowerCase()
-    if (!bySha.has(key)) bySha.set(key, tag)
-  }
-  return {ok: true, value: bySha}
-}
-
-function tagForSha(tags: ReadonlyMap<string, string>, pin: string): string | undefined {
-  const sha = pin.toLowerCase()
-  const exact = tags.get(sha)
-  if (exact !== undefined) return exact
-  for (const [full, tag] of tags) {
-    if (full.startsWith(sha)) return tag
-  }
-  return undefined
-}
-
 const SYSTEMATIC_VERSION_DECLARATION = /DEFAULT_SYSTEMATIC_VERSION\s*=\s*['"](\d+\.\d+\.\d+(?:-[\w.]+)?)['"]/
 
 function describeIssues(issues: readonly VersionIssue[]): string {
@@ -159,42 +131,23 @@ function describeStep(step: SystematicStepReport): string {
 
 /** One checker per run: it holds the caches. `gh` is the seam; nothing here touches the network itself. */
 export function createVersionChecker(gh: Gh): VersionChecker {
-  let tags: Promise<Resolved<ReadonlyMap<string, string>>> | undefined
   const systematicByAgent = new Map<string, Promise<Resolved<string>>>()
   const schemaBySystematic = new Map<string, Promise<Resolved<ProfileSchema>>>()
 
-  function agentTags() {
-    tags ??= readAgentTags(gh)
-    return tags
-  }
-
-  async function resolveAgentVersion(pin: string, known: string | undefined): Promise<Resolved<string>> {
-    if (known !== undefined) return {ok: true, value: known}
-    if (!/^[\da-f]{7,40}$/i.test(pin)) {
-      return failed(`agent version unknown: pin ${pin} is not a release tag or SHA`)
-    }
-    const listed = await agentTags()
-    if (!listed.ok) return failed(`agent version unknown: unable to list ${AGENT_REPO} tags (${listed.reason})`)
-    const tag = tagForSha(listed.value, pin)
-    return tag === undefined
-      ? failed(`agent version unknown: no ${AGENT_REPO} release tag points at ${pin}; add a # vX.Y.Z comment`)
-      : {ok: true, value: tag}
-  }
-
-  function systematicVersionFor(agentVersion: string): Promise<Resolved<string>> {
-    const cached = systematicByAgent.get(agentVersion)
+  function systematicVersionFor(agentRef: string): Promise<Resolved<string>> {
+    const cached = systematicByAgent.get(agentRef)
     if (cached !== undefined) return cached
     const pending = (async (): Promise<Resolved<string>> => {
-      const file = await readRepoFile(gh, AGENT_REPO, AGENT_CONSTANTS_PATH, agentVersion)
-      if (!file.ok) return failed(`Systematic version loaded by ${agentVersion} unknown: ${file.reason}`)
+      const file = await readRepoFile(gh, AGENT_REPO, AGENT_CONSTANTS_PATH, agentRef)
+      if (!file.ok) return failed(`Systematic version loaded by ${agentRef} unknown: ${file.reason}`)
       const version = SYSTEMATIC_VERSION_DECLARATION.exec(file.value)?.[1]
       return version === undefined
         ? failed(
-            `Systematic version loaded by ${agentVersion} unknown: no DEFAULT_SYSTEMATIC_VERSION in ${AGENT_CONSTANTS_PATH}`,
+            `Systematic version loaded by ${agentRef} unknown: no DEFAULT_SYSTEMATIC_VERSION in ${AGENT_CONSTANTS_PATH}`,
           )
         : {ok: true, value: version}
     })()
-    systematicByAgent.set(agentVersion, pending)
+    systematicByAgent.set(agentRef, pending)
     return pending
   }
 
@@ -230,13 +183,24 @@ export function createVersionChecker(gh: Gh): VersionChecker {
       }
     }
 
-    const agent = await resolveAgentVersion(step.agentRef.pin, step.agentRef.version)
-    if (!agent.ok) return {label, verdict: {kind: 'unknown', reason: agent.reason}}
+    const {pin} = step.agentRef
+    const base = {
+      label,
+      agentRef: pin,
+      ...(step.agentRef.version === undefined ? {} : {agentVersion: step.agentRef.version}),
+    }
+    // GitHub Actions only accepts a full SHA in `uses:`, so a short one cannot be what runs: say so.
+    if (ANY_SHA.test(pin) && !FULL_SHA.test(pin)) {
+      return {
+        ...base,
+        verdict: {kind: 'unknown', reason: `abbreviated SHA ${pin} cannot be resolved; pin the full 40-character SHA`},
+      }
+    }
 
-    const systematic = await systematicVersionFor(agent.value)
-    if (!systematic.ok) return {label, agentVersion: agent.value, verdict: {kind: 'unknown', reason: systematic.reason}}
+    const systematic = await systematicVersionFor(pin)
+    if (!systematic.ok) return {...base, verdict: {kind: 'unknown', reason: systematic.reason}}
 
-    const known = {label, agentVersion: agent.value, systematicVersion: systematic.value}
+    const known = {...base, systematicVersion: systematic.value}
     const schema = await schemaFor(systematic.value)
     if (!schema.ok) return {...known, verdict: {kind: 'unknown', reason: schema.reason}}
 
@@ -266,10 +230,27 @@ export function createVersionChecker(gh: Gh): VersionChecker {
 
 // ─── Wording ──────────────────────────────────────────────────────────────────
 
+/** The agent as the report names it: the release label and the short ref that was read, or the ref alone. */
+function describeAgent(check: StepVersionCheck): string {
+  const ref =
+    check.agentRef === undefined
+      ? undefined
+      : FULL_SHA.test(check.agentRef)
+        ? check.agentRef.slice(0, 7)
+        : check.agentRef
+  if (ref === undefined) return check.agentVersion ?? '(unknown version)'
+  return check.agentVersion === undefined || check.agentVersion === ref ? ref : `${check.agentVersion} (${ref})`
+}
+
 /** The warning for a rejected step, and the cause in a failed apply. Paths, codes and key names only. */
 export function describeRejection(check: StepVersionCheck): string {
   const issues = check.verdict.kind === 'rejected' ? describeIssues(check.verdict.issues) : ''
-  return `fro-bot/agent ${check.agentVersion ?? '(unknown version)'} loads Systematic ${check.systematicVersion ?? '(unknown version)'}, which cannot parse this profile (${issues}). ${VERSION_CHECK_FIX}`
+  return `fro-bot/agent ${describeAgent(check)} loads Systematic ${check.systematicVersion ?? '(unknown version)'}, which cannot parse this profile (${issues}). ${VERSION_CHECK_FIX}`
+}
+
+/** A rejected step with its place in the workflow, for a failure or a notice. */
+export function describeRejectedStep(check: StepVersionCheck): string {
+  return `${check.label}: ${describeRejection(check)}`
 }
 
 /** Report lines for one repository: a warning per rejected step, a note per step that could not be checked, and a line per step that parses. */
@@ -281,7 +262,7 @@ export function describeVersionChecks(checks: readonly StepVersionCheck[]): stri
     }
     // Said out loud, so a clean run is not mistaken for a run that did not check.
     return [
-      `    - ${check.label}: fro-bot/agent ${check.agentVersion ?? '(unknown version)'} loads Systematic ${check.systematicVersion ?? '(unknown version)'}, which parses this profile`,
+      `    - ${check.label}: fro-bot/agent ${describeAgent(check)} loads Systematic ${check.systematicVersion ?? '(unknown version)'}, which parses this profile`,
     ]
   })
 }

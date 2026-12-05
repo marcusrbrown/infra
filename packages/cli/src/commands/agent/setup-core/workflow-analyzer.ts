@@ -191,9 +191,9 @@ export interface SystematicCompositeHop {
 }
 
 /**
- * What a `fro-bot/agent` step pins: the ref after `@` and the release it names. `version` comes from a
- * `@vX.Y.Z` tag or, for a SHA, the trailing `# vX.Y.Z` comment; it is absent for a bare SHA, a branch or a
- * floating major tag.
+ * What a `fro-bot/agent` step pins: the ref after `@`, exactly as written, which is what runs. `version`
+ * is a display label only: the tag when the pin is a release tag, the trailing `# vX.Y.Z` comment for a
+ * SHA pin. A comment can be stale, so nothing resolves from it.
  */
 export interface SystematicAgentRef {
   pin: string
@@ -505,19 +505,26 @@ function isCommitSha(pin: string): boolean {
   return /^[\da-f]{7,40}$/i.test(pin)
 }
 
+/** A release name as a label: `v0.161.1`, `v0.161.1-rc.1`. Anything else (`release/v0.161.1`, `main`) is not one. */
+const RELEASE_LABEL = /^v\d+\.\d+\.\d+(?:[-+][\w.]+)?$/
+
+/**
+ * The pin as written, and a release label for display. The label is the tag itself or, for a SHA pin,
+ * the first word of the trailing comment. It is never used to decide which commit runs: that is `pin`.
+ */
 function agentRefOf(uses: string, comment: string | undefined): SystematicAgentRef {
   const pin = uses.slice(uses.indexOf('@') + 1)
-  // A tag ref names the version itself; a SHA ref carries it in the trailing comment.
-  const versionText = isCommitSha(pin) ? comment?.trim() : pin
-  const version = versionText === undefined ? undefined : parseVersion(versionText)
-  return {pin, ...(version === undefined ? {} : {version: `v${version.join('.')}`})}
+  const label = isCommitSha(pin) ? comment?.trim().split(/\s+/)[0] : pin
+  return {pin, ...(label !== undefined && RELEASE_LABEL.test(label) ? {version: label} : {})}
 }
 
 function pinNotes(uses: string, comment: string | undefined): SystematicWiringNote[] {
-  const {pin, version: versionText} = agentRefOf(uses, comment)
+  const pin = uses.slice(uses.indexOf('@') + 1)
   const minimum = parseVersion(SYSTEMATIC_CONFIG_MIN_AGENT_VERSION)
   if (minimum === undefined) return []
 
+  // A tag ref names the version itself; a SHA ref carries it in the trailing comment.
+  const versionText = isCommitSha(pin) ? comment?.trim() : pin
   const version = versionText === undefined ? undefined : parseVersion(versionText)
 
   if (version === undefined) {

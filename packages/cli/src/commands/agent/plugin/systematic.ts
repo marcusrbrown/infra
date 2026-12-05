@@ -27,7 +27,7 @@ import {
 } from './systematic-profile'
 import {
   createVersionChecker,
-  describeRejection,
+  describeRejectedStep,
   describeVersionChecks,
   rejectedChecks,
 } from './systematic-version-check'
@@ -419,10 +419,6 @@ async function applyRepo(
 }
 
 // ─── Entry point ──────────────────────────────────────────────────────────────
-
-function describeRejectedStep(check: StepVersionCheck): string {
-  return `${check.label}: ${describeRejection(check)}`
-}
 
 async function checkWiringSafely(repo: string, deps: SystematicSyncDeps): Promise<WiringResult> {
   try {

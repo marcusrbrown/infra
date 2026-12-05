@@ -16,8 +16,8 @@ import {agentPluginSystematicAction, runSystematicSync, SYSTEMATIC_VARIABLE_NAME
 import {compileSchema} from './systematic-profile'
 import {createVersionChecker} from './systematic-version-check'
 
-// No network: `gh` is a fake that serves the three GitHub reads the check makes (the agent's tags, its
-// constants file at a tag, and Systematic's schema at a tag). Schemas come from the vendored copy.
+// No network: `gh` is a fake that serves the two GitHub reads the check makes (the agent's constants file
+// at a ref, and Systematic's schema at a tag). Schemas come from the vendored copy.
 const SCHEMA_FILE = join(import.meta.dir, '__fixtures__', 'systematic-config.schema.json')
 
 /** Agent names Systematic added in 3.40.0; the 3.39.0 schema is strict and does not know them. */
@@ -71,13 +71,10 @@ const NOT_FOUND: CommandResult = {stdout: '', stderr: 'gh: Not Found (HTTP 404)'
 const ok = (stdout: string): CommandResult => ({stdout, stderr: '', exitCode: 0})
 
 interface FakeGh {
-  /** Tag → SHA, as `matching-refs/tags` lists them. */
-  tags: Record<string, string>
-  /** Agent tag → text of its `constants.ts`; a missing tag is a 404. */
+  /** Exact agent ref (a SHA, a tag or a branch) → text of its `constants.ts`; a missing ref is a 404. */
   constants: Record<string, string>
   /** Systematic version → schema text; a missing version is a 404. */
   schemas: Record<string, string>
-  failTags: boolean
   calls: string[]
 }
 
@@ -87,10 +84,13 @@ function constantsText(version: string): string {
 
 function createFakeGh(): FakeGh {
   return {
-    tags: {'v0.158.1': SHA_158, 'v0.161.1': SHA_161},
-    constants: {'v0.158.1': constantsText('3.39.0'), 'v0.161.1': constantsText('3.40.2')},
+    constants: {
+      [SHA_158]: constantsText('3.39.0'),
+      [SHA_161]: constantsText('3.40.2'),
+      'v0.158.1': constantsText('3.39.0'),
+      'v0.161.1': constantsText('3.40.2'),
+    },
     schemas: {'3.39.0': oldSchemaText, '3.40.2': currentSchemaText},
-    failTags: false,
     calls: [],
   }
 }
@@ -99,14 +99,6 @@ function ghFor(fake: FakeGh): (args: string[]) => Promise<CommandResult> {
   return async args => {
     const endpoint = args.find(arg => arg.startsWith('/repos/')) ?? ''
     fake.calls.push(endpoint)
-    if (endpoint === '/repos/fro-bot/agent/git/matching-refs/tags') {
-      if (fake.failTags) return {stdout: '', stderr: 'HTTP 502: Bad Gateway', exitCode: 1}
-      return ok(
-        Object.entries(fake.tags)
-          .map(([tag, sha]) => `refs/tags/${tag}\t${sha}\tcommit`)
-          .join('\n'),
-      )
-    }
     const constants =
       /^\/repos\/fro-bot\/agent\/contents\/packages\/runtime\/src\/shared\/constants\.ts\?ref=(.+)$/.exec(endpoint)
     if (constants?.[1] !== undefined) {
@@ -161,7 +153,12 @@ describe('createVersionChecker', () => {
       payloadOf('mixed', PROFILE_WITH_NEW_AGENT),
     )
 
-    expect(check).toMatchObject({agentVersion: 'v0.158.1', systematicVersion: '3.39.0', verdict: {kind: 'rejected'}})
+    expect(check).toMatchObject({
+      agentRef: SHA_158,
+      agentVersion: 'v0.158.1',
+      systematicVersion: '3.39.0',
+      verdict: {kind: 'rejected'},
+    })
     const verdict = check?.verdict
     if (verdict?.kind !== 'rejected') throw new Error('expected a rejection')
     expect(verdict.issues).toEqual([{path: 'profiles.mixed.agents', code: 'unrecognized_keys', keys: ['orchestrator']}])
@@ -176,7 +173,12 @@ describe('createVersionChecker', () => {
       payloadOf('mixed', PROFILE_WITH_NEW_AGENT),
     )
 
-    expect(check).toMatchObject({agentVersion: 'v0.161.1', systematicVersion: '3.40.2', verdict: {kind: 'parses'}})
+    expect(check).toMatchObject({
+      agentRef: SHA_161,
+      agentVersion: 'v0.161.1',
+      systematicVersion: '3.40.2',
+      verdict: {kind: 'parses'},
+    })
   })
 
   it('passes a profile that only uses agents the old release knows', async () => {
@@ -190,29 +192,54 @@ describe('createVersionChecker', () => {
     expect(check?.verdict.kind).toBe('parses')
   })
 
-  it('resolves a bare SHA to its release through the agent tags', async () => {
-    const checker = createVersionChecker(ghFor(createFakeGh()))
+  it('reads the constants at the exact SHA, so a stale newer comment cannot hide an old commit', async () => {
+    const gh = createFakeGh()
+    const checker = createVersionChecker(ghFor(gh))
 
     const [check] = await checker.checkSteps(
-      wiringWith('acme/sha', step({pin: SHA_158})),
+      wiringWith('acme/stale', step({pin: SHA_158, version: 'v0.161.1'})),
       payloadOf('mixed', PROFILE_WITH_NEW_AGENT),
     )
 
-    expect(check).toMatchObject({agentVersion: 'v0.158.1', systematicVersion: '3.39.0', verdict: {kind: 'rejected'}})
+    expect(check).toMatchObject({
+      agentRef: SHA_158,
+      agentVersion: 'v0.161.1',
+      systematicVersion: '3.39.0',
+      verdict: {kind: 'rejected'},
+    })
+    expect(gh.calls).toContain(`/repos/fro-bot/agent/contents/packages/runtime/src/shared/constants.ts?ref=${SHA_158}`)
+    expect(gh.calls.join('\n')).not.toContain('ref=v0.161.1')
   })
 
-  it('resolves an abbreviated SHA by prefix', async () => {
-    const checker = createVersionChecker(ghFor(createFakeGh()))
+  it('does not need a comment on a SHA pin, and asks for no tag listing', async () => {
+    const gh = createFakeGh()
+    const checker = createVersionChecker(ghFor(gh))
 
     const [check] = await checker.checkSteps(
-      wiringWith('acme/sha', step({pin: SHA_161.slice(0, 7)})),
+      wiringWith('acme/sha', step({pin: SHA_161})),
       payloadOf('mixed', PROFILE_WITH_NEW_AGENT),
     )
 
-    expect(check).toMatchObject({agentVersion: 'v0.161.1', verdict: {kind: 'parses'}})
+    expect(check).toMatchObject({agentRef: SHA_161, systematicVersion: '3.40.2', verdict: {kind: 'parses'}})
+    expect(check?.agentVersion).toBeUndefined()
+    expect(gh.calls.join('\n')).not.toContain('matching-refs')
   })
 
-  it('treats a SHA that no release tag points at as unknown, never as a failure', async () => {
+  it('treats an abbreviated SHA as unknown without asking GitHub, since Actions needs the full SHA', async () => {
+    const gh = createFakeGh()
+    const checker = createVersionChecker(ghFor(gh))
+
+    const [check] = await checker.checkSteps(
+      wiringWith('acme/short', step({pin: SHA_161.slice(0, 7), version: 'v0.161.1'})),
+      payloadOf('mixed', PROFILE_WITH_NEW_AGENT),
+    )
+
+    expect(check).toMatchObject({agentRef: SHA_161.slice(0, 7), verdict: {kind: 'unknown'}})
+    expect(check?.verdict.kind === 'unknown' && check.verdict.reason).toContain('abbreviated SHA')
+    expect(gh.calls).toEqual([])
+  })
+
+  it('treats a SHA the repository does not have as unknown, never as a failure', async () => {
     const checker = createVersionChecker(ghFor(createFakeGh()))
 
     const [check] = await checker.checkSteps(
@@ -221,30 +248,59 @@ describe('createVersionChecker', () => {
     )
 
     expect(check?.verdict).toMatchObject({kind: 'unknown'})
-    expect(check?.agentVersion).toBeUndefined()
-    expect(check?.verdict.kind === 'unknown' && check.verdict.reason).toContain('agent version unknown')
   })
 
-  it('treats a branch or floating tag pin as unknown without asking GitHub', async () => {
+  it('reads a prerelease tag at that exact tag, not at the release it resembles', async () => {
     const gh = createFakeGh()
-    const checker = createVersionChecker(ghFor(gh))
-
-    const checks = await checker.checkSteps(
-      wiringWith('acme/float', step({pin: 'main'}), step({pin: 'v0'}, {stepOrdinal: 2})),
-      payloadOf('mixed', PROFILE_WITH_NEW_AGENT),
-    )
-
-    expect(checks.map(check => check.verdict.kind)).toEqual(['unknown', 'unknown'])
-    expect(gh.calls).toEqual([])
-  })
-
-  it('treats an unreadable tag listing as unknown', async () => {
-    const gh = createFakeGh()
-    gh.failTags = true
+    gh.constants['v0.161.1-rc.1'] = constantsText('3.39.0')
     const checker = createVersionChecker(ghFor(gh))
 
     const [check] = await checker.checkSteps(
-      wiringWith('acme/sha', step({pin: SHA_158})),
+      wiringWith('acme/rc', step({pin: 'v0.161.1-rc.1', version: 'v0.161.1-rc.1'})),
+      payloadOf('mixed', PROFILE_WITH_NEW_AGENT),
+    )
+
+    expect(check).toMatchObject({agentRef: 'v0.161.1-rc.1', systematicVersion: '3.39.0', verdict: {kind: 'rejected'}})
+    expect(gh.calls[0]).toContain('constants.ts?ref=v0.161.1-rc.1')
+  })
+
+  it('reads a version-like branch at that exact branch, encoded as one ref', async () => {
+    const gh = createFakeGh()
+    gh.constants['release/v0.161.1'] = constantsText('3.39.0')
+    const checker = createVersionChecker(ghFor(gh))
+
+    const [check] = await checker.checkSteps(
+      wiringWith('acme/branch', step({pin: 'release/v0.161.1'})),
+      payloadOf('mixed', PROFILE_WITH_NEW_AGENT),
+    )
+
+    expect(check).toMatchObject({
+      agentRef: 'release/v0.161.1',
+      systematicVersion: '3.39.0',
+      verdict: {kind: 'rejected'},
+    })
+    expect(check?.agentVersion).toBeUndefined()
+    expect(gh.calls[0]).toContain('constants.ts?ref=release%2Fv0.161.1')
+  })
+
+  it('reads a floating pin such as main at that ref', async () => {
+    const gh = createFakeGh()
+    gh.constants.main = constantsText('3.40.2')
+    const checker = createVersionChecker(ghFor(gh))
+
+    const [check] = await checker.checkSteps(
+      wiringWith('acme/float', step({pin: 'main'})),
+      payloadOf('mixed', PROFILE_WITH_NEW_AGENT),
+    )
+
+    expect(check).toMatchObject({agentRef: 'main', systematicVersion: '3.40.2', verdict: {kind: 'parses'}})
+  })
+
+  it('treats a floating pin whose constants cannot be read as unknown', async () => {
+    const checker = createVersionChecker(ghFor(createFakeGh()))
+
+    const [check] = await checker.checkSteps(
+      wiringWith('acme/float', step({pin: 'v0'})),
       payloadOf('mixed', PROFILE_WITH_NEW_AGENT),
     )
 
@@ -259,13 +315,13 @@ describe('createVersionChecker', () => {
       payloadOf('mixed', PROFILE_WITH_NEW_AGENT),
     )
 
-    expect(check).toMatchObject({agentVersion: 'v0.36.0', verdict: {kind: 'unknown'}})
+    expect(check).toMatchObject({agentRef: 'v0.36.0', agentVersion: 'v0.36.0', verdict: {kind: 'unknown'}})
     expect(check?.systematicVersion).toBeUndefined()
   })
 
   it('treats a constants file without the version as unknown', async () => {
     const gh = createFakeGh()
-    gh.constants['v0.158.1'] = 'export const SOMETHING_ELSE = 1\n'
+    gh.constants[SHA_158] = 'export const SOMETHING_ELSE = 1\n'
     const checker = createVersionChecker(ghFor(gh))
 
     const [check] = await checker.checkSteps(
@@ -372,7 +428,7 @@ describe('createVersionChecker', () => {
     )
   })
 
-  it('fetches each tag, constants file and schema once per run, however many steps share them', async () => {
+  it('fetches each constants file and schema once per run, however many steps share them', async () => {
     const gh = createFakeGh()
     const checker = createVersionChecker(ghFor(gh))
     const shaStep = (ordinal: number) => step({pin: SHA_158}, {stepOrdinal: ordinal})
@@ -381,8 +437,7 @@ describe('createVersionChecker', () => {
     await checker.checkSteps(wiringWith('acme/b', shaStep(1)), payloadOf('mixed', PROFILE_WITH_NEW_AGENT))
 
     expect(gh.calls).toEqual([
-      '/repos/fro-bot/agent/git/matching-refs/tags',
-      '/repos/fro-bot/agent/contents/packages/runtime/src/shared/constants.ts?ref=v0.158.1',
+      `/repos/fro-bot/agent/contents/packages/runtime/src/shared/constants.ts?ref=${SHA_158}`,
       '/repos/marcusrbrown/systematic/contents/docs/public/schemas/v3/systematic-config.schema.json?ref=v3.39.0',
     ])
   })
@@ -448,10 +503,10 @@ describe('the version check in the sync command', () => {
     expect(out).toContain('acme/old  profile=mixed  would create')
     expect(out).toContain('acme/new  profile=mixed  would create')
     expect(out).toContain(`${WORKFLOW} job fro-bot step 1`)
-    expect(out).toContain('fro-bot/agent v0.158.1 loads Systematic 3.39.0, which cannot parse this profile')
+    expect(out).toContain('fro-bot/agent v0.158.1 (1111111) loads Systematic 3.39.0, which cannot parse this profile')
     expect(out).toContain('profiles.mixed.agents unrecognized_keys (orchestrator)')
     expect(out).toContain('Update fro-bot/agent')
-    expect(out).toContain('fro-bot/agent v0.161.1 loads Systematic 3.40.2, which parses this profile')
+    expect(out).toContain('fro-bot/agent v0.161.1 (2222222) loads Systematic 3.40.2, which parses this profile')
     expect(out).not.toContain('claude-secret-value-1')
     expect(captured.exit).toBeNull()
     expect(fake.sets).toEqual([])
@@ -468,7 +523,7 @@ describe('the version check in the sync command', () => {
 
     const out = captured.stdout.join('\n')
     expect(out).toContain('acme/old  profile=mixed  FAILED: ')
-    expect(out).toContain('fro-bot/agent v0.158.1 loads Systematic 3.39.0, which cannot parse this profile')
+    expect(out).toContain('fro-bot/agent v0.158.1 (1111111) loads Systematic 3.39.0, which cannot parse this profile')
     expect(out).toContain('acme/new  profile=mixed  created')
     expect(fake.sets).toEqual([NEW])
     expect(fake.vars.has(OLD)).toBe(false)
@@ -494,7 +549,9 @@ describe('the version check in the sync command', () => {
     const result = await runSystematicSync(options([NEW]), depsFor(fake))
 
     expect(result.repos[0]?.outcome).toMatchObject({kind: 'created', applied: true})
-    expect(result.repos[0]?.versionCheck).toMatchObject([{agentVersion: 'v0.161.1', verdict: {kind: 'parses'}}])
+    expect(result.repos[0]?.versionCheck).toMatchObject([
+      {agentRef: SHA_161, agentVersion: 'v0.161.1', verdict: {kind: 'parses'}},
+    ])
     expect(fake.sets).toEqual([NEW])
   })
 
@@ -508,7 +565,7 @@ describe('the version check in the sync command', () => {
     const out = captured.stdout.join('\n')
     expect(out).toContain('acme/old  profile=mixed  created')
     expect(out).toContain('version check skipped')
-    expect(out).toContain('agent version unknown')
+    expect(out).toContain('Systematic version loaded by 3333333333333333333333333333333333333333 unknown')
     expect(fake.sets).toEqual([OLD])
     expect(captured.exit).toBeNull()
   })
@@ -552,6 +609,7 @@ describe('the version check in the sync command', () => {
     expect(json.repos[0].versionCheck).toEqual([
       {
         label: `${WORKFLOW} job fro-bot step 1`,
+        agentRef: SHA_158,
         agentVersion: 'v0.158.1',
         systematicVersion: '3.39.0',
         verdict: {

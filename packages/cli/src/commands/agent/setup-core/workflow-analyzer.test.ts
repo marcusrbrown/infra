@@ -1259,6 +1259,33 @@ jobs:
     })
   })
 
+  describe('the agent ref', () => {
+    const SHA = 'f69d2efdd346531825749faea71d2462c01ef263'
+
+    it.each([
+      // [uses ref as written, trailing comment, expected agentRef]
+      ['v0.161.1', '', {pin: 'v0.161.1', version: 'v0.161.1'}],
+      ['v0.161.1-rc.1', '', {pin: 'v0.161.1-rc.1', version: 'v0.161.1-rc.1'}],
+      ['release/v0.161.1', '', {pin: 'release/v0.161.1'}],
+      ['main', '', {pin: 'main'}],
+      [SHA, ' # v0.161.1', {pin: SHA, version: 'v0.161.1'}],
+      [SHA, ' # v0.161.1 (stale?)', {pin: SHA, version: 'v0.161.1'}],
+      [SHA, ' # v0.161.1-rc.1', {pin: SHA, version: 'v0.161.1-rc.1'}],
+      [SHA, ' # latest', {pin: SHA}],
+      [SHA, '', {pin: SHA}],
+    ])(
+      'keeps the pin exactly as written and labels it only when it names a release: %s%s',
+      async (pin, comment, expected) => {
+        const content = DIRECT_WITH_INPUT.replace('fro-bot/agent@v0.161.1', `fro-bot/agent@${pin}${comment}`)
+        const gh = createFakeGh({'.github/workflows/fro-bot.yaml': content})
+
+        const report = await checkSystematicWiring('o/r', {runGh: gh.runGh})
+
+        expect(onlyStep(report).agentRef).toEqual(expected)
+      },
+    )
+  })
+
   describe('notes', () => {
     it('notes a tag pin older than the first release with the input', async () => {
       const content = DIRECT_WITH_INPUT.replace('fro-bot/agent@v0.161.1', 'fro-bot/agent@v0.35.0')

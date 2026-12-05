@@ -12,7 +12,6 @@ import {z} from 'zod'
 import {
   describeWiring,
   readSystematicVariable,
-  resolveTargets,
   runSystematicSync,
   SYSTEMATIC_VARIABLE_NAME,
   SystematicSyncAbort,
@@ -121,7 +120,7 @@ export interface RunSetupDeps {
     promptForProfile?: typeof promptForProfile
   }
   /** Seams for the Systematic profile offer; the `gh` seams above are shared with it. */
-  systematic?: Pick<SystematicSyncDeps, 'runGh' | 'checkWiring' | 'fetch' | 'repoRoot' | 'readText'>
+  systematic?: Pick<SystematicSyncDeps, 'runGh' | 'checkWiring' | 'fetch' | 'readText'>
   smoke?: {
     runSmokeTest: typeof runSmokeTest
   }
@@ -339,8 +338,7 @@ async function buildInteractivePlan(
 // Interactive `agent setup` (OpenCode harness) can publish a Systematic routing profile as the
 // repository's FRO_BOT_SYSTEMATIC_CONFIG variable. The work is `agent plugin systematic`'s: setup
 // asks it for a plan (validation, variable diff, wiring report) before the confirmation prompt and
-// for the write after credentials and FRO_BOT_MODEL are in place. The mapping file is read, never
-// written: a profile that differs from it is a one-off the next fleet sync undoes.
+// for the write after credentials and FRO_BOT_MODEL are in place. Nothing is preselected: Enter skips.
 
 export type ProfileChoice = {kind: 'profile'; name: string} | {kind: 'skip'} | {kind: 'cancel'}
 
@@ -348,8 +346,6 @@ export interface ProfilePickerRequest {
   repo: string
   /** Profiles defined in the operator's user config. Empty when none can be offered: only skip and cancel remain. */
   profiles: readonly string[]
-  /** The profile the committed mapping assigns to this repository, when the user config defines it. */
-  preselect?: string
   /** What the operator needs to know: why nothing can be offered, or what looks off. */
   notice?: string
 }
@@ -365,13 +361,12 @@ export async function promptForProfile(request: ProfilePickerRequest): Promise<P
       ...request.profiles.map(name => ({
         value: `${PROFILE_VALUE_PREFIX}${name}`,
         label: name,
-        ...(name === request.preselect ? {hint: 'mapped for this repository'} : {}),
       })),
       {value: 'skip', label: 'Skip', hint: `credential-only setup; ${SYSTEMATIC_VARIABLE_NAME} is left untouched`},
       {value: 'cancel', label: 'Cancel', hint: 'exit before any change'},
     ],
-    // Enter on an unmapped repository must not publish a profile by accident.
-    initialValue: request.preselect === undefined ? 'skip' : `${PROFILE_VALUE_PREFIX}${request.preselect}`,
+    // Enter must not publish a profile by accident.
+    initialValue: 'skip',
   })
 
   if (isCancel(chosen) || chosen === 'cancel') return {kind: 'cancel'}
@@ -387,7 +382,6 @@ type ProfileOffer =
   | {
       kind: 'publish'
       profile: string
-      mapped?: string
       change: ProfileChange
       entry: RepoResult
       /** The validated payload the plan reported; the write publishes exactly this. */
@@ -413,18 +407,6 @@ function describeProfileUnavailable(detail: ProfileErrorDetail, repo: string): s
       )
     default:
       return describeProfileError(detail)
-  }
-}
-
-/** The profile the committed mapping assigns to `repo`, or undefined when there is none to find. */
-async function lookupMappedProfile(repo: string, sync: SystematicSyncDeps): Promise<string | undefined> {
-  try {
-    const [target] = await resolveTargets({repo: [repo]}, sync)
-    return target?.profile
-  } catch (error) {
-    // No mapping file from here (published bundle, other checkout) or the repo is not in it: nothing to preselect.
-    if (error instanceof SystematicSyncAbort) return undefined
-    throw error
   }
 }
 
@@ -465,16 +447,9 @@ async function offerSystematicProfile({repo, providers, pick, sync}: ProfileOffe
     notices.push(describeProfileUnavailable(error.detail, repo))
   }
 
-  const mapped = await lookupMappedProfile(repo, sync)
-  const preselect = mapped !== undefined && profiles.includes(mapped) ? mapped : undefined
-  if (mapped !== undefined && preselect === undefined && profiles.length > 0) {
-    notices.push(`The mapping assigns "${mapped}" to ${repo}, but your Systematic user config does not define it.`)
-  }
-
   const choice = await pick({
     repo,
     profiles,
-    ...(preselect === undefined ? {} : {preselect}),
     ...(notices.length === 0 ? {} : {notice: notices.join('\n')}),
   })
   if (choice.kind === 'cancel') cancelAndExit('No changes applied.')
@@ -516,7 +491,6 @@ async function offerSystematicProfile({repo, providers, pick, sync}: ProfileOffe
     change,
     entry,
     payloads: result.payloads,
-    ...(mapped === undefined ? {} : {mapped}),
   }
 }
 
@@ -884,17 +858,6 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
       profileContext !== undefined && profileOffer.kind === 'publish'
         ? await describeDroppedProviderRouting(profileContext, profileOffer)
         : []
-
-    if (
-      profileOffer.kind === 'publish' &&
-      profileOffer.mapped !== undefined &&
-      profileOffer.mapped !== profileOffer.profile
-    ) {
-      log.warn(
-        `Profile "${profileOffer.profile}" differs from the profile mapped to ${plan.repo} ("${profileOffer.mapped}"). ` +
-          `This is a one-off: the next 'infra agent plugin systematic' fleet sync restores "${profileOffer.mapped}". Setup never edits the mapping.`,
-      )
-    }
 
     if (interactive) {
       prompts.note(

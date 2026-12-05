@@ -1,6 +1,6 @@
 # Agent Systematic Routing Profiles
 
-This runbook covers publishing a Systematic routing profile to repositories that run `fro-bot/agent`: the mapping file, the sync command, the one-line workflow wiring each repository needs, confirming a routed run, and removing a repository. The command writes one non-secret repository variable per target and never edits a repository's workflows.
+This runbook covers publishing a Systematic routing profile to repositories that run `fro-bot/agent`: the publish command, the one-line workflow wiring each repository needs, confirming a routed run, and removing a repository. The command writes one non-secret repository variable per target and never edits a repository's workflows.
 
 Systematic treats per-agent `model` and `variant` as user-owned, so a committed project file cannot carry routing. The `fro-bot/agent` Action takes the profile from its `systematic-config` input (first released in `v0.36.0`) and writes it as user-level `systematic.json` on the runner. The command publishes the profile as the repository variable `FRO_BOT_SYSTEMATIC_CONFIG`; a step passes it to the Action.
 
@@ -29,46 +29,36 @@ Validation covers:
 1. `gh` is installed and authenticated as an account that can set variables on every target repository. Run `gh auth status` first. A repository `gh` cannot reach is reported as skipped, not failed, and still makes the run exit `1`.
 2. The profile exists in `~/.config/opencode/systematic.jsonc` (or `.json`). Pass `--user-config PATH` to read another file. The file may contain comments and trailing commas.
 3. Bun 1.3.6 or later. The command reads the config with `Bun.JSONC`.
-4. Run from a checkout of `marcusrbrown/infra` so the command finds the mapping file:
+4. Name the target. `--repo OWNER/REPO` and `--profile NAME` are both required. A run with neither, or with only one, prints a usage error naming both flags and exits `1` before any `gh` call.
 
    ```bash
-   bun packages/cli/src/cli.ts agent plugin systematic --help
+   bunx @marcusrbrown/infra agent plugin systematic --help
    ```
 
-   The published bundle cannot locate a checkout, so `bunx @marcusrbrown/infra agent plugin systematic` needs `--map FILE`. `--map` takes a value: a bare `--map` exits `1` before any `gh` call, and omitting it uses the checkout's mapping.
+   From a checkout of `marcusrbrown/infra`, run `bun packages/cli/src/cli.ts agent plugin systematic` instead.
 
 The command fetches the schema over HTTPS on every run and fails if it cannot. Pass `--schema-file PATH` with a local copy to work offline. Validation cannot be skipped.
 
 ---
 
-## The mapping file
+## Choosing targets
 
-`apps/agent/systematic-profiles.json` maps repository to profile name:
-
-```json
-{
-  "marcusrbrown/systematic": "mixed"
-}
-```
-
-Edit the file in a PR, then sync. A run with no `--repo` syncs every entry.
-
-Private repository names stay out of the committed file. Publish to one with `--repo` and `--profile`:
+The command holds no repository list. Name each target on the command line:
 
 ```bash
 bun packages/cli/src/cli.ts agent plugin systematic --repo OWNER/REPO --profile mixed
 ```
 
-`--repo` is repeatable and accepts a comma list. `--profile` applies to every `--repo` target and overrides the mapping; it is an error without `--repo`. A `--repo` target the mapping does not list needs `--profile`; the run stops before any write without it. The mapping file is never changed by a run.
+`--repo` is repeatable and accepts a comma list. `--profile` applies to every `--repo` target, so publish one profile per run. Each flag is an error without the other. There is no committed repository-to-profile file and no `--map` option; keep your own list of targets outside the repository.
 
 ---
 
-## Syncing
+## Publishing
 
 Run `--plan` first. It does the whole prepare phase, including reading current values, and writes nothing:
 
 ```bash
-bun packages/cli/src/cli.ts agent plugin systematic --plan
+bun packages/cli/src/cli.ts agent plugin systematic --repo OWNER/REPO --profile mixed --plan
 ```
 
 Each repository gets one line, `OWNER/REPO  profile=NAME  <outcome>`, where the outcome is one of:
@@ -81,24 +71,24 @@ Each repository gets one line, `OWNER/REPO  profile=NAME  <outcome>`, where the 
 | `FAILED: …`                | A listing, write or readback failed                                      |
 | `skipped: …`               | The repository is unreachable and was not updated; the others proceed   |
 
-Then sync:
+Then publish:
 
 ```bash
-bun packages/cli/src/cli.ts agent plugin systematic
+bun packages/cli/src/cli.ts agent plugin systematic --repo OWNER/REPO --profile mixed
 ```
 
 The exit code is `1` when any repository failed or was skipped, or the run stopped before writing. The report still prints every outcome, and the repositories that could be updated are. An exit `0` means every repository is `unchanged`, created or updated. After a partial failure the report says how many variables were written and kept.
 
 Providers default to `anthropic` and `openai`, the providers Fro Bot's CI auth carries. A repository with other credentials needs a wider list, for example `--providers anthropic,openai,opencode-go`. A model whose provider is not on the list is rejected with the agent and model named.
 
-**Run one sync at a time.** GitHub variables have no lock or compare-and-swap, so concurrent runs against the same repository resolve last-write-wins.
+**Run one publish at a time.** GitHub variables have no lock or compare-and-swap, so concurrent runs against the same repository resolve last-write-wins.
 
 ### Machine-readable output
 
-`--json` prints one JSON object on stdout in place of the text report, for agents and scripts. It works with `--plan` and with a real sync:
+`--json` prints one JSON object on stdout in place of the text report, for agents and scripts. It works with `--plan` and with a real publish:
 
 ```bash
-bun packages/cli/src/cli.ts agent plugin systematic --plan --json
+bun packages/cli/src/cli.ts agent plugin systematic --repo OWNER/REPO --profile mixed --plan --json
 ```
 
 ```json
@@ -178,9 +168,9 @@ Notes attach to a step or repository:
 
 ## Confirming a routed run
 
-The sync and the wiring report do not prove routing. Static checks never do (see [`docs/solutions/workflow-issues/opencode-v2-gateway-rollout-deploy-checks-do-not-prove-provider-routing-2026-10-31.md`](../solutions/workflow-issues/opencode-v2-gateway-rollout-deploy-checks-do-not-prove-provider-routing-2026-10-31.md)). After wiring a repository, confirm from a real run's traces:
+The publish and the wiring report do not prove routing. Static checks never do (see [`docs/solutions/workflow-issues/opencode-v2-gateway-rollout-deploy-checks-do-not-prove-provider-routing-2026-10-31.md`](../solutions/workflow-issues/opencode-v2-gateway-rollout-deploy-checks-do-not-prove-provider-routing-2026-10-31.md)). After wiring a repository, confirm from a real run's traces:
 
-1. Wire the step, sync, and let a Fro Bot run start after both.
+1. Wire the step, publish, and let a Fro Bot run start after both.
 2. Open the run's trace (see [`trace-collection.md`](trace-collection.md); the UIs are reached through `bunx @marcusrbrown/infra traces open`).
 3. Check each subagent's model against the profile: reviewers and the explorer on the models the profile names.
 4. Check the root session's model. It stays the Action's `model` input; the profile routes subagents only.
@@ -191,7 +181,7 @@ If subagents run on the root's model, the step is not receiving the variable: ch
 
 ## Removing a repository
 
-Removing a repository from the mapping leaves its variable in place. Delete it by hand:
+The command never deletes a variable. To stop publishing to a repository, delete its variable by hand:
 
 ```bash
 gh variable delete FRO_BOT_SYSTEMATIC_CONFIG --repo OWNER/REPO
@@ -203,13 +193,12 @@ Then drop the `systematic-config` line from its workflow if it should no longer 
 
 ## From `agent setup`
 
-Interactive `agent setup` with the OpenCode harness offers the profile for the repository being set up. The picker preselects the mapped profile when the mapping file is found from the checkout root; for an unmapped repository it defaults to skip (variable untouched). Cancel exits before any write.
+Interactive `agent setup` with the OpenCode harness offers the profile for the repository being set up. The picker lists the profiles in your user config and defaults to skip (variable untouched), so Enter never publishes by accident. Cancel exits before any write.
 
 - The profile is validated against the providers setup is installing before the confirmation prompt. A profile that routes to a provider setup is not installing stops the run, naming the agents.
 - The plan shows the variable diff and the wiring status.
 - The plan also warns when the profile currently published on the repository routes agents to a provider this setup removes from its credentials, naming the agents and providers. Setup writes the credentials before the profile, so a Fro Bot run that starts between the two writes fails for those agents, and so does every run if the profile write then fails. The warning adds no prompt and stages nothing: confirm, or cancel and publish a profile that avoids the provider first. It is checked only when a profile is being published; skipping the profile makes no GitHub call.
 - The variable is written only after credentials and `FRO_BOT_MODEL` succeed. A failed profile write reports partial success, points to `agent plugin systematic --repo OWNER/REPO --profile NAME`, exits nonzero, and does not roll back the credentials.
-- A profile that differs from the mapping is a one-off. The next fleet sync restores the mapped profile; setup never edits the mapping.
 
 Non-interactive setup, `--dry-run` and `cliproxy setup` do not offer the picker.
 
@@ -219,10 +208,9 @@ Non-interactive setup, `--dry-run` and `cliproxy setup` do not offer the picker.
 
 | Command | Purpose |
 | --- | --- |
-| `bun packages/cli/src/cli.ts agent plugin systematic --plan` | Validate and report drift and wiring without writing |
-| `bun packages/cli/src/cli.ts agent plugin systematic --plan --json` | The same plan as one JSON object on stdout |
-| `bun packages/cli/src/cli.ts agent plugin systematic` | Sync every repository in the mapping |
-| `bun packages/cli/src/cli.ts agent plugin systematic --repo OWNER/REPO --profile NAME` | Publish a profile to one repository, mapped or not |
+| `bun packages/cli/src/cli.ts agent plugin systematic --repo OWNER/REPO --profile NAME --plan` | Validate and report drift and wiring without writing |
+| `bun packages/cli/src/cli.ts agent plugin systematic --repo OWNER/REPO --profile NAME --plan --json` | The same plan as one JSON object on stdout |
+| `bun packages/cli/src/cli.ts agent plugin systematic --repo OWNER/REPO --profile NAME` | Publish a profile to one or more repositories |
 | `bunx @marcusrbrown/infra agent setup` | Configure model credentials; offers the profile interactively |
 
 `agent plugin systematic` mutates repository variables and is CLI-only; it is excluded from the MCP allowlist and denied in `opencode.jsonc`.

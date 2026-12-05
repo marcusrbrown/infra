@@ -4,7 +4,7 @@ import type {CommandResult} from '../setup-core/gh'
 import type {SystematicStepReport, SystematicWiringReport} from '../setup-core/workflow-analyzer'
 import type {SystematicSyncDeps, SystematicSyncOptions} from './systematic'
 
-import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises'
+import {mkdtemp, rm, writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
@@ -17,7 +17,6 @@ import {
   agentPluginSystematicAction,
   countFailures,
   jsonEqual,
-  parseMapping,
   parseRepoList,
   registerAgentPluginSystematic,
   runSystematicSync,
@@ -51,7 +50,6 @@ const OTHER_JSON = payloadJson('other', OTHER_BODY)
 
 let dir: string
 let userConfigPath: string
-let counter = 0
 
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'systematic-sync-'))
@@ -66,13 +64,6 @@ beforeAll(async () => {
 afterAll(async () => {
   await rm(dir, {recursive: true, force: true})
 })
-
-async function writeMap(mapping: unknown): Promise<string> {
-  counter += 1
-  const path = join(dir, `map-${counter}.json`)
-  await writeFile(path, typeof mapping === 'string' ? mapping : JSON.stringify(mapping))
-  return path
-}
 
 // ─── A fake GitHub ────────────────────────────────────────────────────────────
 
@@ -139,8 +130,9 @@ function depsFor(fake: FakeGithub): SystematicSyncDeps {
   }
 }
 
-function baseOptions(map: string, extra: SystematicSyncOptions = {}): SystematicSyncOptions {
-  return {map, userConfig: userConfigPath, schemaFile: SCHEMA_FILE, ...extra}
+/** Options for one profile (default `mixed`) published to every repository in `repos`. */
+function baseOptions(repos: readonly string[], extra: SystematicSyncOptions = {}): SystematicSyncOptions {
+  return {repo: [...repos], profile: 'mixed', userConfig: userConfigPath, schemaFile: SCHEMA_FILE, ...extra}
 }
 
 async function outcomes(options: SystematicSyncOptions, deps: SystematicSyncDeps): Promise<Record<string, string>> {
@@ -152,10 +144,10 @@ async function outcomes(options: SystematicSyncOptions, deps: SystematicSyncDeps
 
 describe('runSystematicSync', () => {
   it('creates one repository and updates another, reading both back', async () => {
-    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
+    const targets = ['acme/one', 'acme/two']
     const fake = createFake({'acme/two': OTHER_JSON})
 
-    const result = await runSystematicSync(baseOptions(map), depsFor(fake))
+    const result = await runSystematicSync(baseOptions(targets), depsFor(fake))
 
     expect(result.mode).toBe('apply')
     expect(result.repos.map(entry => [entry.repo, entry.outcome.kind])).toEqual([
@@ -174,10 +166,10 @@ describe('runSystematicSync', () => {
   })
 
   it('publishes only the chosen profile, as strict JSON', async () => {
-    const map = await writeMap({'acme/one': 'mixed'})
+    const targets = ['acme/one']
     const fake = createFake()
 
-    await runSystematicSync(baseOptions(map), depsFor(fake))
+    await runSystematicSync(baseOptions(targets), depsFor(fake))
 
     const written = JSON.parse(fake.sets[0]?.value ?? '')
     expect(Object.keys(written).toSorted()).toEqual(['profile', 'profiles'])
@@ -186,15 +178,18 @@ describe('runSystematicSync', () => {
   })
 
   it('reports unchanged and makes no variable set call when nothing differs', async () => {
-    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
+    const targets = ['acme/one', 'acme/two']
     const fake = createFake({'acme/one': MIXED_JSON, 'acme/two': MIXED_JSON})
 
-    expect(await outcomes(baseOptions(map), depsFor(fake))).toEqual({'acme/one': 'unchanged', 'acme/two': 'unchanged'})
+    expect(await outcomes(baseOptions(targets), depsFor(fake))).toEqual({
+      'acme/one': 'unchanged',
+      'acme/two': 'unchanged',
+    })
     expect(fake.sets).toEqual([])
   })
 
   it('compares semantically: the same JSON with a different key order is unchanged', async () => {
-    const map = await writeMap({'acme/one': 'mixed'})
+    const targets = ['acme/one']
     const reordered = JSON.stringify({
       profiles: {
         mixed: {
@@ -210,79 +205,41 @@ describe('runSystematicSync', () => {
     expect(reordered).not.toBe(MIXED_JSON)
     const fake = createFake({'acme/one': reordered})
 
-    expect(await outcomes(baseOptions(map), depsFor(fake))).toEqual({'acme/one': 'unchanged'})
+    expect(await outcomes(baseOptions(targets), depsFor(fake))).toEqual({'acme/one': 'unchanged'})
     expect(fake.sets).toEqual([])
   })
 
   it('treats a current value that is not valid JSON as an update, and says so', async () => {
-    const map = await writeMap({'acme/one': 'mixed'})
+    const targets = ['acme/one']
     const fake = createFake({'acme/one': '{"profile":"mixed",}'})
 
-    const result = await runSystematicSync(baseOptions(map), depsFor(fake))
+    const result = await runSystematicSync(baseOptions(targets), depsFor(fake))
 
     expect(result.repos[0]?.outcome).toEqual({kind: 'updated', applied: true, note: 'current value is not valid JSON'})
     expect(fake.vars.get('acme/one')).toBe(MIXED_JSON)
   })
 
-  it('--repo limits the run to one mapped repository', async () => {
-    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'other'})
+  it('publishes --profile to a single --repo target', async () => {
     const fake = createFake()
 
-    const result = await outcomes(baseOptions(map, {repo: ['acme/two']}), depsFor(fake))
+    const result = await outcomes(baseOptions(['acme/two'], {profile: 'other'}), depsFor(fake))
 
     expect(result).toEqual({'acme/two': 'created'})
-    expect(fake.sets.map(set => set.repo)).toEqual(['acme/two'])
-    expect(fake.sets[0]?.value).toBe(OTHER_JSON)
+    expect(fake.sets).toEqual([{repo: 'acme/two', name: SYSTEMATIC_VARIABLE_NAME, value: OTHER_JSON}])
   })
 
-  it('accepts --repo as a comma list and matches mapped names case-insensitively', async () => {
-    const map = await writeMap({'Acme/One': 'mixed', 'acme/two': 'other'})
+  it('accepts --repo as a comma list and keeps the spelling it was given', async () => {
     const fake = createFake()
 
-    const result = await runSystematicSync(baseOptions(map, {repo: 'acme/one, acme/TWO'}), depsFor(fake))
+    const result = await runSystematicSync(baseOptions([], {repo: 'Acme/One, acme/two'}), depsFor(fake))
 
     expect(result.repos.map(entry => entry.repo)).toEqual(['Acme/One', 'acme/two'])
   })
 
-  it('syncs an unmapped --repo with --profile and leaves the mapping file alone', async () => {
-    const map = await writeMap({'acme/one': 'mixed'})
-    const before = await readFile(map, 'utf8')
-    const fake = createFake()
-
-    const result = await outcomes(baseOptions(map, {repo: ['acme/private'], profile: 'other'}), depsFor(fake))
-
-    expect(result).toEqual({'acme/private': 'created'})
-    expect(fake.sets).toEqual([{repo: 'acme/private', name: SYSTEMATIC_VARIABLE_NAME, value: OTHER_JSON}])
-    expect(await readFile(map, 'utf8')).toBe(before)
-  })
-
-  it('rejects an unmapped --repo without --profile before any gh call', async () => {
-    const map = await writeMap({'acme/one': 'mixed'})
-    const fake = createFake()
-
-    await expect(runSystematicSync(baseOptions(map, {repo: ['acme/private']}), depsFor(fake))).rejects.toThrow(
-      /acme\/private is not in the mapping file.*--profile/,
-    )
-    expect(fake.authChecks).toBe(0)
-    expect(fake.ghCalls).toEqual([])
-    expect(fake.sets).toEqual([])
-  })
-
-  it('lets --profile override the mapping for a mapped --repo', async () => {
-    const map = await writeMap({'acme/one': 'mixed'})
-    const fake = createFake()
-
-    const result = await runSystematicSync(baseOptions(map, {repo: ['acme/one'], profile: 'other'}), depsFor(fake))
-
-    expect(result.repos[0]?.profile).toBe('other')
-    expect(fake.sets[0]?.value).toBe(OTHER_JSON)
-  })
-
   it('applies --profile to every --repo target', async () => {
-    const map = await writeMap({'acme/one': 'mixed'})
     const fake = createFake()
 
-    await runSystematicSync(baseOptions(map, {repo: ['acme/one', 'acme/private'], profile: 'other'}), depsFor(fake))
+    await runSystematicSync(baseOptions(['acme/one', 'acme/private'], {profile: 'other'}), depsFor(fake))
 
     expect(fake.sets.map(set => [set.repo, set.value])).toEqual([
       ['acme/one', OTHER_JSON],
@@ -290,23 +247,52 @@ describe('runSystematicSync', () => {
     ])
   })
 
-  it('rejects --profile without --repo as a usage error', async () => {
-    const map = await writeMap({'acme/one': 'mixed'})
+  it('rejects a run with neither --repo nor --profile before any gh call', async () => {
     const fake = createFake()
 
-    await expect(runSystematicSync(baseOptions(map, {profile: 'other'}), depsFor(fake))).rejects.toThrow(
-      /--profile applies to --repo targets only/,
+    await expect(
+      runSystematicSync({userConfig: userConfigPath, schemaFile: SCHEMA_FILE}, depsFor(fake)),
+    ).rejects.toThrow(/--repo OWNER\/REPO and --profile NAME/)
+    expect(fake.authChecks).toBe(0)
+    expect(fake.ghCalls).toEqual([])
+    expect(fake.sets).toEqual([])
+  })
+
+  it('rejects --repo without --profile before any gh call', async () => {
+    const fake = createFake()
+
+    await expect(runSystematicSync(baseOptions(['acme/one'], {profile: undefined}), depsFor(fake))).rejects.toThrow(
+      /--profile NAME is required with --repo/,
+    )
+    expect(fake.authChecks).toBe(0)
+    expect(fake.ghCalls).toEqual([])
+    expect(fake.sets).toEqual([])
+  })
+
+  it('rejects --profile without --repo before any gh call', async () => {
+    const fake = createFake()
+
+    await expect(runSystematicSync(baseOptions([], {repo: undefined}), depsFor(fake))).rejects.toThrow(
+      /--repo OWNER\/REPO is required with --profile/,
+    )
+    expect(fake.ghCalls).toEqual([])
+  })
+
+  it('rejects an empty --profile before any gh call', async () => {
+    const fake = createFake()
+
+    await expect(runSystematicSync(baseOptions(['acme/one'], {profile: ' '}), depsFor(fake))).rejects.toThrow(
+      /--profile must not be empty/,
     )
     expect(fake.ghCalls).toEqual([])
   })
 
   it.each([[','], [' , '], [''], [['']], [[',', ' ']]])(
-    'rejects a --repo that names no repository (%j) instead of syncing the whole mapping',
+    'rejects a --repo that names no repository (%j) before any gh call',
     async repo => {
-      const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'other'})
       const fake = createFake()
 
-      await expect(runSystematicSync(baseOptions(map, {repo}), depsFor(fake))).rejects.toThrow(
+      await expect(runSystematicSync(baseOptions([], {repo}), depsFor(fake))).rejects.toThrow(
         /--repo names no repository/,
       )
       expect(fake.authChecks).toBe(0)
@@ -315,70 +301,11 @@ describe('runSystematicSync', () => {
     },
   )
 
-  it('selects every mapped repository when --repo is omitted', async () => {
-    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'other'})
-    const fake = createFake()
-
-    const result = await outcomes(baseOptions(map), depsFor(fake))
-
-    expect(result).toEqual({'acme/one': 'created', 'acme/two': 'created'})
-    expect(fake.sets.map(set => set.repo)).toEqual(['acme/one', 'acme/two'])
-  })
-
-  it('names --map when run outside a source checkout without one', async () => {
-    const fake = createFake()
-    const deps = {
-      ...depsFor(fake),
-      repoRoot: () => {
-        throw new Error('Workspace root not found')
-      },
-    }
-
-    await expect(runSystematicSync({userConfig: userConfigPath, schemaFile: SCHEMA_FILE}, deps)).rejects.toThrow(
-      /Pass --map FILE/,
-    )
-    expect(fake.ghCalls).toEqual([])
-  })
-
-  it('does not need the mapping for --repo with --profile, even outside a checkout', async () => {
-    const fake = createFake()
-    const deps = {
-      ...depsFor(fake),
-      repoRoot: () => {
-        throw new Error('Workspace root not found')
-      },
-    }
-
-    const result = await outcomes(
-      {userConfig: userConfigPath, schemaFile: SCHEMA_FILE, repo: ['acme/private'], profile: 'mixed'},
-      deps,
-    )
-
-    expect(result).toEqual({'acme/private': 'created'})
-  })
-
-  it('finds the mapping under the checkout root by default', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'systematic-root-'))
-    try {
-      await Bun.write(join(root, 'apps', 'agent', 'systematic-profiles.json'), JSON.stringify({'acme/one': 'mixed'}))
-      const fake = createFake()
-
-      const result = await outcomes(
-        {userConfig: userConfigPath, schemaFile: SCHEMA_FILE},
-        {...depsFor(fake), repoRoot: () => root},
-      )
-
-      expect(result).toEqual({'acme/one': 'created'})
-    } finally {
-      await rm(root, {recursive: true, force: true})
-    }
-  })
-
   it('--plan reports what would change and never sets a variable', async () => {
-    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed', 'acme/three': 'mixed'})
+    const targets = ['acme/one', 'acme/two', 'acme/three']
     const fake = createFake({'acme/two': OTHER_JSON, 'acme/three': MIXED_JSON})
 
-    const result = await runSystematicSync(baseOptions(map, {plan: true}), depsFor(fake))
+    const result = await runSystematicSync(baseOptions(targets, {plan: true}), depsFor(fake))
 
     expect(result.mode).toBe('plan')
     expect(result.repos.map(entry => entry.outcome)).toEqual([
@@ -391,58 +318,60 @@ describe('runSystematicSync', () => {
   })
 
   it('--dry-run is an alias for --plan', async () => {
-    const map = await writeMap({'acme/one': 'mixed'})
+    const targets = ['acme/one']
     const fake = createFake()
 
-    const result = await runSystematicSync(baseOptions(map, {dryRun: true}), depsFor(fake))
+    const result = await runSystematicSync(baseOptions(targets, {dryRun: true}), depsFor(fake))
 
     expect(result.mode).toBe('plan')
     expect(fake.sets).toEqual([])
   })
 
-  it('aborts before any write, and before any gh call, when one mapped profile is missing', async () => {
-    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'nope'})
+  it('aborts before any write, and before any gh call, when the profile is missing', async () => {
+    const options = baseOptions(['acme/one', 'acme/two'], {profile: 'nope'})
     const fake = createFake()
 
-    const run = runSystematicSync(baseOptions(map), depsFor(fake))
+    const run = runSystematicSync(options, depsFor(fake))
 
     await expect(run).rejects.toThrow(/nothing was written/)
-    await expect(runSystematicSync(baseOptions(map), depsFor(fake))).rejects.toThrow(/Used by acme\/two/)
-    await expect(runSystematicSync(baseOptions(map), depsFor(fake))).rejects.toThrow(
-      /Available profiles: gogo, mixed, other/,
-    )
+    await expect(runSystematicSync(options, depsFor(fake))).rejects.toThrow(/Used by acme\/one, acme\/two/)
+    await expect(runSystematicSync(options, depsFor(fake))).rejects.toThrow(/Available profiles: gogo, mixed, other/)
     expect(fake.sets).toEqual([])
     expect(fake.authChecks).toBe(0)
   })
 
   it('aborts when a profile uses a provider outside the allowlist, unless --providers widens it', async () => {
-    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'gogo'})
+    const targets = ['acme/one', 'acme/two']
     const fake = createFake()
 
-    await expect(runSystematicSync(baseOptions(map), depsFor(fake))).rejects.toThrow(/opencode-go/)
+    await expect(runSystematicSync(baseOptions(targets, {profile: 'gogo'}), depsFor(fake))).rejects.toThrow(
+      /opencode-go/,
+    )
     expect(fake.sets).toEqual([])
 
-    const widened = await outcomes(baseOptions(map, {providers: 'anthropic,openai,opencode-go'}), depsFor(fake))
+    const widened = await outcomes(
+      baseOptions(targets, {profile: 'gogo', providers: 'anthropic,openai,opencode-go'}),
+      depsFor(fake),
+    )
     expect(widened).toEqual({'acme/one': 'created', 'acme/two': 'created'})
   })
 
   it('aborts when the schema cannot be loaded', async () => {
-    const map = await writeMap({'acme/one': 'mixed'})
     const fake = createFake()
     const deps = {...depsFor(fake), fetch: mock(async () => new Response('', {status: 500}))}
 
-    await expect(runSystematicSync({map, userConfig: userConfigPath}, deps)).rejects.toThrow(
-      /Unable to load the Systematic config schema/,
-    )
+    await expect(
+      runSystematicSync({repo: ['acme/one'], profile: 'mixed', userConfig: userConfigPath}, deps),
+    ).rejects.toThrow(/Unable to load the Systematic config schema/)
     expect(fake.ghCalls).toEqual([])
   })
 
   it('keeps a successful write and reports a failed one when a later write fails', async () => {
-    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
+    const targets = ['acme/one', 'acme/two']
     const fake = createFake()
     fake.failSet.set('acme/two', 'HTTP 403: Resource not accessible')
 
-    const result = await runSystematicSync(baseOptions(map), depsFor(fake))
+    const result = await runSystematicSync(baseOptions(targets), depsFor(fake))
 
     expect(result.repos[0]?.outcome).toEqual({kind: 'created', applied: true})
     expect(result.repos[1]?.outcome.kind).toBe('failed')
@@ -452,7 +381,7 @@ describe('runSystematicSync', () => {
 
   describe('a write call that errors', () => {
     it('reports the repository as written when the readback shows the desired value', async () => {
-      const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
+      const targets = ['acme/one', 'acme/two']
       const fake = createFake({'acme/two': OTHER_JSON})
       const deps = depsFor(fake)
       // The value lands, then the call reports an error (a timeout after GitHub accepted it).
@@ -461,7 +390,7 @@ describe('runSystematicSync', () => {
         throw new Error('gh variable set timed out')
       }
 
-      const result = await runSystematicSync(baseOptions(map), deps)
+      const result = await runSystematicSync(baseOptions(targets), deps)
 
       expect(result.repos[0]?.outcome).toEqual({
         kind: 'created',
@@ -477,11 +406,11 @@ describe('runSystematicSync', () => {
     })
 
     it('fails, as not written, when the readback still shows the old value', async () => {
-      const map = await writeMap({'acme/one': 'mixed'})
+      const targets = ['acme/one']
       const fake = createFake({'acme/one': OTHER_JSON})
       fake.failSet.set('acme/one', 'HTTP 403')
 
-      const result = await runSystematicSync(baseOptions(map), depsFor(fake))
+      const result = await runSystematicSync(baseOptions(targets), depsFor(fake))
 
       expect(result.repos[0]?.outcome).toEqual({
         kind: 'failed',
@@ -492,7 +421,7 @@ describe('runSystematicSync', () => {
     })
 
     it('fails with an unknown outcome when the readback also fails', async () => {
-      const map = await writeMap({'acme/one': 'mixed'})
+      const targets = ['acme/one']
       const fake = createFake()
       const deps = depsFor(fake)
       const baseGh = deps.runGh
@@ -506,7 +435,7 @@ describe('runSystematicSync', () => {
         throw new Error('gh variable set timed out')
       }
 
-      const result = await runSystematicSync(baseOptions(map), deps)
+      const result = await runSystematicSync(baseOptions(targets), deps)
 
       const outcome = result.repos[0]?.outcome
       expect(outcome).toMatchObject({kind: 'failed', outcomeUnknown: true})
@@ -517,11 +446,11 @@ describe('runSystematicSync', () => {
   })
 
   it('fails a repository whose readback differs from the written value', async () => {
-    const map = await writeMap({'acme/one': 'mixed'})
+    const targets = ['acme/one']
     const fake = createFake()
     fake.corruptReadback.set('acme/one', OTHER_JSON)
 
-    const result = await runSystematicSync(baseOptions(map), depsFor(fake))
+    const result = await runSystematicSync(baseOptions(targets), depsFor(fake))
 
     expect(result.repos[0]?.outcome).toEqual({
       kind: 'failed',
@@ -531,7 +460,7 @@ describe('runSystematicSync', () => {
   })
 
   it('fails a repository whose readback listing fails', async () => {
-    const map = await writeMap({'acme/one': 'mixed'})
+    const targets = ['acme/one']
     const fake = createFake()
     const deps = depsFor(fake)
     let lists = 0
@@ -542,18 +471,18 @@ describe('runSystematicSync', () => {
       return baseGh ? baseGh(args) : {stdout: '', stderr: '', exitCode: 1}
     }
 
-    const result = await runSystematicSync(baseOptions(map), deps)
+    const result = await runSystematicSync(baseOptions(targets), deps)
 
     expect(result.repos[0]?.outcome.kind).toBe('failed')
     expect(fake.sets).toHaveLength(1)
   })
 
   it('skips an inaccessible repository with its reason and carries on with the rest', async () => {
-    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
+    const targets = ['acme/one', 'acme/two']
     const fake = createFake()
     fake.noAccess.set('acme/one', 'Unable to access acme/one. Could not resolve to a Repository')
 
-    const result = await runSystematicSync(baseOptions(map), depsFor(fake))
+    const result = await runSystematicSync(baseOptions(targets), depsFor(fake))
 
     expect(result.repos[0]?.outcome).toEqual({
       kind: 'skipped',
@@ -564,11 +493,11 @@ describe('runSystematicSync', () => {
   })
 
   it('treats a failed variable listing as a failure, never as an absent variable', async () => {
-    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
+    const targets = ['acme/one', 'acme/two']
     const fake = createFake({'acme/one': OTHER_JSON})
     fake.failList.add('acme/one')
 
-    const result = await runSystematicSync(baseOptions(map), depsFor(fake))
+    const result = await runSystematicSync(baseOptions(targets), depsFor(fake))
 
     expect(result.repos[0]?.outcome).toEqual({
       kind: 'failed',
@@ -580,18 +509,18 @@ describe('runSystematicSync', () => {
   })
 
   it('treats a malformed variable listing as a failure', async () => {
-    const map = await writeMap({'acme/one': 'mixed'})
+    const targets = ['acme/one']
     const fake = createFake()
     const deps = {...depsFor(fake), runGh: async () => ({stdout: '{"not":"an array"}', stderr: '', exitCode: 0})}
 
-    const result = await runSystematicSync(baseOptions(map), deps)
+    const result = await runSystematicSync(baseOptions(targets), deps)
 
     expect(result.repos[0]?.outcome).toEqual({kind: 'failed', reason: 'variable list had an unexpected shape'})
     expect(fake.sets).toEqual([])
   })
 
   it('records a wiring check that throws without failing the repository', async () => {
-    const map = await writeMap({'acme/one': 'mixed'})
+    const targets = ['acme/one']
     const fake = createFake()
     const deps = {
       ...depsFor(fake),
@@ -600,15 +529,14 @@ describe('runSystematicSync', () => {
       },
     }
 
-    const result = await runSystematicSync(baseOptions(map), deps)
+    const result = await runSystematicSync(baseOptions(targets), deps)
 
     expect(result.repos[0]?.outcome.kind).toBe('created')
     expect(result.repos[0]?.wiring).toEqual({kind: 'failed', reason: 'gh CLI not found'})
   })
 
   it('processes repositories concurrently but never more than the cap', async () => {
-    const mapping = Object.fromEntries(Array.from({length: 7}, (_, i) => [`acme/r${i}`, 'mixed']))
-    const map = await writeMap(mapping)
+    const targets = Array.from({length: 7}, (_, i) => `acme/r${i}`)
     const fake = createFake()
     const deps = depsFor(fake)
     let active = 0
@@ -620,7 +548,7 @@ describe('runSystematicSync', () => {
       active -= 1
     }
 
-    const result = await runSystematicSync(baseOptions(map, {plan: true}), {...deps, concurrency: 3})
+    const result = await runSystematicSync(baseOptions(targets, {plan: true}), {...deps, concurrency: 3})
 
     expect(result.repos).toHaveLength(7)
     expect(peak).toBeGreaterThan(1)
@@ -663,12 +591,12 @@ describe('agentPluginSystematicAction', () => {
   })
 
   it('prints one line per repository with its wiring summary and exits 0 on success', async () => {
-    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
+    const targets = ['acme/one', 'acme/two']
     const fake = createFake({'acme/two': MIXED_JSON})
     fake.wiring.set('acme/one', wiredAndMissing('acme/one'))
     const {ctx, captured} = createCapturedCtx()
 
-    await agentPluginSystematicAction(baseOptions(map), ctx, depsFor(fake))
+    await agentPluginSystematicAction(baseOptions(targets), ctx, depsFor(fake))
 
     const out = captured.stdout.join('\n')
     expect(captured.exit).toBeNull()
@@ -723,7 +651,7 @@ describe('agentPluginSystematicAction', () => {
     })
 
     it('prints every agent step in the composite with the composite file and step, wired ones included', async () => {
-      const map = await writeMap({'acme/one': 'mixed'})
+      const targets = ['acme/one']
       const fake = createFake()
       fake.wiring.set(
         'acme/one',
@@ -734,7 +662,7 @@ describe('agentPluginSystematicAction', () => {
       )
       const {ctx, captured} = createCapturedCtx()
 
-      await agentPluginSystematicAction(baseOptions(map), ctx, depsFor(fake))
+      await agentPluginSystematicAction(baseOptions(targets), ctx, depsFor(fake))
 
       const lines = captured.stdout.join('\n').split('\n')
       expect(lines).toContain('  wiring: 1 wired, 1 missing')
@@ -773,12 +701,12 @@ runs:
 `,
       }
       const runGh = fakeGh(files)
-      const map = await writeMap({'acme/one': 'mixed'})
+      const targets = ['acme/one']
       const fake = createFake()
       const deps = {...depsFor(fake), checkWiring: (repo: string) => checkSystematicWiring(repo, {runGh})}
       const {ctx, captured} = createCapturedCtx()
 
-      await agentPluginSystematicAction(baseOptions(map), ctx, deps)
+      await agentPluginSystematicAction(baseOptions(targets), ctx, deps)
 
       const lines = captured.stdout.join('\n').split('\n')
       expect(lines).toContain('  wiring: 1 wired, 1 missing')
@@ -833,11 +761,11 @@ runs:
       const checkWiring = (repo: string) => checkSystematicWiring(repo, {runGh: fakeGh(files)})
 
       it('prints the call chain, so the wired and the unwired call site are different lines', async () => {
-        const map = await writeMap({'acme/one': 'mixed'})
+        const targets = ['acme/one']
         const deps = {...depsFor(createFake()), checkWiring}
         const {ctx, captured} = createCapturedCtx()
 
-        await agentPluginSystematicAction(baseOptions(map), ctx, deps)
+        await agentPluginSystematicAction(baseOptions(targets), ctx, deps)
 
         const lines = captured.stdout.join('\n').split('\n')
         expect(lines).toContain('  wiring: 1 wired, 1 missing')
@@ -850,11 +778,11 @@ runs:
       })
 
       it('carries the call chain in --json and keeps composite and compositeStep on the innermost hop', async () => {
-        const map = await writeMap({'acme/one': 'mixed'})
+        const targets = ['acme/one']
         const deps = {...depsFor(createFake()), checkWiring}
         const {ctx, captured} = createCapturedCtx()
 
-        await agentPluginSystematicAction(baseOptions(map, {plan: true, json: true}), ctx, deps)
+        await agentPluginSystematicAction(baseOptions(targets, {plan: true, json: true}), ctx, deps)
 
         const repos = parseStdout(captured).repos as {wiring: {report: SystematicWiringReport}}[]
         const workflow = repos[0]?.wiring.report.workflows[0]
@@ -876,7 +804,7 @@ runs:
     })
 
     it('names an unnamed composite step by its ordinal and prints its notes', async () => {
-      const map = await writeMap({'acme/one': 'mixed'})
+      const targets = ['acme/one']
       const fake = createFake()
       fake.wiring.set(
         'acme/one',
@@ -884,7 +812,7 @@ runs:
       )
       const {ctx, captured} = createCapturedCtx()
 
-      await agentPluginSystematicAction(baseOptions(map), ctx, depsFor(fake))
+      await agentPluginSystematicAction(baseOptions(targets), ctx, depsFor(fake))
 
       const lines = captured.stdout.join('\n').split('\n')
       expect(lines).toContain(`    - ${WORKFLOW} job fro-bot step 1 "Wrapper" via ${COMPOSITE} step 3: wired`)
@@ -893,11 +821,11 @@ runs:
   })
 
   it('reports --plan with "would" wording and exits 0', async () => {
-    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
+    const targets = ['acme/one', 'acme/two']
     const fake = createFake({'acme/two': OTHER_JSON})
     const {ctx, captured} = createCapturedCtx()
 
-    await agentPluginSystematicAction(baseOptions(map, {plan: true}), ctx, depsFor(fake))
+    await agentPluginSystematicAction(baseOptions(targets, {plan: true}), ctx, depsFor(fake))
 
     const out = captured.stdout.join('\n')
     expect(out).toContain('Plan only: no variables will be written.')
@@ -909,12 +837,12 @@ runs:
   })
 
   it('exits 1 after reporting everything when one write fails, keeping the earlier success', async () => {
-    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
+    const targets = ['acme/one', 'acme/two']
     const fake = createFake()
     fake.failSet.set('acme/two', 'HTTP 403')
     const {ctx, captured} = createCapturedCtx()
 
-    await expect(agentPluginSystematicAction(baseOptions(map), ctx, depsFor(fake))).rejects.toBeInstanceOf(
+    await expect(agentPluginSystematicAction(baseOptions(targets), ctx, depsFor(fake))).rejects.toBeInstanceOf(
       MockProcessExit,
     )
 
@@ -930,12 +858,12 @@ runs:
   })
 
   it('exits 1 after reporting everything when a repository is skipped, still writing the others', async () => {
-    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
+    const targets = ['acme/one', 'acme/two']
     const fake = createFake()
     fake.noAccess.set('acme/one', 'Unable to access acme/one.')
     const {ctx, captured} = createCapturedCtx()
 
-    await expect(agentPluginSystematicAction(baseOptions(map), ctx, depsFor(fake))).rejects.toBeInstanceOf(
+    await expect(agentPluginSystematicAction(baseOptions(targets), ctx, depsFor(fake))).rejects.toBeInstanceOf(
       MockProcessExit,
     )
 
@@ -949,13 +877,13 @@ runs:
   })
 
   it('exits 1 in plan mode when a repository is skipped', async () => {
-    const map = await writeMap({'acme/one': 'mixed'})
+    const targets = ['acme/one']
     const fake = createFake()
     fake.noAccess.set('acme/one', 'Unable to access acme/one.')
     const {ctx, captured} = createCapturedCtx()
 
     await expect(
-      agentPluginSystematicAction(baseOptions(map, {plan: true}), ctx, depsFor(fake)),
+      agentPluginSystematicAction(baseOptions(targets, {plan: true}), ctx, depsFor(fake)),
     ).rejects.toBeInstanceOf(MockProcessExit)
 
     expect(captured.exit).toEqual({code: 1})
@@ -963,13 +891,13 @@ runs:
   })
 
   it('names both counts on stderr when some repositories failed and others were skipped', async () => {
-    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed', 'acme/three': 'mixed'})
+    const targets = ['acme/one', 'acme/two', 'acme/three']
     const fake = createFake()
     fake.noAccess.set('acme/one', 'Unable to access acme/one.')
     fake.failSet.set('acme/two', 'HTTP 403')
     const {ctx, captured} = createCapturedCtx()
 
-    await expect(agentPluginSystematicAction(baseOptions(map), ctx, depsFor(fake))).rejects.toBeInstanceOf(
+    await expect(agentPluginSystematicAction(baseOptions(targets), ctx, depsFor(fake))).rejects.toBeInstanceOf(
       MockProcessExit,
     )
 
@@ -979,13 +907,12 @@ runs:
   })
 
   it('prints an abort to stderr, writes nothing and exits 1', async () => {
-    const map = await writeMap({'acme/one': 'nope'})
     const fake = createFake()
     const {ctx, captured} = createCapturedCtx()
 
-    await expect(agentPluginSystematicAction(baseOptions(map), ctx, depsFor(fake))).rejects.toBeInstanceOf(
-      MockProcessExit,
-    )
+    await expect(
+      agentPluginSystematicAction(baseOptions(['acme/one'], {profile: 'nope'}), ctx, depsFor(fake)),
+    ).rejects.toBeInstanceOf(MockProcessExit)
 
     expect(captured.exit).toEqual({code: 1})
     expect(captured.stderr.join('\n')).toContain('Profile "nope" not found')
@@ -1028,12 +955,12 @@ describe('agentPluginSystematicAction --json', () => {
   })
 
   it('prints one JSON object for a plan, with outcome, profile and wiring, and nothing else on stdout', async () => {
-    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
+    const targets = ['acme/one', 'acme/two']
     const fake = createFake({'acme/two': OTHER_JSON})
     fake.wiring.set('acme/one', analyzed('acme/one'))
     const {ctx, captured} = createCapturedCtx()
 
-    await agentPluginSystematicAction(baseOptions(map, {plan: true, json: true}), ctx, depsFor(fake))
+    await agentPluginSystematicAction(baseOptions(targets, {plan: true, json: true}), ctx, depsFor(fake))
 
     const json = parseStdout(captured)
     expect(json).toEqual({
@@ -1068,12 +995,12 @@ describe('agentPluginSystematicAction --json', () => {
   })
 
   it('carries the composite file and composite step on each step of the wiring report', async () => {
-    const map = await writeMap({'acme/one': 'mixed'})
+    const targets = ['acme/one']
     const fake = createFake()
     fake.wiring.set('acme/one', analyzed('acme/one'))
     const {ctx, captured} = createCapturedCtx()
 
-    await agentPluginSystematicAction(baseOptions(map, {plan: true, json: true}), ctx, depsFor(fake))
+    await agentPluginSystematicAction(baseOptions(targets, {plan: true, json: true}), ctx, depsFor(fake))
 
     const repos = parseStdout(captured).repos as {wiring: {report: SystematicWiringReport}}[]
     const workflow = repos[0]?.wiring.report.workflows[0]
@@ -1085,11 +1012,11 @@ describe('agentPluginSystematicAction --json', () => {
   })
 
   it('reports an applied write and an unchanged repository in apply mode', async () => {
-    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
+    const targets = ['acme/one', 'acme/two']
     const fake = createFake({'acme/two': MIXED_JSON})
     const {ctx, captured} = createCapturedCtx()
 
-    await agentPluginSystematicAction(baseOptions(map, {json: true}), ctx, depsFor(fake))
+    await agentPluginSystematicAction(baseOptions(targets, {json: true}), ctx, depsFor(fake))
 
     const json = parseStdout(captured)
     expect(json.mode).toBe('apply')
@@ -1101,13 +1028,13 @@ describe('agentPluginSystematicAction --json', () => {
   })
 
   it('keeps the failure in the JSON, writes the count to stderr and exits 1 when a write fails', async () => {
-    const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
+    const targets = ['acme/one', 'acme/two']
     const fake = createFake()
     fake.failSet.set('acme/two', 'HTTP 403')
     const {ctx, captured} = createCapturedCtx()
 
     await expect(
-      agentPluginSystematicAction(baseOptions(map, {json: true}), ctx, depsFor(fake)),
+      agentPluginSystematicAction(baseOptions(targets, {json: true}), ctx, depsFor(fake)),
     ).rejects.toBeInstanceOf(MockProcessExit)
 
     const json = parseStdout(captured)
@@ -1120,13 +1047,13 @@ describe('agentPluginSystematicAction --json', () => {
   })
 
   it('exits 1 for a skipped repository, with its reason in the JSON', async () => {
-    const map = await writeMap({'acme/one': 'mixed'})
+    const targets = ['acme/one']
     const fake = createFake()
     fake.noAccess.set('acme/one', 'Unable to access acme/one.')
     const {ctx, captured} = createCapturedCtx()
 
     await expect(
-      agentPluginSystematicAction(baseOptions(map, {plan: true, json: true}), ctx, depsFor(fake)),
+      agentPluginSystematicAction(baseOptions(targets, {plan: true, json: true}), ctx, depsFor(fake)),
     ).rejects.toBeInstanceOf(MockProcessExit)
 
     const repos = parseStdout(captured).repos as {outcome: unknown}[]
@@ -1135,7 +1062,7 @@ describe('agentPluginSystematicAction --json', () => {
   })
 
   it('records a wiring check that failed as a failed wiring entry', async () => {
-    const map = await writeMap({'acme/one': 'mixed'})
+    const targets = ['acme/one']
     const fake = createFake()
     const deps = {
       ...depsFor(fake),
@@ -1145,19 +1072,18 @@ describe('agentPluginSystematicAction --json', () => {
     }
     const {ctx, captured} = createCapturedCtx()
 
-    await agentPluginSystematicAction(baseOptions(map, {plan: true, json: true}), ctx, deps)
+    await agentPluginSystematicAction(baseOptions(targets, {plan: true, json: true}), ctx, deps)
 
     const repos = parseStdout(captured).repos as {wiring: unknown}[]
     expect(repos[0]?.wiring).toEqual({kind: 'failed', reason: 'gh CLI not found'})
   })
 
   it('prints nothing on stdout when the run aborts, and still exits 1', async () => {
-    const map = await writeMap({'acme/one': 'nope'})
     const fake = createFake()
     const {ctx, captured} = createCapturedCtx()
 
     await expect(
-      agentPluginSystematicAction(baseOptions(map, {json: true}), ctx, depsFor(fake)),
+      agentPluginSystematicAction(baseOptions(['acme/one'], {profile: 'nope', json: true}), ctx, depsFor(fake)),
     ).rejects.toBeInstanceOf(MockProcessExit)
 
     expect(captured.stdout).toEqual([])
@@ -1172,12 +1098,11 @@ describe('agentPluginSystematicAction --json', () => {
 // These tests drive the registered goke command with real argv, so flag parsing (`--repo` repeats and
 // comma lists, `--profile`, `--plan`) is covered end to end. The command's `deps` are not injectable
 // through goke, so the boundary mocked here is `Bun.spawn`: a fake `gh` answers every call, and
-// `--map`, `--user-config` and `--schema-file` keep the rest offline. goke's own `stdout`, `stderr`
+// `--user-config` and `--schema-file` keep the rest offline. goke's own `stdout`, `stderr`
 // and `exit` options capture the output and the exit code.
 
-async function offlineFlags(mapping: Record<string, string>): Promise<string[]> {
-  const map = await writeMap(mapping)
-  return ['--map', map, '--user-config', userConfigPath, '--schema-file', SCHEMA_FILE]
+function offlineFlags(): string[] {
+  return ['--user-config', userConfigPath, '--schema-file', SCHEMA_FILE]
 }
 
 describe('agent plugin systematic (goke command)', () => {
@@ -1284,57 +1209,40 @@ describe('agent plugin systematic (goke command)', () => {
     return {stdout, stderr, exitCode, ghCalls, sets, listed: [...listed]}
   }
 
-  const FLEET = {'acme/one': 'mixed', 'acme/two': 'other', 'acme/three': 'mixed'}
-
   it('selects the targets of repeated --repo flags and nothing else', async () => {
-    const flags = await offlineFlags(FLEET)
-
-    const run = await runCli([...flags, '--repo', 'acme/one', '--repo', 'acme/two', '--plan'])
+    const run = await runCli([
+      ...offlineFlags(),
+      '--repo',
+      'acme/one',
+      '--repo',
+      'acme/two',
+      '--profile',
+      'mixed',
+      '--plan',
+    ])
 
     expect(run.exitCode).toBeNull()
     expect(run.listed).toEqual(['acme/one', 'acme/two'])
     expect(run.stdout).toContain('acme/one  profile=mixed  would create')
-    expect(run.stdout).toContain('acme/two  profile=other  would create')
+    expect(run.stdout).toContain('acme/two  profile=mixed  would create')
     expect(run.stdout).not.toContain('acme/three')
   })
 
   it('selects the same targets from a comma-separated --repo', async () => {
-    const flags = await offlineFlags(FLEET)
-
-    const run = await runCli([...flags, '--repo', 'acme/one,acme/two', '--plan'])
+    const run = await runCli([...offlineFlags(), '--repo', 'acme/one,acme/two', '--profile', 'mixed', '--plan'])
 
     expect(run.exitCode).toBeNull()
     expect(run.listed).toEqual(['acme/one', 'acme/two'])
     expect(run.stdout).toContain('2 repositories: 2 to create.')
   })
 
-  it('selects the whole mapping when --repo is omitted', async () => {
-    const flags = await offlineFlags(FLEET)
-
-    const run = await runCli([...flags, '--plan'])
-
-    expect(run.exitCode).toBeNull()
-    expect(run.listed.toSorted()).toEqual(['acme/one', 'acme/three', 'acme/two'])
-  })
-
-  it('applies --profile to every --repo target, including one the mapping does not list', async () => {
-    const flags = await offlineFlags(FLEET)
-
-    const run = await runCli([...flags, '--repo', 'acme/one', '--repo', 'acme/private', '--profile', 'other'])
-
-    expect(run.exitCode).toBeNull()
-    expect(run.sets.toSorted()).toEqual(['acme/one', 'acme/private'])
-    expect(run.stdout).toContain('acme/one  profile=other  created')
-    expect(run.stdout).toContain('acme/private  profile=other  created')
-  })
-
   it('writes with --repo and --profile but not with --plan', async () => {
-    const flags = await offlineFlags(FLEET)
-
-    const applied = await runCli([...flags, '--repo', 'acme/one', '--profile', 'other'])
+    const applied = await runCli([...offlineFlags(), '--repo', 'acme/one', '--profile', 'other'])
+    expect(applied.exitCode).toBeNull()
     expect(applied.sets).toEqual(['acme/one'])
+    expect(applied.stdout).toContain('acme/one  profile=other  created')
 
-    const planned = await runCli([...flags, '--repo', 'acme/one', '--profile', 'other', '--plan'])
+    const planned = await runCli([...offlineFlags(), '--repo', 'acme/one', '--profile', 'other', '--plan'])
     expect(planned.exitCode).toBeNull()
     expect(planned.listed).toEqual(['acme/one'])
     expect(planned.ghCalls.filter(call => call.isVariableSet)).toEqual([])
@@ -1342,19 +1250,60 @@ describe('agent plugin systematic (goke command)', () => {
     expect(planned.stdout).toContain('acme/one  profile=other  would create')
   })
 
-  it('makes no variable set call in plan mode for the whole mapping either', async () => {
-    const flags = await offlineFlags(FLEET)
+  it('applies --profile to every --repo target in apply mode', async () => {
+    const repeated = await runCli([
+      ...offlineFlags(),
+      '--repo',
+      'acme/one',
+      '--repo',
+      'acme/private',
+      '--profile',
+      'other',
+    ])
+    expect(repeated.exitCode).toBeNull()
+    expect(repeated.sets.toSorted()).toEqual(['acme/one', 'acme/private'])
 
-    const run = await runCli([...flags, '--plan'])
+    const comma = await runCli([...offlineFlags(), '--repo', 'acme/one,acme/three', '--profile', 'mixed'])
+    expect(comma.exitCode).toBeNull()
+    expect(comma.sets.toSorted()).toEqual(['acme/one', 'acme/three'])
+  })
 
-    expect(run.ghCalls.filter(call => call.isVariableSet)).toEqual([])
-    expect(run.ghCalls.length).toBeGreaterThan(0)
+  it('exits 1 with no gh call when neither --repo nor --profile is given', async () => {
+    const run = await runCli(offlineFlags())
+
+    expect(run.exitCode).toBe(1)
+    expect(run.stderr).toContain('--repo OWNER/REPO and --profile NAME')
+    expect(run.ghCalls).toEqual([])
+    expect(run.sets).toEqual([])
+  })
+
+  it('exits 1 with no gh call for --plan alone, since a plan still needs a target', async () => {
+    const run = await runCli([...offlineFlags(), '--plan'])
+
+    expect(run.exitCode).toBe(1)
+    expect(run.stderr).toContain('--repo OWNER/REPO and --profile NAME')
+    expect(run.ghCalls).toEqual([])
+  })
+
+  it('rejects --repo without --profile before any gh call', async () => {
+    const run = await runCli([...offlineFlags(), '--repo', 'acme/one'])
+
+    expect(run.exitCode).toBe(1)
+    expect(run.stderr).toContain('--profile NAME is required with --repo')
+    expect(run.ghCalls).toEqual([])
+    expect(run.sets).toEqual([])
+  })
+
+  it('rejects --profile without --repo before any gh call', async () => {
+    const run = await runCli([...offlineFlags(), '--profile', 'other'])
+
+    expect(run.exitCode).toBe(1)
+    expect(run.stderr).toContain('--repo OWNER/REPO is required with --profile')
+    expect(run.ghCalls).toEqual([])
   })
 
   it.each([[','], [' , '], ['']])('rejects --repo %j with a usage error before any gh call', async repo => {
-    const flags = await offlineFlags(FLEET)
-
-    const run = await runCli([...flags, '--repo', repo])
+    const run = await runCli([...offlineFlags(), '--repo', repo, '--profile', 'mixed'])
 
     expect(run.exitCode).toBe(1)
     expect(run.stderr).toContain('--repo names no repository')
@@ -1362,15 +1311,13 @@ describe('agent plugin systematic (goke command)', () => {
     expect(run.sets).toEqual([])
   })
 
-  // goke reads a bare `[value]` flag as omitted, so a bare `--repo` would have synced the whole mapping.
-  // `<value>` keeps omission meaning "every mapped repository" and makes a supplied flag need a value.
+  // goke reads a bare `[value]` flag as omitted, so a bare `--repo` would have been taken for "no --repo".
+  // `<value>` makes a supplied flag need a value.
   it.each([
-    ['at the end of argv', ['--repo']],
-    ['before another flag', ['--repo', '--plan']],
+    ['at the end of argv', ['--profile', 'mixed', '--repo']],
+    ['before another flag', ['--profile', 'mixed', '--repo', '--plan']],
   ])('rejects a bare --repo %s with a nonzero exit and no gh call', async (_label, tail) => {
-    const flags = await offlineFlags(FLEET)
-
-    const run = await runCli([...flags, ...tail])
+    const run = await runCli([...offlineFlags(), ...tail])
 
     expect(run.exitCode).toBe(1)
     expect(run.stderr).toContain('--repo')
@@ -1379,10 +1326,8 @@ describe('agent plugin systematic (goke command)', () => {
     expect(run.sets).toEqual([])
   })
 
-  it('rejects a bare --profile with --repo, instead of falling back to the mapped profile', async () => {
-    const flags = await offlineFlags(FLEET)
-
-    const run = await runCli([...flags, '--repo', 'acme/one', '--profile'])
+  it('rejects a bare --profile with --repo before any gh call', async () => {
+    const run = await runCli([...offlineFlags(), '--repo', 'acme/one', '--profile'])
 
     expect(run.exitCode).toBe(1)
     expect(run.stderr).toContain('--profile')
@@ -1391,37 +1336,17 @@ describe('agent plugin systematic (goke command)', () => {
     expect(run.sets).toEqual([])
   })
 
-  // `--map [map]` would let goke read a bare `--map` as omitted and quietly use the checkout's default mapping.
-  it.each([
-    ['at the end of argv', ['--map']],
-    ['before another flag', ['--map', '--plan']],
-  ])('rejects a bare --map %s with a nonzero exit and no gh call', async (_label, tail) => {
-    const run = await runCli(['--user-config', userConfigPath, '--schema-file', SCHEMA_FILE, ...tail])
+  // The real entry point (`cli.ts`) prints the error message and exits 1 for a rejection like this one.
+  it('no longer accepts --map', async () => {
+    await expect(
+      runCli([...offlineFlags(), '--map', 'profiles.json', '--repo', 'acme/one', '--profile', 'mixed']),
+    ).rejects.toThrow('Unknown option `--map`')
 
-    expect(run.exitCode).toBe(1)
-    expect(run.stderr).toContain('--map')
-    expect(run.stderr).toContain('needs a value')
-    expect(run.ghCalls).toEqual([])
-    expect(run.sets).toEqual([])
-  })
-
-  it('uses the checkout default mapping when --map is omitted', async () => {
-    const run = await runCli(['--user-config', userConfigPath, '--schema-file', SCHEMA_FILE, '--plan'])
-
-    const committed = parseMapping(
-      await Bun.file(
-        join(import.meta.dir, '..', '..', '..', '..', '..', '..', 'apps', 'agent', 'systematic-profiles.json'),
-      ).text(),
-      'apps/agent/systematic-profiles.json',
-    )
-    expect(run.exitCode).toBeNull()
-    expect(run.listed.toSorted()).toEqual([...committed.values()].map(entry => entry.repo).toSorted())
+    expect(spawnSpy).not.toHaveBeenCalled()
   })
 
   it('prints exactly one JSON document with --json, and none of the text report', async () => {
-    const flags = await offlineFlags(FLEET)
-
-    const run = await runCli([...flags, '--repo', 'acme/one', '--plan', '--json'])
+    const run = await runCli([...offlineFlags(), '--repo', 'acme/one', '--profile', 'mixed', '--plan', '--json'])
 
     expect(run.exitCode).toBeNull()
     const json: unknown = JSON.parse(run.stdout)
@@ -1434,67 +1359,9 @@ describe('agent plugin systematic (goke command)', () => {
     expect(run.stdout).not.toContain('Plan only')
     expect(run.sets).toEqual([])
   })
-
-  it('syncs the whole mapping when --repo is omitted in apply mode', async () => {
-    const flags = await offlineFlags(FLEET)
-
-    const run = await runCli(flags)
-
-    expect(run.exitCode).toBeNull()
-    expect(run.sets.toSorted()).toEqual(['acme/one', 'acme/three', 'acme/two'])
-  })
-
-  it('still takes repeated and comma-separated --repo values after the declaration change', async () => {
-    const flags = await offlineFlags(FLEET)
-
-    const repeated = await runCli([...flags, '--repo', 'acme/one', '--repo', 'acme/two'])
-    expect(repeated.exitCode).toBeNull()
-    expect(repeated.sets.toSorted()).toEqual(['acme/one', 'acme/two'])
-
-    const comma = await runCli([...flags, '--repo', 'acme/one,acme/three'])
-    expect(comma.exitCode).toBeNull()
-    expect(comma.sets.toSorted()).toEqual(['acme/one', 'acme/three'])
-  })
-
-  it('rejects --profile without --repo before any gh call', async () => {
-    const flags = await offlineFlags(FLEET)
-
-    const run = await runCli([...flags, '--profile', 'other'])
-
-    expect(run.exitCode).toBe(1)
-    expect(run.stderr).toContain('--profile applies to --repo targets only')
-    expect(run.ghCalls).toEqual([])
-  })
 })
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
-
-describe('parseMapping', () => {
-  it('parses a plain repository → profile object', () => {
-    const mapping = parseMapping('{"acme/one": "mixed", "Acme/Two": "other"}', 'map.json')
-    expect([...mapping.keys()]).toEqual(['acme/one', 'acme/two'])
-    expect(mapping.get('acme/two')).toEqual({repo: 'Acme/Two', profile: 'other'})
-  })
-
-  it('rejects invalid JSON, a non-object, a bad key and an empty profile', () => {
-    expect(() => parseMapping('{', 'map.json')).toThrow(/not valid JSON/)
-    expect(() => parseMapping('["acme/one"]', 'map.json')).toThrow(/OWNER\/REPO → profile name/)
-    expect(() => parseMapping('{"not-a-repo": "mixed"}', 'map.json')).toThrow(/not-a-repo/)
-    expect(() => parseMapping('{"acme/one": ""}', 'map.json')).toThrow(/must not be empty/)
-  })
-
-  it('rejects two entries for the same repository', () => {
-    expect(() => parseMapping('{"acme/one": "a", "ACME/One": "b"}', 'map.json')).toThrow(/same repository/)
-  })
-
-  it('parses the committed mapping file', async () => {
-    const text = await Bun.file(
-      join(import.meta.dir, '..', '..', '..', '..', '..', '..', 'apps', 'agent', 'systematic-profiles.json'),
-    ).text()
-    const mapping = parseMapping(text, 'apps/agent/systematic-profiles.json')
-    expect(mapping.get('marcusrbrown/systematic')?.profile).toBe('mixed')
-  })
-})
 
 describe('parseRepoList', () => {
   it('flattens repeats and comma lists and drops empties and duplicates', () => {

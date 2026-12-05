@@ -7,11 +7,8 @@ import type {CommandResult} from '../setup-core/gh'
 import type {SystematicWiringReport} from '../setup-core/workflow-analyzer'
 import type {FetchLike, PreparedProfilePayload, ProfileSchema} from './systematic-profile'
 
-import {join, resolve} from 'node:path'
-
 import {z} from 'zod'
 
-import {findRepoRoot} from '../../../lib/repo-root'
 import {applyGhValue, assertGhAuthenticated, assertRepoAccess, runGh} from '../setup-core/gh'
 import {
   checkSystematicWiring,
@@ -47,9 +44,6 @@ import {
 
 export const SYSTEMATIC_VARIABLE_NAME = 'FRO_BOT_SYSTEMATIC_CONFIG'
 
-/** Where the committed repository → profile mapping lives, relative to the checkout root. */
-export const SYSTEMATIC_MAPPING_PATH = join('apps', 'agent', 'systematic-profiles.json')
-
 /**
  * Repositories processed at once. Each wiring check fans out five workflow fetches of its own
  * (Unit 2), so three repositories keep the `gh` subprocess count near fifteen.
@@ -61,11 +55,9 @@ const REPO_FORMAT = /^[A-Z\d][\w.-]*\/[\w.-]+$/i
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export interface SystematicSyncOptions {
-  /** Mapping file; required outside a source checkout. */
-  map?: string | undefined
-  /** `OWNER/REPO` targets: repeatable, each entry may also be a comma list. */
+  /** `OWNER/REPO` targets: repeatable, each entry may also be a comma list. Required with `profile`. */
   repo?: readonly string[] | string | undefined
-  /** Profile for every `--repo` target; overrides the mapping. */
+  /** Profile published to every `--repo` target. Required with `repo`. */
   profile?: string | undefined
   /** Systematic user config file; default `~/.config/opencode/systematic.{jsonc,json}`. */
   userConfig?: string | undefined
@@ -88,8 +80,6 @@ export interface SystematicSyncDeps {
   checkWiring?: (repo: string) => Promise<SystematicWiringReport>
   /** Schema fetch seam. */
   fetch?: FetchLike
-  /** Checkout root lookup; throws when run outside a source checkout. */
-  repoRoot?: () => string
   /** Returns the file text, or `undefined` when the file does not exist. */
   readText?: (path: string) => Promise<string | undefined>
   concurrency?: number
@@ -136,87 +126,11 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-// ─── Mapping and targets ──────────────────────────────────────────────────────
-
-// The mapping is a plain object: repository → profile name. Private repositories are never listed
-// in the committed file; `--repo` with `--profile` covers them.
-const mappingSchema = z.record(
-  z.string().regex(REPO_FORMAT, 'not an OWNER/REPO repository name'),
-  z.string().min(1, 'a profile name must not be empty'),
-)
+// ─── Targets ──────────────────────────────────────────────────────────────────
 
 export interface Target {
   repo: string
   profile: string
-  source: 'mapping' | '--profile'
-}
-
-async function defaultReadText(path: string): Promise<string | undefined> {
-  const file = Bun.file(path)
-  if (!(await file.exists())) return undefined
-  return file.text()
-}
-
-/** Parse the mapping file, keyed by lower-cased repository (GitHub names are case-insensitive). */
-export function parseMapping(text: string, source: string): Map<string, {repo: string; profile: string}> {
-  let raw: unknown
-  try {
-    raw = JSON.parse(text)
-  } catch (error) {
-    throw new SystematicSyncAbort(`Mapping file ${source} is not valid JSON: ${errorMessage(error)}`)
-  }
-
-  const parsed = mappingSchema.safeParse(raw)
-  if (!parsed.success) {
-    const issues = parsed.error.issues.map(
-      issue => `  - ${issue.path.map(String).join('.') || '(root)'}: ${issue.message}`,
-    )
-    throw new SystematicSyncAbort(
-      [`Mapping file ${source} must be an object of OWNER/REPO → profile name:`, ...issues].join('\n'),
-    )
-  }
-
-  const mapping = new Map<string, {repo: string; profile: string}>()
-  for (const [repo, profile] of Object.entries(parsed.data)) {
-    const key = repo.toLowerCase()
-    const existing = mapping.get(key)
-    if (existing !== undefined) {
-      throw new SystematicSyncAbort(
-        `Mapping file ${source} lists ${existing.repo} and ${repo}, which are the same repository.`,
-      )
-    }
-    mapping.set(key, {repo, profile})
-  }
-  return mapping
-}
-
-async function loadMapping(
-  options: SystematicSyncOptions,
-  deps: SystematicSyncDeps,
-): Promise<Map<string, {repo: string; profile: string}>> {
-  let path: string
-  if (options.map === undefined) {
-    try {
-      path = join((deps.repoRoot ?? findRepoRoot)(), SYSTEMATIC_MAPPING_PATH)
-    } catch {
-      throw new SystematicSyncAbort(
-        `Cannot locate ${SYSTEMATIC_MAPPING_PATH}: this is not a source checkout of marcusrbrown/infra. Pass --map FILE to name the mapping file.`,
-      )
-    }
-  } else {
-    path = resolve(options.map)
-  }
-
-  let text: string | undefined
-  try {
-    text = await (deps.readText ?? defaultReadText)(path)
-  } catch (error) {
-    throw new SystematicSyncAbort(`Unable to read mapping file ${path}: ${errorMessage(error)}`)
-  }
-  if (text === undefined) {
-    throw new SystematicSyncAbort(`Mapping file not found at ${path}. Pass --map FILE to name it.`)
-  }
-  return parseMapping(text, path)
 }
 
 /** `--repo` is repeatable and each entry may be a comma list; empty entries and duplicates drop out. */
@@ -242,61 +156,32 @@ export function parseRepoList(input: readonly string[] | string | undefined): st
 }
 
 /**
- * Decide which repositories to sync and with which profile.
- * - `--repo` omitted: every mapping entry;
- * - `--repo` supplied but naming no repository (`--repo ,`, `--repo ''`): a usage error, never the
- *   whole mapping;
- * - `--repo`: only those, with `--profile` when given (it overrides the mapping), else the mapped
- *   profile. An unmapped `--repo` target needs `--profile`.
- * The mapping is read only when a decision needs it.
+ * Decide which repositories to publish to and with which profile. The command has one mode: every
+ * `--repo` target gets the `--profile` profile, and both are required. Every failure here is a
+ * usage error raised before any `gh` call.
  */
-export async function resolveTargets(options: SystematicSyncOptions, deps: SystematicSyncDeps): Promise<Target[]> {
+export function resolveTargets(options: SystematicSyncOptions): Target[] {
   const repos = parseRepoList(options.repo)
   const profile = options.profile?.trim()
 
-  // Fleet-wide selection is for an omitted `--repo` only. A supplied value that parses to nothing
-  // is a typo, and falling back to the mapping would write to every mapped repository.
-  if (options.repo !== undefined && repos.length === 0) {
+  if (options.repo === undefined && options.profile === undefined) {
     throw new SystematicSyncAbort(
-      '--repo names no repository; pass OWNER/REPO (repeatable, or a comma list), or omit --repo to sync the mapping.',
+      'Name what to publish: pass --repo OWNER/REPO and --profile NAME. --repo is repeatable, or takes a comma list.',
     )
   }
-
+  if (options.repo !== undefined && repos.length === 0) {
+    throw new SystematicSyncAbort('--repo names no repository; pass OWNER/REPO (repeatable, or a comma list).')
+  }
   if (options.profile !== undefined && profile === '') {
     throw new SystematicSyncAbort('--profile must not be empty.')
   }
-  if (profile !== undefined && repos.length === 0) {
-    throw new SystematicSyncAbort(
-      '--profile applies to --repo targets only; name the repositories with --repo, or drop --profile to sync the mapping.',
-    )
-  }
-
-  if (repos.length > 0 && profile !== undefined) {
-    return repos.map(repo => ({repo, profile, source: '--profile' as const}))
-  }
-
-  const mapping = await loadMapping(options, deps)
-
   if (repos.length === 0) {
-    if (mapping.size === 0) {
-      throw new SystematicSyncAbort('The mapping file lists no repositories. Name targets with --repo and --profile.')
-    }
-    return [...mapping.values()].map(entry => ({repo: entry.repo, profile: entry.profile, source: 'mapping' as const}))
+    throw new SystematicSyncAbort('--repo OWNER/REPO is required with --profile.')
   }
-
-  const targets: Target[] = []
-  const unmapped: string[] = []
-  for (const repo of repos) {
-    const entry = mapping.get(repo.toLowerCase())
-    if (entry === undefined) unmapped.push(repo)
-    else targets.push({repo: entry.repo, profile: entry.profile, source: 'mapping'})
+  if (profile === undefined) {
+    throw new SystematicSyncAbort('--profile NAME is required with --repo.')
   }
-  if (unmapped.length > 0) {
-    throw new SystematicSyncAbort(
-      `${unmapped.join(', ')} ${unmapped.length === 1 ? 'is' : 'are'} not in the mapping file. Pass --profile NAME to publish a profile to ${unmapped.length === 1 ? 'it' : 'them'}.`,
-    )
-  }
-  return targets
+  return repos.map(repo => ({repo, profile}))
 }
 
 // ─── Payload validation (no writes) ───────────────────────────────────────────
@@ -565,10 +450,10 @@ export async function runSystematicSync(
   const plan = Boolean(options.plan || options.dryRun)
   const gh = deps.runGh ?? runGh
 
-  // Usage and validation first: every check here is offline, so a bad flag, a typo in the mapping or
+  // Usage and validation first: every check here is offline, so a bad flag, a missing target or
   // a profile that does not validate stops the run before the first `gh` call.
   const providers = options.providers === undefined ? undefined : parseProviderAllowlist(options.providers)
-  const targets = await resolveTargets(options, deps)
+  const targets = resolveTargets(options)
   const payloads = deps.payloads ?? (await loadPayloads(options, deps, targets, providers))
 
   await (deps.assertGhAuthenticated ?? assertGhAuthenticated)()
@@ -785,30 +670,17 @@ export function registerAgentPluginSystematic(cli: ReturnType<typeof goke>): voi
   cli
     .command(
       'agent plugin systematic',
-      `Publish a Systematic routing profile from your user config as each repository's ${SYSTEMATIC_VARIABLE_NAME} variable, driven by ${SYSTEMATIC_MAPPING_PATH}. Validates every payload before the first write and reports whether each fro-bot/agent step passes the variable. Run one at a time.`,
+      `Publish a Systematic routing profile from your user config as each named repository's ${SYSTEMATIC_VARIABLE_NAME} variable. Requires --repo and --profile. Validates every payload before the first write and reports whether each fro-bot/agent step passes the variable. Run one at a time.`,
     )
     .option(
-      // `<map>`, not `[map]`: goke reads a bare `[value]` flag as omitted, which would quietly use the default mapping.
-      '--map <map>',
-      z
-        .string()
-        .describe(
-          `Repository → profile mapping file. Default ${SYSTEMATIC_MAPPING_PATH} in a source checkout; required elsewhere.`,
-        ),
-    )
-    .option(
-      // `<repo>`, not `[repo]`: goke reads a bare `[value]` flag as omitted, which would sync the whole mapping.
+      // `<repo>`, not `[repo]`: goke reads a bare `[value]` flag as omitted, which would hide a --repo given without a value.
       '--repo <repo>',
-      z
-        .array(z.string())
-        .describe(
-          'Limit the run to OWNER/REPO (repeatable, or a comma list). An unmapped repository also needs --profile.',
-        ),
+      z.array(z.string()).describe('OWNER/REPO to publish to (repeatable, or a comma list). Required, with --profile.'),
     )
     .option(
-      // `<profile>` for the same reason: a bare `--profile` must not fall back to the mapped profile.
+      // `<profile>` for the same reason: a bare `--profile` must not read as omitted.
       '--profile <profile>',
-      z.string().describe('Profile to publish to every --repo target; overrides the mapping. Requires --repo.'),
+      z.string().describe('Profile to publish to every --repo target. Required, with --repo.'),
     )
     .option(
       '--user-config [path]',
@@ -835,14 +707,12 @@ export function registerAgentPluginSystematic(cli: ReturnType<typeof goke>): voi
           'Print one JSON object ({"version": 1, "mode", "repos": [{repo, profile, outcome, wiring}]}) on stdout instead of the text report. Errors go to stderr; exit codes are unchanged.',
         ),
     )
-    .example('# Show what a sync would change')
-    .example('infra agent plugin systematic --plan')
-    .example('# Sync every repository in the mapping')
-    .example('infra agent plugin systematic')
-    .example('# Machine-readable plan')
-    .example('infra agent plugin systematic --plan --json')
-    .example('# Publish a profile to a repository that is not in the mapping')
+    .example('# Show what publishing a profile would change')
+    .example('infra agent plugin systematic --repo owner/repo --profile mixed --plan')
+    .example('# Publish a profile to a repository')
     .example('infra agent plugin systematic --repo owner/repo --profile mixed')
+    .example('# Machine-readable plan for several repositories')
+    .example('infra agent plugin systematic --repo owner/one,owner/two --profile mixed --plan --json')
     .action(async (options, ctx) => {
       await agentPluginSystematicAction(options, ctx)
     })

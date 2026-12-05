@@ -88,3 +88,21 @@ traces.fro.bot ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKuTL9dW/3CjQn8W/elsbCYA4zrx/
 |1|6PvCohdxxHOMqRBuHB/1fc9vGoM=|H/h4WSvvq8wwJJ9JDv2VLvwX1TE= ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKuTL9dW/3CjQn8W/elsbCYA4zrx/sPaHuO79uGrU5rE
 # 157.245.240.41:22 SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.18
 # 157.245.240.41:22 SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.18
+
+# vault droplet (167.71.21.181 / vault.fro.bot)
+# vault.fro.bot:22 SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.18
+vault.fro.bot ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCcT0RhzUJDvbvavRIxHFy8meIcuqW6iWdDmFYZwwRbmQ6VsgV+OYlJa+nGoS5a4gEnybd91WwbZyG4ubSwtBmqeo60Qv42Lhjm8sLYNWtpK/P9fXngRo0rDqaIyeyhly2PcTUzdEOnsEKUB/ZZ4He9JhwCT7chYbIngg50i9qGhR5Vi8NiHaYbXLhbpUvk3an8yUzvDO5kczmmHSQaxeqIGmkImZqJixGnDyGDd3S+qGYCYBxIfrWcIDTq8jfnyBZFfnl2iTn+fFG1NMXgdh1UWTd25lqtuQwnQl8PoKoaTD87sVu3bmRW8cULI7fmry9B1c/Auu4RcKzCNTRzV4bwjZEDIB4Jmnt/QHWmqeF/wpZtVogqD21Rg28y4svTncpOsV206wCXfKl71lJ47E/TCssqL2U3OZs0vcajW7ajFScMHzVzbYhn4MY1sBzFTvKJmDmmkH6wgDkiqj0C5ACqbqhX1ay15bEnXURfxGlO0cedncJOA37DDuzNWv25fns=
+# vault.fro.bot:22 SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.18
+vault.fro.bot ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBNd4rD2TZYeld0lMyEtt0AlWQkL0PQBexG9rD3pQEtRwEZ9I7cuC3ZOd3686GNqJouq0RfItUOeCVf/LN4W4Cbs=
+# vault.fro.bot:22 SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.18
+vault.fro.bot ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFKjTgmBxNKYIh+m9RX0LF1ExqnkcWDZ9yASwMHQ7uSM
+# vault.fro.bot:22 SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.18
+# vault.fro.bot:22 SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.18
+# 167.71.21.181:22 SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.18
+# 167.71.21.181:22 SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.18
+|1|4klKhoXonQ1ITEppi0f4Gs/uQoc=|o2v2ySMGxrQvTo7M3XLpgwqCO4w= ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCcT0RhzUJDvbvavRIxHFy8meIcuqW6iWdDmFYZwwRbmQ6VsgV+OYlJa+nGoS5a4gEnybd91WwbZyG4ubSwtBmqeo60Qv42Lhjm8sLYNWtpK/P9fXngRo0rDqaIyeyhly2PcTUzdEOnsEKUB/ZZ4He9JhwCT7chYbIngg50i9qGhR5Vi8NiHaYbXLhbpUvk3an8yUzvDO5kczmmHSQaxeqIGmkImZqJixGnDyGDd3S+qGYCYBxIfrWcIDTq8jfnyBZFfnl2iTn+fFG1NMXgdh1UWTd25lqtuQwnQl8PoKoaTD87sVu3bmRW8cULI7fmry9B1c/Auu4RcKzCNTRzV4bwjZEDIB4Jmnt/QHWmqeF/wpZtVogqD21Rg28y4svTncpOsV206wCXfKl71lJ47E/TCssqL2U3OZs0vcajW7ajFScMHzVzbYhn4MY1sBzFTvKJmDmmkH6wgDkiqj0C5ACqbqhX1ay15bEnXURfxGlO0cedncJOA37DDuzNWv25fns=
+# 167.71.21.181:22 SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.18
+|1|9qyD+qI+iyRSUChdGD27ng7r1hw=|WCO+oHpxjN5o0ljLEUphPpIn1/4= ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBNd4rD2TZYeld0lMyEtt0AlWQkL0PQBexG9rD3pQEtRwEZ9I7cuC3ZOd3686GNqJouq0RfItUOeCVf/LN4W4Cbs=
+# 167.71.21.181:22 SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.18
+|1|lFvDNfMg+nlzyK9qFlteZx6ZeMI=|g7fQtP3uqvBWFseCqbfTZ6JB0vc= ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFKjTgmBxNKYIh+m9RX0LF1ExqnkcWDZ9yASwMHQ7uSM
+# 167.71.21.181:22 SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.18

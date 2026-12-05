@@ -86,6 +86,20 @@ const EXIT_REVOKE_UNKNOWN = 3
 /** The child exits with this when the store answered 403 to the supplied token: it was rejected, nothing was sent. */
 const EXIT_TOKEN_REJECTED = 4
 
+/**
+ * A failure that carries the process exit code to return. Every failure is exit 1 except the two outcomes of
+ * `--revoke-root` that an operator's shell has to tell apart: 3 (the root token's state is unknown) and 4 (the supplied
+ * token was rejected). The action sets `process.exitCode` from it, as the other commands do.
+ */
+export class ConfigureExitError extends Error {
+  readonly exitCode: number
+
+  constructor(message: string, exitCode = 1) {
+    super(message)
+    this.exitCode = exitCode
+  }
+}
+
 const REVOKE_RERUN = `Run \`${CONFIGURE_COMMAND} --revoke-root\` again: a rerun either completes the revoke, or reports that the supplied token was rejected (HTTP 403).`
 
 /** `start` is for tests: where the walk up to the workspace root begins. */
@@ -230,20 +244,23 @@ export async function vaultConfigureAction(options: ConfigureOptions, deps: Conf
   // state of the token beyond that: the exit code alone does not prove "still valid", "revoked" or anything else.
   if (options.revokeRoot) {
     if (exitCode === EXIT_REVOKE_UNKNOWN) {
-      throw new Error(
+      throw new ConfigureExitError(
         `vault configure --revoke-root: exit code ${exitCode}, the outcome is unknown, as the message above says. ${REVOKE_RERUN}`,
+        EXIT_REVOKE_UNKNOWN,
       )
     }
     if (exitCode === EXIT_TOKEN_REJECTED) {
       // The script's own line says the supplied token was rejected and nothing was sent. Nothing is added about the real token.
-      throw new Error(
+      throw new ConfigureExitError(
         `vault configure --revoke-root: exit code ${exitCode}, the supplied token was rejected, as the message above says: see the message above for what it means.`,
+        EXIT_TOKEN_REJECTED,
       )
     }
     if (exitCode !== 1) {
       // A signal (above 128) or a crash can come after the revoke request was sent: no line from the script says what happened.
-      throw new Error(
+      throw new ConfigureExitError(
         `vault configure --revoke-root ended unexpectedly (exit code ${exitCode}) without a final answer, so the root token's state is unknown. ${REVOKE_RERUN}`,
+        EXIT_REVOKE_UNKNOWN,
       )
     }
   }
@@ -252,11 +269,15 @@ export async function vaultConfigureAction(options: ConfigureOptions, deps: Conf
   )
 }
 
-export function registerVaultConfigure(cli: ReturnType<typeof goke>): void {
+/** `makeDeps` is for tests, which replace the child process; the CLI passes nothing. */
+export function registerVaultConfigure(
+  cli: ReturnType<typeof goke>,
+  makeDeps: () => ConfigureDeps = defaultConfigureDeps,
+): void {
   cli
     .command(
       'vault configure',
-      "Apply the secret store's configuration from apps/vault/config: auth, policies, SSH roles, host names and login MFA. Runs from a marcusrbrown/infra checkout only (`bun packages/cli/src/cli.ts vault configure ...`): the published package does not ship apps/vault. The first run (--root) also enrols the operator's TOTP and leaves the root token valid; revoking it is a separate step (--revoke-root).",
+      "Apply the secret store's configuration from apps/vault/config: auth, policies, SSH roles, host names and login MFA. Runs from a marcusrbrown/infra checkout only (`bun packages/cli/src/cli.ts vault configure ...`): the published package does not ship apps/vault. The first run (--root) also enrols the operator's TOTP and leaves the root token valid; revoking it is a separate step (--revoke-root). Exit codes: 0 success; 1 failure (any other, including a token that is valid but not root); 3 --revoke-root: the root token's state is unknown (also a signal or an unexpected exit of the script); 4 --revoke-root: the supplied token was rejected (HTTP 403), which proves nothing about the real root token.",
     )
     .option(
       '--root',
@@ -316,11 +337,11 @@ export function registerVaultConfigure(cli: ReturnType<typeof goke>): void {
             reenrol: options.reenrol,
             dryRun: options.dryRun,
           },
-          defaultConfigureDeps(),
+          makeDeps(),
         )
       } catch (error) {
         console.error(error instanceof Error ? error.message : String(error))
-        process.exitCode = 1
+        process.exitCode = error instanceof ConfigureExitError ? error.exitCode : 1
       }
     })
 }

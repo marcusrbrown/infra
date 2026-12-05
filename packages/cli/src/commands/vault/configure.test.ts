@@ -482,6 +482,73 @@ describe('vault configure is checkout-only', () => {
   })
 })
 
+describe('the process exit code of the registered command', () => {
+  const entry = resolve(import.meta.dir, '__fixtures__', 'configure-entry.ts')
+  const run = async (childExit: number, ...flags: string[]) => {
+    const proc = Bun.spawn(['bun', '--env-file=/dev/null', entry, 'vault', 'configure', ...flags], {
+      env: {
+        PATH: process.env.PATH ?? '',
+        HOME: process.env.HOME ?? '',
+        NO_COLOR: '1',
+        CONFIGURE_STUB_EXIT: String(childExit),
+      },
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ])
+    return {stdout, stderr, exitCode}
+  }
+
+  it.each([
+    [0, 0],
+    [1, 1],
+    [3, 3],
+    [4, 4],
+    [137, 3],
+  ])('--revoke-root: a child that exits %i makes the process exit %i', async (child, expected) => {
+    const {exitCode} = await run(child, '--revoke-root')
+    expect(exitCode).toBe(expected)
+  })
+
+  it.each([
+    [2, 3],
+    [255, 3],
+  ])('--revoke-root: an unexpected child exit %i is an unknown outcome and exits %i', async (child, expected) => {
+    expect((await run(child, '--revoke-root')).exitCode).toBe(expected)
+  })
+
+  it.each([0, 1, 3, 4, 137])(
+    'a root apply that exits %i exits 0 or 1 only: the revoke codes belong to --revoke-root',
+    async child => {
+      const {exitCode} = await run(child, '--root')
+      expect(exitCode).toBe(child === 0 ? 0 : 1)
+    },
+  )
+
+  it('still prints the child-code message for 3 and 4, with no claim about the token', async () => {
+    const unknown = await run(3, '--revoke-root')
+    expect(unknown.stderr).toContain('the outcome is unknown')
+    const rejected = await run(4, '--revoke-root')
+    expect(rejected.stderr).toContain('the supplied token was rejected')
+    for (const {stderr} of [unknown, rejected])
+      expect(stderr).not.toMatch(/still valid|already revoked|curl|X-Vault-Token/i)
+  })
+
+  it('--help lists exactly the codes the process returns: 0, 1, 3 and 4', async () => {
+    const {stdout} = await run(0, '--help')
+    expect(stdout).toMatch(/Exit codes/)
+    for (const line of [/0\s.*success/i, /\b1\s.*failure/i, /\b3\s.*unknown/i, /\b4\s.*rejected/i]) {
+      expect(stdout).toMatch(line)
+    }
+    expect(stdout).not.toMatch(/\bexit(s)? [256]\b/)
+  })
+})
+
 describe('the source CLI from a checkout (smoke)', () => {
   const root = resolve(import.meta.dir, '..', '..', '..', '..', '..')
   const run = async (args: string[], env: Record<string, string> = {}) => {

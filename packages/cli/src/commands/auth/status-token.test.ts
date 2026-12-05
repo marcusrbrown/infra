@@ -347,6 +347,146 @@ describe('status-token issue: partial and failed outcomes', () => {
 
 const GONE = {status: 400, body: {errors: ['1 error occurred:\n\t* invalid accessor\n\n']}} as const
 
+describe('a revoke is confirmed only by a 2xx or an "invalid accessor" 400', () => {
+  const GONE = {status: 400, body: {errors: ['1 error occurred:\n\t* invalid accessor\n\n']}}
+  const NOT_CONFIRMED = [
+    ['a 404', {status: 404}],
+    ['a 400 that is something else', {status: 400, body: {errors: ['something else']}}],
+    ['a 400 with no body', {status: 400}],
+    ['a 500', {status: 500}],
+  ] as const
+
+  describe('rotation: the old token', () => {
+    it.each(NOT_CONFIRMED)('is the partial result when the revoke answers %s', async (_name, reply) => {
+      seedFile('workstation', 'acc-old', 60)
+      const h = harness({routes: {'POST auth/token/revoke-accessor': reply}})
+      const result = await runStatusTokenIssue({consumer: 'workstation', replace: true}, h.deps)
+      expect('partial' in result && result.partial).toBe(true)
+      expect(result.ok === false && result.message).toContain('infra auth status-token revoke acc-old')
+      expect(JSON.parse(readFileSync(statusTokenPath(home, 'workstation'), 'utf8'))).toMatchObject({
+        accessor: 'acc-new',
+      })
+    })
+
+    it('exits 1 through the action for a 404', async () => {
+      seedFile('workstation', 'acc-old', 60)
+      const h = harness({routes: {'POST auth/token/revoke-accessor': {status: 404}}})
+      const {ctx, captured} = createCapturedCtx()
+      await expect(
+        statusTokenIssueAction({consumer: 'workstation', replace: true}, ctx, h.deps),
+      ).rejects.toBeInstanceOf(MockProcessExit)
+      expect(captured.stderr.join('\n')).toContain('infra auth status-token revoke acc-old')
+    })
+
+    it('is a success when the old token is already gone ("invalid accessor"), and for any 2xx', async () => {
+      for (const reply of [GONE, {status: 200}, {status: 204}]) {
+        rmSync(join(home, '.config'), {recursive: true, force: true})
+        seedFile('workstation', 'acc-old', 60)
+        const h = harness({routes: {'POST auth/token/revoke-accessor': reply}})
+        const result = await runStatusTokenIssue({consumer: 'workstation', replace: true}, h.deps)
+        expect(result.ok, JSON.stringify(reply)).toBe(true)
+      }
+    })
+  })
+
+  describe('issue: the cleanup of the token it just made', () => {
+    it.each(NOT_CONFIRMED)('is unconfirmed when the revoke answers %s after a failed write', async (_name, reply) => {
+      writeFileSync(join(home, '.config'), 'not a directory')
+      const h = harness({routes: {'POST auth/token/revoke-accessor': reply}})
+      const result = await runStatusTokenIssue({consumer: 'workstation', replace: false}, h.deps)
+      const message = result.ok ? '' : result.message
+      expect(message).not.toContain('issued then revoked')
+      expect(message).toContain('infra auth status-token revoke acc-new')
+    })
+
+    it('is unconfirmed when the revoke answers 404 after a failed proof', async () => {
+      const h = harness({
+        routes: {'GET kv/data/config/hosts': {status: 404}, 'POST auth/token/revoke-accessor': {status: 404}},
+      })
+      const result = await runStatusTokenIssue({consumer: 'workstation', replace: false}, h.deps)
+      expect(result.ok === false && result.message).not.toContain('It was revoked')
+      expect(result.ok === false && result.message).toContain('infra auth status-token revoke acc-new')
+    })
+  })
+
+  describe('status-token revoke', () => {
+    it.each(NOT_CONFIRMED)('fails, and keeps the local file, when the revoke answers %s', async (_name, reply) => {
+      seedFile('mcp', 'acc-1', 60)
+      const h = harness({routes: {'POST auth/token/revoke-accessor': reply}})
+      const result = await runStatusTokenRevoke({accessor: 'acc-1'}, h.deps)
+      expect(result.ok).toBe(false)
+      expect(existsSync(statusTokenPath(home, 'mcp'))).toBe(true)
+    })
+
+    it('succeeds and removes the file when the revoke says the accessor is already gone', async () => {
+      seedFile('mcp', 'acc-1', 60)
+      const h = harness({routes: {'POST auth/token/revoke-accessor': GONE}})
+      const result = await runStatusTokenRevoke({accessor: 'acc-1'}, h.deps)
+      expect(result.ok).toBe(true)
+      expect(existsSync(statusTokenPath(home, 'mcp'))).toBe(false)
+    })
+  })
+})
+
+describe('status-token list: a 200 lookup that cannot be read', () => {
+  const run = (answer: () => {status: number; body?: unknown}) => {
+    const h = harness({
+      routes: {
+        'LIST auth/token/accessors': {status: 200, body: {data: {keys: ['acc-1', 'acc-2']}}},
+        'POST auth/token/lookup-accessor': call =>
+          (call.body as {accessor: string}).accessor === 'acc-1'
+            ? {
+                status: 200,
+                body: {
+                  data: {
+                    policies: ['status'],
+                    meta: {consumer: 'mcp'},
+                    creation_time: 1_700_000_000,
+                    expire_time: null,
+                  },
+                },
+              }
+            : answer(),
+      },
+    })
+    return runStatusTokenList({json: false}, h.deps)
+  }
+
+  it.each([
+    ['an empty body', () => ({status: 200})],
+    ['a body with no data', () => ({status: 200, body: {}})],
+    ['no policies', () => ({status: 200, body: {data: {meta: {}}}})],
+    ['policies that are a string', () => ({status: 200, body: {data: {policies: 'status'}}})],
+    ['policies that are null', () => ({status: 200, body: {data: {policies: null}}})],
+    ['policies with a non-string entry', () => ({status: 200, body: {data: {policies: ['status', 7]}}})],
+  ] as const)('makes the inventory incomplete for %s', async (_name, answer) => {
+    const result = await run(answer)
+    expect(result.ok && result.failed).toEqual(['acc-2'])
+    const text = result.ok ? result.lines.join('\n') : ''
+    expect(text).toContain('INCOMPLETE')
+    expect(text).toContain('acc-2: the answer could not be read')
+  })
+
+  it('still lists a token whose policies are an empty array: that is a readable token with no status policy', async () => {
+    const result = await run(() => ({status: 200, body: {data: {policies: []}}}))
+    expect(result.ok && result.failed).toEqual([])
+  })
+
+  it('reports an unparseable (non-JSON) body the same way', async () => {
+    const h = harness({
+      routes: {'LIST auth/token/accessors': {status: 200, body: {data: {keys: ['acc-2']}}}},
+    })
+    const asText: typeof h.deps.fetch = async (url, init) => {
+      const path = new URL(String(url)).pathname
+      return path.endsWith('lookup-accessor')
+        ? new Response('<html>bad gateway</html>', {status: 200})
+        : h.deps.fetch(url, init)
+    }
+    const result = await runStatusTokenList({json: true}, {...h.deps, fetch: asText})
+    expect(result.ok && result.failed).toEqual(['acc-2'])
+  })
+})
+
 describe('status-token list', () => {
   const lookup =
     (answers: Record<string, unknown>): RouteHandler =>

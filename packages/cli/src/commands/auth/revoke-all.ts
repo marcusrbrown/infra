@@ -3,6 +3,7 @@ import type {ActionCtx} from '../../lib/action-ctx'
 import type {ClientDeps, VaultApi} from '../../lib/vault/client'
 
 import {createSessionStore} from '../../lib/auth/session-store'
+import {revokeAccessor} from '../../lib/vault/accessors'
 import {describeReply, openSession} from '../../lib/vault/client'
 
 /**
@@ -129,8 +130,7 @@ export async function runRevokeAll(deps: RevokeAllDeps = {}): Promise<RevokeAllR
 async function sweep(api: VaultApi, accessors: string[]): Promise<{total: number; failed: number}> {
   let failed = 0
   for (const accessor of accessors) {
-    const reply = await api('POST', 'auth/token/revoke-accessor', {accessor})
-    if (reply.kind !== 'reply' || (reply.status !== 204 && reply.status !== 200)) failed += 1
+    if (!(await revokeAccessor(api, accessor)).confirmed) failed += 1
   }
   return {total: accessors.length, failed}
 }
@@ -188,7 +188,7 @@ export function registerRevokeAll(cli: ReturnType<typeof goke>): void {
   cli
     .command(
       'auth revoke-all',
-      'End every token in the store: all other accessors (status tokens, the host snapshot token, any other token), then the auth/oidc prefix, which ends this session last. Takes a Touch ID prompt. Stops with the session intact if any other token cannot be revoked. Use after a suspected compromise or a restore.',
+      'End every token in the store: all other accessors (status tokens, the host snapshot token, any other token), then the auth/oidc prefix, which ends this session last. Takes a Touch ID prompt. Stops with the session intact if any other token cannot be revoked. It covers the tokens that exist while it runs: do not issue a status token (or sign in) while it runs, because a token issued after its last check can survive it. Use after a suspected compromise or a restore.',
     )
     .example('infra auth revoke-all')
     .action((_options, ctx) => revokeAllAction({}, ctx))

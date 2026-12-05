@@ -28,6 +28,8 @@ function statefulStore(
     lateToken?: boolean
     /** What the lookup-self after the prefix revoke answers, instead of the real state. */
     afterPrefix?: 'unreachable' | 500 | 400
+    /** What a sweep revoke of this accessor answers, instead of revoking it. */
+    sweepReply?: {accessor: string; reply: {status: number; body?: unknown}}
     /** What a direct revoke-self answers, instead of revoking. */
     directRevoke?: 500 | 'unreachable'
   } = {},
@@ -61,6 +63,7 @@ function statefulStore(
         tokens.set(LATE_TOKEN, {accessor: 'acc-late', oidc: false, alive: true})
       }
       if (accessor === options.failAccessor) return {status: 500}
+      if (accessor === options.sweepReply?.accessor) return options.sweepReply.reply
       for (const token of tokens.values()) if (token.accessor === accessor) token.alive = false
       return {status: 204}
     },
@@ -255,6 +258,33 @@ describe('runRevokeAll: a token issued while the sweep runs', () => {
     expect(result.message).toContain('appeared during the sweep')
     expect(h.order).not.toContain('prefix')
     expect(h.session.calls).toEqual(['release'])
+  })
+})
+
+describe('runRevokeAll: the sweep confirms a revoke only by a 2xx or an "invalid accessor" 400', () => {
+  it.each([
+    ['a 404', {status: 404}],
+    ['a 400 that is something else', {status: 400, body: {errors: ['something else']}}],
+    ['a 400 with no body', {status: 400}],
+  ] as const)('stops with the session intact when a revoke answers %s', async (_name, reply) => {
+    const h = harness({sweepReply: {accessor: 'acc-status', reply}})
+    const result = await runRevokeAll(h.deps)
+    expect(result.ok).toBe(false)
+    expect(result.message).toContain('1 of 3')
+    expect(h.order).not.toContain('prefix')
+    expect(h.session.calls).toEqual(['release'])
+  })
+
+  it('counts a token that is already gone ("invalid accessor") as revoked, and goes on', async () => {
+    const h = harness({
+      sweepReply: {
+        accessor: 'acc-status',
+        reply: {status: 400, body: {errors: ['1 error occurred:\n\t* invalid accessor\n\n']}},
+      },
+    })
+    const result = await runRevokeAll(h.deps)
+    expect(result.ok).toBe(true)
+    expect(h.order).toContain('prefix')
   })
 })
 

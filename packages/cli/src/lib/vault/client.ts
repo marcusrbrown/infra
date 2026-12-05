@@ -101,6 +101,8 @@ export interface StoreSession {
   /** The credential, for the one hand-off that needs it (the configure child reads it on stdin). Never printed. */
   token: string
   api: VaultApi
+  /** The same transport with another token, to prove a token just issued before it is handed on. */
+  bind: (token: string) => VaultApi
   /** Set when the status token has 14 days or less left. */
   warning?: string | undefined
 }
@@ -161,7 +163,10 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
       }
       return {ok: false, reason: 'helper', message: `${failure.message} Nothing was sent.`}
     }
-    return {ok: true, session: {kind: 'store', tier: 'operator', token: released.token, api: bind(released.token)}}
+    return {
+      ok: true,
+      session: {kind: 'store', tier: 'operator', token: released.token, api: bind(released.token), bind},
+    }
   }
 
   const home = deps.home ?? homedir()
@@ -198,6 +203,7 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
       tier: 'status',
       token: file.record.token,
       api: bind(file.record.token),
+      bind,
       ...(warning === undefined ? {} : {warning}),
     },
   }

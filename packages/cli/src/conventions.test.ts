@@ -49,6 +49,7 @@ const AGENT_MUTATING_COMMANDS = [
 //   traces reader *      — secret-bearing: mints, lists and revokes reader tokens; installs the gate's backend credentials
 //   vault deploy         — mutating: deploys the secret store stack to a live droplet
 //   vault unseal         — secret-bearing: takes the store's unseal share
+//   vault configure      — secret-bearing: takes the init root token and shows the operator's TOTP seed
 //   agent plugin systematic — mutating: writes FRO_BOT_SYSTEMATIC_CONFIG repository variables across repositories
 //
 // Defense-in-depth (secondary layer — opencode.jsonc `permission: deny`):
@@ -94,6 +95,7 @@ const SENSITIVE_MCP_COMMANDS: readonly string[] = [
   // Vault: mutating / secret-bearing — CLI-only. Only `vault status` is in MCP_ALLOWLIST.
   'vault deploy',
   'vault unseal',
+  'vault configure',
   'cliproxy monitor',
   'cliproxy reset-quota',
   // Agent: mutating — CLI-only. Writes a repository variable for each mapped repository.
@@ -7884,12 +7886,14 @@ describe('vault deploy: workflow inputs are one contract', () => {
 })
 
 describe('vault: the CLI commands are gated like the other sensitive commands', () => {
-  it('exposes only `vault status` over MCP, and keeps `vault deploy` and `vault unseal` CLI-only', () => {
+  it('exposes only `vault status` over MCP, and keeps `vault deploy`, `vault unseal` and `vault configure` CLI-only', () => {
     expect(MCP_ALLOWLIST.has('vault status')).toBe(true)
     expect(MCP_ALLOWLIST.has('vault deploy')).toBe(false)
     expect(MCP_ALLOWLIST.has('vault unseal')).toBe(false)
+    expect(MCP_ALLOWLIST.has('vault configure')).toBe(false)
     expect(SENSITIVE_MCP_COMMANDS).toContain('vault deploy')
     expect(SENSITIVE_MCP_COMMANDS).toContain('vault unseal')
+    expect(SENSITIVE_MCP_COMMANDS).toContain('vault configure')
     expect(SENSITIVE_MCP_COMMANDS).not.toContain('vault status')
   })
 })

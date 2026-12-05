@@ -273,6 +273,11 @@ Commands:
     --dry-run                                    Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow. (default: false)
 
   vault unseal                                   Unseal the secret store with its unseal share. The share is read at a hidden prompt (or from stdin) and sent over HTTPS only.
+  vault configure                                Apply the secret store's configuration from apps/vault/config: auth, policies, SSH roles, host names and login MFA. The first run (--root) also enrols the operator's TOTP and revokes the root token.
+    --root                                       First run: read the init root token at a hidden prompt, apply, show the TOTP seed once on the terminal, then revoke the root token. Also for a root token recovered from the unseal share. (default: false)
+    --rotate-oidc-secret                         Write the OIDC client secret (VAULT_OIDC_CLIENT_SECRET) again even if nothing else changed. OpenBao cannot read it back, so a rotated secret needs this. (default: false)
+    --dry-run                                    Print what would run, with input names and no values, and ask for nothing. (default: false)
+
   status                                         Show status of all deployments
     --json                                       Output a schema-versioned JSON envelope: schemaVersion, generatedAt, and one entry per app with typed observations (id, kind, result, observedAt, source) and facts. The gateway workspace memory status is in facts.workspace.
 

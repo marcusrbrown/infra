@@ -13,7 +13,7 @@ import {
   type FakeSessionOptions,
   type RouteHandler,
 } from '../../lib/vault/__fixtures__/fakes'
-import {loginAction, REDIRECT_URI, runLogin} from './login'
+import {createBrowserOpener, loginAction, REDIRECT_URI, runLogin} from './login'
 
 const NEW_TOKEN = 'hvs.freshly-issued-operator-token-0001'
 const AUTH_URL = 'https://vault.example.test/dex/auth?client_id=openbao&state=state-abc&code_challenge=xyz'
@@ -34,6 +34,8 @@ interface Options {
   env?: Record<string, string>
   listenThrows?: boolean
   openReturns?: boolean
+  /** What a revoke-self of a token issued in error answers. Default 204. */
+  cleanupRevoke?: {status: number} | 'unreachable'
 }
 
 function harness(options: Options = {}) {
@@ -41,13 +43,18 @@ function harness(options: Options = {}) {
     'POST auth/oidc/oidc/auth_url': {status: 200, body: {data: {auth_url: AUTH_URL}}},
     'GET auth/oidc/oidc/callback': {status: 200, body: {auth: {mfa_requirement: MFA_REQUIREMENT}}},
     'POST sys/mfa/validate': {status: 200, body: ISSUED},
-    'POST auth/token/revoke-self': {status: 204},
+    'POST auth/token/revoke-self': () => {
+      if (options.cleanupRevoke === 'unreachable') throw new Error('connection reset')
+      return options.cleanupRevoke ?? {status: 204}
+    },
     ...options.routes,
   })
   const session = fakeSessionStore(options.session)
   const opened: string[] = []
   const prompts: string[] = []
   const listenerCalls: ListenerOptions[] = []
+  const events: string[] = []
+  const armed: string[] = []
   let closed = 0
   let resolveCallback: (result: CallbackResult) => void = () => {}
   const listen = (listenerOptions: ListenerOptions): CallbackListener => {
@@ -58,6 +65,10 @@ function harness(options: Options = {}) {
     })
     return {
       port: listenerOptions.port,
+      arm: state => {
+        events.push('arm')
+        armed.push(state)
+      },
       wait: () => pending,
       close: () => {
         closed += 1
@@ -75,6 +86,7 @@ function harness(options: Options = {}) {
       return 'code' in options ? options.code : '123456'
     },
     openBrowser: async url => {
+      events.push('open')
       opened.push(url)
       const answer = options.callback?.(url) ?? {
         kind: 'callback' as const,
@@ -87,7 +99,7 @@ function harness(options: Options = {}) {
     },
     callbackTimeoutMs: 1000,
   }
-  return {deps, store, session, opened, prompts, listenerCalls, closed: () => closed}
+  return {deps, store, session, opened, prompts, listenerCalls, events, armed, closed: () => closed}
 }
 
 describe('runLogin', () => {
@@ -310,6 +322,86 @@ describe('runLogin', () => {
     expect(h.store.calls.find(call => call.path === 'auth/token/revoke-self')?.token).toBe(NEW_TOKEN)
   })
 
+  it('arms the listener with the sign-in state before the browser opens, so only that callback counts', async () => {
+    const h = harness()
+    await runLogin(h.deps)
+    expect(h.armed).toEqual(['state-abc'])
+    expect(h.events.indexOf('arm')).toBeLessThan(h.events.indexOf('open'))
+  })
+
+  describe('a token issued in error is ended, and the message says so only when that was confirmed', () => {
+    const withoutCodeStep = {'GET auth/oidc/oidc/callback': {status: 200, body: ISSUED}}
+
+    it('says "revoked" after a confirmed revoke (callback token issued without the code step)', async () => {
+      const h = harness({routes: withoutCodeStep})
+      const result = await runLogin(h.deps)
+      expect(result.ok === false && result.message).toContain('The token was revoked and not stored')
+      expect(result.ok === false && result.message).not.toContain('unconfirmed')
+    })
+
+    it.each([[{status: 500}], [{status: 403}], ['unreachable']] as const)(
+      'says "revoke unconfirmed" with the accessor when the cleanup revoke answers %j (token issued without the code step)',
+      async cleanupRevoke => {
+        const h = harness({routes: withoutCodeStep, cleanupRevoke})
+        const result = await runLogin(h.deps)
+        const message = result.ok ? '' : result.message
+        expect(message).toContain('revoke unconfirmed')
+        expect(message).toContain('acc-1')
+        expect(message).toContain('infra auth revoke-all')
+        expect(message).not.toContain('was revoked')
+        expect(message).not.toContain(NEW_TOKEN)
+      },
+    )
+
+    it('says "revoked" after a confirmed revoke when the Keychain refused the token', async () => {
+      const h = harness({session: {save: refusal('keychain-error', 'The Keychain refused the request.')}})
+      const result = await runLogin(h.deps)
+      expect(result.ok === false && result.message).toContain('The new token was revoked')
+    })
+
+    it.each([[{status: 500}], ['unreachable']] as const)(
+      'says "revoke unconfirmed" with the accessor when the cleanup revoke answers %j (Keychain refused)',
+      async cleanupRevoke => {
+        const h = harness({
+          session: {save: refusal('keychain-error', 'The Keychain refused the request.')},
+          cleanupRevoke,
+        })
+        const result = await runLogin(h.deps)
+        const message = result.ok ? '' : result.message
+        expect(message).toContain('revoke unconfirmed')
+        expect(message).toContain('acc-1')
+        expect(message).not.toContain('The new token was revoked')
+        expect(message).toContain('Your previous session is unchanged')
+      },
+    )
+
+    it('says "revoke unconfirmed" when the store issued a token this CLI cannot hold and the revoke fails', async () => {
+      const h = harness({
+        routes: {
+          'POST sys/mfa/validate': {
+            status: 200,
+            body: {auth: {client_token: 'has a space', accessor: 'acc-9', policies: ['operator']}},
+          },
+        },
+        cleanupRevoke: {status: 500},
+      })
+      const result = await runLogin(h.deps)
+      expect(result.ok === false && result.message).toContain('revoke unconfirmed')
+      expect(result.ok === false && result.message).toContain('acc-9')
+      expect(h.session.saved).toEqual([])
+    })
+
+    it('names no accessor when the store sent none, and still does not claim a revoke', async () => {
+      const h = harness({
+        routes: {'GET auth/oidc/oidc/callback': {status: 200, body: {auth: {client_token: NEW_TOKEN}}}},
+        cleanupRevoke: {status: 500},
+      })
+      const result = await runLogin(h.deps)
+      expect(result.ok === false && result.message).toContain('revoke unconfirmed')
+      expect(result.ok === false && result.message).toContain('accessor unknown')
+    })
+  })
+
   it('reports an unreachable store', async () => {
     const h = harness()
     const unreachable: FetchFn = async () => {
@@ -351,5 +443,55 @@ describe('loginAction', () => {
     const {ctx, captured} = createCapturedCtx()
     await expect(loginAction({}, ctx, h.deps)).rejects.toBeInstanceOf(MockProcessExit)
     expect(captured.stderr.join('\n')).toContain('helper says denied')
+  })
+})
+
+function opener(env: Record<string, string | undefined>, found = true) {
+  const spawned: {command: string[]; env: Record<string, string>}[] = []
+  const open = createBrowserOpener({
+    env,
+    which: () => (found ? '/usr/bin/open' : null),
+    spawn: (command, options) => {
+      spawned.push({command, env: options.env})
+    },
+    opener: 'open',
+  })
+  return {open, spawned}
+}
+
+describe('createBrowserOpener: the opener runs with a minimal environment', () => {
+  const secrets = {
+    PATH: '/usr/bin:/bin',
+    HOME: '/Users/op',
+    LANG: 'en_US.UTF-8',
+    VAULT_OIDC_CLIENT_SECRET: 'secret-client-value',
+    AWS_SECRET_ACCESS_KEY: 'aws-secret',
+    GITHUB_TOKEN: 'ghp_secret',
+    SSH_AUTH_SOCK: '/tmp/agent.sock',
+    DIGITALOCEAN_ACCESS_TOKEN: 'do-secret',
+  }
+
+  it('passes PATH, HOME and LANG and nothing else', async () => {
+    const {open, spawned} = opener(secrets)
+    expect(await open('https://vault.example.test/dex/auth?state=s')).toBe(true)
+    expect(spawned).toEqual([
+      {
+        command: ['open', 'https://vault.example.test/dex/auth?state=s'],
+        env: {PATH: '/usr/bin:/bin', HOME: '/Users/op', LANG: 'en_US.UTF-8'},
+      },
+    ])
+  })
+
+  it('leaves LANG out when it is not set, and passes no empty variable', async () => {
+    const {open, spawned} = opener({PATH: '/usr/bin', HOME: '/Users/op', LANG: undefined, VAULT_HOST: 'x'})
+    await open('https://vault.example.test/')
+    expect(spawned[0]?.env).toEqual({PATH: '/usr/bin', HOME: '/Users/op'})
+    expect(Object.keys(spawned[0]?.env ?? {})).not.toContain('LANG')
+  })
+
+  it('reports no launcher when the opener is not found, and spawns nothing', async () => {
+    const {open, spawned} = opener(secrets, false)
+    expect(await open('https://vault.example.test/')).toBe(false)
+    expect(spawned).toEqual([])
   })
 })

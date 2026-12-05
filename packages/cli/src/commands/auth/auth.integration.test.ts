@@ -265,6 +265,7 @@ if (reason === undefined) {
         promptCode: async () => '000000',
         listen: () => ({
           port: 8250,
+          arm: () => {},
           wait: async () => {
             await Bun.sleep(50)
             return {kind: 'timeout' as const}
@@ -330,6 +331,7 @@ if (reason === undefined) {
               promptCode: async () => code,
               listen: () => ({
                 port: 8250,
+                arm: () => {},
                 wait: async () => ({kind: 'callback' as const, state: 'it-state', code: 'dex-code', error: null}),
                 close: () => {},
               }),

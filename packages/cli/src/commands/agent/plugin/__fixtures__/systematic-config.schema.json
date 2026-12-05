@@ -1,0 +1,2950 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "$ref": "#/definitions/__schema0"
+    },
+    "agents": {
+      "$ref": "#/definitions/__schema2"
+    },
+    "categories": {
+      "$ref": "#/definitions/__schema42"
+    },
+    "profiles": {
+      "$ref": "#/definitions/__schema56"
+    },
+    "profile": {
+      "$ref": "#/definitions/__schema69"
+    },
+    "allow_project_profiles": {
+      "$ref": "#/definitions/__schema71"
+    },
+    "search": {
+      "$ref": "#/definitions/__schema72"
+    },
+    "connect": {
+      "$ref": "#/definitions/__schema86"
+    },
+    "council_seats": {
+      "$ref": "#/definitions/__schema98"
+    },
+    "orchestrator_routing_file": {
+      "$ref": "#/definitions/__schema102"
+    },
+    "disabled_skills": {
+      "$ref": "#/definitions/__schema103"
+    },
+    "disabled_agents": {
+      "$ref": "#/definitions/__schema105"
+    },
+    "disabled_commands": {
+      "$ref": "#/definitions/__schema107"
+    },
+    "bootstrap": {
+      "$ref": "#/definitions/__schema109"
+    },
+    "workflow_guard": {
+      "$ref": "#/definitions/__schema115"
+    },
+    "pi_subagents": {
+      "$ref": "#/definitions/__schema117"
+    },
+    "skills_as_commands": {
+      "$ref": "#/definitions/__schema128"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Systematic user configuration file (systematic.json / systematic.jsonc)",
+  "examples": [
+    {
+      "disabled_skills": ["ce:plan"],
+      "bootstrap": {
+        "enabled": false
+      }
+    }
+  ],
+  "$id": "https://fro.bot/systematic/schemas/v3/systematic-config.schema.json",
+  "definitions": {
+    "__schema0": {
+      "description": "JSON Schema URL for IDE autocomplete. The value is informational only — the loader does not fetch or validate against it. Add this to enable IDE schema activation and field-level autocomplete in editors that support JSON Schema (VSCode, Zed, IntelliJ).",
+      "examples": ["https://fro.bot/systematic/schemas/latest/systematic-config.schema.json"],
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema1"
+        }
+      ]
+    },
+    "__schema1": {
+      "type": "string",
+      "format": "uri"
+    },
+    "__schema2": {
+      "default": {},
+      "description": "Per-agent configuration overlays keyed by bundled agent name (bare or qualified category/name). Unknown keys are rejected with a Zod parse error, except that a project config entry under an unknown key is discarded before that check if stripping trust-protected fields leaves it empty. To overlay a user-defined agent, configure it through OpenCode-native config (.opencode/opencode.json) instead. Trust-protected fields (model, variant, skills, permission, opencode, pi) are only valid in user config or OPENCODE_CONFIG_DIR config — a project config setting them has that field ignored with a warning; other fields in the same overlay still apply.",
+      "examples": [
+        {
+          "correctness-reviewer": {
+            "temperature": 0.1
+          }
+        },
+        {
+          "review/correctness-reviewer": {
+            "temperature": 0.1
+          }
+        },
+        {}
+      ],
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema3"
+        }
+      ]
+    },
+    "__schema3": {
+      "type": "object",
+      "properties": {
+        "adversarial-document-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "adversarial-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "agent-native-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "api-contract-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "architecture-strategist": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "best-practices-researcher": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "bug-reproduction-validator": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "cli-readiness-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "code-simplicity-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "coherence-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "connections-researcher": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "correctness-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "councillor": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "data-migrations-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "deployment-verification-agent": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "design-iterator": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "design-lens-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "designer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "explorer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "feasibility-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "fixer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "framework-docs-researcher": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "git-history-analyzer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "issue-intelligence-analyst": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "kieran-typescript-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "learnings-researcher": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "maintainability-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "oracle": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "orchestrator": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "pattern-recognition-specialist": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "performance-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "pr-comment-resolver": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "previous-comments-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "product-lens-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "project-standards-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "reliability-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "repo-research-analyst": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "scope-guardian-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "security-lens-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "security-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "slack-researcher": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "spec-flow-analyzer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "systematic-implementer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "testing-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "design/design-iterator": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "design/designer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "document-review/adversarial-document-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "document-review/coherence-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "document-review/design-lens-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "document-review/feasibility-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "document-review/product-lens-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "document-review/scope-guardian-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "document-review/security-lens-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "research/best-practices-researcher": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "research/connections-researcher": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "research/explorer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "research/framework-docs-researcher": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "research/git-history-analyzer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "research/issue-intelligence-analyst": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "research/learnings-researcher": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "research/repo-research-analyst": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "research/slack-researcher": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "review/adversarial-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "review/agent-native-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "review/api-contract-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "review/architecture-strategist": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "review/cli-readiness-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "review/code-simplicity-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "review/correctness-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "review/councillor": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "review/data-migrations-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "review/deployment-verification-agent": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "review/kieran-typescript-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "review/maintainability-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "review/oracle": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "review/pattern-recognition-specialist": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "review/performance-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "review/previous-comments-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "review/project-standards-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "review/reliability-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "review/security-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "review/testing-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "workflow/bug-reproduction-validator": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "workflow/fixer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "workflow/orchestrator": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "workflow/pr-comment-resolver": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "workflow/spec-flow-analyzer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        },
+        "workflow/systematic-implementer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema4"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "__schema4": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "$ref": "#/definitions/__schema5"
+        },
+        "variant": {
+          "$ref": "#/definitions/__schema8"
+        },
+        "temperature": {
+          "$ref": "#/definitions/__schema10"
+        },
+        "top_p": {
+          "$ref": "#/definitions/__schema12"
+        },
+        "mode": {
+          "$ref": "#/definitions/__schema14"
+        },
+        "color": {
+          "$ref": "#/definitions/__schema16"
+        },
+        "steps": {
+          "$ref": "#/definitions/__schema20"
+        },
+        "hidden": {
+          "$ref": "#/definitions/__schema22"
+        },
+        "disable": {
+          "$ref": "#/definitions/__schema24"
+        },
+        "skills": {
+          "$ref": "#/definitions/__schema25"
+        },
+        "permission": {
+          "$ref": "#/definitions/__schema28"
+        },
+        "opencode": {
+          "$ref": "#/definitions/__schema33"
+        },
+        "pi": {
+          "$ref": "#/definitions/__schema37"
+        }
+      },
+      "additionalProperties": false,
+      "description": "Per-agent configuration overlay",
+      "examples": [
+        {
+          "model": "anthropic/claude-opus-5-5",
+          "temperature": 0.1,
+          "mode": "subagent"
+        },
+        {
+          "opencode": {
+            "model": "anthropic/claude-opus-5-5",
+            "variant": "high"
+          },
+          "pi": {
+            "model": "anthropic/claude-opus-5-5",
+            "thinking": "high"
+          }
+        }
+      ]
+    },
+    "__schema5": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema7"
+        }
+      ]
+    },
+    "__schema6": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\s/]+\\/\\S+$"
+    },
+    "__schema7": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/__schema6"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Model identifier in provider/model format, or null to inherit parent model",
+      "examples": ["anthropic/claude-sonnet-5-5", null]
+    },
+    "__schema8": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema9"
+        }
+      ]
+    },
+    "__schema9": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^\\S+$",
+      "description": "Model variant identifier",
+      "examples": ["v2", "extended"]
+    },
+    "__schema10": {
+      "trust": "any",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema11"
+        }
+      ]
+    },
+    "__schema11": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Sampling temperature (≥0; 0 = deterministic)",
+      "examples": [0.1, 0.7, 0]
+    },
+    "__schema12": {
+      "trust": "any",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema13"
+        }
+      ]
+    },
+    "__schema13": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Nucleus sampling parameter (0 to 1)",
+      "examples": [0.9, 0.1, 1]
+    },
+    "__schema14": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema15"
+        }
+      ]
+    },
+    "__schema15": {
+      "type": "string",
+      "enum": ["subagent", "primary", "all"],
+      "description": "Agent execution mode",
+      "examples": ["subagent", "primary", "all"]
+    },
+    "__schema16": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema17"
+        }
+      ]
+    },
+    "__schema17": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/__schema18"
+        },
+        {
+          "$ref": "#/definitions/__schema19"
+        }
+      ],
+      "description": "Agent color — named token from OpenCode or 6-digit hex color (#RRGGBB)",
+      "examples": ["primary", "#ff6600"]
+    },
+    "__schema18": {
+      "type": "string",
+      "enum": ["primary", "secondary", "accent", "success", "warning", "error", "info"]
+    },
+    "__schema19": {
+      "type": "string",
+      "pattern": "^#[0-9a-fA-F]{6}$"
+    },
+    "__schema20": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema21"
+        }
+      ]
+    },
+    "__schema21": {
+      "type": "integer",
+      "exclusiveMinimum": 0,
+      "maximum": 9007199254740991,
+      "description": "Maximum execution steps (positive integer)",
+      "examples": [10, 50]
+    },
+    "__schema22": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema23"
+        }
+      ]
+    },
+    "__schema23": {
+      "type": "boolean",
+      "description": "Hide agent from UI",
+      "examples": [true, false]
+    },
+    "__schema24": {
+      "type": "boolean",
+      "description": "Disable this agent overlay",
+      "examples": [true, false]
+    },
+    "__schema25": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema27"
+        }
+      ]
+    },
+    "__schema26": {
+      "type": "string",
+      "minLength": 1
+    },
+    "__schema27": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/__schema26"
+      },
+      "description": "Skills enabled for this agent",
+      "examples": [["ce:plan", "ce:review"]]
+    },
+    "__schema28": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema32"
+        }
+      ]
+    },
+    "__schema29": {
+      "type": "string"
+    },
+    "__schema30": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/__schema31"
+        },
+        {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "$ref": "#/definitions/__schema31"
+          }
+        }
+      ]
+    },
+    "__schema31": {
+      "type": "string",
+      "enum": ["ask", "allow", "deny"]
+    },
+    "__schema32": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/definitions/__schema29"
+      },
+      "additionalProperties": {
+        "$ref": "#/definitions/__schema30"
+      },
+      "description": "Permission overrides per tool",
+      "examples": [
+        {
+          "edit": "allow",
+          "bash": {
+            "curl": "allow",
+            "rm": "deny"
+          }
+        }
+      ]
+    },
+    "__schema33": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema36"
+        }
+      ]
+    },
+    "__schema34": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema7"
+        }
+      ]
+    },
+    "__schema35": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema9"
+        }
+      ]
+    },
+    "__schema36": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "$ref": "#/definitions/__schema34"
+        },
+        "variant": {
+          "$ref": "#/definitions/__schema35"
+        }
+      },
+      "additionalProperties": false,
+      "description": "OpenCode-specific routing block. When present, model/variant here override the flat model/variant fields for OpenCode only; the flat fields remain the harness-neutral default and still apply to Pi. `variant` is bound to whichever layer supplies `model`: it is used only from that layer or a more specific one, and is dropped when a more specific layer sets (or nulls) `model` without repeating the variant. A `variant` with no `model` anywhere in the merged overlay is a config-load error raised by the routing resolver, not a parse-time error.",
+      "examples": [
+        {
+          "model": "anthropic/claude-opus-5-5",
+          "variant": "high"
+        },
+        {
+          "model": null
+        }
+      ]
+    },
+    "__schema37": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema41"
+        }
+      ]
+    },
+    "__schema38": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema7"
+        }
+      ]
+    },
+    "__schema39": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema40"
+        }
+      ]
+    },
+    "__schema40": {
+      "type": "string",
+      "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+      "description": "pi-subagents reasoning effort level for exported persona frontmatter",
+      "examples": ["off", "medium", "high"]
+    },
+    "__schema41": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "$ref": "#/definitions/__schema38"
+        },
+        "thinking": {
+          "$ref": "#/definitions/__schema39"
+        }
+      },
+      "additionalProperties": false,
+      "description": "Pi-specific routing block. When present, model/thinking here override the flat model field and the legacy `pi_subagents.<name>.thinking` value for Pi only; the flat model field remains the harness-neutral default and still applies to OpenCode. Unlike OpenCode's `variant`, `thinking` is independent of `model`: it applies to whatever model the delegate ends up running, including one inherited from the parent session, so `thinking` with no `model` anywhere in the merged overlay is valid and never a config-load error.",
+      "examples": [
+        {
+          "model": "anthropic/claude-opus-5-5",
+          "thinking": "high"
+        },
+        {
+          "model": null
+        }
+      ]
+    },
+    "__schema42": {
+      "default": {},
+      "description": "Per-category configuration overlays keyed by category name. Trust-protected fields (model, variant, skills, permission, opencode, pi) are only valid in user config or OPENCODE_CONFIG_DIR config — a project config setting them has that field ignored with a warning; other fields in the same overlay still apply.",
+      "examples": [
+        {
+          "review": {
+            "model": "anthropic/claude-opus-5-5"
+          }
+        },
+        {}
+      ],
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema43"
+        }
+      ]
+    },
+    "__schema43": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "$ref": "#/definitions/__schema44"
+          },
+          "variant": {
+            "$ref": "#/definitions/__schema45"
+          },
+          "temperature": {
+            "$ref": "#/definitions/__schema46"
+          },
+          "top_p": {
+            "$ref": "#/definitions/__schema47"
+          },
+          "mode": {
+            "$ref": "#/definitions/__schema48"
+          },
+          "color": {
+            "$ref": "#/definitions/__schema49"
+          },
+          "steps": {
+            "$ref": "#/definitions/__schema50"
+          },
+          "hidden": {
+            "$ref": "#/definitions/__schema51"
+          },
+          "skills": {
+            "$ref": "#/definitions/__schema52"
+          },
+          "permission": {
+            "$ref": "#/definitions/__schema53"
+          },
+          "opencode": {
+            "$ref": "#/definitions/__schema54"
+          },
+          "pi": {
+            "$ref": "#/definitions/__schema55"
+          }
+        },
+        "additionalProperties": false,
+        "description": "Per-category configuration overlay (same fields as agent minus disable)",
+        "examples": [
+          {
+            "model": "anthropic/claude-opus-5-5",
+            "temperature": 0.1
+          },
+          {
+            "opencode": {
+              "variant": "high"
+            },
+            "pi": {
+              "thinking": "high"
+            }
+          }
+        ]
+      }
+    },
+    "__schema44": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema7"
+        }
+      ]
+    },
+    "__schema45": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema9"
+        }
+      ]
+    },
+    "__schema46": {
+      "trust": "any",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema11"
+        }
+      ]
+    },
+    "__schema47": {
+      "trust": "any",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema13"
+        }
+      ]
+    },
+    "__schema48": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema15"
+        }
+      ]
+    },
+    "__schema49": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema17"
+        }
+      ]
+    },
+    "__schema50": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema21"
+        }
+      ]
+    },
+    "__schema51": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema23"
+        }
+      ]
+    },
+    "__schema52": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema27"
+        }
+      ]
+    },
+    "__schema53": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema32"
+        }
+      ]
+    },
+    "__schema54": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema36"
+        }
+      ]
+    },
+    "__schema55": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema41"
+        }
+      ]
+    },
+    "__schema56": {
+      "default": {},
+      "description": "Named routing-only overlay bundles, selectable by name via the profile field. Valid in user config and OPENCODE_CONFIG_DIR config. A project config may always select a profile, but may only define this field when the user sets allow_project_profiles; a project-defined bundle is advisory and fills only routing the user has not set.",
+      "examples": [
+        {
+          "personal": {
+            "agents": {
+              "correctness-reviewer": {
+                "model": "openai/gpt-6-astra"
+              }
+            }
+          }
+        },
+        {}
+      ],
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema57"
+        }
+      ]
+    },
+    "__schema57": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "agents": {
+            "$ref": "#/definitions/__schema58"
+          },
+          "categories": {
+            "$ref": "#/definitions/__schema67"
+          }
+        },
+        "additionalProperties": false,
+        "description": "A named routing-only overlay bundle. Entries under agents/categories have the same shape as the top-level agents/categories overlays, restricted to routing fields.",
+        "examples": [
+          {
+            "agents": {
+              "fixer": {
+                "model": "anthropic/claude-opus-5-5"
+              }
+            },
+            "categories": {
+              "review": {
+                "pi": {
+                  "thinking": "high"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "__schema58": {
+      "description": "Per-agent routing overlays for this profile, keyed by bundled agent name (bare or qualified category/name), using the same routing-only field set as every profile entry. Unknown keys are rejected with a Zod parse error.",
+      "examples": [
+        {
+          "correctness-reviewer": {
+            "model": "openai/gpt-6-astra"
+          }
+        }
+      ],
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema59"
+        }
+      ]
+    },
+    "__schema59": {
+      "type": "object",
+      "properties": {
+        "adversarial-document-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "adversarial-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "agent-native-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "api-contract-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "architecture-strategist": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "best-practices-researcher": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "bug-reproduction-validator": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "cli-readiness-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "code-simplicity-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "coherence-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "connections-researcher": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "correctness-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "councillor": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "data-migrations-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "deployment-verification-agent": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "design-iterator": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "design-lens-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "designer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "explorer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "feasibility-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "fixer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "framework-docs-researcher": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "git-history-analyzer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "issue-intelligence-analyst": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "kieran-typescript-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "learnings-researcher": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "maintainability-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "oracle": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "orchestrator": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "pattern-recognition-specialist": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "performance-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "pr-comment-resolver": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "previous-comments-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "product-lens-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "project-standards-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "reliability-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "repo-research-analyst": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "scope-guardian-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "security-lens-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "security-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "slack-researcher": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "spec-flow-analyzer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "systematic-implementer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "testing-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "design/design-iterator": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "design/designer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "document-review/adversarial-document-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "document-review/coherence-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "document-review/design-lens-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "document-review/feasibility-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "document-review/product-lens-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "document-review/scope-guardian-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "document-review/security-lens-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "research/best-practices-researcher": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "research/connections-researcher": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "research/explorer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "research/framework-docs-researcher": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "research/git-history-analyzer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "research/issue-intelligence-analyst": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "research/learnings-researcher": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "research/repo-research-analyst": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "research/slack-researcher": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "review/adversarial-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "review/agent-native-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "review/api-contract-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "review/architecture-strategist": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "review/cli-readiness-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "review/code-simplicity-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "review/correctness-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "review/councillor": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "review/data-migrations-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "review/deployment-verification-agent": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "review/kieran-typescript-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "review/maintainability-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "review/oracle": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "review/pattern-recognition-specialist": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "review/performance-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "review/previous-comments-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "review/project-standards-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "review/reliability-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "review/security-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "review/testing-reviewer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "workflow/bug-reproduction-validator": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "workflow/fixer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "workflow/orchestrator": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "workflow/pr-comment-resolver": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "workflow/spec-flow-analyzer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        },
+        "workflow/systematic-implementer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema60"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "__schema60": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "$ref": "#/definitions/__schema61"
+        },
+        "variant": {
+          "$ref": "#/definitions/__schema62"
+        },
+        "temperature": {
+          "$ref": "#/definitions/__schema63"
+        },
+        "top_p": {
+          "$ref": "#/definitions/__schema64"
+        },
+        "opencode": {
+          "$ref": "#/definitions/__schema65"
+        },
+        "pi": {
+          "$ref": "#/definitions/__schema66"
+        }
+      },
+      "additionalProperties": false,
+      "description": "Routing-only overlay fields permitted inside a named profile bundle entry: model, variant, temperature, top_p, and the opencode/pi harness blocks. Non-routing fields (permission, skills, mode, hidden, disable, steps, color) are rejected.",
+      "examples": [
+        {
+          "model": "anthropic/claude-opus-5-5"
+        },
+        {
+          "opencode": {
+            "variant": "high"
+          },
+          "pi": {
+            "thinking": "high"
+          }
+        }
+      ]
+    },
+    "__schema61": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema7"
+        }
+      ]
+    },
+    "__schema62": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema9"
+        }
+      ]
+    },
+    "__schema63": {
+      "trust": "any",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema11"
+        }
+      ]
+    },
+    "__schema64": {
+      "trust": "any",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema13"
+        }
+      ]
+    },
+    "__schema65": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema36"
+        }
+      ]
+    },
+    "__schema66": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema41"
+        }
+      ]
+    },
+    "__schema67": {
+      "description": "Per-category routing overlays for this profile, keyed by category name, using the same routing-only field set as every profile entry.",
+      "examples": [
+        {
+          "review": {
+            "model": "anthropic/claude-opus-5-5"
+          }
+        }
+      ],
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema68"
+        }
+      ]
+    },
+    "__schema68": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string"
+      },
+      "additionalProperties": {
+        "$ref": "#/definitions/__schema60"
+      }
+    },
+    "__schema69": {
+      "description": "Selects a named entry from this source's profiles map as the routing overlay bundle to apply. null explicitly selects the base config (no profile), which still wins over a lower-priority source's selection. Omitting the field entirely defers the decision to a lower-priority source.",
+      "examples": ["personal", null],
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema70"
+        }
+      ]
+    },
+    "__schema70": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "__schema71": {
+      "default": false,
+      "type": "boolean",
+      "description": "Allow a repository's project config to define its own `profiles` map. User-owned only — only valid in user config or OPENCODE_CONFIG_DIR config; a project config setting this field has it ignored (a project cannot grant itself a permission it does not already have). Defaults to false.",
+      "examples": [true, false],
+      "trust": "project-or-higher"
+    },
+    "__schema72": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "$ref": "#/definitions/__schema73"
+        },
+        "allow_project_sources": {
+          "$ref": "#/definitions/__schema74"
+        },
+        "sources": {
+          "$ref": "#/definitions/__schema76"
+        }
+      },
+      "additionalProperties": false,
+      "description": "Search settings. `enabled` and `allow_project_sources` are user-owned: only user config and OPENCODE_CONFIG_DIR config may set them, and a project config that sets either has that field ignored with a warning. A project config may set `sources`. An invalid field or entry is dropped with a warning; the rest of the file still loads.",
+      "examples": [
+        {
+          "enabled": false
+        },
+        {
+          "allow_project_sources": ["~/src/github.com/me/app"],
+          "sources": [
+            {
+              "name": "team-rfcs",
+              "format": "markdown",
+              "roots": ["/srv/rfcs"],
+              "projects": ["~/src/github.com/me/app"]
+            }
+          ]
+        }
+      ]
+    },
+    "__schema73": {
+      "type": "boolean",
+      "description": "Set to false to remove the search tool. Defaults to true when unset. User-owned: only valid in user config or OPENCODE_CONFIG_DIR config.",
+      "examples": [false],
+      "trust": "project-or-higher"
+    },
+    "__schema74": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/__schema75"
+      },
+      "description": "Main repository roots (absolute or `~`-prefixed) whose project config may propose `search.sources`. A project's sources are read only when its main root is listed here; matching is exact, a linked worktree matches its main checkout, and an allowed project covers whatever any of its branches proposes. User-owned: only valid in user config or OPENCODE_CONFIG_DIR config; the lists in both are combined.",
+      "examples": [["~/src/github.com/me/app"]],
+      "trust": "project-or-higher"
+    },
+    "__schema75": {
+      "type": "string",
+      "minLength": 1
+    },
+    "__schema76": {
+      "description": "Opt-in external decision sources for `kind: \"external\"` search: folders of Markdown or Deciduous sync JSON. A project config may propose sources inside its own checkout, but none is read until the user lists that project in `allow_project_sources`. User config may map folders anywhere on disk to projects with `projects`, which every user source must list (at least one project root). An invalid entry is dropped with a warning and its valid siblings stay.",
+      "examples": [
+        [
+          {
+            "name": "team-rfcs",
+            "format": "markdown",
+            "roots": ["docs/rfcs"]
+          }
+        ],
+        [
+          {
+            "name": "decisions",
+            "format": "deciduous",
+            "roots": ["~/src/github.com/me/app/.deciduous/sync"],
+            "projects": ["~/src/github.com/me/app"]
+          }
+        ]
+      ],
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema77"
+        }
+      ]
+    },
+    "__schema77": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "$ref": "#/definitions/__schema78"
+          },
+          "format": {
+            "$ref": "#/definitions/__schema79"
+          },
+          "roots": {
+            "$ref": "#/definitions/__schema80"
+          },
+          "projects": {
+            "$ref": "#/definitions/__schema82"
+          },
+          "exclude": {
+            "$ref": "#/definitions/__schema84"
+          }
+        },
+        "required": ["name", "format", "roots"],
+        "additionalProperties": false,
+        "description": "One opt-in decision source: a name, a format and one or more roots.",
+        "examples": [
+          {
+            "name": "team-rfcs",
+            "format": "markdown",
+            "roots": ["docs/rfcs"]
+          }
+        ]
+      }
+    },
+    "__schema78": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,40}$",
+      "description": "Source name: letters, digits, `-` and `_`, at most 40 characters. Case-sensitive. Search results label the source with it, and a user source with the same name as a project source replaces it when the user source is mapped to the project.",
+      "examples": ["team-rfcs", "ops_runbooks"]
+    },
+    "__schema79": {
+      "type": "string",
+      "enum": ["markdown", "deciduous"],
+      "description": "How the source stores records. `markdown` reads `.md` files under each root; `deciduous` reads Deciduous sync JSON (`nodes/` and `edges/`).",
+      "examples": ["markdown", "deciduous"]
+    },
+    "__schema80": {
+      "minItems": 1,
+      "maxItems": 8,
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/__schema81"
+      },
+      "description": "One to eight folders to read. In a project config each root is a relative path under the checkout (no `.`, no `..`, no dot segment, except `.deciduous/<subfolder>` for a `deciduous` source). In user config each root is an absolute or `~`-prefixed path. Symlinks inside a root are skipped.",
+      "examples": [["docs/rfcs"], ["~/src/wiki/pages", "/srv/runbooks"]]
+    },
+    "__schema81": {
+      "type": "string",
+      "minLength": 1
+    },
+    "__schema82": {
+      "description": "User config only, and required there: at least one absolute or `~`-prefixed main repository root this source applies to. A user source that omits it or leaves it empty is dropped with a warning, so a source can never apply to every project by accident. A project config may not set it.",
+      "examples": [["~/src/github.com/me/app"]],
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema83"
+        }
+      ]
+    },
+    "__schema83": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "__schema84": {
+      "description": "Patterns for files and folders to skip under each root. A pattern with no `/` matches a file or folder name at any depth (`log.md`, `.stryker-tmp`), and a matched folder is skipped with everything below it. A pattern with a `/` is anchored at the root: `drafts/*.md` matches `drafts/a.md` but not `notes/drafts/a.md`. `*` matches any run of characters inside one name, `?` matches one character, and `**` as a whole segment matches any number of folders (`a/**/b`). A trailing `/` is ignored. Matching is case-sensitive. Negation (`!`), character classes (`[ ]`), a leading `/` or `./`, `..`, and backslashes are not supported. A source takes at most 64 patterns of at most 256 characters. An invalid pattern is dropped with a warning that names its position, and the other patterns still apply. Allowed in user and project config.",
+      "examples": [
+        ["log.md", ".stryker-tmp"],
+        ["drafts/*.md", "archive/**/old"]
+      ],
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema85"
+        }
+      ]
+    },
+    "__schema85": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "__schema86": {
+      "type": "object",
+      "properties": {
+        "allow_projects": {
+          "$ref": "#/definitions/__schema87"
+        },
+        "groups": {
+          "$ref": "#/definitions/__schema90"
+        },
+        "pins": {
+          "$ref": "#/definitions/__schema95"
+        }
+      },
+      "additionalProperties": false,
+      "description": "Cross-project connections. User-owned only: valid in user config or OPENCODE_CONFIG_DIR config, and a project config setting it has the whole block ignored with a warning, because a repository cannot grant itself access to other projects. A block with an unknown key or a bad value is unreadable and counts as an empty allow list and no groups.",
+      "examples": [
+        {
+          "allow_projects": ["~/src/github.com/me/app"]
+        },
+        {
+          "allow_projects": ["~/src/github.com/me/app", "~/src/github.com/me/lib"],
+          "groups": {
+            "harness-tools": ["~/src/github.com/me/app"]
+          }
+        },
+        {
+          "allow_projects": []
+        }
+      ],
+      "trust": "project-or-higher"
+    },
+    "__schema87": {
+      "description": "Main repository roots that `ce:connect` may read for contradictions and transferable lessons. Each entry is an absolute or `~`-prefixed path to the root of a repository checkout, not a subdirectory and not a linked worktree. At most 64 entries; an entry that matches no repository is reported by the run and does not widen the list. The lists in user, user.local, custom and custom.local config are merged as a union. Omitted or empty, it allows no project.",
+      "examples": [["~/src/github.com/me/app", "/srv/checkouts/shared-lib"]],
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema88"
+        }
+      ]
+    },
+    "__schema88": {
+      "maxItems": 64,
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/__schema89"
+      }
+    },
+    "__schema89": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "__schema90": {
+      "description": "Named subsets of the allow list that `ce:connect` can be narrowed to with `group:<name>`. A group name is 1 to 64 characters of lowercase letters, digits and hyphens, led by a letter or digit (`^[a-z0-9][a-z0-9-]{0,63}$`). Each group lists at least one and at most 64 members in the same form as an `allow_projects` entry. At most 32 groups per file. A group never adds a project: a member that is not on the allow list stops the run that selects the group. Groups merge by name across user, user.local, custom and custom.local config, and a later file replaces a same-named group whole.",
+      "examples": [
+        {
+          "harness-tools": ["~/src/github.com/me/app", "/srv/checkouts/shared-lib"]
+        }
+      ],
+      "maxProperties": 32,
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema91"
+        }
+      ]
+    },
+    "__schema91": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/definitions/__schema92"
+      },
+      "additionalProperties": {
+        "$ref": "#/definitions/__schema93"
+      }
+    },
+    "__schema92": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"
+    },
+    "__schema93": {
+      "minItems": 1,
+      "maxItems": 64,
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/__schema94"
+      }
+    },
+    "__schema94": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "__schema95": {
+      "description": "Dependency pins that `ce:connect` shows the researcher, so a claim that is true at one version of an upstream and false at another can be checked. Each entry says that `project` pins `upstream` at the value found under `key` in `file`. At `begin` the helper reads that value from the project's working tree and finds every selected allowed checkout whose git `origin` is the upstream. It reads each one's version from the git tag at its HEAD, or reports it as unknown, and gives the researcher one fixed line per pair. A pin never widens the allow list or the selection, and is dropped silently when its project is not selected or no selected checkout matches. At most 64 pins per file. The lists in user, user.local, custom and custom.local config are merged as a union, with an identical pin kept once; entries that name different files for the same project, upstream and key are dropped at run time with a note. The helper states the versions and the researcher judges them: a pin is a hint, not evidence.",
+      "examples": [
+        [
+          {
+            "project": "~/src/github.com/me/app",
+            "upstream": "anomalyco/opencode",
+            "file": "package.json",
+            "key": "dependencies.opencode"
+          }
+        ]
+      ],
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema96"
+        }
+      ]
+    },
+    "__schema96": {
+      "maxItems": 64,
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/__schema97"
+      }
+    },
+    "__schema97": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "The project that pins the upstream, written as an `allow_projects` entry: an absolute or `~`-prefixed path. It must match, exactly as written or by its resolved root, an allow-list entry that the run has selected; any other pin is dropped without a read. A pin never adds a project to the allow list.",
+          "examples": ["~/src/github.com/me/app"]
+        },
+        "upstream": {
+          "type": "string",
+          "description": "The GitHub `owner/repo` of the upstream that the project pins. It matches an allowed checkout whose git `origin` is this repository, ignoring case.",
+          "examples": ["anomalyco/opencode"]
+        },
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^(?!\\/)(?!(?:.*\\/)?\\.\\.(?:\\/|$))[A-Za-z0-9._/-]+$",
+          "description": "The JSON or JSONC file in the project's working tree that holds the pin, as a repo-relative path. Letters, digits, `.`, `_`, `-` and `/` only, at most 256 characters, with no leading slash and no `..` segment (`^(?!\\/)(?!(?:.*\\/)?\\.\\.(?:\\/|$))[A-Za-z0-9._/-]+$`).",
+          "examples": ["package.json"]
+        },
+        "key": {
+          "type": "string",
+          "description": "A dotted path to a string value in the file, such as `dependencies.opencode`. One or more non-empty segments joined by single dots, at most 256 characters, with no control character. An array index is not supported.",
+          "maxLength": 256,
+          "examples": ["dependencies.opencode"]
+        }
+      },
+      "required": ["project", "upstream", "file", "key"],
+      "additionalProperties": false
+    },
+    "__schema98": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/definitions/__schema99"
+      },
+      "additionalProperties": {
+        "$ref": "#/definitions/__schema100"
+      },
+      "description": "Councillor seats for the council procedure, keyed by seat name. Each seat is emitted as a copy of the bundled `councillor` agent with its own model and variant (the variant applies on v2 only; v1 dispatch drops it), so it is read-only like the councillor. A seat name is 1 to 64 characters of lowercase letters, digits and hyphens, led by a letter or digit (`^[a-z0-9][a-z0-9-]{0,63}$`), and must not match any bundled or host agent name: such a name stops the plugin from building its agent plan with an error that names the seat. Seats merge by name across user, user.local, custom and custom.local config, and a later file replaces a same-named seat whole. User-owned only: valid in user config or OPENCODE_CONFIG_DIR config, and a project config setting it has the field ignored with a warning.",
+      "examples": [
+        {
+          "seat-anthropic": {
+            "model": "anthropic/claude-opus-5-5"
+          },
+          "seat-openai": {
+            "model": "openai/gpt-6-astra",
+            "variant": "high"
+          }
+        }
+      ],
+      "trust": "project-or-higher"
+    },
+    "__schema99": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"
+    },
+    "__schema100": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string",
+          "pattern": "^[^/]+\\/[\\s\\S]+$",
+          "description": "The model this seat runs, in `provider/model` form. The seat is a copy of the bundled `councillor` agent that runs on this model, so it keeps the same prompt, permissions and read-only limits.",
+          "examples": ["anthropic/claude-opus-5-5"]
+        },
+        "variant": {
+          "description": "Optional variant of the seat model, such as a reasoning level. Left out, the seat uses the model default. Applied on OpenCode v2 only: on v1 the native `task` dispatch drops the agent variant from the child request, so a v1 seat runs on the model default.",
+          "examples": ["high"],
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema101"
+            }
+          ]
+        }
+      },
+      "required": ["model"],
+      "additionalProperties": false
+    },
+    "__schema101": {
+      "type": "string",
+      "minLength": 1
+    },
+    "__schema102": {
+      "type": "string",
+      "pattern": "^(?:~\\/|\\/|[A-Za-z]:[\\\\/]).+$",
+      "description": "Path to a text file whose contents are appended to the orchestrator prompt, for routing guidance about your own agents. Absolute, or starting with `~/`. A path must be absolute on the platform that runs the plugin, so a drive-letter path is refused on macOS and Linux. Read once when the plugin builds its agent plan, at most 65536 bytes; a file that is missing, is not a regular file or is larger stops the plugin with an error that names the field. The text is sent to the model provider with every request. Ignored while the orchestrator is disabled. User-owned only: a project config setting it has the field ignored with a warning.",
+      "examples": ["~/.config/opencode/routing.md"],
+      "trust": "project-or-higher"
+    },
+    "__schema103": {
+      "default": [],
+      "description": "Array of bundled skill names to disable globally. Unknown skill names are rejected at parse time.",
+      "examples": [["ce:plan", "ce:review"]],
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema104"
+        }
+      ]
+    },
+    "__schema104": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "agent-browser",
+          "agent-native-architecture",
+          "agent-native-audit",
+          "ce:brainstorm",
+          "ce:compound",
+          "ce:compound-refresh",
+          "ce:connect",
+          "ce:ideate",
+          "ce:plan",
+          "ce:review",
+          "ce:review-cleanup",
+          "ce:work",
+          "compound-docs",
+          "deepen-plan",
+          "deploy-docs",
+          "document-review",
+          "frontend-design",
+          "git-clean-gone-branches",
+          "git-commit",
+          "git-commit-push-pr",
+          "git-worktree",
+          "lfg",
+          "onboarding",
+          "orchestrating-subagents",
+          "pr-attachments",
+          "report-bug-ce",
+          "reproduce-bug",
+          "resolve-pr-feedback",
+          "slfg",
+          "test-browser",
+          "test-driven-development",
+          "todos",
+          "using-systematic",
+          "writing-skills",
+          "andrew-kane-gem-writer",
+          "changelog",
+          "claude-permissions-optimizer",
+          "dhh-rails-style",
+          "dspy-ruby",
+          "every-style-editor",
+          "feature-video",
+          "gemini-imagegen",
+          "generate_command",
+          "orchestrating-swarms",
+          "proof",
+          "rclone",
+          "setup",
+          "test-xcode",
+          "todo-create",
+          "todo-resolve",
+          "todo-triage",
+          "writing-systematic-skills"
+        ]
+      }
+    },
+    "__schema105": {
+      "default": [],
+      "description": "Array of bundled agent names (bare or qualified category/name) to disable globally. Unknown agent names are rejected at parse time.",
+      "examples": [["previous-comments-reviewer", "cli-readiness-reviewer"], ["review/security-reviewer"]],
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema106"
+        }
+      ]
+    },
+    "__schema106": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "adversarial-document-reviewer",
+          "adversarial-reviewer",
+          "agent-native-reviewer",
+          "api-contract-reviewer",
+          "architecture-strategist",
+          "best-practices-researcher",
+          "bug-reproduction-validator",
+          "cli-readiness-reviewer",
+          "code-simplicity-reviewer",
+          "coherence-reviewer",
+          "connections-researcher",
+          "correctness-reviewer",
+          "councillor",
+          "data-migrations-reviewer",
+          "deployment-verification-agent",
+          "design-iterator",
+          "design-lens-reviewer",
+          "designer",
+          "explorer",
+          "feasibility-reviewer",
+          "fixer",
+          "framework-docs-researcher",
+          "git-history-analyzer",
+          "issue-intelligence-analyst",
+          "kieran-typescript-reviewer",
+          "learnings-researcher",
+          "maintainability-reviewer",
+          "oracle",
+          "orchestrator",
+          "pattern-recognition-specialist",
+          "performance-reviewer",
+          "pr-comment-resolver",
+          "previous-comments-reviewer",
+          "product-lens-reviewer",
+          "project-standards-reviewer",
+          "reliability-reviewer",
+          "repo-research-analyst",
+          "scope-guardian-reviewer",
+          "security-lens-reviewer",
+          "security-reviewer",
+          "slack-researcher",
+          "spec-flow-analyzer",
+          "systematic-implementer",
+          "testing-reviewer",
+          "design/design-iterator",
+          "design/designer",
+          "document-review/adversarial-document-reviewer",
+          "document-review/coherence-reviewer",
+          "document-review/design-lens-reviewer",
+          "document-review/feasibility-reviewer",
+          "document-review/product-lens-reviewer",
+          "document-review/scope-guardian-reviewer",
+          "document-review/security-lens-reviewer",
+          "research/best-practices-researcher",
+          "research/connections-researcher",
+          "research/explorer",
+          "research/framework-docs-researcher",
+          "research/git-history-analyzer",
+          "research/issue-intelligence-analyst",
+          "research/learnings-researcher",
+          "research/repo-research-analyst",
+          "research/slack-researcher",
+          "review/adversarial-reviewer",
+          "review/agent-native-reviewer",
+          "review/api-contract-reviewer",
+          "review/architecture-strategist",
+          "review/cli-readiness-reviewer",
+          "review/code-simplicity-reviewer",
+          "review/correctness-reviewer",
+          "review/councillor",
+          "review/data-migrations-reviewer",
+          "review/deployment-verification-agent",
+          "review/kieran-typescript-reviewer",
+          "review/maintainability-reviewer",
+          "review/oracle",
+          "review/pattern-recognition-specialist",
+          "review/performance-reviewer",
+          "review/previous-comments-reviewer",
+          "review/project-standards-reviewer",
+          "review/reliability-reviewer",
+          "review/security-reviewer",
+          "review/testing-reviewer",
+          "workflow/bug-reproduction-validator",
+          "workflow/fixer",
+          "workflow/orchestrator",
+          "workflow/pr-comment-resolver",
+          "workflow/spec-flow-analyzer",
+          "workflow/systematic-implementer",
+          "ankane-readme-writer",
+          "cli-agent-readiness-reviewer",
+          "data-integrity-guardian",
+          "data-migration-expert",
+          "design-implementation-reviewer",
+          "design/design-implementation-reviewer",
+          "design/figma-design-sync",
+          "dhh-rails-reviewer",
+          "docs/ankane-readme-writer",
+          "figma-design-sync",
+          "julik-frontend-races-reviewer",
+          "kieran-python-reviewer",
+          "kieran-rails-reviewer",
+          "lint",
+          "performance-oracle",
+          "review/cli-agent-readiness-reviewer",
+          "review/data-integrity-guardian",
+          "review/data-migration-expert",
+          "review/dhh-rails-reviewer",
+          "review/julik-frontend-races-reviewer",
+          "review/kieran-python-reviewer",
+          "review/kieran-rails-reviewer",
+          "review/performance-oracle",
+          "review/schema-drift-detector",
+          "review/security-sentinel",
+          "schema-drift-detector",
+          "security-sentinel",
+          "workflow/lint"
+        ]
+      }
+    },
+    "__schema107": {
+      "default": [],
+      "description": "Array of command names to disable globally",
+      "examples": [["deprecated-migration-helper"]],
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema108"
+        }
+      ]
+    },
+    "__schema108": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "__schema109": {
+      "default": {
+        "enabled": true
+      },
+      "examples": [
+        {
+          "enabled": true
+        },
+        {
+          "enabled": false,
+          "file": ".opencode/custom-prompt.md"
+        }
+      ],
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema110"
+        }
+      ]
+    },
+    "__schema110": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "$ref": "#/definitions/__schema111"
+        },
+        "file": {
+          "$ref": "#/definitions/__schema113"
+        }
+      },
+      "additionalProperties": false,
+      "description": "Bootstrap prompt configuration",
+      "examples": [
+        {
+          "enabled": true
+        },
+        {
+          "enabled": false
+        }
+      ]
+    },
+    "__schema111": {
+      "default": true,
+      "description": "Enable bootstrap prompt injection into every conversation",
+      "examples": [true, false],
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema112"
+        }
+      ]
+    },
+    "__schema112": {
+      "type": "boolean"
+    },
+    "__schema113": {
+      "description": "Path to a custom bootstrap prompt file",
+      "examples": ["~/.config/opencode/bootstrap.md"],
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema114"
+        }
+      ]
+    },
+    "__schema114": {
+      "type": "string"
+    },
+    "__schema115": {
+      "description": "Removed. The workflow guard no longer exists, so this setting has no effect and is ignored. Delete it from your config to silence the warning it triggers.",
+      "deprecated": true,
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema116"
+        }
+      ]
+    },
+    "__schema116": {},
+    "__schema117": {
+      "default": {
+        "categories": {},
+        "agents": {}
+      },
+      "description": "Pi-native pi-subagents export field overlays (thinking, max_turns, tools, skills). Category values apply first; per-agent values override. No model field — model stays in the categories/agents overlay.",
+      "examples": [
+        {
+          "categories": {
+            "research": {
+              "thinking": "high"
+            }
+          },
+          "agents": {
+            "repo-research-analyst": {
+              "max_turns": 10
+            }
+          }
+        }
+      ],
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema118"
+        }
+      ]
+    },
+    "__schema118": {
+      "type": "object",
+      "properties": {
+        "categories": {
+          "default": {},
+          "description": "Per-category pi-subagents export overlays keyed by category name",
+          "examples": [
+            {
+              "research": {
+                "thinking": "high"
+              }
+            },
+            {}
+          ],
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema119"
+            }
+          ]
+        },
+        "agents": {
+          "default": {},
+          "description": "Per-agent pi-subagents export overlays keyed by bundled agent name",
+          "examples": [
+            {
+              "repo-research-analyst": {
+                "max_turns": 10
+              }
+            },
+            {}
+          ],
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema127"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "__schema119": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string"
+      },
+      "additionalProperties": {
+        "description": "Per-category pi-subagents export overlay (Pi-native fields only; no model)",
+        "examples": [
+          {
+            "thinking": "medium"
+          }
+        ],
+        "allOf": [
+          {
+            "$ref": "#/definitions/__schema126"
+          }
+        ]
+      }
+    },
+    "__schema120": {
+      "trust": "project-or-higher",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema40"
+        }
+      ]
+    },
+    "__schema121": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "pi-subagents maximum turns for a delegated persona (0 = unlimited)",
+      "examples": [0, 10, 25],
+      "trust": "any"
+    },
+    "__schema122": {
+      "type": "string",
+      "minLength": 1,
+      "description": "pi-subagents comma-selector tool string (built-ins, */all/none, or extension selectors)",
+      "examples": ["*", "read,grep,glob", "none"],
+      "trust": "project-or-higher"
+    },
+    "__schema123": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/__schema124"
+        },
+        {
+          "$ref": "#/definitions/__schema125"
+        }
+      ],
+      "description": "pi-subagents skills selector: true (all) or a comma-separated list of skill names",
+      "examples": [true, "ce:plan,ce:review"],
+      "trust": "project-or-higher"
+    },
+    "__schema124": {
+      "type": "boolean",
+      "const": true
+    },
+    "__schema125": {
+      "type": "string",
+      "minLength": 1
+    },
+    "__schema126": {
+      "type": "object",
+      "properties": {
+        "thinking": {
+          "$ref": "#/definitions/__schema120"
+        },
+        "max_turns": {
+          "$ref": "#/definitions/__schema121"
+        },
+        "tools": {
+          "$ref": "#/definitions/__schema122"
+        },
+        "skills": {
+          "$ref": "#/definitions/__schema123"
+        }
+      },
+      "additionalProperties": false,
+      "description": "Per-agent pi-subagents export overlay (Pi-native fields only; no model)",
+      "examples": [
+        {
+          "thinking": "high",
+          "max_turns": 10
+        }
+      ]
+    },
+    "__schema127": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string"
+      },
+      "additionalProperties": {
+        "$ref": "#/definitions/__schema126"
+      }
+    },
+    "__schema128": {
+      "default": true,
+      "description": "Register skills discovered from user/project skill directories (OpenCode config and other agent-harness-standard locations) as slash commands. Default true.",
+      "examples": [true, false],
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema129"
+        }
+      ]
+    },
+    "__schema129": {
+      "type": "boolean"
+    }
+  }
+}

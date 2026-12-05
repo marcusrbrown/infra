@@ -268,7 +268,7 @@ sequenceDiagram
 
 ### Phase A: Interim hardening
 
-- [ ] **Unit 1: Stop nested Bun children loading `.env`**
+- [x] **Unit 1: Stop nested Bun children loading `.env`**
 
 **Goal:** Every `--local` deploy gets only its allowlisted env, matching what #2213 did for dashboard.
 
@@ -336,7 +336,7 @@ sequenceDiagram
 
 ### Phase C: The store
 
-- [ ] **Unit 3a: `apps/vault` store app (provision, compose, deploy, commands)**
+- [x] **Unit 3a: `apps/vault` store app (provision, compose, deploy, commands)**
 
 **Goal:** A deployable store droplet that follows the traces and broker app conventions.
 
@@ -515,7 +515,7 @@ sequenceDiagram
 
 ### Phase D: CLI sign-in and tiers
 
-- [ ] **Unit 6: Touch ID helper and Keychain session store**
+- [x] **Unit 6: Touch ID helper and Keychain session store**
 
 **Goal:** A session is released only after Touch ID, and only to the calling `infra` invocation.
 

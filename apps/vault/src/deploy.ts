@@ -10,12 +10,14 @@
 //   2. verify the volume is mounted and carries the sentinel, and that every data directory has its owner and mode.
 //      A missing volume stops the run: nothing is written to the host
 //   3. write the compose file, the three service configs and the `.env` (the secrets travel over stdin only)
-//   4. start OpenBao and Dex (`docker compose up -d`, no edge profile), then read the store state on the loopback
-//   5. recreate Dex, and Caddy when it runs, if their config changed. An OpenBao config change is NOT applied: a
-//      restart seals the store, so the deploy says so and leaves the restart to the operator
-//   6. start Caddy (the `edge` profile) only when the store is initialised. Before init the cloud firewall holds 443
-//      closed and Caddy stays down
-//   7. prune unused images (a failure only warns), read the state again, and check the public route answers as OpenBao
+//   4. recreate Dex first when its config is newer than the running container (a crash-looping Dex fails the health
+//      wait of a plain start), then start OpenBao and Dex (`docker compose up -d`, no edge profile), then read the store
+//      state on the loopback. An OpenBao config change is NOT applied: a restart seals the store, so the deploy says
+//      so and leaves the restart to the operator
+//   5. start Caddy (the `edge` profile) only when the store is proven initialised, and recreate it if its config
+//      changed. When the store is uninitialised, or its state cannot be read, a Caddy that already runs is stopped and
+//      removed and the deploy proves nothing publishes 443 (`stopEdge`); a state that cannot be read then fails the run
+//   6. prune unused images (a failure only warns), read the state again, and check the public route answers as OpenBao
 //
 // A restart of OpenBao (an image bump changes its compose definition) leaves the store sealed. The deploy reports it
 // and succeeds: unsealing needs the operator's share, which the deploy never holds.
@@ -31,7 +33,7 @@
 
 import type {MaterializedIdentity} from '@marcusrbrown/infra-shared/server/droplet-helpers'
 import type {EnvLike, StackSecrets} from './inputs'
-import type {ControlDir, Runner} from './remote'
+import type {ControlDir, RemoteExec, Runner} from './remote'
 import type {StoreState} from './stack'
 
 import {existsSync} from 'node:fs'
@@ -46,6 +48,7 @@ import {
   configPending,
   loadStackFiles,
   probeStoreState,
+  stopEdge,
   syncStack,
   verifyDataDirs,
   verifyVolume,
@@ -206,6 +209,17 @@ async function checkPublicRoute(host: string, deps: DeployDeps): Promise<void> {
   )
 }
 
+/** Fail closed on an unreadable store state: the probe's own error is the one the caller sees, so a failed stop is logged. */
+async function stopEdgeOrWarn(exec: RemoteExec, log: DeployDeps['log']): Promise<void> {
+  try {
+    await stopEdge(exec)
+  } catch (stopError) {
+    log(
+      `The edge could not be stopped (check that nothing publishes 443): ${stopError instanceof Error ? stopError.message : String(stopError)}`,
+    )
+  }
+}
+
 /**
  * Deploys the store stack. Inputs are validated before any SSH argv exists; then the shared connection and the steps in
  * the file header run in order.
@@ -230,15 +244,26 @@ export async function deploy(options: {env?: EnvLike; deps?: Partial<DeployDeps>
 
       // What a service still has to pick up is read from the host, never from what this run wrote: a run that installed
       // a file and stopped before recreating leaves the file installed, and the retry writes nothing.
-      log('Starting OpenBao and Dex')
-      await composeUp(exec, {edge: false})
+      // A Dex that crash-loops on a bad config fails the `--wait` of a plain `up`, so a pending Dex config is applied
+      // first: the recreation waits for the healthy container the new file produces.
       if (await configPending(exec, 'dex')) {
         log('dex.yaml is newer than the running Dex: recreating Dex')
         await composeUp(exec, {edge: false, recreate: 'dex'})
       }
+      log('Starting OpenBao and Dex')
+      await composeUp(exec, {edge: false})
       const openbaoConfigPending = await configPending(exec, 'openbao')
 
-      let state = await probeStoreState(exec)
+      // Caddy is the only public service. A start without the `edge` profile does not stop one that already runs, so
+      // whenever the store is not proven initialised, the edge is stopped and removed here: the unauthenticated init
+      // endpoint must never sit behind a public route.
+      let state: StoreState
+      try {
+        state = await probeStoreState(exec)
+      } catch (error) {
+        await stopEdgeOrWarn(exec, log)
+        throw error
+      }
       const edgeStarted = state !== 'uninitialized'
       if (edgeStarted) {
         log('Starting Caddy (the edge profile)')
@@ -248,7 +273,8 @@ export async function deploy(options: {env?: EnvLike; deps?: Partial<DeployDeps>
           await composeUp(exec, {edge: true, recreate: 'caddy'})
         }
       } else {
-        log('The store is not initialised: Caddy stays down. Run provisioning to initialise it before 443 opens.')
+        await stopEdge(exec)
+        log('The store is not initialised: Caddy is down. Run provisioning to initialise it before 443 opens.')
       }
 
       try {

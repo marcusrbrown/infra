@@ -40,6 +40,8 @@ interface HostOptions {
   failOnce?: string[]
   /** Caddy is already running from an earlier deploy. A fresh start of it reads the installed file. Default: true. */
   caddyRunning?: boolean
+  /** Dex crash-loops on its installed config until it is recreated: a plain `up --wait` fails on it. */
+  dexUnhealthy?: boolean
 }
 
 const SERVICE_OF_FILE: Record<string, VaultService> = {
@@ -56,6 +58,7 @@ function fakeHost(options: HostOptions = {}) {
   /** Services whose config file was installed after they last started: what `docker inspect` and `stat` would show. */
   const pending = new Set<VaultService>()
   let caddyRunning = options.caddyRunning ?? true
+  let dexUnhealthy = options.dexUnhealthy ?? false
   const run: Runner = async (argv, runOptions) => {
     const script = String(argv.at(-1))
     calls.push({script, argv, stdin: runOptions?.stdin})
@@ -79,7 +82,11 @@ function fakeHost(options: HostOptions = {}) {
     }
     if (script.includes('# vault-step:compose-up')) {
       const recreated = /--force-recreate --no-deps (\w+)/.exec(script)?.[1] as VaultService | undefined
+      if (recreated === undefined && dexUnhealthy) {
+        return {exitCode: 1, stdout: '', stderr: 'dex is unhealthy'}
+      }
       if (recreated !== undefined) pending.delete(recreated)
+      if (recreated === 'dex') dexUnhealthy = false
       if (script.includes('--profile edge') && !caddyRunning) {
         caddyRunning = true
         pending.delete('caddy')
@@ -98,6 +105,11 @@ function fakeHost(options: HostOptions = {}) {
         `${JSON.stringify({initialized: state !== 'uninitialized', sealed: state !== 'unsealed'})}\nVAULT_STATE_BODY\n`,
       )
     }
+    if (script.includes('# vault-step:edge-stop')) {
+      caddyRunning = false
+      pending.delete('caddy')
+      return ok('VAULT_EDGE_DOWN\n')
+    }
     if (script.includes('# vault-step:prune')) {
       return options.prune === 'fail' ? {exitCode: 1, stdout: '', stderr: 'prune failed'} : ok('VAULT_PRUNED\n')
     }
@@ -107,12 +119,13 @@ function fakeHost(options: HostOptions = {}) {
   const restart = (service: VaultService): void => {
     pending.delete(service)
   }
-  return {run, calls, restart}
+  return {run, calls, restart, isCaddyRunning: () => caddyRunning}
 }
 
 interface Harness {
   deps: Partial<DeployDeps>
   restart: (service: VaultService) => void
+  isCaddyRunning: () => boolean
   calls: Call[]
   logs: string[]
   fetched: string[]
@@ -120,7 +133,7 @@ interface Harness {
 }
 
 function harness(options: HostOptions & {fetch?: (url: string) => Promise<Response>} = {}): Harness {
-  const {run, calls, restart} = fakeHost(options)
+  const {run, calls, restart, isCaddyRunning} = fakeHost(options)
   const logs: string[] = []
   const fetched: string[] = []
   const events: string[] = []
@@ -143,7 +156,7 @@ function harness(options: HostOptions & {fetch?: (url: string) => Promise<Respon
     makeControlDir: () => ({path: '/tmp/vt-cm-test', cleanup: () => events.push('control-cleanup')}),
     knownHostsFile: undefined,
   }
-  return {deps, restart, calls, logs, fetched, events}
+  return {deps, restart, isCaddyRunning, calls, logs, fetched, events}
 }
 
 const steps = (calls: readonly Call[]): string[] =>
@@ -271,8 +284,8 @@ describe('deploy: order and gates', () => {
       'file:/opt/vault/config/dex.yaml',
       'file:/opt/vault/config/Caddyfile',
       'file:/opt/vault/.env',
-      'compose-up',
       'config-state:dex',
+      'compose-up',
       'config-state:openbao',
       'store-state',
       'compose-up',
@@ -368,6 +381,45 @@ describe('deploy: the store state decides what is public', () => {
     expect(h.logs.join('\n')).toContain('not initialised')
   })
 
+  it('stops and removes a Caddy that already runs while the store is uninitialised, and does not start it', async () => {
+    const h = harness({states: ['uninitialized', 'uninitialized'], caddyRunning: true})
+    const result = await deploy({env: ENV, deps: h.deps})
+
+    const order = steps(h.calls)
+    expect(order).toContain('edge-stop')
+    expect(order.indexOf('edge-stop')).toBeGreaterThan(order.indexOf('store-state'))
+    const stop = h.calls.find(call => call.script.includes('# vault-step:edge-stop'))
+    expect(stop?.script).toContain('rm -sf caddy')
+    expect(stop?.script).toContain('publish=443')
+    expect(h.isCaddyRunning()).toBe(false)
+    expect(h.calls.some(call => call.script.includes('--profile edge') && call.script.includes('up -d'))).toBe(false)
+    expect(h.fetched).toEqual([])
+    expect(result).toMatchObject({state: 'uninitialized', edgeStarted: false})
+  })
+
+  it('stops a Caddy that already runs when the store state cannot be read, then fails the deploy', async () => {
+    const h = harness({states: ['sealed', 'sealed'], caddyRunning: true, failOnce: ['store-state']})
+    await expect(deploy({env: ENV, deps: h.deps})).rejects.toThrow('read the store state failed')
+
+    const order = steps(h.calls)
+    expect(order.indexOf('edge-stop')).toBeGreaterThan(order.indexOf('store-state'))
+    expect(h.isCaddyRunning()).toBe(false)
+    expect(h.calls.some(call => call.script.includes('--profile edge') && call.script.includes('up -d'))).toBe(false)
+  })
+
+  it('stops Caddy when the store answers with something that proves no state, then fails the deploy', async () => {
+    const h = harness({caddyRunning: true})
+    const inner = h.deps.run
+    if (inner === undefined) throw new Error('no runner')
+    const run: typeof inner = async (argv, options) => {
+      const script = String(argv.at(-1))
+      if (script.includes('# vault-step:store-state')) return ok('{"initialized":true}\nVAULT_STATE_BODY\n')
+      return inner(argv, options)
+    }
+    await expect(deploy({env: ENV, deps: {...h.deps, run}})).rejects.toThrow('unrecognised store state')
+    expect(h.isCaddyRunning()).toBe(false)
+  })
+
   it('reports a sealed store with the way to unseal it, and still succeeds', async () => {
     const h = harness({states: ['sealed', 'sealed']})
     const result = await deploy({env: ENV, deps: h.deps})
@@ -390,6 +442,16 @@ describe('deploy: changed files and restarts', () => {
     const recreations = h.calls.filter(call => call.script.includes('--force-recreate'))
     expect(recreations).toHaveLength(1)
     expect(recreations[0]?.script).toContain('--force-recreate --no-deps dex')
+  })
+
+  it('recreates a Dex whose config is pending before it waits for its health, and succeeds once it is healthy', async () => {
+    const h = harness({states: ['sealed', 'sealed'], changed: ['dex.yaml'], dexUnhealthy: true})
+    await expect(deploy({env: ENV, deps: h.deps})).resolves.toMatchObject({state: 'sealed'})
+
+    const ups = h.calls.filter(call => call.script.includes('# vault-step:compose-up'))
+    expect(ups[0]?.script).toContain('--force-recreate --no-deps dex')
+    expect(ups[1]?.script).not.toContain('--force-recreate')
+    expect(steps(h.calls).indexOf('config-state:dex')).toBeLessThan(steps(h.calls).indexOf('compose-up'))
   })
 
   it('recreates Caddy when its config changed and the store is initialised', async () => {
@@ -441,8 +503,8 @@ describe('deploy: a retry applies what an earlier run installed', () => {
     calls.filter(call => call.script.includes(`--force-recreate --no-deps ${service}`)).length
 
   it('recreates Dex on the retry, with unchanged files, when the first run failed after installing dex.yaml', async () => {
-    const h = harness({states: ['sealed', 'sealed'], changed: ['dex.yaml'], failOnce: ['compose-up']})
-    await expect(deploy({env: ENV, deps: h.deps})).rejects.toThrow('start the stack failed')
+    const h = harness({states: ['sealed', 'sealed'], changed: ['dex.yaml'], failOnce: ['config-state:dex']})
+    await expect(deploy({env: ENV, deps: h.deps})).rejects.toThrow('read the dex config state failed')
     expect(recreations(h.calls, 'dex')).toBe(0)
 
     const first = h.calls.length
@@ -454,8 +516,8 @@ describe('deploy: a retry applies what an earlier run installed', () => {
   })
 
   it('recreates Caddy on the retry when the first run failed between installing the Caddyfile and recreating Caddy', async () => {
-    const h = harness({states: ['sealed', 'sealed'], changed: ['Caddyfile'], failOnce: ['store-state']})
-    await expect(deploy({env: ENV, deps: h.deps})).rejects.toThrow('read the store state failed')
+    const h = harness({states: ['sealed', 'sealed'], changed: ['Caddyfile'], failOnce: ['config-state:caddy']})
+    await expect(deploy({env: ENV, deps: h.deps})).rejects.toThrow('read the caddy config state failed')
     expect(recreations(h.calls, 'caddy')).toBe(0)
 
     const first = h.calls.length

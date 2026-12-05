@@ -3,7 +3,9 @@
 // The apply talks to OpenBao through one injected function, and this is what the tests put behind it. It keeps the
 // configuration the apply writes and answers reads the way OpenBao does, so a second run can be compared with the first.
 //
-// SHAPES: modelled on the calls the proof of concept recorded (apps/vault/config/ and
+// SHAPES: the answers whose fields the apply compares are built on templates taken from `openbao/*.json`, which a
+// REAL local OpenBao 2.7.3 answered (see record-openbao.ts), and `fake-openbao.test.ts` checks the stand-in against
+// those recordings. What remains modelled, from the proof of concept's calls (apps/vault/config/ and
 // docs/solutions/best-practices/openbao-dex-signin-poc-2026-12-04.md: the MFA requirement, `sys/audit`, the 400 for an
 // entity that already has a TOTP secret, the `otpauth` URL) and on the OpenBao 2.x API documentation for the rest.
 // They are NOT recordings of a live 2.7.3 store. Where it matters the read side differs from the write side the way
@@ -11,6 +13,9 @@
 // tests (configure.integration.test.ts) are what check these shapes against a real store.
 
 import type {BaoApi, BaoMethod, BaoReply} from '../configure'
+
+import {readFileSync} from 'node:fs'
+import {join} from 'node:path'
 
 type Rec = Record<string, unknown>
 
@@ -22,20 +27,46 @@ export interface RecordedRequest {
 
 const SECRET_SEED = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
 
+const RECORDINGS = ['first-root-run', 'operator-run', 'recovered-root-run'] as const
+
+const normalise = (path: string): string => path.replace(/^(identity\/mfa\/method\/totp)\/[\da-f-]{36}$/, '$1/:id')
+
+/** `data` of every recorded 200 answer, by `METHOD path`. A later recording replaces an earlier one. */
+const TEMPLATES = new Map<string, Rec>()
+for (const name of RECORDINGS) {
+  const file = join(import.meta.dir, 'openbao', `${name}.json`)
+  const recorded = JSON.parse(readFileSync(file, 'utf8')) as {
+    exchanges: {method: string; path: string; status: number; body: {data?: unknown} | null}[]
+  }
+  for (const exchange of recorded.exchanges) {
+    const data = exchange.body?.data
+    if (exchange.status === 200 && typeof data === 'object' && data !== null) {
+      TEMPLATES.set(`${exchange.method} ${normalise(exchange.path)}`, data as Rec)
+    }
+  }
+}
+
+/** What a real OpenBao returned for this request, to build the stand-in's answer on. Throws when nothing was recorded. */
+function template(method: string, path: string): Rec {
+  const found = TEMPLATES.get(`${method} ${normalise(path)}`)
+  if (found === undefined) throw new Error(`no recorded answer for ${method} ${path}: record again`)
+  return structuredClone(found)
+}
+
+/** The read side of a stored item: the recorded fields (the ones the apply never wrote), then what it wrote, with durations as seconds. */
+function readBack(path: string, stored: Rec): Rec {
+  const out = template('GET', path)
+  for (const [key, value] of Object.entries(stored)) {
+    out[key] = /(?:^|_)(?:ttl|duration)$/.test(key) && typeof value === 'string' ? seconds(value) : value
+  }
+  return out
+}
+
 /** What OpenBao reports for a duration it was given as `5m`: seconds. */
 function seconds(value: string): number {
   const match = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/.exec(value)
   if (match === null || value === '') return Number(value)
   return Number(match[1] ?? 0) * 3600 + Number(match[2] ?? 0) * 60 + Number(match[3] ?? 0)
-}
-
-/** The read side of a stored role: durations as seconds, plus fields the apply never wrote. */
-function readBack(stored: Rec): Rec {
-  const out: Rec = {token_bound_cidrs: [], token_num_uses: 0, token_period: 0}
-  for (const [key, value] of Object.entries(stored)) {
-    out[key] = /(?:^|_)(?:ttl|duration)$/.test(key) && typeof value === 'string' ? seconds(value) : value
-  }
-  return out
 }
 
 export interface FakeOptions {
@@ -109,9 +140,13 @@ export class FakeOpenBao {
   }
 
   private nextId = 0
-  private id(prefix: string): string {
+  private id(prefix: string, kind: 'accessor' | 'uuid' = 'uuid'): string {
     this.nextId += 1
-    return `${prefix}-${String(this.nextId).padStart(8, '0')}`
+    const n = String(this.nextId)
+    // A mount accessor is `<type>_<8 hex>`; every other ID is a UUID, as OpenBao's are.
+    return kind === 'accessor'
+      ? `${prefix}_${n.padStart(8, '0')}`
+      : `${n.padStart(8, '0')}-0000-4000-8000-${n.padStart(12, '0')}`
   }
 
   issue(kind: 'root' | 'operator'): void {
@@ -149,7 +184,10 @@ export class FakeOpenBao {
     const missing: BaoReply = {status: 404, body: {errors: []}}
 
     if (path === 'auth/token/lookup-self') {
-      return ok({policies: this.tokenKind === 'root' ? ['root'] : ['default', 'operator'], display_name: 'token'})
+      return ok({
+        ...template('GET', 'auth/token/lookup-self'),
+        policies: this.tokenKind === 'root' ? ['root'] : ['default', 'operator'],
+      })
     }
     if (path === 'auth/token/revoke-self') {
       if (!this.revokeIsIneffective) this.tokenRevoked = true
@@ -181,7 +219,7 @@ export class FakeOpenBao {
     if (authMount !== null && method === 'POST') {
       this.authMounts.set(`${authMount[1]}/`, {
         type: String(input.type),
-        accessor: this.id(`auth_${String(input.type)}`),
+        accessor: this.id(`auth_${String(input.type)}`, 'accessor'),
       })
       return empty
     }
@@ -190,7 +228,7 @@ export class FakeOpenBao {
       this.mounts.set(`${mount[1]}/`, {
         type: String(input.type),
         options: (input.options ?? {}) as Rec,
-        accessor: this.id(String(input.type)),
+        accessor: this.id(String(input.type), 'accessor'),
       })
       return empty
     }
@@ -208,33 +246,29 @@ export class FakeOpenBao {
 
     if (path === 'auth/oidc/config') {
       if (method === 'GET') {
-        return ok({
-          oidc_discovery_url: '',
-          oidc_client_id: '',
-          default_role: '',
-          bound_issuer: '',
-          jwks_url: '',
-          ...this.oidcConfig,
-          // The client secret is write-only.
-          oidc_client_secret: undefined,
-        })
+        // Recorded: an unconfigured mount answers 404, and the client secret is never returned.
+        if (this.oidcConfig === undefined) return missing
+        const {oidc_client_secret: _secret, ...readable} = this.oidcConfig
+        return ok({...template('GET', path), ...readable})
       }
       this.oidcConfig = {...input}
       return empty
     }
     if (path === 'auth/oidc/role/operator') {
-      if (method === 'GET') return this.oidcRole === undefined ? missing : ok(readBack(this.oidcRole))
+      if (method === 'GET') return this.oidcRole === undefined ? missing : ok(readBack(path, this.oidcRole))
       this.oidcRole = {...input}
       return empty
     }
 
     if (path === 'identity/mfa/method/totp') {
       if (method === 'LIST') {
-        return this.totpMethods.size === 0 ? missing : ok({keys: [...this.totpMethods.keys()]})
+        return this.totpMethods.size === 0
+          ? missing
+          : ok({keys: [...this.totpMethods.keys()], key_info: Object.fromEntries(this.totpMethods)})
       }
       const methodId = this.id('method')
       const {method_name: name, ...rest} = input
-      this.totpMethods.set(methodId, {id: methodId, name, type: 'totp', ...rest})
+      this.totpMethods.set(methodId, {...template('GET', 'identity/mfa/method/totp/:id'), id: methodId, name, ...rest})
       return ok({method_id: methodId})
     }
     const totp = /^identity\/mfa\/method\/totp\/([^/]+)$/.exec(path)
@@ -249,11 +283,25 @@ export class FakeOpenBao {
     if (path === 'identity/mfa/method/totp/admin-generate') {
       if (this.generateReply !== undefined) return this.generateReply
       if (this.totpEnrolled) {
-        return {status: 400, body: {errors: ['entity already has a secret for MFA method "operator-totp"']}}
+        // Recorded from OpenBao 2.7.3: not an error. A 200 with no data and a warning.
+        return {
+          status: 200,
+          body: {
+            request_id: 'r',
+            lease_id: '',
+            renewable: false,
+            lease_duration: 0,
+            data: null,
+            wrap_info: null,
+            warnings: ['Entity already has a secret for MFA method "operator-totp"'],
+            auth: null,
+          },
+        }
       }
       this.totpEnrolled = true
       return ok({
-        url: `otpauth://totp/infra:operator?algorithm=SHA1&digits=6&issuer=infra&period=30&secret=${SECRET_SEED}`,
+        // Recorded: the account name in the label is the entity ID, not "operator".
+        url: `otpauth://totp/infra:${input.entity_id}?algorithm=SHA1&digits=6&issuer=infra&period=30&secret=${SECRET_SEED}`,
         barcode: 'iVBORw0KGgo-fake-barcode',
       })
     }
@@ -265,41 +313,48 @@ export class FakeOpenBao {
           this.enforcementReadsAccessor === undefined
             ? this.enforcement.auth_method_accessors
             : [this.enforcementReadsAccessor]
-        return ok({...this.enforcement, auth_method_accessors: accessors, name: 'oidc-operator'})
+        return ok({
+          ...template('GET', path),
+          ...this.enforcement,
+          auth_method_accessors: accessors,
+          name: 'oidc-operator',
+        })
       }
       if (!this.dropEnforcement) this.enforcement = {...input}
       return empty
     }
 
-    if (path === 'identity/entity/name/operator')
-      return this.entity === undefined ? missing : ok({id: this.entity.id, name: 'operator'})
+    if (path === 'identity/entity/name/operator') {
+      return this.entity === undefined ? missing : ok({...template('GET', path), id: this.entity.id, name: 'operator'})
+    }
     if (path === 'identity/entity' && method === 'POST') {
       this.entity = {id: this.id('entity')}
-      return ok({id: this.entity.id, name: input.name})
+      return ok({...template('POST', path), id: this.entity.id, name: input.name})
     }
     if (path === 'identity/lookup/entity') {
-      return this.alias === undefined ? empty : ok({id: this.alias.canonicalId, name: 'operator'})
+      // Recorded: no alias is a 204 with no body.
+      return this.alias === undefined ? empty : ok({...template('POST', path), id: this.alias.canonicalId})
     }
     if (path === 'identity/entity-alias') {
       this.alias = {name: String(input.name), canonicalId: String(input.canonical_id)}
-      return ok({id: this.id('alias'), canonical_id: input.canonical_id})
+      return ok({...template('POST', path), id: this.id('alias'), canonical_id: input.canonical_id})
     }
 
     if (path === 'ssh/config/ca') {
       if (method === 'GET') {
         return this.caPublicKey === undefined
-          ? {status: 400, body: {errors: ["keys haven't been configured yet"]}}
-          : ok({public_key: this.caPublicKey})
+          ? {status: 400, body: {errors: ['no default issuer currently configured']}}
+          : ok({...template('GET', path), public_key: this.caPublicKey})
       }
-      this.caPublicKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeCaPublicKey'
-      return ok({public_key: this.caPublicKey})
+      this.caPublicKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeCaPublicKey\n'
+      return ok({...template('POST', path), public_key: this.caPublicKey})
     }
     const ssh = /^ssh\/roles\/([^/]+)$/.exec(path)
     if (ssh !== null) {
       const name = ssh[1] ?? ''
       if (method === 'GET') {
         const stored = this.sshRoles.get(name)
-        return stored === undefined ? missing : ok(readBack(stored))
+        return stored === undefined ? missing : ok(readBack(path, stored))
       }
       this.sshRoles.set(name, {...input})
       return empty
@@ -309,7 +364,7 @@ export class FakeOpenBao {
       const name = tokenRole[1] ?? ''
       if (method === 'GET') {
         const stored = this.tokenRoles.get(name)
-        return stored === undefined ? missing : ok(readBack({...stored, name}))
+        return stored === undefined ? missing : ok(readBack(path, {...stored, name}))
       }
       this.tokenRoles.set(name, {...input})
       return empty
@@ -317,10 +372,12 @@ export class FakeOpenBao {
 
     if (path === 'kv/data/config/hosts') {
       if (method === 'GET') {
-        return this.hosts === undefined ? missing : ok({data: this.hosts, metadata: {version: 1}})
+        if (this.hosts === undefined) return missing
+        const {metadata} = template('GET', path)
+        return ok({data: this.hosts, metadata})
       }
       this.hosts = {...((input.data ?? {}) as Rec)}
-      return ok({version: 1})
+      return ok(template('POST', path))
     }
 
     return {status: 404, body: {errors: [`unsupported path in the fake: ${method} ${path}`]}}

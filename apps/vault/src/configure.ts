@@ -610,7 +610,15 @@ export async function applyConfiguration(
       method_id: methodId,
       entity_id: entityId,
     })
-    if (generated.status === 200) {
+    const warnings = ((generated.body as {warnings?: unknown} | null)?.warnings ?? []) as unknown[]
+    const alreadyEnrolled =
+      generated.status === 200 &&
+      dataOf(generated) === undefined &&
+      warnings.some(warning => typeof warning === 'string' && /already has a secret/i.test(warning))
+    if (alreadyEnrolled) {
+      // OpenBao 2.7.3 answers 200 with no data and a warning, not an error (recorded from a real store).
+      log('  TOTP is already enrolled for the operator; no new seed was made')
+    } else if (generated.status === 200) {
       const url = dataOf(generated)?.url
       let seed = ''
       try {
@@ -627,8 +635,6 @@ export async function applyConfiguration(
       deps.showEnrolment({seed, uri: url})
       enrolled = true
       log('  TOTP secret generated; it was shown on the terminal and is not stored anywhere else')
-    } else if (generated.status === 400 && /already has a secret/i.test(errorText(generated.body))) {
-      log('  TOTP is already enrolled for the operator; no new seed was made')
     } else {
       throw new Error(
         `TOTP enrolment failed (HTTP ${generated.status})${errorText(generated.body)}. The root token was not revoked.`,

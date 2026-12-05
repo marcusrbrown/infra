@@ -2,6 +2,7 @@
   "key_type": "ca",
   "allow_user_certificates": true,
   "allow_user_key_ids": false,
+  "allowed_critical_options": "source-address",
   "allowed_users": "infra-status",
   "default_user": "infra-status",
   "default_extensions": {},

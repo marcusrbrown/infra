@@ -216,9 +216,10 @@ describe('roles/ssh-operator.json', () => {
     expect(role.max_ttl).toBe('5m')
   })
 
-  it('lets a request choose neither critical options nor a key ID', async () => {
+  it('lets a request choose no critical option but source-address (narrowing), and no key ID', async () => {
+    // An EMPTY allowed_critical_options means "any option" in OpenBao 2.7.3: a real store signed a force-command request.
     const role = await readJson('roles/ssh-operator.json')
-    expect(role.allowed_critical_options).toBeUndefined()
+    expect(role.allowed_critical_options).toBe('source-address')
     expect(role.allow_user_key_ids).toBe(false)
   })
 
@@ -236,7 +237,8 @@ describe('roles/ssh-status.json', () => {
     expect(role.default_user).toBe('infra-status')
     expect(role.default_extensions).toEqual({})
     expect(role.allowed_extensions).toBeUndefined()
-    expect(role.allowed_critical_options).toBeUndefined()
+    // Not empty: an empty list means "any option" in OpenBao 2.7.3. The status policy denies the parameter outright.
+    expect(role.allowed_critical_options).toBe('source-address')
     expect(role.default_critical_options).toBeUndefined()
     expect(role.allow_user_key_ids).toBe(false)
     expect(role.ttl).toBe('5m')

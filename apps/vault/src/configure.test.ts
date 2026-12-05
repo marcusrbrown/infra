@@ -246,6 +246,13 @@ describe('applyConfiguration: the seed', () => {
     expect(h.fake.tokenRevoked).toBe(false)
   })
 
+  it('stops on a 200 that has neither a secret nor the already-enrolled warning', async () => {
+    const h = harness()
+    h.fake.generateReply = {status: 200, body: {data: null, warnings: ['something else']}}
+    await expect(apply(h, 'root')).rejects.toThrow(/enrolment/)
+    expect(h.fake.tokenRevoked).toBe(false)
+  })
+
   it('stops on any other refusal of the enrolment', async () => {
     const h = harness()
     h.fake.generateReply = {status: 400, body: {errors: ['method not found']}}

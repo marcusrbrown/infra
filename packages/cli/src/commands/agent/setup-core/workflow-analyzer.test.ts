@@ -445,6 +445,133 @@ describe('checkSystematicWiring', () => {
       })
     })
 
+    describe('composites in nested directories', () => {
+      const callerOf = (uses: string) => FRO_BOT_VIA_COMPOSITE.replace('./.github/actions/fro-bot-agent', uses)
+
+      it('follows a workflow step that calls an action several directories below .github/actions', async () => {
+        const gh = createFakeGh({
+          '.github/workflows/fro-bot.yaml': callerOf('./.github/actions/team/inner'),
+          '.github/actions/team/inner/action.yml': COMPOSITE_TWO_AGENT_STEPS,
+        })
+
+        const report = await checkSystematicWiring('o/r', {runGh: gh.runGh})
+
+        const workflow = report.workflows[0]
+        if (workflow?.kind !== 'analyzed') throw new Error('expected an analyzed workflow')
+        expect(workflow.steps).toHaveLength(2)
+        expect(workflow.steps[0]).toMatchObject({
+          uses: './.github/actions/team/inner',
+          composite: '.github/actions/team/inner/action.yml',
+          compositeStep: {ordinal: 1, name: 'Review'},
+          wiring: {state: 'wired'},
+        })
+        expect(workflow.steps[1]).toMatchObject({
+          composite: '.github/actions/team/inner/action.yml',
+          compositeStep: {ordinal: 2, name: 'Triage'},
+          wiring: {state: 'missing'},
+        })
+      })
+
+      it('follows a wrapper composite that calls an action in a nested directory', async () => {
+        const gh = createFakeGh({
+          '.github/workflows/fro-bot.yaml': CALLER_OF_WRAPPER,
+          '.github/actions/outer/action.yml': wrapperComposite('team/inner', FORWARD_INPUT),
+          '.github/actions/team/inner/action.yml': COMPOSITE_TWO_AGENT_STEPS,
+        })
+
+        const report = await checkSystematicWiring('o/r', {runGh: gh.runGh})
+
+        expect(summarizeSystematicWiring(report)).toMatchObject({wired: 1, missing: 1, unknown: 0})
+        expect(onlyStep(report, 1)).toMatchObject({
+          uses: './.github/actions/outer',
+          composite: '.github/actions/team/inner/action.yml',
+          compositeStep: {ordinal: 2, name: 'Triage'},
+          wiring: {state: 'missing'},
+        })
+      })
+
+      it('accepts a trailing slash and a checkout-path prefix', async () => {
+        const gh = createFakeGh({
+          '.github/workflows/fro-bot.yaml': callerOf('./.fro-bot-actions/.github/actions/team/inner/'),
+          '.github/actions/team/inner/action.yml': COMPOSITE_TWO_AGENT_STEPS,
+        })
+
+        const report = await checkSystematicWiring('o/r', {runGh: gh.runGh})
+
+        expect(summarizeSystematicWiring(report)).toMatchObject({wired: 1, missing: 1, unknown: 0})
+      })
+
+      it('normalizes `.` and `..` segments that stay inside the repository', async () => {
+        const gh = createFakeGh({
+          '.github/workflows/fro-bot.yaml': callerOf('./.github/actions/other/../team/./inner'),
+          '.github/actions/team/inner/action.yml': COMPOSITE_TWO_AGENT_STEPS,
+        })
+
+        const report = await checkSystematicWiring('o/r', {runGh: gh.runGh})
+
+        expect(onlyStep(report).composite).toBe('.github/actions/team/inner/action.yml')
+      })
+
+      it('follows a local action outside .github/actions', async () => {
+        const gh = createFakeGh({
+          '.github/workflows/fro-bot.yaml': callerOf('./tools/agent'),
+          'tools/agent/action.yml': COMPOSITE_ACTION,
+        })
+
+        const report = await checkSystematicWiring('o/r', {runGh: gh.runGh})
+
+        expect(onlyStep(report)).toMatchObject({composite: 'tools/agent/action.yml', wiring: {state: 'wired'}})
+      })
+
+      it('reports unknown, without fetching, when the path climbs out of the repository', async () => {
+        const gh = createFakeGh({'.github/workflows/fro-bot.yaml': callerOf('./.github/actions/../../../outside')})
+
+        const report = await checkSystematicWiring('o/r', {runGh: gh.runGh})
+
+        expect(onlyStep(report).wiring).toMatchObject({
+          state: 'unknown',
+          reason: expect.stringContaining('outside the repository'),
+        })
+        expect(gh.calls.some(call => call.at(-1)?.includes('outside'))).toBe(false)
+      })
+
+      it('reports unknown when the checkout-path prefix climbs out of the repository', async () => {
+        const gh = createFakeGh({
+          '.github/workflows/fro-bot.yaml': callerOf('./../elsewhere/.github/actions/team/inner'),
+          '.github/actions/team/inner/action.yml': COMPOSITE_TWO_AGENT_STEPS,
+        })
+
+        const report = await checkSystematicWiring('o/r', {runGh: gh.runGh})
+
+        expect(onlyStep(report).wiring).toMatchObject({
+          state: 'unknown',
+          reason: expect.stringContaining('outside the repository'),
+        })
+      })
+
+      it('reports unknown when a nested composite calls a path that climbs out of the repository', async () => {
+        const gh = createFakeGh({
+          '.github/workflows/fro-bot.yaml': CALLER_OF_WRAPPER,
+          '.github/actions/outer/action.yml': wrapperComposite('../../../../escape', FORWARD_INPUT),
+        })
+
+        const report = await checkSystematicWiring('o/r', {runGh: gh.runGh})
+
+        expect(onlyStep(report).wiring).toMatchObject({
+          state: 'unknown',
+          reason: expect.stringContaining('outside the repository'),
+        })
+      })
+
+      it('reports unknown for a local path with an @ref instead of dropping the step', async () => {
+        const gh = createFakeGh({'.github/workflows/fro-bot.yaml': callerOf('./.github/actions/inner@v1')})
+
+        const report = await checkSystematicWiring('o/r', {runGh: gh.runGh})
+
+        expect(onlyStep(report).wiring.state).toBe('unknown')
+      })
+    })
+
     describe('nested local composites', () => {
       it('follows a wrapper composite that forwards the input down to the agent', async () => {
         const gh = createFakeGh({

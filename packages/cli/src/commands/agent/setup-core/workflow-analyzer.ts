@@ -311,11 +311,43 @@ function isAgentUses(uses: string | undefined): uses is string {
   return uses !== undefined && uses.startsWith('fro-bot/agent@')
 }
 
-/** `./.github/actions/<dir>` or `./<checkout path>/.github/actions/<dir>`; returns the in-repo directory. */
-function localCompositeDir(uses: string | undefined): string | undefined {
-  if (uses === undefined) return undefined
-  const match = /^\.\/(?:[^@]*\/)?\.github\/actions\/([^/@]+)\/?$/.exec(uses)
-  return match?.[1] === undefined ? undefined : `.github/actions/${match[1]}`
+/** A step's `uses:` read as a local action: not local, an in-repo directory, or a local path that cannot be followed. */
+type LocalAction = {kind: 'none'} | {kind: 'dir'; dir: string} | {kind: 'unknown'; reason: string}
+
+/**
+ * Normalizes `parts` the way a filesystem path resolves: drops `.` and empty segments and applies `..`.
+ * Returns undefined when a `..` climbs above the first segment, i.e. out of the repository.
+ */
+function normalizeRepoPath(parts: readonly string[]): string | undefined {
+  const resolved: string[] = []
+  for (const part of parts) {
+    if (part === '' || part === '.') continue
+    if (part === '..') {
+      if (resolved.pop() === undefined) return undefined
+      continue
+    }
+    resolved.push(part)
+  }
+  return resolved.length === 0 ? '.' : resolved.join('/')
+}
+
+/**
+ * `uses: ./<path>` as an in-repo action directory. A path through `.github/actions/` may carry a
+ * checkout-path prefix (`./<checkout path>/.github/actions/<dir>`), which is dropped; any other local
+ * path is read from the repository root. The directory may be nested and is normalized. A local path
+ * that cannot be resolved (it carries an `@ref`, or climbs out of the repository) is `unknown`,
+ * never `none`: it may run the agent.
+ */
+function localAction(uses: string | undefined): LocalAction {
+  if (uses === undefined || !uses.startsWith('./')) return {kind: 'none'}
+  if (uses.includes('@')) return {kind: 'unknown', reason: `local action path ${uses} has an @ref`}
+
+  const path = uses.slice(2)
+  const inActions = /^(?:.*?\/)?(\.github\/actions\/.*)$/.exec(path)
+  const prefix = inActions === null ? '' : path.slice(0, path.length - (inActions[1] ?? '').length)
+  const dir = prefix.split('/').includes('..') ? undefined : normalizeRepoPath((inActions?.[1] ?? path).split('/'))
+  if (dir === undefined) return {kind: 'unknown', reason: `local action path ${uses} points outside the repository`}
+  return {kind: 'dir', dir}
 }
 
 function parseSteps(
@@ -481,7 +513,7 @@ async function readCompositeFile(dir: string, fetchFile: FileFetcher): Promise<C
   const attempted: string[] = []
 
   for (const file of ['action.yml', 'action.yaml']) {
-    const path = `${dir}/${file}`
+    const path = dir === '.' ? file : `${dir}/${file}`
     const outcome = await fetchFile(path)
     if (outcome.kind === 'missing') {
       attempted.push(path)
@@ -537,10 +569,13 @@ async function resolveComposite(
       continue
     }
 
-    const nestedDir = localCompositeDir(step.uses)
-    if (nestedDir === undefined) continue
+    const action = localAction(step.uses)
+    if (action.kind === 'none') continue
 
-    const nested = await resolveComposite(nestedDir, resolveNestedWith(step, callerWith), fetchFile, [...trail, dir])
+    const nested =
+      action.kind === 'unknown'
+        ? action
+        : await resolveComposite(action.dir, resolveNestedWith(step, callerWith), fetchFile, [...trail, dir])
     if (nested.kind === 'unknown') {
       results.push({...location, wiring: {state: 'unknown', reason: nested.reason}, notes: []})
     } else {
@@ -594,10 +629,11 @@ export async function analyzeSystematicWorkflow(
         continue
       }
 
-      const dir = localCompositeDir(step.uses)
-      if (dir === undefined) continue
+      const action = localAction(step.uses)
+      if (action.kind === 'none') continue
 
-      const resolution = await resolveComposite(dir, callerWith, fetchFile, [])
+      const resolution =
+        action.kind === 'unknown' ? action : await resolveComposite(action.dir, callerWith, fetchFile, [])
       if (resolution.kind === 'unknown') {
         reports.push({...base, wiring: {state: 'unknown', reason: resolution.reason}, notes: []})
         continue

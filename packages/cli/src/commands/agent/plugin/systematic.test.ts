@@ -1,6 +1,6 @@
 /// <reference types="bun" />
 
-import type {SystematicWiringReport} from '../setup-core/workflow-analyzer'
+import type {SystematicStepReport, SystematicWiringReport} from '../setup-core/workflow-analyzer'
 import type {SystematicSyncDeps, SystematicSyncOptions} from './systematic'
 
 import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises'
@@ -682,6 +682,71 @@ describe('agentPluginSystematicAction', () => {
     expect(captured.stderr).toEqual([])
   })
 
+  describe('steps reached through a composite', () => {
+    const WORKFLOW = '.github/workflows/fro-bot.yaml'
+    const COMPOSITE = '.github/actions/two-agents/action.yml'
+    const viaComposite = (
+      stepOrdinal: number,
+      compositeStep: {ordinal: number; name?: string},
+      wiring: SystematicStepReport['wiring'],
+      notes: SystematicStepReport['notes'] = [],
+    ): SystematicStepReport => ({
+      workflow: WORKFLOW,
+      job: 'fro-bot',
+      stepOrdinal,
+      stepName: 'Wrapper',
+      uses: './.github/actions/two-agents',
+      composite: COMPOSITE,
+      compositeStep,
+      wiring,
+      notes,
+    })
+    const reportOf = (...steps: SystematicStepReport[]): SystematicWiringReport => ({
+      repo: 'acme/one',
+      listing: {kind: 'listed'},
+      workflows: [{kind: 'analyzed', path: WORKFLOW, steps}],
+      repoNotes: [],
+    })
+
+    it('prints every agent step in the composite with the composite file and step, wired ones included', async () => {
+      const map = await writeMap({'acme/one': 'mixed'})
+      const fake = createFake()
+      fake.wiring.set(
+        'acme/one',
+        reportOf(
+          viaComposite(1, {ordinal: 1, name: 'Review'}, {state: 'wired'}),
+          viaComposite(2, {ordinal: 2, name: 'Triage'}, {state: 'missing'}),
+        ),
+      )
+      const {ctx, captured} = createCapturedCtx()
+
+      await agentPluginSystematicAction(baseOptions(map), ctx, depsFor(fake))
+
+      const lines = captured.stdout.join('\n').split('\n')
+      expect(lines).toContain('  wiring: 1 wired, 1 missing')
+      expect(lines).toContain(`    - ${WORKFLOW} job fro-bot step 1 "Wrapper" via ${COMPOSITE} step 1 "Review": wired`)
+      expect(lines).toContain(
+        `    - ${WORKFLOW} job fro-bot step 2 "Wrapper" via ${COMPOSITE} step 2 "Triage": missing (no systematic-config input)`,
+      )
+    })
+
+    it('names an unnamed composite step by its ordinal and prints its notes', async () => {
+      const map = await writeMap({'acme/one': 'mixed'})
+      const fake = createFake()
+      fake.wiring.set(
+        'acme/one',
+        reportOf(viaComposite(1, {ordinal: 3}, {state: 'wired'}, [{kind: 'pin-unverified', pin: 'abc1234'}])),
+      )
+      const {ctx, captured} = createCapturedCtx()
+
+      await agentPluginSystematicAction(baseOptions(map), ctx, depsFor(fake))
+
+      const lines = captured.stdout.join('\n').split('\n')
+      expect(lines).toContain(`    - ${WORKFLOW} job fro-bot step 1 "Wrapper" via ${COMPOSITE} step 3: wired`)
+      expect(lines.some(line => line.includes(`via ${COMPOSITE} step 3: fro-bot/agent pinned to abc1234`))).toBe(true)
+    })
+  })
+
   it('reports --plan with "would" wording and exits 0', async () => {
     const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
     const fake = createFake({'acme/two': OTHER_JSON})
@@ -855,6 +920,23 @@ describe('agentPluginSystematicAction --json', () => {
     expect(captured.stderr).toEqual([])
     expect(captured.exit).toBeNull()
     expect(fake.sets).toEqual([])
+  })
+
+  it('carries the composite file and composite step on each step of the wiring report', async () => {
+    const map = await writeMap({'acme/one': 'mixed'})
+    const fake = createFake()
+    fake.wiring.set('acme/one', analyzed('acme/one'))
+    const {ctx, captured} = createCapturedCtx()
+
+    await agentPluginSystematicAction(baseOptions(map, {plan: true, json: true}), ctx, depsFor(fake))
+
+    const repos = parseStdout(captured).repos as {wiring: {report: SystematicWiringReport}}[]
+    const workflow = repos[0]?.wiring.report.workflows[0]
+    if (workflow?.kind !== 'analyzed') throw new Error('expected an analyzed workflow')
+    expect(workflow.steps[0]).toMatchObject({
+      composite: '.github/actions/fro-bot-agent/action.yml',
+      compositeStep: {ordinal: 1, name: 'Run the agent'},
+    })
   })
 
   it('reports an applied write and an unchanged repository in apply mode', async () => {

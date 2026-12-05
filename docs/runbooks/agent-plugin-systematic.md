@@ -137,11 +137,18 @@ The variable does nothing until a `fro-bot/agent` step passes it. The command on
     systematic-config: ${{ vars.FRO_BOT_SYSTEMATIC_CONFIG }}
 ```
 
-A workflow that calls the Action through a local composite (`uses: ./.github/actions/...`) must declare a `systematic-config` input on the composite and forward it to `fro-bot/agent`. The report follows local composites, including composites that call other local composites (up to four levels, with cycle detection). A composite that calls the Action more than once gets one report line per `fro-bot/agent` step, each naming the workflow step and the composite step. A nested composite that cannot be read, repeats an earlier one or nests deeper than four levels is `unknown`, never "no agent step".
+A workflow that calls the Action through a local composite (`uses: ./.github/actions/...`) must declare a `systematic-config` input on the composite and forward it to `fro-bot/agent`. The report follows local composites, including composites in nested directories (`./.github/actions/team/inner`) and composites that call other local composites (up to four levels, with cycle detection). A composite that calls the Action more than once gets one report line per `fro-bot/agent` step, each naming the workflow step, the composite file and the composite step. A local path that cannot be followed (it climbs out of the repository or carries an `@ref`), a composite that cannot be read, repeats an earlier one or nests deeper than four levels is `unknown`, never "no agent step".
 
 ### Reading the wiring report
 
-Under each repository line the report summarizes the state of every `fro-bot/agent` step, direct or through a local composite, and lists each step that is not `wired`:
+Under each repository line the report summarizes the state of every `fro-bot/agent` step, direct or through a local composite. It lists each direct step that is not `wired`, and every step reached through a composite, wired or not, because the caller step alone cannot tell a composite's steps apart:
+
+```text
+    - .github/workflows/fro-bot.yaml job fro-bot step 1 "Wrapper" via .github/actions/two-agents/action.yml step 1 "Review": wired
+    - .github/workflows/fro-bot.yaml job fro-bot step 2 "Wrapper" via .github/actions/two-agents/action.yml step 2 "Triage": missing (no systematic-config input)
+```
+
+A composite step without a `name:` is identified by its position only (`step 3`).
 
 | State | Meaning |
 | --- | --- |

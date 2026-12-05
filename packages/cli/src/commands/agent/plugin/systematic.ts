@@ -643,8 +643,17 @@ export function describeWiring(wiring: WiringResult): string[] {
       continue
     }
     for (const step of workflow.steps) {
-      const label = `${workflow.path} job ${step.job} step ${step.stepOrdinal}${step.stepName === undefined ? '' : ` "${step.stepName}"`}`
-      if (step.wiring.state !== 'wired') lines.push(`    - ${label}: ${describeSystematicWiringState(step.wiring)}`)
+      const caller = `${workflow.path} job ${step.job} step ${step.stepOrdinal}${step.stepName === undefined ? '' : ` "${step.stepName}"`}`
+      // A composite can hold several agent steps, so each one names its own place in the composite file,
+      // and a wired one is printed too: the caller step alone cannot tell the lines apart.
+      const inner = step.compositeStep
+      const label =
+        step.composite === undefined || inner === undefined
+          ? caller
+          : `${caller} via ${step.composite} step ${inner.ordinal}${inner.name === undefined ? '' : ` "${inner.name}"`}`
+      if (step.composite !== undefined || step.wiring.state !== 'wired') {
+        lines.push(`    - ${label}: ${describeSystematicWiringState(step.wiring)}`)
+      }
       for (const note of step.notes) lines.push(`    - ${label}: ${describeSystematicNote(note)}`)
     }
   }

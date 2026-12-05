@@ -125,6 +125,19 @@ describe('openSession: operator tier', () => {
   })
 })
 
+describe('openSession: bind', () => {
+  it('sends a request with another token, so a new token can be proven before it is handed on', async () => {
+    const store = fakeStore({'GET kv/data/config/hosts': {status: 200, body: {data: {data: {}}}}})
+    const outcome = await openSession(
+      {tier: 'operator', command: 'auth status-token issue'},
+      {env: {}, fetch: store.fetch, session: fakeSessionStore().store, home, now: () => NOW},
+    )
+    if (!outcome.ok || outcome.session.kind !== 'store') throw new Error('expected a store session')
+    await outcome.session.bind('hvs.some-other-token-0000001')('GET', 'kv/data/config/hosts')
+    expect(store.calls[0]?.token).toBe('hvs.some-other-token-0000001')
+  })
+})
+
 describe('openSession: status tier', () => {
   it('reads the status token file and never calls the helper', async () => {
     writeToken('workstation', 60)

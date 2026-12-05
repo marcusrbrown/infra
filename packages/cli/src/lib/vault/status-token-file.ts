@@ -96,3 +96,16 @@ export function expiryWarning(record: StatusTokenRecord, now: Date): string | un
   if (days > EXPIRY_WARNING_DAYS) return undefined
   return `The ${record.consumer} status token expires in ${days} ${days === 1 ? 'day' : 'days'}. Rotate it with \`infra auth status-token issue --consumer ${record.consumer} --replace\`.`
 }
+
+/**
+ * The accessor a file records, whatever its expiry or mode: rotation and revocation need it to end a token whose file
+ * has lapsed. `undefined` when the file is absent or is not a status token record.
+ */
+export function peekAccessor(path: string): string | undefined {
+  try {
+    const parsed = recordSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')))
+    return parsed.success ? parsed.data.accessor : undefined
+  } catch {
+    return undefined
+  }
+}

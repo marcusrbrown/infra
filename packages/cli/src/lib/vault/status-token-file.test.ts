@@ -6,6 +6,7 @@ import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 import {
   expiryWarning,
   isConsumerName,
+  peekAccessor,
   readStatusToken,
   statusTokenPath,
   writeStatusToken,
@@ -115,5 +116,22 @@ describe('expiryWarning', () => {
   it('says nothing with more than 14 days left', () => {
     expect(expiryWarning(record(15), NOW)).toBeUndefined()
     expect(expiryWarning(record(90), NOW)).toBeUndefined()
+  })
+})
+
+describe('peekAccessor', () => {
+  it('reads the accessor of a lapsed or loosely-permissioned file, and nothing else', () => {
+    const path = statusTokenPath(home, 'workstation')
+    writeStatusToken(path, record(-5), {replace: false})
+    chmodSync(path, 0o644)
+    expect(peekAccessor(path)).toBe('accessor-0001')
+  })
+
+  it('is undefined for a missing file and for one that is not a status token record', () => {
+    const path = statusTokenPath(home, 'workstation')
+    expect(peekAccessor(path)).toBeUndefined()
+    writeStatusToken(path, record(90), {replace: false})
+    writeFileSync(path, '{"accessor":"x"}', {mode: 0o600})
+    expect(peekAccessor(path)).toBeUndefined()
   })
 })

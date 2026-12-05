@@ -44,6 +44,14 @@ export interface Failure {
   message: string
 }
 
+/**
+ * A run that did most of its work. `partial` says the new token exists and its file is written: the exit is nonzero
+ * because one step the operator must know about did not complete.
+ */
+export interface PartialResult extends Failure {
+  partial: true
+}
+
 function homeOf(deps: StatusTokenDeps): string {
   return deps.home ?? homedir()
 }
@@ -78,7 +86,7 @@ export interface IssueOptions {
   replace?: boolean | undefined
 }
 
-export type IssueResult = {ok: true; lines: string[]} | Failure
+export type IssueResult = {ok: true; lines: string[]} | Failure | PartialResult
 
 export async function runStatusTokenIssue(options: IssueOptions, deps: StatusTokenDeps = {}): Promise<IssueResult> {
   const consumer = options.consumer ?? DEFAULT_CONSUMER
@@ -121,45 +129,61 @@ export async function runStatusTokenIssue(options: IssueOptions, deps: StatusTok
     return {ok: false, message: 'The store answered the issue request without a token. Nothing was written.'}
   }
   const {accessor} = auth
-  const revokeNew = () => api('POST', 'auth/token/revoke-accessor', {accessor})
+  const revokeCommand = `infra auth status-token revoke ${accessor}`
+  /**
+   * Ends the token just issued. What the message may say depends on whether the store confirmed it: only a 200 or 204
+   * proves the revoke, and anything else leaves a live token the operator has to end by accessor.
+   */
+  const endNew = async (): Promise<{confirmed: boolean}> => {
+    const reply = await api('POST', 'auth/token/revoke-accessor', {accessor})
+    return {confirmed: reply.kind === 'reply' && isOk(reply.status)}
+  }
+  const unconfirmedNew = `The new token (accessor ${accessor}) could not be revoked and may still be valid: run \`${revokeCommand}\`.`
 
   if (typeof auth.lease_duration !== 'number' || auth.lease_duration < MIN_LIFETIME_SECONDS) {
-    await revokeNew()
+    const ended = await endNew()
     return {
       ok: false,
-      message: `The new token's lifetime is not about ${STATUS_TOKEN_DAYS} days, so the store did not stamp the requested TTL. The token was revoked and nothing was written.`,
+      message: `The new token's lifetime is not about ${STATUS_TOKEN_DAYS} days, so the store did not stamp the requested TTL. Nothing was written. ${ended.confirmed ? 'The token was revoked.' : unconfirmedNew}`,
     }
   }
 
-  // The status policy has no `lookup-self`, so the proof is the one read it does allow.
+  // The status policy has no `lookup-self`, so the proof is the one read it does allow. configure always writes
+  // `config/hosts`, so only a 200 proves the token works: a 404 would mean the store is not the one configured.
   const proof = await bind(auth.client_token)('GET', `${KV_MOUNT}/data/${HOSTS_PATH}`)
-  if (proof.kind !== 'reply' || (proof.status !== 200 && proof.status !== 404)) {
-    await revokeNew()
+  if (proof.kind !== 'reply' || proof.status !== 200) {
+    const ended = await endNew()
     return {
       ok: false,
-      message:
-        'The new token did not verify (it could not read config/hosts). It was revoked, and the existing file, if any, is unchanged.',
+      message: `The new token did not verify (it could not read config/hosts). ${ended.confirmed ? 'It was revoked' : unconfirmedNew} The existing file, if any, is unchanged.`,
     }
   }
 
   const now = nowOf(deps)
-  writeStatusToken(
-    path,
-    {
-      version: 1,
-      consumer,
-      accessor,
-      token: auth.client_token,
-      issuedAt: now.toISOString(),
-      expiresAt: new Date(now.getTime() + auth.lease_duration * 1000).toISOString(),
-    },
-    {replace},
-  )
+  const expiresAt = new Date(now.getTime() + auth.lease_duration * 1000).toISOString()
+  try {
+    writeStatusToken(
+      path,
+      {version: 1, consumer, accessor, token: auth.client_token, issuedAt: now.toISOString(), expiresAt},
+      {replace},
+    )
+  } catch (error) {
+    // The token exists in the store and nothing holds it. Ending it is what keeps a token nobody can name from living
+    // for 90 days; the old file, if any, was not touched.
+    const ended = await endNew()
+    const reason = error instanceof Error ? error.message : 'the file could not be written'
+    return {
+      ok: false,
+      message: ended.confirmed
+        ? `The token file could not be written (${reason}). The token was issued then revoked, nothing kept. The existing file, if any, is unchanged.`
+        : `The token file could not be written (${reason}). ${unconfirmedNew} The existing file, if any, is unchanged.`,
+    }
+  }
 
   const lines = [
     `Issued a status token for ${consumer}.`,
     `  accessor: ${accessor}`,
-    `  expires:  ${new Date(now.getTime() + auth.lease_duration * 1000).toISOString()} (not renewable)`,
+    `  expires:  ${expiresAt} (not renewable)`,
     `  file:     ${path} (0600). The token is in that file only and is never printed.`,
   ]
   if (previousAccessor !== undefined && previousAccessor !== accessor) {
@@ -167,9 +191,16 @@ export async function runStatusTokenIssue(options: IssueOptions, deps: StatusTok
     if (old.kind === 'reply' && (isOk(old.status) || old.status === 400 || old.status === 404)) {
       lines.push(`Revoked the previous token (accessor ${previousAccessor}).`)
     } else {
-      lines.push(
-        `WARNING: the previous token (accessor ${previousAccessor}) could not be revoked. Run \`infra auth status-token revoke ${previousAccessor}\`.`,
-      )
+      // A distinct outcome: the new token works and is saved, and the old one may still be valid.
+      return {
+        ok: false,
+        partial: true,
+        message: [
+          ...lines,
+          `The previous token (accessor ${previousAccessor}) could not be revoked and may still be valid. The new token is kept and its file is written.`,
+          `Revoke the old one with: infra auth status-token revoke ${previousAccessor}`,
+        ].join('\n'),
+      }
     }
   }
   return {ok: true, lines}
@@ -190,7 +221,8 @@ export interface TokenRow {
   daysLeft: number | null
 }
 
-export type ListResult = {ok: true; lines: string[]; rows: TokenRow[]} | Failure
+/** `failed` is the accessors whose lookup the store neither answered nor confirmed gone: the inventory misses them. */
+export type ListResult = {ok: true; lines: string[]; rows: TokenRow[]; failed: string[]} | Failure
 
 function isoOf(value: unknown): string | null {
   if (typeof value === 'number' && value > 0) return new Date(value * 1000).toISOString()
@@ -212,10 +244,20 @@ export async function runStatusTokenList(options: ListOptions, deps: StatusToken
 
   const now = nowOf(deps).getTime()
   const rows: TokenRow[] = []
+  const failed: {accessor: string; why: string}[] = []
   for (const accessor of keys) {
     if (typeof accessor !== 'string') continue
     const looked = await api('POST', 'auth/token/lookup-accessor', {accessor})
-    if (looked.kind !== 'reply' || looked.status !== 200) continue
+    // Only the store's own "invalid accessor" proves a token is gone (revoked or expired between the list and the
+    // lookup). Any other answer, or none, means this token may exist and the list does not show it.
+    if (looked.kind === 'reply' && looked.status === 400 && isInvalidAccessor(looked.body)) continue
+    if (looked.kind !== 'reply' || looked.status !== 200) {
+      failed.push({
+        accessor,
+        why: looked.kind === 'unreachable' ? 'the store could not be reached' : `HTTP ${looked.status}`,
+      })
+      continue
+    }
     const data = (
       looked.body as {
         data?: {policies?: unknown; meta?: {consumer?: unknown} | null; creation_time?: unknown; expire_time?: unknown}
@@ -234,18 +276,39 @@ export async function runStatusTokenList(options: ListOptions, deps: StatusToken
       daysLeft: expiresAt === null ? null : Math.floor((Date.parse(expiresAt) - now) / DAY_MS),
     })
   }
+  const failedAccessors = failed.map(entry => entry.accessor)
 
-  if (options.json === true) return {ok: true, rows, lines: [JSON.stringify({tokens: rows}, undefined, 2)]}
-  if (rows.length === 0) return {ok: true, rows, lines: ['No status tokens.']}
-  const lines = rows.map(
-    row =>
-      `${row.accessor}  consumer=${row.consumer ?? '-'}  age=${row.ageDays === null ? '?' : `${row.ageDays} days`}  expires=${row.expiresAt ?? '?'}${row.daysLeft === null ? '' : ` (${row.daysLeft} days left)`}`,
-  )
-  return {
-    ok: true,
-    rows,
-    lines: [...lines, 'Tokens are never shown. Revoke one with `infra auth status-token revoke <accessor>`.'],
+  if (options.json === true) {
+    return {
+      ok: true,
+      rows,
+      failed: failedAccessors,
+      lines: [JSON.stringify({tokens: rows, complete: failed.length === 0, failed: failedAccessors}, undefined, 2)],
+    }
   }
+  const lines =
+    rows.length === 0
+      ? ['No status tokens.']
+      : rows.map(
+          row =>
+            `${row.accessor}  consumer=${row.consumer ?? '-'}  age=${row.ageDays === null ? '?' : `${row.ageDays} days`}  expires=${row.expiresAt ?? '?'}${row.daysLeft === null ? '' : ` (${row.daysLeft} days left)`}`,
+        )
+  if (failed.length > 0) {
+    lines.push(
+      `INCOMPLETE: ${failed.length} of ${keys.length} token lookups failed, so this list may be missing status tokens:`,
+      ...failed.map(entry => `  ${entry.accessor}: ${entry.why}`),
+      'Run the command again. A status token missing from this list is still valid.',
+    )
+  }
+  if (rows.length > 0)
+    lines.push('Tokens are never shown. Revoke one with `infra auth status-token revoke <accessor>`.')
+  return {ok: true, rows, failed: failedAccessors, lines}
+}
+
+/** The store's answer for an accessor that does not exist: HTTP 400 with "invalid accessor" in the errors. */
+function isInvalidAccessor(body: unknown): boolean {
+  const errors = (body as {errors?: unknown} | null)?.errors
+  return Array.isArray(errors) && errors.some(entry => typeof entry === 'string' && entry.includes('invalid accessor'))
 }
 
 // ─── revoke ───────────────────────────────────────────────────────────────────
@@ -343,7 +406,10 @@ export async function statusTokenListAction(
   ctx: ActionCtx,
   deps: StatusTokenDeps = {},
 ): Promise<void> {
-  report(ctx, await runStatusTokenList(options, deps))
+  const result = await runStatusTokenList(options, deps)
+  report(ctx, result)
+  // An incomplete inventory is printed first, then fails the command: a script must not read it as the whole list.
+  if (result.ok && result.failed.length > 0) ctx.process.exit(1)
 }
 
 export async function statusTokenRevokeAction(

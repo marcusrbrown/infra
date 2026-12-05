@@ -8,6 +8,7 @@ import {dirname, join} from 'node:path'
 import {z} from 'zod'
 
 import {createSessionStore} from '../../lib/auth/session-store'
+import {isInvalidAccessor, revokeAccessor, revokeConfirmed} from '../../lib/vault/accessors'
 import {describeReply, openSession} from '../../lib/vault/client'
 import {HOSTS_PATH, KV_MOUNT} from '../../lib/vault/secrets'
 import {
@@ -77,8 +78,6 @@ async function operatorSession(
   return {ok: true, session: opened.session}
 }
 
-const isOk = (status: number): boolean => status === 200 || status === 204
-
 // ─── issue ────────────────────────────────────────────────────────────────────
 
 export interface IssueOptions {
@@ -134,10 +133,7 @@ export async function runStatusTokenIssue(options: IssueOptions, deps: StatusTok
    * Ends the token just issued. What the message may say depends on whether the store confirmed it: only a 200 or 204
    * proves the revoke, and anything else leaves a live token the operator has to end by accessor.
    */
-  const endNew = async (): Promise<{confirmed: boolean}> => {
-    const reply = await api('POST', 'auth/token/revoke-accessor', {accessor})
-    return {confirmed: reply.kind === 'reply' && isOk(reply.status)}
-  }
+  const endNew = async (): Promise<{confirmed: boolean}> => revokeAccessor(api, accessor)
   const unconfirmedNew = `The new token (accessor ${accessor}) could not be revoked and may still be valid: run \`${revokeCommand}\`.`
 
   if (typeof auth.lease_duration !== 'number' || auth.lease_duration < MIN_LIFETIME_SECONDS) {
@@ -187,8 +183,8 @@ export async function runStatusTokenIssue(options: IssueOptions, deps: StatusTok
     `  file:     ${path} (0600). The token is in that file only and is never printed.`,
   ]
   if (previousAccessor !== undefined && previousAccessor !== accessor) {
-    const old = await api('POST', 'auth/token/revoke-accessor', {accessor: previousAccessor})
-    if (old.kind === 'reply' && (isOk(old.status) || old.status === 400 || old.status === 404)) {
+    const old = await revokeAccessor(api, previousAccessor)
+    if (old.confirmed) {
       lines.push(`Revoked the previous token (accessor ${previousAccessor}).`)
     } else {
       // A distinct outcome: the new token works and is saved, and the old one may still be valid.
@@ -263,7 +259,17 @@ export async function runStatusTokenList(options: ListOptions, deps: StatusToken
         data?: {policies?: unknown; meta?: {consumer?: unknown} | null; creation_time?: unknown; expire_time?: unknown}
       } | null
     )?.data
-    const policies = Array.isArray(data?.policies) ? data.policies : []
+    // A 200 whose body cannot be read says nothing about this token. It is not skipped: it may be a status token.
+    const policies = data?.policies
+    if (
+      typeof data !== 'object' ||
+      data === null ||
+      !Array.isArray(policies) ||
+      !policies.every(entry => typeof entry === 'string')
+    ) {
+      failed.push({accessor, why: 'the answer could not be read'})
+      continue
+    }
     if (!policies.includes('status') || policies.includes('operator')) continue
     const issuedAt = isoOf(data?.creation_time)
     const expiresAt = isoOf(data?.expire_time)
@@ -303,12 +309,6 @@ export async function runStatusTokenList(options: ListOptions, deps: StatusToken
   if (rows.length > 0)
     lines.push('Tokens are never shown. Revoke one with `infra auth status-token revoke <accessor>`.')
   return {ok: true, rows, failed: failedAccessors, lines}
-}
-
-/** The store's answer for an accessor that does not exist: HTTP 400 with "invalid accessor" in the errors. */
-function isInvalidAccessor(body: unknown): boolean {
-  const errors = (body as {errors?: unknown} | null)?.errors
-  return Array.isArray(errors) && errors.some(entry => typeof entry === 'string' && entry.includes('invalid accessor'))
 }
 
 // ─── revoke ───────────────────────────────────────────────────────────────────
@@ -365,7 +365,7 @@ export async function runStatusTokenRevoke(options: RevokeOptions, deps: StatusT
       }
     }
     const revoked = await api('POST', 'auth/token/revoke-accessor', {accessor})
-    if (revoked.kind !== 'reply' || !isOk(revoked.status)) {
+    if (!revokeConfirmed(revoked).confirmed) {
       return {ok: false, message: `${describeReply(revoked, 'operator', 'revoke the token')} The local file was kept.`}
     }
     lines.push(`Revoked the status token with accessor ${accessor}.`)

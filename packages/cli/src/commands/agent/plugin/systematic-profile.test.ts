@@ -475,6 +475,41 @@ describe('loadProfileSchema', () => {
     expect(notJson.kind).toBe('schema-unavailable')
     expect(notObject.kind).toBe('schema-unavailable')
   })
+
+  it('rejects a valid JSON Schema that does not constrain Systematic profiles', async () => {
+    const documents = [
+      '{}',
+      '{"type":"object"}',
+      '{"type":"object","properties":{}}',
+      '{"type":"object","properties":{"agents":{"type":"object"}}}',
+      '{"type":"object","properties":{"profiles":true}}',
+      '{"type":"object","properties":{"profiles":{}}}',
+    ]
+
+    for (const text of documents) {
+      const detail = await catchProfileErrorAsync(() =>
+        loadProfileSchema({schemaFile: '/other.json', readText: async () => text}),
+      )
+      expect(detail).toMatchObject({kind: 'schema-unavailable', source: '/other.json'})
+      expect(detail.kind === 'schema-unavailable' && detail.message).toContain('profiles')
+    }
+  })
+
+  it('rejects a fetched document that is not a Systematic config schema', async () => {
+    const fetchStub: FetchLike = async () => new Response('{"type":"object"}', {status: 200})
+
+    const detail = await catchProfileErrorAsync(() => loadProfileSchema({fetch: fetchStub}))
+
+    expect(detail).toMatchObject({kind: 'schema-unavailable', source: SYSTEMATIC_SCHEMA_URL})
+  })
+
+  it('accepts the vendored published schema', async () => {
+    const text = await schemaText()
+
+    const accepted = await loadProfileSchema({schemaFile: SCHEMA_FILE, readText: async () => text})
+
+    expect(accepted.safeParse({profile: 'x', profiles: {x: {}}}).success).toBe(true)
+  })
 })
 
 describe('buildPayload', () => {

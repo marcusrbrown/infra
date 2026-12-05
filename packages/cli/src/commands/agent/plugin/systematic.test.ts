@@ -13,6 +13,7 @@ import {goke, GokeProcessExit} from 'goke'
 import {createCapturedCtx, MockProcessExit} from '../../../lib/mcp-ctx-fixture'
 import {
   agentPluginSystematicAction,
+  countFailures,
   jsonEqual,
   parseMapping,
   parseRepoList,
@@ -447,6 +448,72 @@ describe('runSystematicSync', () => {
     expect(fake.vars.has('acme/two')).toBe(false)
   })
 
+  describe('a write call that errors', () => {
+    it('reports the repository as written when the readback shows the desired value', async () => {
+      const map = await writeMap({'acme/one': 'mixed', 'acme/two': 'mixed'})
+      const fake = createFake({'acme/two': OTHER_JSON})
+      const deps = depsFor(fake)
+      // The value lands, then the call reports an error (a timeout after GitHub accepted it).
+      deps.applyGhValue = async (_kind, _name, repo, value) => {
+        fake.vars.set(repo, value)
+        throw new Error('gh variable set timed out')
+      }
+
+      const result = await runSystematicSync(baseOptions(map), deps)
+
+      expect(result.repos[0]?.outcome).toEqual({
+        kind: 'created',
+        applied: true,
+        note: 'the write call errored (gh variable set timed out), but the readback shows the value is present',
+      })
+      expect(result.repos[1]?.outcome).toEqual({
+        kind: 'updated',
+        applied: true,
+        note: 'the write call errored (gh variable set timed out), but the readback shows the value is present',
+      })
+      expect(countFailures(result)).toBe(0)
+    })
+
+    it('fails, as not written, when the readback still shows the old value', async () => {
+      const map = await writeMap({'acme/one': 'mixed'})
+      const fake = createFake({'acme/one': OTHER_JSON})
+      fake.failSet.set('acme/one', 'HTTP 403')
+
+      const result = await runSystematicSync(baseOptions(map), depsFor(fake))
+
+      expect(result.repos[0]?.outcome).toEqual({
+        kind: 'failed',
+        reason:
+          'write failed: gh variable set FRO_BOT_SYSTEMATIC_CONFIG failed: HTTP 403 (the readback shows it was not written)',
+      })
+      expect(fake.vars.get('acme/one')).toBe(OTHER_JSON)
+    })
+
+    it('fails with an unknown outcome when the readback also fails', async () => {
+      const map = await writeMap({'acme/one': 'mixed'})
+      const fake = createFake()
+      const deps = depsFor(fake)
+      const baseGh = deps.runGh
+      let lists = 0
+      deps.runGh = async args => {
+        lists += 1
+        if (lists > 1) return {stdout: '', stderr: 'HTTP 502', exitCode: 1}
+        return baseGh ? baseGh(args) : {stdout: '', stderr: '', exitCode: 1}
+      }
+      deps.applyGhValue = async () => {
+        throw new Error('gh variable set timed out')
+      }
+
+      const result = await runSystematicSync(baseOptions(map), deps)
+
+      const outcome = result.repos[0]?.outcome
+      expect(outcome).toMatchObject({kind: 'failed', outcomeUnknown: true})
+      expect(outcome?.kind === 'failed' && outcome.reason).toContain('write outcome unknown')
+      expect(outcome?.kind === 'failed' && outcome.reason).toContain('gh variable set timed out')
+      expect(outcome?.kind === 'failed' && outcome.reason).toContain('HTTP 502')
+    })
+  })
+
   it('fails a repository whose readback differs from the written value', async () => {
     const map = await writeMap({'acme/one': 'mixed'})
     const fake = createFake()
@@ -457,6 +524,7 @@ describe('runSystematicSync', () => {
     expect(result.repos[0]?.outcome).toEqual({
       kind: 'failed',
       reason: 'written, but the readback differs from the value written',
+      outcomeUnknown: true,
     })
   })
 

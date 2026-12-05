@@ -3,7 +3,7 @@
 import type {goke} from 'goke'
 
 import type {ActionCtx} from '../../../lib/action-ctx'
-import type {RepoResult, SystematicSyncDeps} from '../plugin/systematic'
+import type {RepoResult, SystematicSyncDeps, SystematicSyncResult} from '../plugin/systematic'
 import type {ProfileErrorDetail} from '../plugin/systematic-profile'
 
 import {cancel, confirm, intro, isCancel, log, note, outro, select, text} from '@clack/prompts'
@@ -381,7 +381,15 @@ type ProfileChange = 'create' | 'update' | 'unchanged'
 type ProfileOffer =
   | {kind: 'none'}
   | {kind: 'skip'}
-  | {kind: 'publish'; profile: string; mapped?: string; change: ProfileChange; entry: RepoResult}
+  | {
+      kind: 'publish'
+      profile: string
+      mapped?: string
+      change: ProfileChange
+      entry: RepoResult
+      /** The validated payload the plan reported; the write publishes exactly this. */
+      payloads: SystematicSyncResult['payloads']
+    }
 
 interface ProfileOfferContext {
   repo: string
@@ -499,7 +507,14 @@ async function offerSystematicProfile({repo, providers, pick, sync}: ProfileOffe
   const change = toProfileChange(entry)
   if (change === undefined) return unavailable(describeProfileOutcomeProblem(entry))
 
-  return {kind: 'publish', profile: choice.name, change, entry, ...(mapped === undefined ? {} : {mapped})}
+  return {
+    kind: 'publish',
+    profile: choice.name,
+    change,
+    entry,
+    payloads: result.payloads,
+    ...(mapped === undefined ? {} : {mapped}),
+  }
 }
 
 function describeProfileChange(change: ProfileChange): string {
@@ -528,9 +543,13 @@ function profileSummaryLines(offer: ProfileOffer): string[] {
   }
 }
 
-type ProfileWrite = {ok: true; change: ProfileChange} | {ok: false; reason: string}
+type ProfileWrite = {ok: true; change: ProfileChange} | {ok: false; reason: string; outcomeUnknown: boolean}
 
-/** Write the variable and read it back, through the sync command. Never throws. */
+/**
+ * Write the variable and read it back, through the sync command. Never throws. The payload is the
+ * one the plan validated and showed: the user config and schema are not read again, so an edit made
+ * after the confirmation cannot reach the repository.
+ */
 async function publishSystematicProfile(
   offer: Extract<ProfileOffer, {kind: 'publish'}>,
   {repo, providers, sync}: Pick<ProfileOfferContext, 'repo' | 'providers' | 'sync'>,
@@ -543,6 +562,7 @@ async function publishSystematicProfile(
       // The plan already reported wiring; the write does not repeat the workflow fetches.
       {
         ...sync,
+        payloads: offer.payloads,
         checkWiring: async wiringRepo => ({repo: wiringRepo, listing: {kind: 'listed'}, workflows: [], repoNotes: []}),
       },
     )
@@ -555,13 +575,14 @@ async function publishSystematicProfile(
       case 'unchanged':
         return {ok: true, change: 'unchanged'}
       case 'failed':
+        return {ok: false, reason: outcome.reason, outcomeUnknown: outcome.outcomeUnknown === true}
       case 'skipped':
-        return {ok: false, reason: outcome.reason}
+        return {ok: false, reason: outcome.reason, outcomeUnknown: false}
       case undefined:
-        return {ok: false, reason: 'the sync returned no result'}
+        return {ok: false, reason: 'the sync returned no result', outcomeUnknown: false}
     }
   } catch (error) {
-    return {ok: false, reason: extractErrorMessage(error)}
+    return {ok: false, reason: extractErrorMessage(error), outcomeUnknown: false}
   }
 }
 
@@ -569,14 +590,18 @@ function buildProfilePartialFailure(
   repo: string,
   profile: string,
   providers: readonly ProviderId[],
-  reason: string,
+  failure: {reason: string; outcomeUnknown: boolean},
 ): Error {
   // The sync command's default allowlist is anthropic,openai; name the installed providers when that would reject the profile.
   const needsProviders = providers.some(provider => !DEFAULT_PROVIDER_ALLOWLIST.includes(provider))
   const providersFlag = needsProviders ? ` --providers ${providers.join(',')}` : ''
+  // When the write may have landed, say so: "was not published" would be a claim nobody verified.
+  const outcome = failure.outcomeUnknown
+    ? `whether ${SYSTEMATIC_VARIABLE_NAME} was published is unknown: ${failure.reason}`
+    : `${SYSTEMATIC_VARIABLE_NAME} was not published: ${failure.reason}`
   return new Error(
     `Setup partially succeeded for ${repo}: the credentials and FRO_BOT_MODEL were written and kept (no key rollback), ` +
-      `but ${SYSTEMATIC_VARIABLE_NAME} was not published: ${reason}\n` +
+      `but ${outcome}\n` +
       `Retry it with: infra agent plugin systematic --repo ${repo} --profile ${profile}${providersFlag}`,
   )
 }
@@ -1000,7 +1025,7 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
     if (profileOffer.kind === 'publish' && profileContext !== undefined) {
       const written = await publishSystematicProfile(profileOffer, profileContext)
       if (!written.ok) {
-        throw buildProfilePartialFailure(plan.repo, profileOffer.profile, profileContext.providers, written.reason)
+        throw buildProfilePartialFailure(plan.repo, profileOffer.profile, profileContext.providers, written)
       }
       log.success(
         written.change === 'unchanged'

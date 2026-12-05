@@ -473,6 +473,103 @@ jobs:
       expect(onlyStep(report).wiring).toEqual({state: 'missing'})
     })
 
+    it.each([
+      ['test -f ~/.config/opencode/systematic.jsonc', 'a file test'],
+      ['cat ~/.config/opencode/systematic.jsonc', 'a read'],
+      ['cp ~/.config/opencode/systematic.jsonc /tmp/backup.jsonc', 'a copy out of it'],
+      ['grep profile ~/.config/opencode/systematic.json > /tmp/out', 'a redirect elsewhere'],
+    ])('keeps missing and notes an unverified mention (%s)', async command => {
+      const content = `name: x
+on: [workflow_dispatch]
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Inspect config
+        run: ${command}
+      - uses: fro-bot/agent@v0.161.1
+        with:
+          model: m
+`
+      const gh = createFakeGh({'.github/workflows/x.yaml': content})
+
+      const report = await checkSystematicWiring('o/r', {runGh: gh.runGh})
+
+      const step = onlyStep(report)
+      expect(step.wiring).toEqual({state: 'missing'})
+      expect(step.notes).toEqual([{kind: 'own-config-unverified', evidence: 'step "Inspect config"'}])
+      expect(describeSystematicNote(step.notes[0] as never)).toContain('no write to it was found')
+    })
+
+    it('keeps other-value and notes an unverified mention', async () => {
+      const content = `name: x
+on: [workflow_dispatch]
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    steps:
+      - run: test -f ~/.config/opencode/systematic.jsonc
+      - uses: fro-bot/agent@v0.161.1
+        with:
+          systematic-config: literal
+`
+      const gh = createFakeGh({'.github/workflows/x.yaml': content})
+
+      const step = onlyStep(await checkSystematicWiring('o/r', {runGh: gh.runGh}))
+
+      expect(step.wiring).toEqual({state: 'other-value', value: 'literal'})
+      expect(step.notes).toEqual([{kind: 'own-config-unverified', evidence: 'step 1'}])
+    })
+
+    it.each([
+      "echo '{}' >> ~/.config/opencode/systematic.jsonc",
+      "echo '{}' | tee ~/.config/opencode/systematic.json",
+      'cat > ~/.config/opencode/systematic.jsonc',
+      'cp ./runner-systematic.jsonc ~/.config/opencode/systematic.jsonc',
+      'mv /tmp/s.jsonc "$HOME/.config/opencode/systematic.jsonc"',
+    ])('treats %s as a write', async command => {
+      const content = `name: x
+on: [workflow_dispatch]
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Own config
+        run: ${command}
+      - uses: fro-bot/agent@v0.161.1
+        with:
+          model: m
+`
+      const gh = createFakeGh({'.github/workflows/x.yaml': content})
+
+      const step = onlyStep(await checkSystematicWiring('o/r', {runGh: gh.runGh}))
+
+      expect(step.wiring).toEqual({state: 'intentionally-separate', evidence: 'step "Own config"'})
+      expect(step.notes).toEqual([])
+    })
+
+    it('prefers a later confirmed write over an earlier unverified mention', async () => {
+      const content = `name: x
+on: [workflow_dispatch]
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    steps:
+      - run: test -f ~/.config/opencode/systematic.jsonc
+      - name: Write it
+        run: echo '{}' > ~/.config/opencode/systematic.jsonc
+      - uses: fro-bot/agent@v0.161.1
+        with:
+          model: m
+`
+      const gh = createFakeGh({'.github/workflows/x.yaml': content})
+
+      const step = onlyStep(await checkSystematicWiring('o/r', {runGh: gh.runGh}))
+
+      expect(step.wiring).toEqual({state: 'intentionally-separate', evidence: 'step "Write it"'})
+      expect(step.notes).toEqual([])
+    })
+
     it('does not treat a project-level .systematic.jsonc write as the user config', async () => {
       const content = `name: x
 on: [workflow_dispatch]

@@ -91,13 +91,20 @@ export interface SystematicSyncDeps {
   /** Returns the file text, or `undefined` when the file does not exist. */
   readText?: (path: string) => Promise<string | undefined>
   concurrency?: number
+  /**
+   * Payloads an earlier run already validated, keyed by profile (`SystematicSyncResult.payloads`).
+   * They are written as they are: the user config and schema are not read again, so a write
+   * publishes exactly what the operator was shown. The remote variable is still read to diff and to verify.
+   */
+  payloads?: ReadonlyMap<string, PreparedProfilePayload>
 }
 
 export type RepoOutcome =
   | {kind: 'unchanged'}
-  | {kind: 'created'; applied: boolean}
+  | {kind: 'created'; applied: boolean; note?: string}
   | {kind: 'updated'; applied: boolean; note?: string}
-  | {kind: 'failed'; reason: string}
+  /** `outcomeUnknown`: a write may have landed, and the readback could not say. */
+  | {kind: 'failed'; reason: string; outcomeUnknown?: boolean}
   | {kind: 'skipped'; reason: string}
 
 export type WiringResult = {kind: 'checked'; report: SystematicWiringReport} | {kind: 'failed'; reason: string}
@@ -112,6 +119,8 @@ export interface RepoResult {
 export interface SystematicSyncResult {
   mode: 'plan' | 'apply'
   repos: readonly RepoResult[]
+  /** The validated payload per profile, ready to pass back as `SystematicSyncDeps.payloads`. */
+  payloads: ReadonlyMap<string, PreparedProfilePayload>
 }
 
 export class SystematicSyncAbort extends Error {
@@ -457,29 +466,54 @@ async function applyRepo(
   deps: SystematicSyncDeps,
 ): Promise<RepoOutcome> {
   const {target, desired} = prepared
+  let writeError: string | undefined
   try {
     await (deps.applyGhValue ?? applyGhValue)('variable', SYSTEMATIC_VARIABLE_NAME, target.repo, desired.json)
   } catch (error) {
-    return {kind: 'failed', reason: `write failed: ${errorMessage(error)}`}
+    writeError = errorMessage(error)
   }
 
   const readback = await readVariable(target.repo, gh)
-  if (!readback.ok) {
+
+  // A call that errored may still have landed (a timeout after GitHub accepted it), so the readback
+  // decides: the desired value is a write, the old value is not, and no answer is an unknown outcome.
+  if (writeError !== undefined) {
+    if (!readback.ok) {
+      return {
+        kind: 'failed',
+        reason: `write outcome unknown: the write call errored (${writeError}) and the readback failed (${readback.reason}); check the variable before relying on it`,
+        outcomeUnknown: true,
+      }
+    }
+    if (readback.value === undefined || compareCurrent(readback.value, desired).action !== 'unchanged') {
+      return {kind: 'failed', reason: `write failed: ${writeError} (the readback shows it was not written)`}
+    }
+  } else if (!readback.ok) {
     return {
       kind: 'failed',
       reason: `written, but the readback failed (${readback.reason}); verify before relying on it`,
+      outcomeUnknown: true,
+    }
+  } else if (readback.value === undefined) {
+    return {kind: 'failed', reason: 'written, but the readback did not find the variable', outcomeUnknown: true}
+  } else if (compareCurrent(readback.value, desired).action !== 'unchanged') {
+    return {
+      kind: 'failed',
+      reason: 'written, but the readback differs from the value written',
+      outcomeUnknown: true,
     }
   }
-  if (readback.value === undefined) {
-    return {kind: 'failed', reason: 'written, but the readback did not find the variable'}
-  }
-  if (compareCurrent(readback.value, desired).action !== 'unchanged') {
-    return {kind: 'failed', reason: 'written, but the readback differs from the value written'}
-  }
 
+  const note = [
+    ...(writeError === undefined
+      ? []
+      : [`the write call errored (${writeError}), but the readback shows the value is present`]),
+    ...(prepared.action === 'update' && prepared.note !== undefined ? [prepared.note] : []),
+  ].join('; ')
+  const noteField = note === '' ? {} : {note}
   return prepared.action === 'create'
-    ? {kind: 'created', applied: true}
-    : {kind: 'updated', applied: true, ...(prepared.note === undefined ? {} : {note: prepared.note})}
+    ? {kind: 'created', applied: true, ...noteField}
+    : {kind: 'updated', applied: true, ...noteField}
 }
 
 // ─── Entry point ──────────────────────────────────────────────────────────────
@@ -493,6 +527,25 @@ async function checkWiringSafely(repo: string, deps: SystematicSyncDeps): Promis
   } catch (error) {
     return {kind: 'failed', reason: errorMessage(error)}
   }
+}
+
+/** Read the user config and schema once and validate every distinct profile (no writes). */
+async function loadPayloads(
+  options: SystematicSyncOptions,
+  deps: SystematicSyncDeps,
+  targets: readonly Target[],
+  providers: readonly string[] | undefined,
+): Promise<ReadonlyMap<string, PreparedProfilePayload>> {
+  const loaded = await loadUserConfig({
+    ...(options.userConfig === undefined ? {} : {path: options.userConfig}),
+    ...(deps.readText === undefined ? {} : {readText: deps.readText}),
+  })
+  const schema = await loadProfileSchema({
+    ...(options.schemaFile === undefined ? {} : {schemaFile: options.schemaFile}),
+    ...(deps.fetch === undefined ? {} : {fetch: deps.fetch}),
+    ...(deps.readText === undefined ? {} : {readText: deps.readText}),
+  })
+  return preparePayloads(targets, loaded.config, schema, providers)
 }
 
 /**
@@ -511,16 +564,7 @@ export async function runSystematicSync(
   // a profile that does not validate stops the run before the first `gh` call.
   const providers = options.providers === undefined ? undefined : parseProviderAllowlist(options.providers)
   const targets = await resolveTargets(options, deps)
-  const loaded = await loadUserConfig({
-    ...(options.userConfig === undefined ? {} : {path: options.userConfig}),
-    ...(deps.readText === undefined ? {} : {readText: deps.readText}),
-  })
-  const schema = await loadProfileSchema({
-    ...(options.schemaFile === undefined ? {} : {schemaFile: options.schemaFile}),
-    ...(deps.fetch === undefined ? {} : {fetch: deps.fetch}),
-    ...(deps.readText === undefined ? {} : {readText: deps.readText}),
-  })
-  const payloads = preparePayloads(targets, loaded.config, schema, providers)
+  const payloads = deps.payloads ?? (await loadPayloads(options, deps, targets, providers))
 
   await (deps.assertGhAuthenticated ?? assertGhAuthenticated)()
 
@@ -549,7 +593,7 @@ export async function runSystematicSync(
     repos.push({repo: target.repo, profile: target.profile, outcome, wiring})
   }
 
-  return {mode: plan ? 'plan' : 'apply', repos}
+  return {mode: plan ? 'plan' : 'apply', repos, payloads}
 }
 
 // ─── Report ───────────────────────────────────────────────────────────────────
@@ -558,8 +602,10 @@ function describeOutcome(outcome: RepoOutcome): string {
   switch (outcome.kind) {
     case 'unchanged':
       return 'unchanged'
-    case 'created':
-      return outcome.applied ? 'created' : 'would create'
+    case 'created': {
+      const verb = outcome.applied ? 'created' : 'would create'
+      return outcome.note === undefined ? verb : `${verb} (${outcome.note})`
+    }
     case 'updated': {
       const verb = outcome.applied ? 'updated' : 'would update'
       return outcome.note === undefined ? verb : `${verb} (${outcome.note})`

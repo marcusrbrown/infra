@@ -249,10 +249,24 @@ export interface LoadProfileSchemaOptions {
 
 const jsonSchemaDocument = z.record(z.string(), z.unknown())
 
+// A document that does not describe `profiles` would compile and then accept any payload, so an
+// unrelated schema (or `{}`) must never stand in for Systematic's. The published schema declares
+// `properties.profiles` as a non-empty schema object (a `$ref` to its definitions).
+const systematicSchemaShape = z.object({
+  properties: z.object({profiles: z.record(z.string(), z.unknown()).refine(schema => Object.keys(schema).length > 0)}),
+})
+
 function compileSchema(raw: unknown, source: string): ProfileSchema {
   const document = jsonSchemaDocument.safeParse(raw)
   if (!document.success) {
     return fail({kind: 'schema-unavailable', source, message: 'the schema is not a JSON object'})
+  }
+  if (!systematicSchemaShape.safeParse(document.data).success) {
+    return fail({
+      kind: 'schema-unavailable',
+      source,
+      message: 'the document is not a Systematic config schema: it does not describe `properties.profiles`',
+    })
   }
   try {
     return z.fromJSONSchema(document.data)

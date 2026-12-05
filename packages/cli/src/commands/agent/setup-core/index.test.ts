@@ -67,6 +67,11 @@ interface World {
   corruptReadback: string | undefined
   /** Make the profile variable write fail with this reason. */
   failProfileWrite: string | undefined
+  /** Make every variable listing fail once the profile write has been attempted. */
+  listFailsAfterProfileWrite: boolean
+  profileWriteAttempted: boolean
+  /** Called after each secret or variable write is recorded. */
+  onWrite: ((write: Write) => void) | undefined
   /** User config file text; `undefined` = no file. */
   userConfig: string | undefined
   /** Mapping file text; `undefined` = no file. */
@@ -108,6 +113,9 @@ function makeWorld(overrides: Partial<World> = {}): World {
     variable: undefined,
     corruptReadback: undefined,
     failProfileWrite: undefined,
+    listFailsAfterProfileWrite: false,
+    profileWriteAttempted: false,
+    onWrite: undefined,
     userConfig: USER_CONFIG_TEXT,
     mapping: JSON.stringify({[REPO]: 'mixed'}),
     schemaFetchFails: false,
@@ -153,11 +161,13 @@ function makeDeps(
         world.deletedKeys.push(keyValue)
       }),
       applyGhValue: mock(async (kind: 'secret' | 'variable', name: string, _repo: string, value: string) => {
+        if (name === SYSTEMATIC_VARIABLE_NAME) world.profileWriteAttempted = true
         if (name === SYSTEMATIC_VARIABLE_NAME && world.failProfileWrite !== undefined) {
           throw new Error(world.failProfileWrite)
         }
         world.writes.push({kind, name, value})
         if (name === SYSTEMATIC_VARIABLE_NAME) world.variable = world.corruptReadback ?? value
+        world.onWrite?.({kind, name, value})
       }),
       withGhRetry: async <T>(_label: string, fn: (spinner: SpinnerResult) => Promise<T>): Promise<T> =>
         fn(makeSpinner()),
@@ -191,6 +201,9 @@ function makeDeps(
         world.ghCalls.push(args)
         if (args[0] !== 'variable' || args[1] !== 'list')
           return {stdout: '', stderr: 'unexpected gh command', exitCode: 1}
+        if (world.listFailsAfterProfileWrite && world.profileWriteAttempted) {
+          return {stdout: '', stderr: 'HTTP 502: Bad Gateway', exitCode: 1}
+        }
         const entries = [{name: 'FRO_BOT_MODEL', value: 'anthropic/claude-test-1'}]
         if (world.variable !== undefined) entries.push({name: SYSTEMATIC_VARIABLE_NAME, value: world.variable})
         return {stdout: JSON.stringify(entries), stderr: '', exitCode: 0}
@@ -347,6 +360,32 @@ describe('agent setup: Systematic profile offer', () => {
     expect(world.variable).toBe(MIXED_JSON)
   })
 
+  it('writes exactly the payload it planned, without reading the user config or the schema again', async () => {
+    const world = makeWorld({picks: [{kind: 'profile', name: 'mixed'}]})
+    let schemaFetches = 0
+    const deps = makeDeps(world)
+    deps.systematic = {
+      ...deps.systematic,
+      fetch: async () => {
+        schemaFetches += 1
+        return new Response(schemaText)
+      },
+    }
+    // The operator edits the profile after confirming the plan; the credentials are written first.
+    world.onWrite = write => {
+      if (write.name === 'FRO_BOT_MODEL') {
+        world.userConfig = USER_CONFIG_TEXT.replace('anthropic/claude-test-1', 'anthropic/claude-edited-1')
+      }
+    }
+
+    await runSetupCommand(OPTIONS, deps)
+
+    expect(world.userConfig).toContain('claude-edited-1')
+    expect(profileWrites(world)).toEqual([{kind: 'variable', name: SYSTEMATIC_VARIABLE_NAME, value: MIXED_JSON}])
+    expect(world.variable).toBe(MIXED_JSON)
+    expect(schemaFetches).toBe(1)
+  })
+
   it('leaves a current variable alone', async () => {
     const world = makeWorld({variable: MIXED_JSON, picks: [{kind: 'profile', name: 'mixed'}]})
 
@@ -467,6 +506,27 @@ describe('agent setup: profile write failure', () => {
     await expect(runSetupCommand(OPTIONS, makeDeps(world, ['anthropic', 'opencode-go']))).rejects.toThrow(
       'infra agent plugin systematic --repo owner/repo --profile gogo --providers anthropic,opencode-go',
     )
+  })
+
+  it('does not claim the variable was not published when the write outcome is unknown', async () => {
+    const world = makeWorld({
+      picks: [{kind: 'profile', name: 'mixed'}],
+      failProfileWrite: 'gh variable set timed out',
+      listFailsAfterProfileWrite: true,
+    })
+
+    const error = await runSetupCommand(OPTIONS, makeDeps(world)).then(
+      () => undefined,
+      (error_: unknown) => error_,
+    )
+
+    expect(error).toBeInstanceOf(Error)
+    const message = (error as Error).message
+    expect(message).toContain('Setup partially succeeded for owner/repo')
+    expect(message).toContain('write outcome unknown')
+    expect(message).toContain(`whether ${SYSTEMATIC_VARIABLE_NAME} was published is unknown`)
+    expect(message).not.toContain('was not published')
+    expect(message).toContain('infra agent plugin systematic --repo owner/repo --profile mixed')
   })
 
   it('treats a readback that differs from the written value as a failed profile write', async () => {

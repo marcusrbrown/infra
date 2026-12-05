@@ -171,7 +171,10 @@ export type SystematicWiringState =
   | {state: 'unknown'; reason: string}
 
 export type SystematicWiringNote =
-  {kind: 'old-pin'; pin: string; version: string; minimum: string} | {kind: 'pin-unverified'; pin: string}
+  | {kind: 'old-pin'; pin: string; version: string; minimum: string}
+  | {kind: 'pin-unverified'; pin: string}
+  /** An earlier step names the user's Systematic config but nothing shows it writing it. */
+  | {kind: 'own-config-unverified'; evidence: string}
 
 export type SystematicRepoNote =
   {kind: 'project-profile'; path: string} | {kind: 'project-config-unreadable'; path: string; reason: string}
@@ -354,17 +357,52 @@ function evaluateCompositeStep(compositeStep: Step, callerWith: Record<string, u
   return evaluateInputValue(text)
 }
 
-/** A run step before the agent step that writes a Systematic file into the OpenCode config directory. */
-function findOwnConfigWrite(steps: readonly ParsedStep[], beforeIndex: number): string | undefined {
+/**
+ * What an earlier run step does with the user's Systematic config: `write` has positive evidence
+ * (see `OWN_CONFIG_WRITE_PATTERNS`); `mention` only names the file (a `test -f`, a `cat`, a copy out
+ * of it), which proves nothing about who writes it.
+ */
+interface OwnConfigStep {
+  kind: 'write' | 'mention'
+  evidence: string
+}
+
+// A command-line token naming `systematic.json(c)` itself, not `.systematic.jsonc` or `systematic.jsonc.bak`.
+const SYSTEMATIC_FILE = String.raw`["']?(?:[^\s"'|;&<>]*/)?systematic\.jsonc?`
+const OWN_CONFIG_WRITE_PATTERNS: readonly RegExp[] = [
+  // `>`/`>>` redirects, which also cover `echo ... >`, `jq ... >` and `cat >`.
+  new RegExp(String.raw`>>?\s*${SYSTEMATIC_FILE}(?![\w.-])`),
+  new RegExp(String.raw`\btee\b[^\n;&|]*?\s${SYSTEMATIC_FILE}(?![\w.-])`),
+  // The file is the destination: the last argument of the command.
+  new RegExp(String.raw`\b(?:cp|mv|install)\b[^\n;&|<>]*\s${SYSTEMATIC_FILE}["']?\s*(?:$|[;&|])`, 'm'),
+]
+
+/**
+ * The run steps before the agent step that name a Systematic file in the OpenCode config directory:
+ * the first one that demonstrably writes it, else the first that only mentions it.
+ */
+function findOwnConfigStep(steps: readonly ParsedStep[], beforeIndex: number): OwnConfigStep | undefined {
+  let mention: OwnConfigStep | undefined
   for (const {index, step} of steps) {
     if (index >= beforeIndex) break
     const run = step.run
     if (run === undefined) continue
-    if (/(?<![\w.-])systematic\.jsonc?\b/.test(run) && /opencode|XDG_CONFIG_HOME/i.test(run)) {
-      return step.name === undefined ? `step ${index + 1}` : `step "${step.name}"`
-    }
+    if (!/(?<![\w.-])systematic\.jsonc?\b/.test(run) || !/opencode|XDG_CONFIG_HOME/i.test(run)) continue
+
+    const evidence = step.name === undefined ? `step ${index + 1}` : `step "${step.name}"`
+    if (OWN_CONFIG_WRITE_PATTERNS.some(pattern => pattern.test(run))) return {kind: 'write', evidence}
+    mention ??= {kind: 'mention', evidence}
   }
-  return undefined
+  return mention
+}
+
+function unverifiedOwnConfigNotes(
+  own: OwnConfigStep | undefined,
+  wiring: SystematicWiringState,
+): SystematicWiringNote[] {
+  return own?.kind === 'mention' && wiring.state !== 'wired'
+    ? [{kind: 'own-config-unverified', evidence: own.evidence}]
+    : []
 }
 
 function parseVersion(text: string): [number, number, number] | undefined {
@@ -469,10 +507,14 @@ export async function analyzeSystematicWorkflow(
       const callerWith = step.with ?? {}
 
       if (isAgentUses(step.uses)) {
-        const own = findOwnConfigWrite(steps, index)
+        const own = findOwnConfigStep(steps, index)
         const direct = evaluateInputValue(callerWith[SYSTEMATIC_CONFIG_INPUT])
         const wiring = resolveSeparate(direct, own)
-        reports.push({...base, wiring, notes: pinNotes(step.uses, usesComment)})
+        reports.push({
+          ...base,
+          wiring,
+          notes: [...pinNotes(step.uses, usesComment), ...unverifiedOwnConfigNotes(own, wiring)],
+        })
         continue
       }
 
@@ -486,18 +528,19 @@ export async function analyzeSystematicWorkflow(
         continue
       }
 
-      const own = findOwnConfigWrite(steps, index)
+      const own = findOwnConfigStep(steps, index)
       const results = lookup.analysis.agentSteps.map(agent => ({
         wiring: resolveSeparate(evaluateCompositeStep(agent.step, callerWith), own),
         notes: isAgentUses(agent.step.uses) ? pinNotes(agent.step.uses, agent.usesComment) : [],
       }))
       // One state per caller step: the first agent step that is not wired decides it.
       const decisive = results.find(result => result.wiring.state !== 'wired') ?? results[0]
+      const wiring = decisive?.wiring ?? {state: 'missing'}
       reports.push({
         ...base,
         composite: lookup.analysis.path,
-        wiring: decisive?.wiring ?? {state: 'missing'},
-        notes: results.flatMap(result => result.notes),
+        wiring,
+        notes: [...results.flatMap(result => result.notes), ...unverifiedOwnConfigNotes(own, wiring)],
       })
     }
   }
@@ -505,9 +548,9 @@ export async function analyzeSystematicWorkflow(
   return {kind: 'analyzed', path, steps: reports}
 }
 
-function resolveSeparate(wiring: SystematicWiringState, ownConfigEvidence: string | undefined): SystematicWiringState {
-  if (wiring.state === 'wired' || ownConfigEvidence === undefined) return wiring
-  return {state: 'intentionally-separate', evidence: ownConfigEvidence}
+function resolveSeparate(wiring: SystematicWiringState, own: OwnConfigStep | undefined): SystematicWiringState {
+  if (wiring.state === 'wired' || own?.kind !== 'write') return wiring
+  return {state: 'intentionally-separate', evidence: own.evidence}
 }
 
 function stripJsonc(text: string): string {
@@ -674,6 +717,8 @@ export function describeSystematicNote(note: SystematicWiringNote | SystematicRe
       return `fro-bot/agent pin ${note.version} predates ${note.minimum}, the first release with the systematic-config input`
     case 'pin-unverified':
       return `fro-bot/agent pinned to ${note.pin} with no version comment; cannot confirm it has the systematic-config input`
+    case 'own-config-unverified':
+      return `${note.evidence} mentions the user's systematic.json(c) but no write to it was found; not treated as intentionally separate`
     case 'project-profile':
       return `${note.path} sets \`profile\`; check it is not overriding the published profile`
     case 'project-config-unreadable':

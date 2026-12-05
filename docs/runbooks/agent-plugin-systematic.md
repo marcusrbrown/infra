@@ -105,7 +105,7 @@ The variable does nothing until a `fro-bot/agent` step passes it. The command on
     systematic-config: ${{ vars.FRO_BOT_SYSTEMATIC_CONFIG }}
 ```
 
-A workflow that calls the Action through a local composite (`uses: ./.github/actions/...`) must declare a `systematic-config` input on the composite and forward it to `fro-bot/agent`. The report follows local composites.
+A workflow that calls the Action through a local composite (`uses: ./.github/actions/...`) must declare a `systematic-config` input on the composite and forward it to `fro-bot/agent`. The report follows local composites, including composites that call other local composites (up to four levels, with cycle detection). A composite that calls the Action more than once gets one report line per `fro-bot/agent` step, each naming the workflow step and the composite step. A nested composite that cannot be read, repeats an earlier one or nests deeper than four levels is `unknown`, never "no agent step".
 
 ### Reading the wiring report
 
@@ -117,7 +117,7 @@ Under each repository line the report summarizes the state of every `fro-bot/age
 | `missing` | The step has no `systematic-config` input. Add the line above |
 | `other-value` | The step passes something else; the report prints it. Confirm that is intended |
 | `intentionally-separate` | The workflow writes its own Systematic config before the agent step (as `connect.yaml` in `marcusrbrown/systematic` does). The variable is not meant to apply there |
-| `unknown` | A workflow or the listing could not be fetched. This is not evidence of `missing`; re-run |
+| `unknown` | A workflow, the listing or a composite could not be fetched, or composites nest in a cycle or deeper than four levels. The reason is printed. This is not evidence of `missing`; re-run |
 
 Notes attach to a step or repository:
 

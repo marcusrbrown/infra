@@ -190,8 +190,13 @@ export interface SystematicStepReport {
   stepName?: string
   /** The step's `uses:` as written. */
   uses: string
-  /** Path of the local composite action file the agent step was found in, when reached through one. */
+  /**
+   * Path of the local composite action file the agent step was found in, when reached through one;
+   * for a nested composite this is the innermost file. `stepName` and `uses` stay the workflow's caller step.
+   */
   composite?: string
+  /** The agent step's place in that composite file: 1-based position among its steps, and its name. */
+  compositeStep?: {ordinal: number; name?: string}
   wiring: SystematicWiringState
   notes: readonly SystematicWiringNote[]
 }
@@ -348,16 +353,26 @@ function evaluateInputValue(value: unknown): SystematicWiringState {
   return {state: 'other-value', value: text}
 }
 
+/** A composite step's `with:` value as the composite sees it: `${{ inputs.x }}` becomes what the caller passed for `x`. */
+function resolveInputValue(value: unknown, callerWith: Record<string, unknown>): unknown {
+  if (value === undefined || value === null) return undefined
+  const forwarded = /^\$\{\{\s*inputs\.([\w-]+)\s*\}\}$/.exec(stringifyInputValue(value))
+  return forwarded?.[1] === undefined ? value : callerWith[forwarded[1]]
+}
+
 /** Wiring of one agent step inside a composite, given the caller's `with:` values. */
 function evaluateCompositeStep(compositeStep: Step, callerWith: Record<string, unknown>): SystematicWiringState {
-  const value = compositeStep.with?.[SYSTEMATIC_CONFIG_INPUT]
-  if (value === undefined || value === null) return {state: 'missing'}
+  return evaluateInputValue(resolveInputValue(compositeStep.with?.[SYSTEMATIC_CONFIG_INPUT], callerWith))
+}
 
-  const text = stringifyInputValue(value)
-  const forwarded = /^\$\{\{\s*inputs\.([\w-]+)\s*\}\}$/.exec(text)
-  if (forwarded?.[1] !== undefined) return evaluateInputValue(callerWith[forwarded[1]])
-
-  return evaluateInputValue(text)
+/** The `with:` values a composite passes to a nested composite, resolved against its own caller's values. */
+function resolveNestedWith(step: Step, callerWith: Record<string, unknown>): Record<string, unknown> {
+  const resolved: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(step.with ?? {})) {
+    const next = resolveInputValue(value, callerWith)
+    if (next !== undefined) resolved[key] = next
+  }
+  return resolved
 }
 
 /**
@@ -442,15 +457,27 @@ function pinNotes(uses: string, comment: string | undefined): SystematicWiringNo
   return []
 }
 
-interface CompositeAnalysis {
-  path: string
-  agentSteps: readonly ParsedStep[]
+/** Nested local composites followed below the one a workflow step calls; a deeper chain is `unknown`. */
+const MAX_COMPOSITE_DEPTH = 4
+
+/** One agent step reached through a local composite, or a nested composite that could not be followed. */
+interface CompositeAgentResult {
+  /** The composite file holding the step. */
+  composite: string
+  /** The step's 1-based position in that file and its name. */
+  ordinal: number
+  name: string | undefined
+  /** Wiring before the caller's own-config evidence is applied. */
+  wiring: SystematicWiringState
+  notes: readonly SystematicWiringNote[]
 }
 
-type CompositeLookup =
-  {kind: 'found'; analysis: CompositeAnalysis} | {kind: 'no-agent'} | {kind: 'unknown'; reason: string}
+type CompositeResolution =
+  {kind: 'results'; results: readonly CompositeAgentResult[]} | {kind: 'unknown'; reason: string}
 
-async function lookupComposite(dir: string, fetchFile: FileFetcher): Promise<CompositeLookup> {
+type CompositeFile = {kind: 'parsed'; path: string; steps: ParsedStep[]} | {kind: 'unknown'; reason: string}
+
+async function readCompositeFile(dir: string, fetchFile: FileFetcher): Promise<CompositeFile> {
   const attempted: string[] = []
 
   for (const file of ['action.yml', 'action.yaml']) {
@@ -469,12 +496,58 @@ async function lookupComposite(dir: string, fetchFile: FileFetcher): Promise<Com
     const parsed = compositeFileSchema.safeParse(document.toJS())
     if (!parsed.success) return {kind: 'unknown', reason: `${path}: unexpected action shape`}
 
-    const rawSteps = parsed.data.runs?.steps ?? []
-    const agentSteps = parseSteps(document, ['runs', 'steps'], rawSteps).filter(({step}) => isAgentUses(step.uses))
-    return agentSteps.length === 0 ? {kind: 'no-agent'} : {kind: 'found', analysis: {path, agentSteps}}
+    return {kind: 'parsed', path, steps: parseSteps(document, ['runs', 'steps'], parsed.data.runs?.steps ?? [])}
   }
 
   return {kind: 'unknown', reason: `composite action not found (${attempted.join(', ')})`}
+}
+
+/**
+ * Every `fro-bot/agent` step reachable from the local composite in `dir`, following nested local
+ * composites. `callerWith` is what the caller passes in; each level resolves `${{ inputs.x }}` against
+ * it before passing values down, so the result says whether the config input survives every hop.
+ * `trail` is the chain of composites already entered: a repeat is a cycle, and a chain past
+ * `MAX_COMPOSITE_DEPTH` stops. Both, and any composite that cannot be read, are `unknown`: they are
+ * never reported as having no agent step.
+ */
+async function resolveComposite(
+  dir: string,
+  callerWith: Record<string, unknown>,
+  fetchFile: FileFetcher,
+  trail: readonly string[],
+): Promise<CompositeResolution> {
+  if (trail.includes(dir)) return {kind: 'unknown', reason: `composite cycle: ${[...trail, dir].join(' -> ')}`}
+  if (trail.length >= MAX_COMPOSITE_DEPTH) {
+    return {kind: 'unknown', reason: `composite nesting deeper than ${MAX_COMPOSITE_DEPTH} levels at ${dir}`}
+  }
+
+  const file = await readCompositeFile(dir, fetchFile)
+  if (file.kind === 'unknown') return file
+
+  const results: CompositeAgentResult[] = []
+  for (const {index, step, usesComment} of file.steps) {
+    const location = {composite: file.path, ordinal: index + 1, name: step.name}
+
+    if (isAgentUses(step.uses)) {
+      results.push({
+        ...location,
+        wiring: evaluateCompositeStep(step, callerWith),
+        notes: pinNotes(step.uses, usesComment),
+      })
+      continue
+    }
+
+    const nestedDir = localCompositeDir(step.uses)
+    if (nestedDir === undefined) continue
+
+    const nested = await resolveComposite(nestedDir, resolveNestedWith(step, callerWith), fetchFile, [...trail, dir])
+    if (nested.kind === 'unknown') {
+      results.push({...location, wiring: {state: 'unknown', reason: nested.reason}, notes: []})
+    } else {
+      results.push(...nested.results)
+    }
+  }
+  return {kind: 'results', results}
 }
 
 /**
@@ -524,27 +597,25 @@ export async function analyzeSystematicWorkflow(
       const dir = localCompositeDir(step.uses)
       if (dir === undefined) continue
 
-      const lookup = await lookupComposite(dir, fetchFile)
-      if (lookup.kind === 'no-agent') continue
-      if (lookup.kind === 'unknown') {
-        reports.push({...base, wiring: {state: 'unknown', reason: lookup.reason}, notes: []})
+      const resolution = await resolveComposite(dir, callerWith, fetchFile, [])
+      if (resolution.kind === 'unknown') {
+        reports.push({...base, wiring: {state: 'unknown', reason: resolution.reason}, notes: []})
         continue
       }
 
+      // One report per agent step the composite runs, each keeping the caller step and the composite step.
       const own = findOwnConfigStep(steps, index)
-      const results = lookup.analysis.agentSteps.map(agent => ({
-        wiring: resolveSeparate(evaluateCompositeStep(agent.step, callerWith), own),
-        notes: isAgentUses(agent.step.uses) ? pinNotes(agent.step.uses, agent.usesComment) : [],
-      }))
-      // One state per caller step: the first agent step that is not wired decides it.
-      const decisive = results.find(result => result.wiring.state !== 'wired') ?? results[0]
-      const wiring = decisive?.wiring ?? {state: 'missing'}
-      reports.push({
-        ...base,
-        composite: lookup.analysis.path,
-        wiring,
-        notes: [...results.flatMap(result => result.notes), ...unverifiedOwnConfigNotes(own, wiring)],
-      })
+      for (const result of resolution.results) {
+        const wiring = result.wiring.state === 'unknown' ? result.wiring : resolveSeparate(result.wiring, own)
+        reports.push({
+          ...base,
+          stepOrdinal: reports.length + 1,
+          composite: result.composite,
+          compositeStep: {ordinal: result.ordinal, ...(result.name === undefined ? {} : {name: result.name})},
+          wiring,
+          notes: [...result.notes, ...unverifiedOwnConfigNotes(own, wiring)],
+        })
+      }
     }
   }
 

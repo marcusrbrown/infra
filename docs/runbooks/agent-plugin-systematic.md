@@ -22,6 +22,8 @@ Validation covers:
 - every `model`, `opencode.model` and `pi.model` under `categories.*` and `agents.*` is well-formed (`null` means inherit and is skipped) and uses an allowed provider; and
 - the payload fits GitHub's 48 KB variable limit.
 
+The published schema is the latest one. A repository's pinned `fro-bot/agent` may load an older Systematic, so the command also checks the profile against that version (see [Version check](#version-check)).
+
 ---
 
 ## Prerequisites
@@ -112,6 +114,7 @@ bun packages/cli/src/cli.ts agent plugin systematic --repo OWNER/REPO --profile 
 
 - `outcome.kind` is `unchanged`, `created`, `updated`, `failed` or `skipped`. `created` and `updated` carry `applied` (`false` in plan mode) and an optional `note`; `failed` and `skipped` carry `reason`, and `failed` may add `outcomeUnknown: true` when a write may have landed.
 - `wiring.kind` is `checked` (with the per-workflow, per-step `report` and a `summary` of counts by state) or `failed` (with `reason`).
+- `versionCheck` lists one entry per agent step that would receive the profile: `{label, agentVersion?, systematicVersion?, verdict}`, where `verdict` is `{kind: "parses"}`, `{kind: "rejected", issues: [{path, code, keys?}]}` or `{kind: "unknown", reason}`. It is empty when the repository has no such step.
 - `version` changes only when a field is renamed, retyped or removed.
 - Stdout holds the JSON and nothing else. A run that stops before any write (a bad flag, a profile that does not validate) prints its message on stderr, prints nothing on stdout and exits `1`. The exit code follows the same rules as the text report, so a failed or skipped repository still exits `1` after the JSON is printed.
 
@@ -163,6 +166,34 @@ Notes attach to a step or repository:
 - **Unverified pin.** The pin is a SHA with no version comment, so the command cannot tell whether it has the input. Add the `# vX.Y.Z` comment.
 - **Project config sets `profile`.** A committed `.systematic.jsonc`, `.systematic.json`, `.opencode/systematic.jsonc` or `.opencode/systematic.json` sets `profile`. Check that it does not override the published profile.
 - **Project config sets `"profile": null`.** The same files set `profile` to an explicit `null`. Systematic reads that as a choice of the base config, so it disables the published profile for that repository. An absent `profile` key raises no note.
+
+---
+
+## Version check
+
+Systematic's profile schema is strict over the bundled agent names, so a Systematic release that predates an agent rejects a profile naming it. The plugin then fails to load and the Fro Bot run dies with `Required OpenCode plugin(s) not active: systematic (failed)`. This happened with `fro-bot/agent` `v0.157.1` to `v0.158.1`, which load Systematic `3.39.0`: it rejects the agents `3.40.0` added (`orchestrator`, `oracle`, `councillor`, `explorer`, `designer`, `fixer`).
+
+For each agent step that is `wired` or `missing`, the command follows the pin to the schema that step's run uses:
+
+1. **Agent version.** The `@vX.Y.Z` tag, or the trailing `# vX.Y.Z` comment on a SHA pin. A bare SHA is matched to a release tag through `gh api repos/fro-bot/agent/git/matching-refs/tags`.
+2. **Systematic version.** `DEFAULT_SYSTEMATIC_VERSION` in `packages/runtime/src/shared/constants.ts` of `fro-bot/agent` at that tag.
+3. **Schema.** `docs/public/schemas/v3/systematic-config.schema.json` in `marcusrbrown/systematic` at that version's tag, compiled the same way as the published schema, and the payload parsed against it.
+
+Each read is cached for the run. The report shows one line per checked step:
+
+```text
+    - .github/workflows/fro-bot.yaml job fro-bot step 1 "Run Fro Bot": WARNING fro-bot/agent v0.158.1 loads Systematic 3.39.0, which cannot parse this profile (profiles.mixed.agents unrecognized_keys (orchestrator, explorer)). Update fro-bot/agent to a release that loads a newer Systematic.
+    - .github/workflows/fro-bot.yaml job fro-bot step 1 "Run Fro Bot": fro-bot/agent v0.161.1 loads Systematic 3.40.2, which parses this profile
+    - .github/workflows/fro-bot.yaml job fro-bot step 1 "Run Fro Bot": version check skipped (agent version unknown: no fro-bot/agent release tag points at 3333333333333333333333333333333333333333; add a # vX.Y.Z comment)
+```
+
+The message names the schema path, the Zod code and, for unrecognized keys, the key names. It never prints a value from the profile.
+
+- **Plan.** A rejection is a warning. The outcome and the exit code do not change.
+- **Apply.** A rejection fails that repository before any write, and the run exits `1`. The others proceed. A repository whose variable is already current fails too, because its pinned agent still cannot load the profile. The fix is in the repository: update the `fro-bot/agent` pin to a release that loads a newer Systematic, then re-run.
+- **Unknown never blocks.** A floating pin (`main`, `v0`), a SHA that no release tag points at, a tag that predates the constants file (for example `v0.36.0`), a Systematic tag without the schema file, or a failed read gives a `version check skipped` note and the write goes ahead. Add the `# vX.Y.Z` comment to make a SHA pin checkable.
+
+The check covers the schema only. It does not cover a Systematic bug that is not a schema rejection.
 
 ---
 

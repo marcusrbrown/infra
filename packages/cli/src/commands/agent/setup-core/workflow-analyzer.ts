@@ -190,6 +190,16 @@ export interface SystematicCompositeHop {
   step: {ordinal: number; name?: string}
 }
 
+/**
+ * What a `fro-bot/agent` step pins: the ref after `@` and the release it names. `version` comes from a
+ * `@vX.Y.Z` tag or, for a SHA, the trailing `# vX.Y.Z` comment; it is absent for a bare SHA, a branch or a
+ * floating major tag.
+ */
+export interface SystematicAgentRef {
+  pin: string
+  version?: string
+}
+
 export interface SystematicStepReport {
   workflow: string
   job: string
@@ -218,6 +228,8 @@ export interface SystematicStepReport {
   via?: readonly SystematicCompositeHop[]
   wiring: SystematicWiringState
   notes: readonly SystematicWiringNote[]
+  /** The agent pin this step runs; absent when the step is the repository's own root action or a composite that could not be followed. */
+  agentRef?: SystematicAgentRef
 }
 
 export type SystematicWorkflowReport =
@@ -245,7 +257,7 @@ export interface SystematicWiringOptions extends SystematicWiringDeps {
   ref?: string
 }
 
-type FetchOutcome = {kind: 'ok'; content: string} | {kind: 'missing'} | {kind: 'unreachable'; reason: string}
+export type FetchOutcome = {kind: 'ok'; content: string} | {kind: 'missing'} | {kind: 'unreachable'; reason: string}
 type FileFetcher = (path: string) => Promise<FetchOutcome>
 
 const workflowFileSchema = z.object({
@@ -280,7 +292,7 @@ function errorMessage(error: unknown): string {
  * Same 404-vs-everything-else split as interpretGhContentResult, for a fetch
  * that returns file content rather than an analysis.
  */
-function classifyGhFetch(result: CommandResult): FetchOutcome {
+export function classifyGhFetch(result: CommandResult): FetchOutcome {
   if (result.exitCode === 0) return {kind: 'ok', content: result.stdout}
   if (/HTTP 404/.test(result.stderr)) return {kind: 'missing'}
   return {kind: 'unreachable', reason: result.stderr.trim() || `gh api exited with code ${result.exitCode}`}
@@ -489,19 +501,28 @@ function compareVersions(a: readonly number[], b: readonly number[]): number {
   return 0
 }
 
-function pinNotes(uses: string, comment: string | undefined): SystematicWiringNote[] {
+function isCommitSha(pin: string): boolean {
+  return /^[\da-f]{7,40}$/i.test(pin)
+}
+
+function agentRefOf(uses: string, comment: string | undefined): SystematicAgentRef {
   const pin = uses.slice(uses.indexOf('@') + 1)
+  // A tag ref names the version itself; a SHA ref carries it in the trailing comment.
+  const versionText = isCommitSha(pin) ? comment?.trim() : pin
+  const version = versionText === undefined ? undefined : parseVersion(versionText)
+  return {pin, ...(version === undefined ? {} : {version: `v${version.join('.')}`})}
+}
+
+function pinNotes(uses: string, comment: string | undefined): SystematicWiringNote[] {
+  const {pin, version: versionText} = agentRefOf(uses, comment)
   const minimum = parseVersion(SYSTEMATIC_CONFIG_MIN_AGENT_VERSION)
   if (minimum === undefined) return []
 
-  // A tag ref names the version itself; a SHA ref carries it in the trailing comment.
-  const isCommitSha = /^[\da-f]{7,40}$/i.test(pin)
-  const versionText = isCommitSha ? comment?.trim() : pin
   const version = versionText === undefined ? undefined : parseVersion(versionText)
 
   if (version === undefined) {
     // `main` and a bare major such as `v0` float, so only an unlabelled SHA is unverifiable.
-    return isCommitSha ? [{kind: 'pin-unverified', pin}] : []
+    return isCommitSha(pin) ? [{kind: 'pin-unverified', pin}] : []
   }
   if (compareVersions(version, minimum) < 0) {
     return [{kind: 'old-pin', pin, version: `v${version.join('.')}`, minimum: SYSTEMATIC_CONFIG_MIN_AGENT_VERSION}]
@@ -524,6 +545,8 @@ interface CompositeAgentResult {
   /** Wiring before the caller's own-config evidence is applied. */
   wiring: SystematicWiringState
   notes: readonly SystematicWiringNote[]
+  /** Absent for a nested composite that could not be followed. */
+  agentRef?: SystematicAgentRef
 }
 
 type CompositeResolution =
@@ -606,6 +629,7 @@ async function resolveComposite(
         ...location,
         wiring: evaluateCompositeStep(step, callerWith),
         notes: pinNotes(step.uses, usesComment),
+        agentRef: agentRefOf(step.uses, usesComment),
       })
       continue
     }
@@ -688,7 +712,13 @@ export async function analyzeSystematicWorkflow(
           : wiring.state === 'wired'
             ? []
             : [{kind: 'local-action'}]
-        reports.push({...base, wiring, notes: [...sourceNotes, ...unverifiedOwnConfigNotes(own, wiring)]})
+        reports.push({
+          ...base,
+          wiring,
+          notes: [...sourceNotes, ...unverifiedOwnConfigNotes(own, wiring)],
+          // The repository's own action names no fro-bot/agent release, so it has no ref to resolve.
+          ...(isAgentUses(step.uses) ? {agentRef: agentRefOf(step.uses, usesComment)} : {}),
+        })
         callerOrdinal += 1
         continue
       }
@@ -715,6 +745,7 @@ export async function analyzeSystematicWorkflow(
           ...(result.via.length === 0 ? {} : {via: result.via}),
           wiring,
           notes: [...result.notes, ...unverifiedOwnConfigNotes(own, wiring)],
+          ...(result.agentRef === undefined ? {} : {agentRef: result.agentRef}),
         })
       }
       if (resolution.results.length > 0) callerOrdinal += 1

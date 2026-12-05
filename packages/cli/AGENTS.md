@@ -16,7 +16,7 @@ Published to npm as [`@marcusrbrown/infra`](https://www.npmjs.com/package/@marcu
 | Onboard new repo | `bunx @marcusrbrown/infra agent setup` | Generalized interactive wizard or `--key --repo --harness` flags; `cliproxy setup` remains a compatibility wrapper |
 | Configure durable S3 storage | `bunx @marcusrbrown/infra agent storage` | Provision-first readback, non-secret `FRO_BOT_S3_*` variables, workflow/environment verification |
 | Teardown durable S3 storage | `bunx @marcusrbrown/infra agent storage teardown` | Unwire S3 variables and remove repo-scoped AWS resources; retain state by default |
-| Publish a Systematic routing profile | `bunx @marcusrbrown/infra agent plugin systematic --repo OWNER/REPO --profile NAME` | `src/commands/agent/plugin/`; publishes `FRO_BOT_SYSTEMATIC_CONFIG` from the user's `systematic.jsonc` to the named repositories; both flags are required; reports wiring via `checkSystematicWiring` in `setup-core/workflow-analyzer.ts`; runbook `docs/runbooks/agent-plugin-systematic.md` |
+| Publish a Systematic routing profile | `bunx @marcusrbrown/infra agent plugin systematic --repo OWNER/REPO --profile NAME` | `src/commands/agent/plugin/`; publishes `FRO_BOT_SYSTEMATIC_CONFIG` from the user's `systematic.jsonc` to the named repositories; both flags are required; reports wiring via `checkSystematicWiring` in `setup-core/workflow-analyzer.ts` and checks the profile against the Systematic version each pinned `fro-bot/agent` loads (`plugin/systematic-version-check.ts`); runbook `docs/runbooks/agent-plugin-systematic.md` |
 | Monitor provider routes | `bunx @marcusrbrown/infra cliproxy monitor` | Live probes of the Anthropic and OpenCode Go routes, each with its own GitHub issue and Discord transition alerts; CLI-only |
 | Touch ID helper | `native/touchid-helper/main.swift`, `src/lib/auth/helper.ts` | Swift source shipped beside `dist/`; the wrapper builds it on first use and maps exit codes to a discriminated union |
 | Operator session in the Keychain | `src/lib/auth/session-store.ts` | `save`, `release`, `confirm`, `clear` over the helper; the only route to the stored session |
@@ -57,7 +57,8 @@ src/commands/
 │   ├── plugin/       → registerAgentPluginCommands(cli)
 │   │   ├── index.ts           → barrel for the plugin group
 │   │   ├── systematic.ts      → registerAgentPluginSystematic(cli) (profile sync + wiring report)
-│   │   └── systematic-profile.ts → profile payload build and validation
+│   │   ├── systematic-profile.ts → profile payload build and validation
+│   │   └── systematic-version-check.ts → per-repository check against the Systematic the pinned agent loads
 │   ├── workflow-verify.ts → effective workflow/environment contract verifier
 │   └── setup-core/   → shared setup implementation used by agent and cliproxy
 ├── broker/

@@ -899,6 +899,8 @@ ${withLines}`
       expect(step).toMatchObject({uses: './', stepName: 'Run Fro Bot', wiring: {state: 'wired'}})
       expect(step.composite).toBeUndefined()
       expect(step.notes).toEqual([])
+      // Its own action names no fro-bot/agent release.
+      expect(step.agentRef).toBeUndefined()
     })
 
     it('reports a missing step, with a local-action note, when the step does not pass the input', async () => {
@@ -934,6 +936,11 @@ ${WIRING_LINE}`
         [2, 'fro-bot/agent@f69d2efdd346531825749faea71d2462c01ef263', 'wired'],
       ])
       expect(summarizeSystematicWiring(report)).toMatchObject({wired: 2, missing: 0})
+      // Only the pinned step has an agent ref; the own action has none to resolve.
+      expect(workflow.steps.map(step => step.agentRef)).toEqual([
+        undefined,
+        {pin: 'f69d2efdd346531825749faea71d2462c01ef263', version: 'v0.161.1'},
+      ])
     })
 
     it('does not treat a root action that does not declare the input as an agent step', async () => {

@@ -1016,6 +1016,16 @@ describe('agentPluginSystematicAction --json', () => {
           repo: 'acme/one',
           profile: 'mixed',
           outcome: {kind: 'created', applied: false},
+          // A hand-built step with no agent ref: nothing to resolve, so unknown.
+          versionCheck: [
+            {
+              label: `.github/workflows/fro-bot.yaml job fro-bot step 1 "Run Fro Bot" via .github/actions/fro-bot-agent/action.yml step 1 "Run the agent"`,
+              verdict: {
+                kind: 'unknown',
+                reason: "no fro-bot/agent pin to resolve: the step runs the repository's own action",
+              },
+            },
+          ],
           wiring: {
             kind: 'checked',
             summary: {wired: 0, missing: 1, 'other-value': 0, 'intentionally-separate': 0, unknown: 0},
@@ -1026,6 +1036,7 @@ describe('agentPluginSystematicAction --json', () => {
           repo: 'acme/two',
           profile: 'mixed',
           outcome: {kind: 'updated', applied: false},
+          versionCheck: [],
           wiring: {
             kind: 'checked',
             summary: {wired: 0, missing: 0, 'other-value': 0, 'intentionally-separate': 0, unknown: 0},

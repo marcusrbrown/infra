@@ -12,6 +12,7 @@ import {registerMcp} from './commands/mcp'
 import {registerStatus} from './commands/status'
 import {registerTracesCommands} from './commands/traces'
 import {registerUmamiCommands} from './commands/umami'
+import {registerVaultCommands} from './commands/vault'
 import {registerVpnCommands} from './commands/vpn'
 
 declare const process: {
@@ -32,6 +33,7 @@ registerUmamiCommands(cli)
 registerDashboardCommands(cli)
 registerVpnCommands(cli)
 registerTracesCommands(cli)
+registerVaultCommands(cli)
 registerStatus(cli)
 registerMcp(cli)
 

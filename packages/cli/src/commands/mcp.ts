@@ -52,6 +52,8 @@ import {createMcpAction} from '@goke/mcp'
  * - `traces reader backend langfuse` — mutating, secret-bearing: installs the Langfuse Viewer key the gate reads with; CLI-only
  * - `traces reader backend grafana`  — mutating, secret-bearing: creates and rotates the Grafana service-account token; CLI-only
  * - `traces reader backend status`   — sensitive: reads credential state over SSH; CLI-only
+ * - `vault deploy`           — mutating: deploys the secret store stack to a live droplet; CLI-only
+ * - `vault unseal`           — secret-bearing: takes the store's unseal share at a hidden prompt; CLI-only
  *
  * A defense-in-depth backstop also denies these in opencode.jsonc `permission`
  * so that even if MCP_ALLOWLIST were mistakenly re-expanded, opencode's native
@@ -68,6 +70,7 @@ export const MCP_ALLOWLIST: ReadonlySet<string> = new Set([
   'vpn status',
   'broker status',
   'traces status',
+  'vault status',
   'status',
 ])
 

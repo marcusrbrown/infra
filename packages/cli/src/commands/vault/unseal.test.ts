@@ -1,0 +1,193 @@
+import type {FetchFn} from './status'
+import type {UnsealDeps} from './unseal'
+
+import {describe, expect, it} from 'bun:test'
+
+import {createCapturedCtx, MockProcessExit} from '../../lib/mcp-ctx-fixture'
+import {vaultUnsealAction} from './unseal'
+
+const SHARE = 'c2hhcmUtZm9yLXRlc3RzLW9ubHktMDAwMDAwMDAwMDAwMDAwMA=='
+
+interface Seen {
+  url: string
+  method: string
+  body: string | undefined
+  headers: Headers
+}
+
+function harness(options: {
+  reply?: () => Response
+  promptAnswer?: string | undefined
+  isTty?: boolean
+  stdin?: string
+  env?: Record<string, string>
+  throws?: Error
+}) {
+  const seen: Seen[] = []
+  const prompts: string[] = []
+  let stdinReads = 0
+  const fetch: FetchFn = async (url, init) => {
+    seen.push({
+      url: String(url),
+      method: init?.method ?? 'GET',
+      body: typeof init?.body === 'string' ? init.body : undefined,
+      headers: new Headers(init?.headers),
+    })
+    if (options.throws !== undefined) throw options.throws
+    return (
+      options.reply ?? (() => new Response(JSON.stringify({sealed: false, t: 1, n: 1, progress: 0}), {status: 200}))
+    )()
+  }
+  const deps: UnsealDeps = {
+    env: options.env ?? {VAULT_HOST: 'vault.example.test'},
+    fetch,
+    isTty: options.isTty ?? true,
+    prompt:
+      options.isTty === false
+        ? undefined
+        : async message => {
+            prompts.push(message)
+            return 'promptAnswer' in options ? options.promptAnswer : SHARE
+          },
+    readStdin: async () => {
+      stdinReads += 1
+      return options.stdin ?? ''
+    },
+  }
+  return {deps, seen, prompts, stdinReads: () => stdinReads}
+}
+
+async function run(options: Parameters<typeof harness>[0]) {
+  const h = harness(options)
+  const {ctx, captured} = createCapturedCtx()
+  let exit: number | null = null
+  try {
+    await vaultUnsealAction({}, ctx, h.deps)
+  } catch (error) {
+    if (error instanceof MockProcessExit) exit = error.code
+    else throw error
+  }
+  return {...h, exit, output: [...captured.stdout, ...captured.stderr].join('\n')}
+}
+
+describe('vault unseal: reading the share', () => {
+  it('asks at a hidden prompt on a terminal and sends the share to the store over HTTPS', async () => {
+    const result = await run({})
+    expect(result.prompts).toHaveLength(1)
+    expect(result.seen).toHaveLength(1)
+    expect(result.seen[0]).toMatchObject({url: 'https://vault.example.test/v1/sys/unseal', method: 'PUT'})
+    expect(JSON.parse(result.seen[0]?.body ?? '{}')).toEqual({key: SHARE})
+    expect(result.exit).toBeNull()
+    expect(result.output).toContain('unsealed')
+  })
+
+  it('reads one line from stdin when there is no terminal', async () => {
+    const result = await run({isTty: false, stdin: `${SHARE}\n`})
+    expect(result.prompts).toHaveLength(0)
+    expect(JSON.parse(result.seen[0]?.body ?? '{}')).toEqual({key: SHARE})
+    expect(result.exit).toBeNull()
+  })
+
+  it('refuses, and makes no request, with no terminal and nothing on stdin', async () => {
+    for (const stdin of ['', '\n', '   \n']) {
+      const result = await run({isTty: false, stdin})
+      expect(result.seen, JSON.stringify(stdin)).toHaveLength(0)
+      expect(result.exit).toBe(1)
+      expect(result.output).toContain('terminal')
+    }
+  })
+
+  it('refuses, and makes no request, when the prompt is cancelled or answered empty', async () => {
+    for (const promptAnswer of [undefined, '', '   ']) {
+      const result = await run({promptAnswer})
+      expect(result.seen, String(promptAnswer)).toHaveLength(0)
+      expect(result.exit).toBe(1)
+    }
+  })
+
+  it('refuses a value that cannot be an unseal share, without echoing it', async () => {
+    for (const bad of ['short', 'has spaces in it 0000000000', `${SHARE}\nsecond-line`, 'x'.repeat(600)]) {
+      const result = await run({promptAnswer: bad})
+      expect(result.seen, bad).toHaveLength(0)
+      expect(result.exit).toBe(1)
+      expect(result.output).not.toContain(bad)
+    }
+  })
+
+  it('never reads stdin when it has a terminal', async () => {
+    const result = await run({})
+    expect(result.stdinReads()).toBe(0)
+  })
+})
+
+describe('vault unseal: the share never leaves except to the store', () => {
+  it('appears in no output on success', async () => {
+    const result = await run({})
+    expect(result.output).not.toContain(SHARE)
+    expect(result.prompts.join('')).not.toContain(SHARE)
+  })
+
+  it('appears in no output when the store refuses it, and the error carries the status only', async () => {
+    const result = await run({reply: () => new Response(JSON.stringify({errors: [`bad key ${SHARE}`]}), {status: 400})})
+    expect(result.output).not.toContain(SHARE)
+    expect(result.output).toContain('HTTP 400')
+    expect(result.exit).toBe(1)
+  })
+
+  it('appears in no output when the request fails, even if the error text quotes it', async () => {
+    const result = await run({throws: new Error(`socket closed while sending ${SHARE}`)})
+    expect(result.output).not.toContain(SHARE)
+    expect(result.exit).toBe(1)
+  })
+
+  it('is sent in the body, never in the URL or a header', async () => {
+    const result = await run({})
+    const request = result.seen[0]
+    expect(request?.url).not.toContain(SHARE)
+    expect([...(request?.headers.entries() ?? [])].join(' ')).not.toContain(SHARE)
+    expect(request?.headers.get('x-vault-token')).toBeNull()
+  })
+
+  it('goes only to https', async () => {
+    const result = await run({env: {VAULT_HOST: 'vault.example.test'}})
+    expect(result.seen.every(request => request.url.startsWith('https://'))).toBe(true)
+  })
+
+  it('is never sent to an invalid host: the host is checked before the share is read', async () => {
+    const result = await run({env: {VAULT_HOST: '-oProxyCommand=x'}})
+    expect(result.seen).toHaveLength(0)
+    expect(result.prompts).toHaveLength(0)
+    expect(result.exit).toBe(1)
+    expect(result.output).toContain('VAULT_HOST')
+  })
+})
+
+describe('vault unseal: the answer', () => {
+  it('says the store is unsealed when it is', async () => {
+    const result = await run({})
+    expect(result.output).toContain('The store is unsealed')
+    expect(result.exit).toBeNull()
+  })
+
+  it('fails and reports progress when the store is still sealed', async () => {
+    const result = await run({
+      reply: () => new Response(JSON.stringify({sealed: true, t: 3, n: 5, progress: 1}), {status: 200}),
+    })
+    expect(result.output).toContain('still sealed')
+    expect(result.output).toContain('1 of 3')
+    expect(result.exit).toBe(1)
+  })
+
+  it('fails on an answer that is not OpenBao', async () => {
+    for (const reply of [() => new Response('<html>', {status: 200}), () => new Response('{}', {status: 200})]) {
+      const result = await run({reply})
+      expect(result.exit).toBe(1)
+    }
+  })
+
+  it('names an unreachable store', async () => {
+    const result = await run({throws: new Error('ECONNREFUSED')})
+    expect(result.output).toContain('could not be reached')
+    expect(result.exit).toBe(1)
+  })
+})

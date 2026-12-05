@@ -2,9 +2,9 @@ import type {goke} from 'goke'
 import type {ActionCtx} from '../../lib/action-ctx'
 import type {RemoteDeps, RemoteResult} from './remote'
 
-import * as clack from '@clack/prompts'
 import {z} from 'zod'
 
+import {promptHidden} from '../../lib/prompt-hidden'
 import {
   READER_GRAFANA_PLACEHOLDER,
   READER_LANGFUSE_PLACEHOLDER,
@@ -430,13 +430,6 @@ export interface BackendDeps extends RemoteDeps {
   isTty?: boolean | undefined
   /** The whole of standard input, for a run without a terminal. The default reads the process's. */
   readStdin?: (() => Promise<string>) | undefined
-}
-
-/** A hidden prompt on the terminal. A cancel (Ctrl-C) is `undefined`, never an exit: the ssh session closes first. */
-async function promptHidden(message: string): Promise<string | undefined> {
-  if (process.stdin.isTTY !== true) return undefined
-  const value = await clack.password({message, mask: ''})
-  return clack.isCancel(value) ? undefined : value
 }
 
 async function runOn(host: string, command: string, deps: BackendDeps, stdin?: string): Promise<RemoteResult> {

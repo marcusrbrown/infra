@@ -129,32 +129,3 @@ describe('unifiedStatusAction in the status tier', () => {
     expect(seen).toEqual([''])
   })
 })
-
-describe('the status token warning follows the consumer', () => {
-  const dependencies = () =>
-    makeStatusDependencies({statusTokenHome: home, now: () => NOW, statusTokenWarning: undefined})
-
-  it('a direct call reads the workstation token, and an mcp file alone says nothing', async () => {
-    writeToken(3, 'mcp')
-    const quiet = createCapturedCtx()
-    await withStatusEnv(() => unifiedStatusAction({json: true}, quiet.ctx, dependencies()))
-    expect(quiet.captured.stderr).toEqual([])
-
-    writeToken(3, 'workstation')
-    const warned = createCapturedCtx()
-    await withStatusEnv(() => unifiedStatusAction({json: true}, warned.ctx, dependencies()))
-    expect(warned.captured.stderr.join('\n')).toContain('status token')
-  })
-
-  it('an MCP call reads the mcp token, and a workstation file alone says nothing: it never falls back', async () => {
-    writeToken(3, 'workstation')
-    const quiet = createCapturedCtx()
-    await withStatusEnv(() => unifiedStatusAction({json: true}, {...quiet.ctx, isMcpToolCall: true}, dependencies()))
-    expect(quiet.captured.stderr).toEqual([])
-
-    writeToken(3, 'mcp')
-    const warned = createCapturedCtx()
-    await withStatusEnv(() => unifiedStatusAction({json: true}, {...warned.ctx, isMcpToolCall: true}, dependencies()))
-    expect(warned.captured.stderr.join('\n')).toContain('status token')
-  })
-})

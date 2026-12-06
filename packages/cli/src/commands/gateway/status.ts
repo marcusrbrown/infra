@@ -4,7 +4,6 @@ import type {AppCollection} from '../../status/collect'
 import type {Observation} from '../../status/observation'
 import {z} from 'zod'
 
-import {withAccessMode} from '../../lib/access-mode'
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {redactHost} from '../../lib/redact'
 import {buildIdentityArgs, type SshAccessDeps} from '../../lib/ssh-identity'
@@ -406,9 +405,8 @@ export async function gatewayStatusAction(
   workspaceTimeoutMs?: number,
   access?: SshAccessDeps,
 ): Promise<void> {
-  const sshAccess = withAccessMode(ctx, access)
   const hostEnvKey = options.key ?? 'GATEWAY_HOST'
-  const resolved = await resolveStatusHost('gateway', hostEnvKey, process.env[hostEnvKey], sshAccess)
+  const resolved = await resolveStatusHost('gateway', hostEnvKey, process.env[hostEnvKey], access)
   const host = resolved.host
 
   if (!host) {
@@ -432,7 +430,7 @@ export async function gatewayStatusAction(
     spawn ?? defaultSpawn,
     workspaceTimeoutMs ?? WORKSPACE_PROBE_TIMEOUT_MS,
     undefined,
-    sshAccess,
+    access,
   )
   const result = await reads.compose()
 

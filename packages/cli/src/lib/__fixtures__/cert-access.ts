@@ -44,8 +44,6 @@ export interface CertFixtureOptions {
   env?: Record<string, string>
   /** Turn the flag off, to prove the static path still holds. */
   flagOff?: boolean
-  /** Which consumer's status token file to write. Default `workstation`; the MCP server reads `mcp`. */
-  consumer?: string
   /** The `config/hosts` the fake store serves. Default: one host per app, under `*.hosts.example.test`. */
   hosts?: Record<string, string>
 }
@@ -65,10 +63,10 @@ export function certFixture(apps: CertApp | CertApp[], options: CertFixtureOptio
   const env = {...CERT_ENV, ...options.env}
   if (options.noToken !== true) {
     writeStatusToken(
-      statusTokenPath(home, options.consumer ?? 'workstation'),
+      statusTokenPath(home, 'workstation'),
       {
         version: 1,
-        consumer: options.consumer ?? 'workstation',
+        consumer: 'workstation',
         origin: FAKE_ORIGIN,
         accessor: 'accessor-0001',
         token: 'hvs.status-token-for-tests-00000001',

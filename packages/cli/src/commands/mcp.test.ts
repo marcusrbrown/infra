@@ -203,6 +203,15 @@ describe('mcp integration (Tier-1, in-process)', () => {
 
 // ─── cliproxy_models end-to-end call (Tier-1, in-process) ────────────────────
 
+const MODELS_RESPONSE = {
+  object: 'list',
+  data: [
+    {id: 'claude-opus-4', object: 'model', owned_by: 'anthropic', created: 1_710_000_000},
+    {id: 'claude-sonnet-4-5', object: 'model', owned_by: 'anthropic', created: 1_715_000_000},
+    {id: 'gpt-4o', object: 'model', owned_by: 'openai', created: 1_705_000_000},
+  ],
+}
+
 type FetchReplacement = (url: string, init?: RequestInit) => Promise<Response>
 
 function createFetchImplementation(handler: FetchReplacement): typeof fetch {
@@ -266,26 +275,30 @@ describe('cliproxy_models MCP tool (Tier-1, in-process call)', () => {
     expect(names).toContain('cliproxy_models')
   })
 
-  test('calling cliproxy_models answers unknown with remediation and sends no request, whatever key the environment holds', async () => {
-    // The environment key set in beforeEach is the one a careless parent could pass. The MCP server is status-only: it
-    // never uses a proxy credential, so there is no request at all.
-    const fetchCalls: string[] = []
+  test('calling cliproxy_models returns captured model-list text with expected model ids', async () => {
     globalThis.fetch = createFetchImplementation(async url => {
-      fetchCalls.push(url)
+      if (url.includes('/v1/models')) {
+        return new Response(JSON.stringify(MODELS_RESPONSE), {
+          status: 200,
+          headers: {'content-type': 'application/json'},
+        })
+      }
+
       throw new Error(`Unexpected fetch: ${url}`)
     })
 
     const result = await callClient.callTool({name: 'cliproxy_models', arguments: {}})
+
+    // MCP tool result is an array of content blocks; join text content for assertion
     const content = result.content as {type: string; text?: string}[]
     const text = content
       .filter(c => c.type === 'text')
       .map(c => c.text ?? '')
       .join('\n')
 
-    expect(fetchCalls).toEqual([])
-    expect(text).toContain('unknown')
-    expect(text).toContain('operator')
-    expect(text).not.toContain('test-mcp-api-key')
+    expect(text).toContain('claude-opus-4')
+    expect(text).toContain('claude-sonnet-4-5')
+    expect(text).toContain('gpt-4o')
   })
 
   // `--verbose` is a plain (schema-less) boolean option. Like argv it takes only booleans and strings, and a string

@@ -2,7 +2,6 @@ import type {goke} from 'goke'
 import type {ActionCtx} from '../../lib/action-ctx'
 import type {AppCollection} from '../../status/collect'
 import {z} from 'zod'
-import {withAccessMode} from '../../lib/access-mode'
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {redactHost} from '../../lib/redact'
 import {buildIdentityArgs, type SshAccessDeps} from '../../lib/ssh-identity'
@@ -231,9 +230,8 @@ export async function umamiStatusAction(
   spawn?: SpawnFn,
   access?: SshAccessDeps,
 ): Promise<void> {
-  const sshAccess = withAccessMode(ctx, access)
   const hostEnvKey = options.key ?? 'UMAMI_DOMAIN'
-  const resolved = await resolveStatusHost('umami', hostEnvKey, process.env[hostEnvKey], sshAccess)
+  const resolved = await resolveStatusHost('umami', hostEnvKey, process.env[hostEnvKey], access)
   const host = resolved.host
 
   if (!host) {
@@ -251,7 +249,7 @@ export async function umamiStatusAction(
   let result: UmamiStatusResult
 
   try {
-    result = await getUmamiComposeStatus(host, spawn, undefined, sshAccess)
+    result = await getUmamiComposeStatus(host, spawn, undefined, access)
   } catch (error) {
     ctx.console.error(`Error: ${error instanceof Error ? error.message : String(error)}`)
     ctx.process.exit(1)

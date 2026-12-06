@@ -12,7 +12,6 @@ import type {ProbeOptions, PublicProbeResult} from '../status/public-probes'
 
 import {homedir} from 'node:os'
 import {z} from 'zod'
-import {accessModeOf, consumerFor, withAccessMode} from '../lib/access-mode'
 import {resolveStatusHost} from '../lib/status-ssh'
 import {DEFAULT_CONSUMER, expiryWarning, readStatusToken, statusTokenPath} from '../lib/vault/status-token-file'
 import {assembleAppStatus, toProbeOutcome, worstResult} from '../status/declared'
@@ -278,14 +277,11 @@ export async function unifiedStatusAction(
   // The status tier holds no CLIProxyAPI management key: those checks report `unknown`, and run in full only through
   // `infra cliproxy status` in the operator tier.
   const cliproxyKey = ''
-  // The MCP server's tool call is status-only: certificates from the `mcp` status token, or `unknown`. A direct call
-  // passes no access deps at all, so it is exactly what it was.
-  const access = withAccessMode(ctx, undefined as SshAccessDeps | undefined)
   const resolveHost = dependencies.resolveHost ?? resolveStatusHost
   // An unset host on the certificate path comes from the store's config/hosts. The VPN address is a secret and is not in
   // it, so that one stays env only.
   const hostFor = async (app: CertApp, envKey: string): Promise<string> =>
-    (await resolveHost(app, envKey, process.env[envKey], access)).host ?? ''
+    (await resolveHost(app, envKey, process.env[envKey])).host ?? ''
   const gatewayHost = await hostFor('gateway', 'GATEWAY_HOST')
   const umamiHost = await hostFor('umami', 'UMAMI_DOMAIN')
   const dashboardHost = await hostFor('dashboard', 'DASHBOARD_DOMAIN')
@@ -296,14 +292,14 @@ export async function unifiedStatusAction(
     keeweb: {kind: 'run', run: signal => dependencies.getKeewebStatusSummary(signal)},
     cliproxy: {
       kind: 'run',
-      run: signal => dependencies.getCliproxyStatusSummary(cliproxyBaseUrl, cliproxyKey, signal, access),
+      run: signal => dependencies.getCliproxyStatusSummary(cliproxyBaseUrl, cliproxyKey, signal),
     },
-    gateway: hostCollector(gatewayHost, dependencies.getGatewayStatusSummary, access),
-    umami: hostCollector(umamiHost, dependencies.getUmamiStatusSummary, access),
-    dashboard: hostCollector(dashboardHost, dependencies.getDashboardStatusSummary, access),
-    vpn: hostCollector(vpnHost, dependencies.getVpnStatusSummary, access),
+    gateway: hostCollector(gatewayHost, dependencies.getGatewayStatusSummary),
+    umami: hostCollector(umamiHost, dependencies.getUmamiStatusSummary),
+    dashboard: hostCollector(dashboardHost, dependencies.getDashboardStatusSummary),
+    vpn: hostCollector(vpnHost, dependencies.getVpnStatusSummary),
     broker: {kind: 'none'},
-    traces: hostCollector(tracesHost, dependencies.getTracesStatusSummary, access),
+    traces: hostCollector(tracesHost, dependencies.getTracesStatusSummary),
     // Everything the store shows is public: no SSH collector, no token.
     vault: {kind: 'none'},
   }
@@ -343,13 +339,7 @@ export async function unifiedStatusAction(
 
   // A warning goes to stderr in both modes, so stdout stays the table or the one JSON document.
   const warning = (
-    dependencies.statusTokenWarning ??
-    (now =>
-      readStatusTokenWarning(
-        dependencies.statusTokenHome ?? homedir(),
-        now,
-        consumerFor(accessModeOf(ctx)) ?? DEFAULT_CONSUMER,
-      ))
+    dependencies.statusTokenWarning ?? (now => readStatusTokenWarning(dependencies.statusTokenHome ?? homedir(), now))
   )(dependencies.now())
 
   if (json) {

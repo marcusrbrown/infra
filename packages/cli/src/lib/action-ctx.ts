@@ -13,11 +13,6 @@
  * `CapturedCtx` satisfy this interface.
  */
 export interface ActionCtx {
-  /**
-   * Set by goke for an MCP tool call. It selects the status-only access mode (`lib/access-mode.ts`): no static key, no
-   * agent, no proxy credential. Absent or false for a command typed at a terminal.
-   */
-  isMcpToolCall?: boolean | undefined
   console: {
     log: (...args: unknown[]) => void
     error: (...args: unknown[]) => void

@@ -2,7 +2,6 @@ import type {goke} from 'goke'
 import type {ActionCtx} from '../../lib/action-ctx'
 import type {AppCollection} from '../../status/collect'
 import {z} from 'zod'
-import {withAccessMode} from '../../lib/access-mode'
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {redactHost} from '../../lib/redact'
 import {buildIdentityArgs, type SshAccessDeps} from '../../lib/ssh-identity'
@@ -233,9 +232,8 @@ export async function dashboardStatusAction(
   spawn?: SpawnFn,
   access?: SshAccessDeps,
 ): Promise<void> {
-  const sshAccess = withAccessMode(ctx, access)
   const hostEnvKey = options.key ?? 'DASHBOARD_DOMAIN'
-  const resolved = await resolveStatusHost('dashboard', hostEnvKey, process.env[hostEnvKey], sshAccess)
+  const resolved = await resolveStatusHost('dashboard', hostEnvKey, process.env[hostEnvKey], access)
   const host = resolved.host
 
   if (!host) {
@@ -253,7 +251,7 @@ export async function dashboardStatusAction(
   let result: DashboardStatusResult
 
   try {
-    result = await getDashboardComposeStatus(host, spawn, undefined, sshAccess)
+    result = await getDashboardComposeStatus(host, spawn, undefined, access)
   } catch (error) {
     ctx.console.error(`Error: ${error instanceof Error ? error.message : String(error)}`)
     ctx.process.exit(1)

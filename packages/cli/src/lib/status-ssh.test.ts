@@ -379,44 +379,6 @@ describe('fetchStatusSections: failures of the connection itself', () => {
   })
 })
 
-function statusOnlyDeps() {
-  const base = deps()
-  return {...base, deps: {...base.deps, access: {...base.deps.access, mode: 'status-only' as const}}}
-}
-
-describe('fetchStatusSections: status-only mode (the MCP server)', () => {
-  it('a host whose flag is off is unavailable (status-only) with remediation: no spawn, no static key', async () => {
-    const t = deps({access: {flags: CERT_HOSTS, env: ENV, mode: 'status-only', client: {env: ENV, home}}})
-    const run = spawnReturning(GATEWAY_OUTPUT)
-    const result = await fetchStatusSections('gateway', HOST, {...t.deps, spawn: run.spawn})
-    expect(result).toMatchObject({kind: 'unavailable', reason: 'status-only'})
-    expect(result.kind === 'unavailable' && result.remediation).toContain('infra gateway status')
-    expect(run.runs).toEqual([])
-  })
-
-  it('with the flag on it reads through the mcp token and a connection with no agent', async () => {
-    writeStatusToken(
-      statusTokenPath(home, 'mcp'),
-      {
-        version: 1,
-        consumer: 'mcp',
-        origin: FAKE_ORIGIN,
-        accessor: 'accessor-0002',
-        token: 'hvs.mcp-status-token-for-tests-000001',
-        issuedAt: new Date(NOW.getTime() - DAY).toISOString(),
-        expiresAt: new Date(NOW.getTime() + 60 * DAY).toISOString(),
-      },
-      {replace: false},
-    )
-    const t = statusOnlyDeps()
-    const run = spawnReturning(GATEWAY_OUTPUT)
-    const result = await fetchStatusSections('gateway', HOST, {...t.deps, spawn: run.spawn})
-    expect(result.kind).toBe('sections')
-    expect(t.store.calls.map(call => call.token)).toEqual(['hvs.mcp-status-token-for-tests-000001'])
-    expect(run.runs[0]?.env).toEqual({PATH: '/usr/bin:/bin', HOME: '/home/op'})
-  })
-})
-
 describe('resolveStatusHost', () => {
   const hostsRoute = {
     status: 200,
@@ -489,17 +451,6 @@ describe('resolveStatusHost', () => {
       host: undefined,
       message: expect.stringContaining('config/hosts'),
     })
-  })
-
-  it('status-only mode looks the host up with the mcp token, never the workstation one', async () => {
-    writeToken('workstation')
-    const t = statusOnlyDeps()
-    t.store.set('GET kv/data/config/hosts', hostsRoute)
-    expect(await resolveStatusHost('gateway', 'GATEWAY_HOST', undefined, t.deps.access)).toMatchObject({
-      host: undefined,
-      message: expect.stringContaining('mcp'),
-    })
-    expect(t.store.calls).toEqual([])
   })
 
   it('GitHub Actions: no lookup, the env is the only source', async () => {

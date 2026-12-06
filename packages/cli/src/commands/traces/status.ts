@@ -7,7 +7,6 @@ import type {RemoteDeps, RemoteResult, SpawnFn} from './remote'
 
 import {z} from 'zod'
 
-import {withAccessMode} from '../../lib/access-mode'
 import {fetchStatusSections, resolveStatusHost} from '../../lib/status-ssh'
 import {servicesFact} from '../../status/collect'
 import {resolveTracesHost, validateTracesHost} from './host'
@@ -317,13 +316,12 @@ export async function tracesStatusAction(
   access?: SshAccessDeps,
 ): Promise<void> {
   const json = options.json === true
-  const sshAccess = withAccessMode(ctx, access)
 
   let host: string
   try {
     // With the certificate flag on, an unset TRACES_HOST comes from config/hosts. The default host is the last resort.
     const hostEnvKey = options.key ?? 'TRACES_HOST'
-    const resolved = await resolveStatusHost('traces', hostEnvKey, process.env[hostEnvKey], sshAccess)
+    const resolved = await resolveStatusHost('traces', hostEnvKey, process.env[hostEnvKey], access)
     if (resolved.host === undefined && resolved.message !== undefined) throw new Error(resolved.message)
     host = resolveTracesHost(
       {...process.env, ...(resolved.host === undefined ? {} : {[hostEnvKey]: resolved.host})},
@@ -336,7 +334,7 @@ export async function tracesStatusAction(
   }
 
   // The connection is closed when the reads are done; the exits below come after it, because an exit skips clean-up.
-  const [compose, detail] = await readBoth(host, spawn, undefined, sshAccess)
+  const [compose, detail] = await readBoth(host, spawn, undefined, access)
 
   if (compose.services.length === 0 && !detail.ok) {
     ctx.console.error(`Error: ${compose.error ?? 'No services reported by docker compose ps'}`)

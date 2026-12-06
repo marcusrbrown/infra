@@ -44,7 +44,10 @@ export function validateVaultHost(host: string): string {
 /** Droplet name, and the name the workflows and the CLI use to find the host. */
 export const VAULT_DROPLET_NAME = 'vault'
 
-/** DigitalOcean volume name. The backup job (Unit 5) matches snapshots by this prefix. */
+/**
+ * DigitalOcean volume name and filesystem label. A restore may attach `vault-data-<suffix>` instead (`VAULT_DATA_VOLUME`);
+ * the label stays this. The backup job snapshots the volume of this name family that is attached to the droplet.
+ */
 export const VAULT_VOLUME_NAME = 'vault-data'
 
 /** Mount point of the volume. */

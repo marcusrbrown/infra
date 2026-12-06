@@ -62,7 +62,7 @@ import {
   VAULT_VOLUME_MOUNT,
   VAULT_VOLUME_NAME,
 } from '../src/host'
-import {readStackSecrets, validateStackSecrets} from '../src/inputs'
+import {readDataVolumeName, readStackSecrets, validateDataVolumeName, validateStackSecrets} from '../src/inputs'
 import {
   applyManagedFile,
   bashCommand,
@@ -786,8 +786,8 @@ export interface VolumeSetupResult {
 }
 
 /** Formats once, mounts by UUID, writes the sentinel and creates the data directories. */
-export async function setupVolume(exec: RemoteExec): Promise<VolumeSetupResult> {
-  const device = volumeDevicePath(VAULT_VOLUME_NAME)
+export async function setupVolume(exec: RemoteExec, volumeName: string): Promise<VolumeSetupResult> {
+  const device = volumeDevicePath(volumeName)
   const changed: string[] = []
   let formatted = false
 
@@ -946,6 +946,8 @@ export interface ProvisionInput {
   knownHostsPath: string
   sshKeyName: string
   remoteUser: string
+  /** The DigitalOcean volume to attach: `vault-data`, or a `vault-data-*` name when a restore keeps the original. */
+  volumeName: string
   /** The Dex and OIDC secrets the stack's `.env` carries. The host name is `host`. */
   stack: Omit<StackInputs, 'host'>
 }
@@ -954,6 +956,7 @@ export interface ProvisionInput {
 export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): Promise<void> {
   // Before any cloud call: the secrets go into the host `.env`, and a value the deploy would refuse must stop here.
   validateStackSecrets(input.stack)
+  const volumeName = validateDataVolumeName(input.volumeName)
   const host = validateVaultHost(input.host)
   const {run, log} = deps
 
@@ -982,24 +985,15 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
 
   const dropletId = await getDropletId(run)
 
-  let volume = (await listVolumes(run)).find(row => row.name === VAULT_VOLUME_NAME)
+  let volume = (await listVolumes(run)).find(row => row.name === volumeName)
   if (!volume) {
-    await doctl(run, [
-      'compute',
-      'volume',
-      'create',
-      VAULT_VOLUME_NAME,
-      '--region',
-      DROPLET_REGION,
-      '--size',
-      VOLUME_SIZE,
-    ])
-    const rows = await pollVolumeListing(run, deps, listing => listing.some(row => row.name === VAULT_VOLUME_NAME))
-    volume = rows.find(row => row.name === VAULT_VOLUME_NAME)
-    if (!volume) throw new Error(`Volume "${VAULT_VOLUME_NAME}" not found after creation`)
+    await doctl(run, ['compute', 'volume', 'create', volumeName, '--region', DROPLET_REGION, '--size', VOLUME_SIZE])
+    const rows = await pollVolumeListing(run, deps, listing => listing.some(row => row.name === volumeName))
+    volume = rows.find(row => row.name === volumeName)
+    if (!volume) throw new Error(`Volume "${volumeName}" not found after creation`)
   }
   if (volume.dropletIds.length > 0 && !volume.dropletIds.includes(dropletId)) {
-    throw new Error(`Volume "${VAULT_VOLUME_NAME}" is attached to another droplet (${volume.dropletIds.join(', ')})`)
+    throw new Error(`Volume "${volumeName}" is attached to another droplet (${volume.dropletIds.join(', ')})`)
   }
   if (!volume.dropletIds.includes(dropletId)) {
     await attachVolume(run, deps, volume, dropletId)
@@ -1035,7 +1029,7 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
       const hardened = await applyHardening(exec)
 
       log('Preparing the volume and the data directories')
-      const volumeResult = await setupVolume(exec)
+      const volumeResult = await setupVolume(exec, volumeName)
 
       await checkDocker(exec)
 
@@ -1077,19 +1071,20 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
     },
   )
 
-  printOperatorSetupMessage({dropletIp, host, firewallId, log})
+  printOperatorSetupMessage({dropletIp, host, firewallId, volumeName, log})
 }
 
 export function printOperatorSetupMessage(args: {
   dropletIp: string
   host: string
   firewallId: string
+  volumeName: string
   log: (message: string) => void
 }): void {
-  const {dropletIp, host, firewallId, log} = args
+  const {dropletIp, host, firewallId, volumeName, log} = args
   log('\n\u001B[1;32m✓\u001B[0m Vault droplet provisioned\n')
   log(`Droplet IP: ${dropletIp}`)
-  log(`Volume: ${VAULT_VOLUME_NAME} (${VOLUME_SIZE}, mounted at ${VAULT_VOLUME_MOUNT})`)
+  log(`Volume: ${volumeName} (${VOLUME_SIZE}, mounted at ${VAULT_VOLUME_MOUNT})`)
   log(`Cloud firewall: ${VAULT_FIREWALL_NAME} (${firewallId}), inbound 22, and 443 once the store is initialised`)
   log('\nThe store is sealed. Put the unseal share and the root token in the offline kit, then unseal with:')
   log('  bunx @marcusrbrown/infra vault unseal')
@@ -1113,6 +1108,7 @@ export function buildProvisionInput(env: Partial<Record<string, string>>): Provi
     knownHostsPath: resolve(APP_ROOT, '..', '..', '.github', 'known_hosts'),
     sshKeyName: env.VAULT_SSH_KEY_NAME ?? DEFAULT_SSH_KEY_NAME,
     remoteUser: env.REMOTE_USER ?? 'root',
+    volumeName: readDataVolumeName(env),
     stack: readStackSecrets(env),
   }
 }

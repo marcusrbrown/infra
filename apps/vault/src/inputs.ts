@@ -4,6 +4,8 @@
 // read them here, so one value is accepted or refused the same way by both, and provisioning refuses a bad value
 // before it creates anything.
 
+import {VAULT_VOLUME_NAME} from './host'
+
 export type EnvLike = Readonly<Record<string, string | undefined>>
 
 export interface StackSecrets {
@@ -63,4 +65,28 @@ export function readOidcClientSecret(env: EnvLike): string | undefined {
   if (value === '') return undefined
   const {name, min, max} = FIELDS.find(entry => entry.field === 'oidcClientSecret') ?? FIELDS[2]
   return check(name, value, min, max)
+}
+
+/**
+ * The data volume's DigitalOcean name: `vault-data`, or `vault-data-<lower-case words>` for a restore that keeps the
+ * original beside it. The family is the one the volume backup selects from, and the name is safe in a device path.
+ * DigitalOcean allows 64 characters.
+ */
+const DATA_VOLUME_RE = /^vault-data(?:-[a-z\d]+)*$/
+const DATA_VOLUME_MAX = 64
+
+/** Checks a data volume name. Throws naming `VAULT_DATA_VOLUME` and never the value. */
+export function validateDataVolumeName(name: string): string {
+  if (name.length > DATA_VOLUME_MAX || !DATA_VOLUME_RE.test(name)) {
+    throw new Error(
+      `VAULT_DATA_VOLUME must be vault-data or vault-data-<lower-case letters, digits and hyphens>, at most ${DATA_VOLUME_MAX} characters`,
+    )
+  }
+  return name
+}
+
+/** `VAULT_DATA_VOLUME`, trimmed and validated. Unset or blank is `vault-data`. */
+export function readDataVolumeName(env: EnvLike): string {
+  const value = env.VAULT_DATA_VOLUME?.trim() ?? ''
+  return value === '' ? VAULT_VOLUME_NAME : validateDataVolumeName(value)
 }

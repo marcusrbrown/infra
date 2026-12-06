@@ -39,6 +39,10 @@ const INIT_OUTPUT = JSON.stringify({unseal_keys_b64: [SHARE], unseal_keys_hex: [
 interface WorldOptions {
   droplet?: 'missing' | 'exists'
   volume?: 'missing' | 'free' | 'attached' | 'elsewhere'
+  /** The name of the volume provisioning is asked for. Default: `vault-data`. */
+  volumeName?: string
+  /** The original `vault-data` volume, still attached to the old droplet 7 (a restore keeps it for rollback). */
+  originalVolume?: boolean
   /** Rules the firewall already has: `none` means no firewall yet. */
   firewall?: 'none' | 'ssh-only' | 'ssh-and-443'
   /** The store state the host reports after the stack starts. */
@@ -76,18 +80,21 @@ function world(options: WorldOptions = {}) {
       : 'protocol:tcp,ports:22,address:0.0.0.0/0,address:::/0'
 
   const volumeRows = (): string =>
-    JSON.stringify(
-      state.volume === 'missing'
+    JSON.stringify([
+      ...(options.originalVolume === true
+        ? [{id: 'vol-0', name: 'vault-data', description: '', droplet_ids: [7]}]
+        : []),
+      ...(state.volume === 'missing'
         ? []
         : [
             {
               id: 'vol-1',
-              name: 'vault-data',
+              name: options.volumeName ?? 'vault-data',
               description: '',
               droplet_ids: state.volume === 'attached' ? [4242] : state.volume === 'elsewhere' ? [7] : [],
             },
-          ],
-    )
+          ]),
+    ])
 
   function doctl(args: readonly string[]): RunResult {
     const key = args.slice(0, 3).join(' ')
@@ -238,6 +245,7 @@ const INPUT: ProvisionInput = {
   knownHostsPath: '/repo/.github/known_hosts',
   sshKeyName: 'fro-bot-vault',
   remoteUser: 'root',
+  volumeName: 'vault-data',
   stack: {githubClientId: 'Iv1.testclientid0001', githubClientSecret: GITHUB_SECRET, oidcClientSecret: OIDC_SECRET},
 }
 
@@ -329,6 +337,99 @@ describe('stack inputs', () => {
       buildProvisionInput({...env, VAULT_OIDC_CLIENT_SECRET: 'YmFzZTY0LXBhZGRlZC1zZWNyZXQtMDAwMDAwMDA='}).stack
         .oidcClientSecret,
     ).toBe('YmFzZTY0LXBhZGRlZC1zZWNyZXQtMDAwMDAwMDA=')
+  })
+})
+
+describe('the data volume name (VAULT_DATA_VOLUME)', () => {
+  const env = {
+    VAULT_HOST: HOST,
+    VAULT_DEX_GITHUB_CLIENT_ID: 'Iv1.testclientid0001',
+    VAULT_DEX_GITHUB_CLIENT_SECRET: GITHUB_SECRET,
+    VAULT_OIDC_CLIENT_SECRET: OIDC_SECRET,
+  }
+  const RESTORE = 'vault-data-restore-20261206'
+
+  it('defaults to vault-data when unset or blank, and takes a restore name from the family', () => {
+    expect(buildProvisionInput(env).volumeName).toBe('vault-data')
+    expect(buildProvisionInput({...env, VAULT_DATA_VOLUME: '  '}).volumeName).toBe('vault-data')
+    expect(buildProvisionInput({...env, VAULT_DATA_VOLUME: ` ${RESTORE} `}).volumeName).toBe(RESTORE)
+  })
+
+  it('refuses a name outside the vault-data family, without echoing it', () => {
+    const refusal = (name: string): string => {
+      try {
+        buildProvisionInput({...env, VAULT_DATA_VOLUME: name})
+      } catch (error) {
+        return String(error)
+      }
+      return ''
+    }
+    for (const bad of [
+      'traces-data',
+      'Vault-Data',
+      'vault-datax',
+      'vault-data-',
+      'vault-data_x',
+      `vault-data-${'a'.repeat(60)}`,
+    ]) {
+      expect(refusal(bad), bad).toContain('VAULT_DATA_VOLUME')
+    }
+    expect(refusal('-oProxyCommand=secret-looking-value')).not.toContain('secret-looking-value')
+  })
+
+  it('refuses a bad name before any cloud call', async () => {
+    const w = world()
+    await expect(runProvision({...INPUT, volumeName: 'traces-data'}, w.deps)).rejects.toThrow('VAULT_DATA_VOLUME')
+    expect(w.calls).toHaveLength(0)
+  })
+
+  it('attaches the named restore volume and leaves the original alone', async () => {
+    const w = world({
+      volume: 'free',
+      volumeName: RESTORE,
+      originalVolume: true,
+      droplet: 'exists',
+      firewall: 'ssh-only',
+    })
+    await runProvision({...INPUT, volumeName: RESTORE}, w.deps)
+    const attach = w.calls.find(call => call.label.startsWith('doctl compute volume-action attach'))
+    expect(attach?.argv).toContain('vol-1')
+    expect(attach?.argv).not.toContain('vol-0')
+    expect(labels(w)).not.toContain('doctl compute volume create')
+  })
+
+  it('creates the named volume when it does not exist', async () => {
+    const w = world({volumeName: RESTORE})
+    await runProvision({...INPUT, volumeName: RESTORE}, w.deps)
+    const create = w.calls.find(call => call.label.startsWith('doctl compute volume create'))
+    expect(create?.argv).toContain(RESTORE)
+  })
+
+  it('probes, formats and mounts the device of the named volume', async () => {
+    const w = world({volumeName: RESTORE})
+    await runProvision({...INPUT, volumeName: RESTORE}, w.deps)
+    const scripts = w.calls.map(call => String(call.argv.at(-1)))
+    const device = `/dev/disk/by-id/scsi-0DO_Volume_${RESTORE}`
+    for (const step of ['fs-probe', 'mkfs', 'mount']) {
+      expect(
+        scripts.find(script => script.includes(`# vault-step:${step}`)),
+        step,
+      ).toContain(device)
+    }
+    expect(scripts.some(script => script.includes('scsi-0DO_Volume_vault-data\n'))).toBe(false)
+  })
+
+  it('keeps the filesystem label vault-data, which the restore check reads and which fits a 16-character label', async () => {
+    const w = world({volumeName: RESTORE})
+    await runProvision({...INPUT, volumeName: RESTORE}, w.deps)
+    const mkfs = w.calls.map(call => String(call.argv.at(-1))).find(script => script.includes('# vault-step:mkfs'))
+    expect(mkfs).toContain('mkfs.ext4 -q -L vault-data "$dev"')
+  })
+
+  it('names the attached volume in the closing message', async () => {
+    const w = world({volumeName: RESTORE})
+    await runProvision({...INPUT, volumeName: RESTORE}, w.deps)
+    expect(w.logs.join('\n')).toContain(`Volume: ${RESTORE}`)
   })
 })
 

@@ -56,6 +56,8 @@ Steps:
 
 The share and the root token go to the terminal only: never to a log, a file, a redirected stdout or a child process. Do not run provisioning with its output redirected. The store is left sealed.
 
+`VAULT_DATA_VOLUME` (optional, default `vault-data`) names the volume provisioning attaches: `vault-data`, or `vault-data-<lower-case words>` for a restore that keeps the original for rollback. The name is checked before any cloud call. The filesystem label stays `vault-data`. The volume backup selects the volume of that name family that is attached to the `vault` droplet, so it follows the override. The deploy takes no volume name: it checks the mount point and the sentinel.
+
 Provisioning reads the three Dex and OIDC secrets through the same reader as the deploy (`src/inputs.ts`) before it creates anything, so a value the deploy would refuse stops provisioning first.
 
 After provisioning, commit the updated `.github/known_hosts` and copy it byte-identical to `packages/cli/src/resources/known_hosts`. The vault host did not exist when this unit was written, so neither file carries a vault entry yet, and a CI deploy fails closed until they do.

@@ -22,6 +22,7 @@ import {
   runBackup,
   runIssueStep,
   scopeOf,
+  selectLiveVolume,
   SNAPSHOT_TAG,
   snapshotName,
   VOLUME_NAME,
@@ -32,6 +33,16 @@ const NOW = new Date('2026-12-06T12:00:00.000Z')
 const DROPLET_ID = 777
 const LIVE = 'aaaaaaaa-0000-4000-8000-000000000001'
 const OTHER = 'bbbbbbbb-0000-4000-8000-000000000002'
+
+describe('vault backup: the live volume', () => {
+  it('selects the vault-data-* volume attached to the droplet, never the detached original', () => {
+    const volumes = [
+      {id: OTHER, name: 'vault-data', dropletIds: []},
+      {id: LIVE, name: 'vault-data-restore-20261206', dropletIds: [DROPLET_ID]},
+    ]
+    expect(selectLiveVolume(volumes, [{id: DROPLET_ID}]).id).toBe(LIVE)
+  })
+})
 
 describe('vault backup: names', () => {
   it('names the droplet and the volume family as apps/vault/src/host.ts does', () => {

@@ -76,7 +76,8 @@ OpenCode slash commands (Markdown). The `generating-project-docs` skill (`.agent
 | `apps/traces/src/__fixtures__/` | The Langfuse Topics table definitions (v4.86.0) that the retention tests read |
 | `apps/traces/config/grafana/alerting/` | Provisioned Grafana alerting: Discord contact point, notification policy, alert rules |
 | `apps/vault/server/provision.ts` | Secret store droplet, volume and cloud firewall provisioning; initialises the store before 443 opens |
-| `apps/vault/config/` | OpenBao, Dex and Caddy config, plus the policies and roles that `apps/vault/src/configure.ts` applies |
+| `apps/vault/config/` | OpenBao, Dex and Caddy config, the policies and roles that `apps/vault/src/configure.ts` applies, and the Raft snapshot timer units |
+| `apps/vault/src/snapshot.ts` | Renders the snapshot script and installs it and the timer on the host; the deploy calls it |
 | `packages/shared/status/vault-snapshot-marker.ts` | The snapshot freshness marker contract (path, threshold, parser, on/off switch) shared by the status probe and the vault host |
 | `apps/agent/server/provision.ts` | Operator-run AWS IAM + S3 convergence for `fro-bot/agent` durable storage; no deploy step |
 | `apps/agent/src/key-layout.ts` | S3 session/coordination-lock key layout the Action uses, independent of the Action version |
@@ -117,7 +118,9 @@ OpenCode slash commands (Markdown). The `generating-project-docs` skill (`.agent
 | `packages/cli/scripts/deploy-gate-notify.ts` | Repo-local deploy-gate Discord notifier; zero-dependency, always exits 0, invoked only by the `notify` job of each `deploy-<app>.yaml`, never published |
 | `packages/cli/scripts/deploy-gate-notify.test.ts` | Colocated behavior tests (fake `fetch` boundary, message rendering, retry and failure paths) |
 | `packages/cli/scripts/traces-monitor.ts` | Repo-local trace stack health probe and alert reconciler; invoked only by `traces-monitor.yaml`, never published |
-| `packages/cli/scripts/traces-backup.ts` | Repo-local daily volume snapshot, age-based prune and alert reconciler; invoked only by `traces-backup.yaml`, never published |
+| `packages/cli/scripts/volume-backup.ts` | The daily volume snapshot, age-based prune and alert reconciler engine, bound to an app by a profile; never published |
+| `packages/cli/scripts/traces-backup.ts` | The trace stack's binding of the engine; invoked only by `traces-backup.yaml` |
+| `packages/cli/scripts/vault-backup.ts` | The secret store's binding of the engine; invoked only by `vault-backup.yaml`, holds no OpenBao or deploy credential |
 | `packages/cli/scripts/build.ts` | CLI bundle build (public deps external, `@marcusrbrown/infra-shared` inlined, `known_hosts` asset) |
 
 **Tests / CI**

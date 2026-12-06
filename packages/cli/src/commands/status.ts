@@ -202,10 +202,23 @@ function gateNote(app: AppStatus, kind: ObservationKind): string {
   return parked ? GATE_NOTE : ''
 }
 
+/** A sealed or uninitialised store is reachable but unusable: say so, so it does not read like a 502. */
+function sealNote(app: AppStatus, kind: ObservationKind): string {
+  if (app.app !== 'vault' || kind !== 'reachability') return ''
+
+  const reason = app.observations.find(
+    observation =>
+      observation.kind === kind &&
+      observation.result === 'fail' &&
+      (observation.detail?.reason === 'sealed' || observation.detail?.reason === 'uninitialized'),
+  )?.detail?.reason
+  return reason === undefined ? '' : ` (${reason})`
+}
+
 function formatRow(app: AppStatus): string {
   const cells = TABLE_COLUMNS.map(({kind}) => {
     const worst = worstResult(app, kind)
-    return worst === undefined ? UNDECLARED_CELL : `${RESULT_CELLS[worst]}${gateNote(app, kind)}`
+    return worst === undefined ? UNDECLARED_CELL : `${RESULT_CELLS[worst]}${gateNote(app, kind)}${sealNote(app, kind)}`
   })
 
   return `| ${[app.app, ...cells].join(' | ')} |`

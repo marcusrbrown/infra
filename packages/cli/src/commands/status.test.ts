@@ -802,6 +802,56 @@ describe('top-level status for the vault', () => {
     expect(appOf(envelope, 'vault').observations.at(-1)).toMatchObject({id: 'deploy-state', result: 'pass'})
   })
 
+  describe('in the table, a sealed store reads differently from an unreachable one', () => {
+    const failing = (detail: {statusCode: number; reason?: string}) => ({
+      ...makeStatusDependencies().publicProbes,
+      vault: async () => [
+        observe({id: 'public-reachability', kind: 'reachability', source: 'http'}, 'fail', {now: FIXED_NOW, detail}),
+      ],
+    })
+    const vaultRow = (captured: Awaited<ReturnType<typeof runTable>>) =>
+      captured.stdout.find(line => line.startsWith('| vault |'))
+
+    it('names the reason on a sealed or uninitialised store and nothing on a 502', async () => {
+      const sealed = vaultRow(await runTable({publicProbes: failing({statusCode: 200, reason: 'sealed'})}))
+      const uninitialized = vaultRow(
+        await runTable({publicProbes: failing({statusCode: 200, reason: 'uninitialized'})}),
+      )
+      const badGateway = vaultRow(await runTable({publicProbes: failing({statusCode: 502})}))
+
+      expect(sealed).toBe('| vault | ❌ fail (sealed) | — | ✅ pass | — | — |')
+      expect(uninitialized).toBe('| vault | ❌ fail (uninitialized) | — | ✅ pass | — | — |')
+      expect(badGateway).toBe('| vault | ❌ fail | — | ✅ pass | — | — |')
+    })
+
+    it('adds no note to another app, or to a pass', async () => {
+      const row = vaultRow(await runTable())
+      expect(row).toBe('| vault | ✅ pass | — | ✅ pass | — | — |')
+      const other = await runTable({
+        publicProbes: {
+          ...makeStatusDependencies().publicProbes,
+          broker: async () =>
+            observe({id: 'public-reachability', kind: 'reachability', source: 'http'}, 'fail', {
+              now: FIXED_NOW,
+              detail: {statusCode: 200, reason: 'sealed'},
+            }),
+        },
+      })
+      expect(other.stdout.find(line => line.startsWith('| broker |'))).toBe(
+        '| broker | ❌ fail | — | ✅ pass | — | — |',
+      )
+    })
+
+    it('leaves --json as it was: the reason is already in the observation', async () => {
+      const {envelope} = await runJson({publicProbes: failing({statusCode: 200, reason: 'sealed'})})
+      expect(appOf(envelope, 'vault').observations[0]).toMatchObject({
+        result: 'fail',
+        detail: {statusCode: 200, reason: 'sealed'},
+      })
+      expect(JSON.stringify(envelope)).not.toContain('(sealed)')
+    })
+  })
+
   it('shows the store in the table with its reachability and deploy cells', async () => {
     const captured = await runTable()
     expect(captured.stdout.find(line => line.startsWith('| vault |'))).toBe('| vault | ✅ pass | — | ✅ pass | — | — |')

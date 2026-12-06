@@ -1,0 +1,262 @@
+/* eslint-disable no-template-curly-in-string -- the strings below are shell, and `${...}` is shell parameter expansion. */
+import type {StatusHostType, StatusScriptOptions} from './status-script'
+
+import {renderStatusScript, STATUS_SCRIPT_PATH, STATUS_USER} from './status-script'
+
+/**
+ * Makes a host trust certificates from the infra SSH CA, and gives it the restricted status account.
+ *
+ * `renderCaTrustScript` returns one POSIX shell script that a caller runs as root on the host (over SSH: `sh -s` with
+ * the script on stdin). It installs, in this order:
+ *
+ *   1. the account `infra-status`: a system user with no home and no usable password
+ *   2. the root-owned status script it runs (`ForceCommand`), and its one sudoers rule
+ *   3. the CA public key, the two principal files and the sshd drop-in, behind an `sshd -t` gate
+ *
+ * Existing keys stay authorized: nothing here touches `authorized_keys`. Certificates work beside them until the host's
+ * cutover removes the static keys.
+ *
+ * The gate: every sshd-facing file the script replaces is first copied to `<file>.previous`. When `sshd -t` fails, or
+ * the effective settings of the status account (`sshd -T`) lack a restriction the drop-in sets, every one of them is
+ * moved to `<file>.rejected` and its previous copy put back, and the script exits 1. Nothing is deleted outright, and
+ * sshd is never reloaded onto a config it rejected. A probe that cannot answer is a failure, never a pass.
+ *
+ * The script prints exactly one sentinel line; `interpretCaTrustResult` reads it and fails closed on anything else.
+ */
+
+export const CA_PUBLIC_KEY_PATH = '/etc/ssh/infra-ca.pub'
+export const PRINCIPALS_DIR = '/etc/ssh/infra-principals'
+export const CA_TRUST_DROPIN_PATH = '/etc/ssh/sshd_config.d/00-infra-ca-trust.conf'
+export const SUDOERS_PATH = '/etc/sudoers.d/infra-status'
+
+const MANAGED = 'Managed by marcusrbrown/infra (packages/shared/server/ssh-ca-trust.ts). Do not edit by hand.'
+
+/** The drop-in. The `Match` block comes last: sshd ends it at the end of the file, and nothing may follow it. */
+export function renderSshdDropIn(): string {
+  return [
+    `# ${MANAGED}`,
+    '# Certificates signed by the infra SSH CA are accepted, for the principal named in a per-account file.',
+    `TrustedUserCAKeys ${CA_PUBLIC_KEY_PATH}`,
+    `AuthorizedPrincipalsFile ${PRINCIPALS_DIR}/%u`,
+    '',
+    '# The status account can run one root-owned script and nothing else, whatever its certificate says.',
+    `Match User ${STATUS_USER}`,
+    '    AuthenticationMethods publickey',
+    '    AuthorizedKeysFile none',
+    '    DisableForwarding yes',
+    '    PermitTTY no',
+    '    PermitUserRC no',
+    `    ForceCommand sudo -n ${STATUS_SCRIPT_PATH}`,
+    '',
+  ].join('\n')
+}
+
+/** One rule, no arguments (`""`), for the one script. */
+export function renderSudoers(): string {
+  return `${STATUS_USER} ALL=(root) NOPASSWD: ${STATUS_SCRIPT_PATH} ""\n`
+}
+
+/** What `sshd -T` must report for the status account, one exact line each. */
+const EXPECTED_STATUS_SETTINGS = [
+  'disableforwarding yes',
+  'permittty no',
+  'authenticationmethods publickey',
+  `forcecommand sudo -n ${STATUS_SCRIPT_PATH}`,
+] as const
+
+export interface CaTrustOptions {
+  /** The CA public key: one OpenSSH public key line. */
+  caPublicKey: string
+  hostType: StatusHostType
+  /** The login user the operator certificate's principal names. `root`, or `ubuntu` on the VPN box. Default `root`. */
+  loginUser?: string | undefined
+  /** Needed for the gateway host type (see `StatusScriptOptions`). */
+  workspaceProbe?: StatusScriptOptions['workspaceProbe']
+  /**
+   * A directory every absolute path is placed under. Empty on a real host. Tests run the script against a sandbox
+   * directory with it.
+   */
+  prefix?: string | undefined
+}
+
+const CA_KEY_LINE =
+  /^(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z\d+/]{40,}={0,2}(?: [\u0020-\u007E]{1,128})?$/
+const LOGIN_USER = /^[a-z_][a-z\d_-]{0,31}$/
+const PREFIX = /^(?:\/[\w.+-]+)*$/
+
+/** A heredoc body must not contain its own delimiter on a line by itself. */
+function heredoc(target: string, delimiter: string, content: string): string {
+  if (content.split('\n').includes(delimiter)) {
+    throw new Error(`Content for ${target} contains the heredoc delimiter ${delimiter}.`)
+  }
+  const body = content.endsWith('\n') ? content : `${content}\n`
+  return `cat > "$tmp/${target}" <<'${delimiter}'\n${body}${delimiter}`
+}
+
+const sh = (value: string): string => `'${value}'`
+
+export function renderCaTrustScript(options: CaTrustOptions): string {
+  const loginUser = options.loginUser ?? 'root'
+  if (!LOGIN_USER.test(loginUser) || loginUser === STATUS_USER) {
+    throw new Error(`Invalid login user for the operator principal: ${JSON.stringify(loginUser)}`)
+  }
+  const caKey = options.caPublicKey.trim()
+  if (!CA_KEY_LINE.test(caKey)) {
+    throw new Error('The CA public key must be one OpenSSH public key line.')
+  }
+  const prefix = options.prefix ?? ''
+  if (!PREFIX.test(prefix)) throw new Error(`Invalid path prefix: ${JSON.stringify(prefix)}`)
+
+  const statusScript = renderStatusScript(options.hostType, {workspaceProbe: options.workspaceProbe})
+  const expected = EXPECTED_STATUS_SETTINGS.map(
+    line => String.raw`  printf '%s\n' "$effective" | grep -qxF ${sh(line)} || ok=0`,
+  )
+
+  return [
+    'set -eu',
+    'umask 022',
+    `P=${sh(prefix)}`,
+    `ca="$P${CA_PUBLIC_KEY_PATH}"`,
+    `principals="$P${PRINCIPALS_DIR}"`,
+    `dropin="$P${CA_TRUST_DROPIN_PATH}"`,
+    `status_script="$P${STATUS_SCRIPT_PATH}"`,
+    `sudoers="$P${SUDOERS_PATH}"`,
+    'tmp=$(mktemp -d "${TMPDIR:-/tmp}/infra-ca-trust.XXXXXX")',
+    'trap \'rm -rf "$tmp"\' EXIT',
+    '',
+    '# --- Stage every file and check what can be checked before anything changes ---',
+    heredoc('ca', 'INFRA_EOF_CA', `${caKey}\n`),
+    heredoc('principal-login', 'INFRA_EOF_LOGIN', `${loginUser}\n`),
+    heredoc('principal-status', 'INFRA_EOF_STATUS_PRINCIPAL', `${STATUS_USER}\n`),
+    heredoc('dropin', 'INFRA_EOF_DROPIN', renderSshdDropIn()),
+    heredoc('status-script', 'INFRA_EOF_STATUS_SCRIPT', statusScript),
+    heredoc('sudoers', 'INFRA_EOF_SUDOERS', renderSudoers()),
+    '',
+    String.raw`if ! grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' "$P/etc/ssh/sshd_config"; then`,
+    '  echo INFRA_NO_INCLUDE',
+    '  exit 1',
+    'fi',
+    'if ! visudo -cf "$tmp/sudoers"; then',
+    '  echo INFRA_SUDOERS_INVALID',
+    '  exit 1',
+    'fi',
+    '',
+    '# --- The account: made once, and never an account this script did not make ---',
+    `existing=$(getent passwd ${STATUS_USER} || true)`,
+    'if [ -n "$existing" ]; then',
+    '  shell=${existing##*:}',
+    '  rest=${existing%:*}',
+    '  home=${rest##*:}',
+    '  if [ "$home" != /nonexistent ] || [ "$shell" != /bin/sh ]; then',
+    '    echo INFRA_ACCOUNT_CONFLICT',
+    '    exit 1',
+    '  fi',
+    'else',
+    `  useradd --system --no-create-home --home-dir /nonexistent --shell /bin/sh --user-group ${STATUS_USER}`,
+    'fi',
+    // `*` allows key logins; the `!` useradd leaves is a locked account, which some sshd configurations refuse.
+    `pw=$(getent shadow ${STATUS_USER} | cut -d: -f2 || true)`,
+    `if [ "$pw" != '*' ]; then usermod -p '*' ${STATUS_USER}; fi`,
+    '',
+    'mkdir -p "$principals" "$P/etc/ssh/sshd_config.d" "$P/etc/sudoers.d" "$P/usr/local/sbin"',
+    'changed=0',
+    'placed=""',
+    '',
+    '# place SRC DST MODE: install SRC at DST unless DST already holds it, keeping the old DST as DST.previous.',
+    'place() {',
+    '  src=$1',
+    '  dst=$2',
+    '  mode=$3',
+    '  if [ -e "$dst" ] && cmp -s "$src" "$dst"; then return 0; fi',
+    '  if [ -e "$dst" ]; then cp -p "$dst" "$dst.previous"; fi',
+    '  install -m "$mode" "$src" "$dst"',
+    '  chown root:root "$dst"',
+    '  changed=1',
+    '  placed="$placed $dst"',
+    '}',
+    '',
+    '# --- Files sshd does not read, or that cannot lock anyone out ---',
+    'place "$tmp/status-script" "$status_script" 0755',
+    'place "$tmp/sudoers" "$sudoers" 0440',
+    '',
+    '# --- Files sshd reads: replaced together, and put back together ---',
+    'sshd_placed_before="$placed"',
+    'place "$tmp/ca" "$ca" 0644',
+    `place "$tmp/principal-login" "$principals/${loginUser}" 0644`,
+    `place "$tmp/principal-status" "$principals/${STATUS_USER}" 0644`,
+    'place "$tmp/dropin" "$dropin" 0644',
+    'sshd_files=${placed#"$sshd_placed_before"}',
+    '',
+    '# Moves every sshd-facing file this run replaced to .rejected and puts its previous copy back.',
+    'rollback() {',
+    '  for f in $sshd_files; do',
+    '    mv -f "$f" "$f.rejected"',
+    '    if [ -e "$f.previous" ]; then mv -f "$f.previous" "$f"; fi',
+    '  done',
+    '}',
+    '',
+    'if [ -n "$sshd_files" ]; then',
+    '  ok=1',
+    '  sshd -t || ok=0',
+    '  if [ "$ok" = 1 ]; then',
+    `    effective=$(sshd -T -C user=${STATUS_USER},host=localhost,addr=127.0.0.1 || true)`,
+    ...expected,
+    '  fi',
+    '  if [ "$ok" != 1 ]; then',
+    '    rollback',
+    '    echo INFRA_SSHD_INVALID',
+    '    sshd -t || echo INFRA_SSHD_STILL_INVALID',
+    '    exit 1',
+    '  fi',
+    '  if ! systemctl reload ssh && ! systemctl reload sshd; then',
+    '    echo INFRA_SSHD_RELOAD_FAILED',
+    '    exit 1',
+    '  fi',
+    'fi',
+    '',
+    'for f in $placed; do',
+    '  if [ -e "$f.previous" ]; then rm -f "$f.previous"; fi',
+    'done',
+    '',
+    'if [ "$changed" = 1 ]; then echo INFRA_CA_TRUST_APPLIED; else echo INFRA_CA_TRUST_UNCHANGED; fi',
+    '',
+  ].join('\n')
+}
+
+export type CaTrustOutcome =
+  | 'applied'
+  | 'unchanged'
+  | 'sshd-invalid'
+  | 'sudoers-invalid'
+  | 'no-include'
+  | 'account-conflict'
+  | 'reload-failed'
+  | 'inconclusive'
+
+const FAILURES: Record<string, CaTrustOutcome> = {
+  INFRA_SSHD_INVALID: 'sshd-invalid',
+  INFRA_SUDOERS_INVALID: 'sudoers-invalid',
+  INFRA_NO_INCLUDE: 'no-include',
+  INFRA_ACCOUNT_CONFLICT: 'account-conflict',
+  INFRA_SSHD_RELOAD_FAILED: 'reload-failed',
+}
+
+/**
+ * Reads the script's result. Success is exit 0 and an exact sentinel line; a refusal is exit 1 and its exact sentinel
+ * line. Anything else (no sentinel, a sentinel with the wrong exit, ssh failing with 255) is `inconclusive`, and a
+ * caller treats it as a failure.
+ */
+export function interpretCaTrustResult(result: {exitCode: number; stdout: string}): CaTrustOutcome {
+  const lines = new Set(result.stdout.split('\n').map(line => line.trim()))
+  if (result.exitCode === 0) {
+    if (lines.has('INFRA_CA_TRUST_APPLIED')) return 'applied'
+    if (lines.has('INFRA_CA_TRUST_UNCHANGED')) return 'unchanged'
+    return 'inconclusive'
+  }
+  if (result.exitCode === 1) {
+    for (const [sentinel, outcome] of Object.entries(FAILURES)) {
+      if (lines.has(sentinel)) return outcome
+    }
+  }
+  return 'inconclusive'
+}

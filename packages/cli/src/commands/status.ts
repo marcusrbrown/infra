@@ -65,6 +65,8 @@ export interface StatusDependencies extends GithubReaders {
   ) => Promise<{host: string | undefined; message?: string}>
   /** A line for a status token near the end of its life, or nothing. Defaults to reading the token file. */
   statusTokenWarning?: (now: Date) => string | undefined
+  /** Where the status token files are read from. Default: the user's home directory. */
+  statusTokenHome?: string
   /** Transport for the GitHub readers; defaults to the global `fetch`. */
   fetch?: FetchLike
   now: () => Date
@@ -342,7 +344,12 @@ export async function unifiedStatusAction(
   // A warning goes to stderr in both modes, so stdout stays the table or the one JSON document.
   const warning = (
     dependencies.statusTokenWarning ??
-    (now => readStatusTokenWarning(homedir(), now, consumerFor(accessModeOf(ctx)) ?? DEFAULT_CONSUMER))
+    (now =>
+      readStatusTokenWarning(
+        dependencies.statusTokenHome ?? homedir(),
+        now,
+        consumerFor(accessModeOf(ctx)) ?? DEFAULT_CONSUMER,
+      ))
   )(dependencies.now())
 
   if (json) {

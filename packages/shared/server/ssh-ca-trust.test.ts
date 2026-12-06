@@ -97,6 +97,7 @@ describe('interpretCaTrustResult', () => {
 
   it('names the refusals the script reports', () => {
     expect(interpretCaTrustResult({exitCode: 1, stdout: 'INFRA_SSHD_INVALID\n'})).toBe('sshd-invalid')
+    expect(interpretCaTrustResult({exitCode: 1, stdout: 'INFRA_LOCK_BUSY\n'})).toBe('lock-busy')
     expect(interpretCaTrustResult({exitCode: 1, stdout: 'INFRA_SUDOERS_INVALID\n'})).toBe('sudoers-invalid')
     expect(interpretCaTrustResult({exitCode: 1, stdout: 'INFRA_NO_INCLUDE\n'})).toBe('no-include')
     expect(interpretCaTrustResult({exitCode: 1, stdout: 'INFRA_ACCOUNT_CONFLICT\n'})).toBe('account-conflict')
@@ -181,6 +182,12 @@ exec /bin/rm "$@"
   visudo: `#!/bin/sh
 echo "visudo $*" >> "$SANDBOX_LOG"
 if [ -e "$SANDBOX_CTL/fail-visudo" ]; then exit 1; fi
+exit 0
+`,
+  // `lock-busy`: another run holds the lock. The real `flock` is not on every dev machine, so the stub stands in.
+  flock: `#!/bin/sh
+echo "flock $*" >> "$SANDBOX_LOG"
+if [ -e "$SANDBOX_CTL/lock-busy" ]; then exit 1; fi
 exit 0
 `,
   getent: `#!/bin/sh
@@ -361,6 +368,38 @@ describe('renderCaTrustScript: a fresh host', () => {
   })
 })
 
+/** Every file the script manages, with its digest, or `null` when absent. */
+const MANAGED = [
+  CA_PUBLIC_KEY_PATH,
+  CA_TRUST_DROPIN_PATH,
+  STATUS_SCRIPT_PATH,
+  SUDOERS_PATH,
+  `${PRINCIPALS_DIR}/root`,
+  `${PRINCIPALS_DIR}/${STATUS_USER}`,
+]
+const snapshotManaged = (): Record<string, string | null> =>
+  Object.fromEntries(MANAGED.map(path => [path, existsSync(at(path)) ? digest(path) : null]))
+
+describe('renderCaTrustScript: the host lock', () => {
+  it('takes the lock before it does anything else', async () => {
+    await apply()
+    expect(calls()[0]).toMatch(/^flock -n \d+$/)
+  })
+
+  it("fails fast when another run holds the lock, and leaves that run's marker and the host alone", async () => {
+    writeFileSync(ctl('lock-busy'), '')
+    writeFileSync(at(PENDING_PATH), 'A /somewhere\n')
+    const result = await apply()
+    expect(result.exitCode).toBe(1)
+    expect(result.stdout).toContain('INFRA_LOCK_BUSY')
+    expect(interpretCaTrustResult(result)).toBe('lock-busy')
+    expect(read(PENDING_PATH)).toBe('A /somewhere\n')
+    for (const path of MANAGED) expect(existsSync(at(path))).toBe(false)
+    expect(calls().filter(line => /^(?:sshd|systemctl|useradd|install)/.test(line))).toEqual([])
+    expect(readdirSync(sandbox.tmp)).toEqual([])
+  })
+})
+
 describe('renderCaTrustScript: running it again', () => {
   it('changes nothing and reloads nothing when the host already matches', async () => {
     await apply()
@@ -445,18 +484,6 @@ describe('renderCaTrustScript: the sshd -t gate rolls back', () => {
     expect(calls().some(line => line.startsWith('systemctl reload'))).toBe(false)
   })
 })
-
-/** Every file the script manages, with its digest, or `null` when absent. */
-const MANAGED = [
-  CA_PUBLIC_KEY_PATH,
-  CA_TRUST_DROPIN_PATH,
-  STATUS_SCRIPT_PATH,
-  SUDOERS_PATH,
-  `${PRINCIPALS_DIR}/root`,
-  `${PRINCIPALS_DIR}/${STATUS_USER}`,
-]
-const snapshotManaged = (): Record<string, string | null> =>
-  Object.fromEntries(MANAGED.map(path => [path, existsSync(at(path)) ? digest(path) : null]))
 
 describe('renderCaTrustScript: any failure puts every file back', () => {
   it('an install that fails partway restores the files it had already replaced', async () => {

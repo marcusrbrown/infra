@@ -28,6 +28,9 @@ import {renderStatusScript, STATUS_SCRIPT_PATH, STATUS_USER} from './status-scri
  * so it validates and reloads even when every file already matches, and it never reports UNCHANGED. A failed reload
  * keeps the marker while it restores the earlier files; a failed validation or install removes the marker it made.
  *
+ * Lock (`LOCK_PATH`): a run takes an exclusive, non-blocking `flock` before it reads the pending marker and holds it to
+ * the end. A second run that finds it held prints `INFRA_LOCK_BUSY` and exits 1 without touching the host.
+ *
  * Owner and mode count as content: a file with the right bytes and the wrong mode or owner is reinstalled, and that is
  * a change. The account itself (`infra-status`) is not rolled back: it is inert without the drop-in.
  *
@@ -39,6 +42,7 @@ export const PRINCIPALS_DIR = '/etc/ssh/infra-principals'
 export const CA_TRUST_DROPIN_PATH = '/etc/ssh/sshd_config.d/00-infra-ca-trust.conf'
 export const SUDOERS_PATH = '/etc/sudoers.d/infra-status'
 export const PENDING_PATH = '/etc/ssh/.infra-ca-trust.pending'
+export const LOCK_PATH = '/run/infra-ca-trust.lock'
 /**
  * The one principal the store's operator role signs (`allowed_users` and `default_user` in
  * `apps/vault/config/roles/ssh-operator.json`; a test pins them). A host's login account lists it in its principals
@@ -144,6 +148,7 @@ export function renderCaTrustScript(options: CaTrustOptions): string {
     `status_script="$P${STATUS_SCRIPT_PATH}"`,
     `sudoers="$P${SUDOERS_PATH}"`,
     `pending="$P${PENDING_PATH}"`,
+    `lock="$P${LOCK_PATH}"`,
     `owner=${sh(owner)}`,
     'owner_user=${owner%%:*}',
     'owner_group=${owner##*:}',
@@ -153,9 +158,9 @@ export function renderCaTrustScript(options: CaTrustOptions): string {
     'sshd_changed=0',
     'committed=0',
     'reported=0',
-    'keep_pending=0',
+    '# Until the host lock is held, the pending marker belongs to whoever holds it: this run must not remove it.',
+    'keep_pending=1',
     'pre_pending=0',
-    'if [ -e "$pending" ]; then pre_pending=1; fi',
     '',
     '# Puts every recorded file back: the file written moves to .rejected, its earlier copy returns (owner and mode kept).',
     'restore_all() {',
@@ -188,6 +193,15 @@ export function renderCaTrustScript(options: CaTrustOptions): string {
     '  echo "$1"',
     '  exit 1',
     '}',
+    '',
+    '# --- One run at a time. The lock is held to the end of the script, through validation, reload and rollback. ---',
+    'mkdir -p "$P/run"',
+    'exec 9>"$lock"',
+    'if ! flock -n 9; then',
+    '  refuse INFRA_LOCK_BUSY',
+    'fi',
+    'keep_pending=0',
+    'if [ -e "$pending" ]; then pre_pending=1; fi',
     '',
     '# --- Stage every file and check what can be checked before anything changes ---',
     heredoc('ca', 'INFRA_EOF_CA', `${caKey}\n`),
@@ -311,6 +325,7 @@ export type CaTrustOutcome =
   | 'no-include'
   | 'account-conflict'
   | 'reload-failed'
+  | 'lock-busy'
   | 'install-failed'
   | 'inconclusive'
 
@@ -320,6 +335,7 @@ const FAILURES: Record<string, CaTrustOutcome> = {
   INFRA_NO_INCLUDE: 'no-include',
   INFRA_ACCOUNT_CONFLICT: 'account-conflict',
   INFRA_SSHD_RELOAD_FAILED: 'reload-failed',
+  INFRA_LOCK_BUSY: 'lock-busy',
   INFRA_INSTALL_FAILED: 'install-failed',
 }
 

@@ -4,7 +4,7 @@
 // the probes of the volume and of the store. Every probe prints a sentinel; a caller needs exit 0 AND a recognised last
 // line, and anything else fails closed.
 
-import type {VaultService} from './host'
+import type {DataDir, VaultService} from './host'
 import type {ManagedFile, RemoteExec} from './remote'
 import {readFileSync} from 'node:fs'
 import {join} from 'node:path'
@@ -13,6 +13,7 @@ import {
   VAULT_APP_DIR,
   VAULT_DATA_DIRS,
   VAULT_LOOPBACK_URL,
+  VAULT_MARKER_DATA_DIR,
   VAULT_SENTINEL_CONTENT,
   VAULT_SENTINEL_PATH,
   VAULT_VOLUME_MOUNT,
@@ -233,11 +234,13 @@ if [ "$(cat ${file})" = ${VAULT_SENTINEL_CONTENT} ]; then echo VAULT_VOLUME_OK; 
 }
 
 const DIRECTORIES = Object.values(VAULT_DATA_DIRS)
+/** What provisioning creates: the service directories and the marker directory Caddy bind-mounts. */
+const CREATED_DIRECTORIES: readonly DataDir[] = [...DIRECTORIES, VAULT_MARKER_DATA_DIR]
 
 /** Creates the data directories with their owner and mode: root-owned parents first, then each service directory. */
 export function dataDirsScript(): string {
   const mount = safePath(VAULT_VOLUME_MOUNT)
-  const parents = [...new Set(DIRECTORIES.map(dir => dir.path.slice(0, dir.path.lastIndexOf('/'))))].filter(
+  const parents = [...new Set(CREATED_DIRECTORIES.map(dir => dir.path.slice(0, dir.path.lastIndexOf('/'))))].filter(
     parent => parent !== VAULT_VOLUME_MOUNT,
   )
   return `set -eu
@@ -245,7 +248,7 @@ export function dataDirsScript(): string {
 if ! mountpoint -q ${mount}; then echo VAULT_NOT_MOUNTED; exit 1; fi
 grep -qx ${VAULT_SENTINEL_CONTENT} ${safePath(VAULT_SENTINEL_PATH)}
 ${parents.map(parent => `install -d -m 0700 -o 0 -g 0 ${safePath(parent)}`).join('\n')}
-${DIRECTORIES.map(dir => `install -d -m ${dir.mode} -o ${dir.uid} -g ${dir.gid} ${safePath(dir.path)}`).join('\n')}
+${CREATED_DIRECTORIES.map(dir => `install -d -m ${dir.mode} -o ${dir.uid} -g ${dir.gid} ${safePath(dir.path)}`).join('\n')}
 echo VAULT_DIRS_OK`
 }
 

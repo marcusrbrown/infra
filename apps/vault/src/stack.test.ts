@@ -3,7 +3,13 @@ import type {Runner, RunResult} from './remote'
 import {resolve} from 'node:path'
 import {describe, expect, it} from 'bun:test'
 
-import {VAULT_DATA_DIRS, VAULT_SENTINEL_CONTENT, VAULT_SENTINEL_PATH, VAULT_VOLUME_MOUNT} from './host'
+import {
+  VAULT_DATA_DIRS,
+  VAULT_MARKER_DIR,
+  VAULT_SENTINEL_CONTENT,
+  VAULT_SENTINEL_PATH,
+  VAULT_VOLUME_MOUNT,
+} from './host'
 import {createRemoteExec} from './remote'
 import {
   buildEnvFile,
@@ -341,6 +347,10 @@ describe('the volume and its directories', () => {
     )
     expect(script).toContain(`mountpoint -q ${VAULT_VOLUME_MOUNT}`)
     expect(script).not.toMatch(/\brm\b/)
+  })
+
+  it('creates the marker directory Caddy bind-mounts, root-owned and world-readable, so a fresh volume starts the edge', () => {
+    expect(dataDirsScript()).toContain(`install -d -m 0755 -o 0 -g 0 ${VAULT_MARKER_DIR}`)
   })
 
   it('verifies each data directory by owner and mode, without creating one', async () => {

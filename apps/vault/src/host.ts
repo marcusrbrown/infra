@@ -94,12 +94,14 @@ export const VAULT_DATA_DIRS = {
 } as const satisfies Record<string, DataDir>
 
 /**
- * Where the snapshot timer writes. Both live on the volume and are created by the deploy, not by provisioning, so a host
- * provisioned before the timer existed still passes the data-directory check. The snapshot directory is root-only. The
- * marker directory is mounted read-only into Caddy, which serves `snapshot-marker` from it.
+ * Where the snapshot timer writes. Both live on the volume. The snapshot directory is root-only and created by the
+ * deploy. The marker directory is mounted read-only into Caddy, which serves `snapshot-marker` from it, and Caddy's
+ * bind mount creates no missing source: provisioning and the deploy both create it from `VAULT_MARKER_DATA_DIR`. It is
+ * not in `VAULT_DATA_DIRS`, so a host provisioned before the timer existed still passes the deploy's data-directory check.
  */
 export const VAULT_SNAPSHOT_DIR = `${VAULT_VOLUME_MOUNT}/snapshots`
 export const VAULT_MARKER_DIR = `${VAULT_VOLUME_MOUNT}/marker`
+export const VAULT_MARKER_DATA_DIR = {path: VAULT_MARKER_DIR, uid: 0, gid: 0, mode: '0755'} as const satisfies DataDir
 
 /** How many Raft snapshots stay on the volume. The oldest beyond this count go after each successful snapshot. */
 export const VAULT_SNAPSHOT_KEEP = 7

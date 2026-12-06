@@ -17,6 +17,7 @@ import {VAULT_SNAPSHOT_MARKER_PATH} from '@marcusrbrown/infra-shared/status/vaul
 
 import {
   VAULT_LOOPBACK_URL,
+  VAULT_MARKER_DATA_DIR,
   VAULT_MARKER_DIR,
   VAULT_SENTINEL_CONTENT,
   VAULT_SENTINEL_PATH,
@@ -140,7 +141,7 @@ export async function installSnapshotTimer(exec: RemoteExec, appRoot: string): P
 # vault-step:snapshot-dirs
 grep -qx ${VAULT_SENTINEL_CONTENT} ${safePath(VAULT_SENTINEL_PATH)}
 install -d -m 0700 -o 0 -g 0 ${safePath(VAULT_SNAPSHOT_DIR)}
-install -d -m 0755 -o 0 -g 0 ${safePath(VAULT_MARKER_DIR)}
+install -d -m ${VAULT_MARKER_DATA_DIR.mode} -o ${VAULT_MARKER_DATA_DIR.uid} -g ${VAULT_MARKER_DATA_DIR.gid} ${safePath(VAULT_MARKER_DATA_DIR.path)}
 echo VAULT_SNAPSHOT_DIRS_OK`,
     ['VAULT_SNAPSHOT_DIRS_OK'],
   )

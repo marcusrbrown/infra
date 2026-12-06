@@ -215,7 +215,7 @@ env:
        branch. Group related lint/format/convention fixes into a single PR.
 
     7. DEPLOY PIPELINE HEALTH
-       Verify deploy infrastructure for all eight deployed apps is
+       Verify deploy infrastructure for all nine deployed apps is
        operational.
 
        STRANDED-DEPLOY CHECK (applies to every app below): a deploy can
@@ -234,7 +234,7 @@ env:
 
        LAST DEPLOY EVIDENCE (applies to every app below): each app has a
        GitHub Environment named after it (`keeweb`, `cliproxy`,
-       `gateway`, `umami`, `dashboard`, `vpn`, `broker`, `traces`), and
+       `gateway`, `umami`, `dashboard`, `vpn`, `broker`, `traces`, `vault`), and
        that environment's deployment records are the evidence for the
        app's "Last deploy" row and for the stranded-or-failed decision.
        Never use a workflow run listing to find an app's last deploy:
@@ -488,6 +488,45 @@ env:
          do not flag it as missing if absent from secrets listings).
        - Check .github/known_hosts contains host keys for broker.fro.bot
          (both domain and droplet IP entries).
+
+       Vault:
+       - Check the last vault deploy with the deployment-record rule in
+         LAST DEPLOY EVIDENCE (environment `vault`). If it failed OR was
+         cancelled/incomplete after its deploy job ran steps, without a
+         later successful deploy (see STRANDED-DEPLOY CHECK), diagnose
+         from the logs of the run its status links and open an issue. If
+         the deploy job never ran a step (at gate), report a table row
+         only — no issue.
+       - Verify the store is unsealed: `curl -s -w "\n%{http_code}"
+         https://vault.fro.bot/v1/sys/seal-status` returns 200 with
+         `initialized` true and `sealed` false. Read those two fields and
+         nothing else. `sealed` true (the store is up but refuses every
+         sign-in), `initialized` false, a 5xx, a connection error, or a
+         timeout is a down-app finding: open an issue. A sealed store is
+         expected after an image bump or a reboot, but it still needs the
+         operator. Unsealing needs the operator's offline share, so never
+         attempt it.
+       - Snapshot marker: the snapshot timer's freshness marker is served
+         at https://vault.fro.bot/snapshot-marker and holds one UTC
+         timestamp, the time of the last successful Raft snapshot. The
+         check is switched by `VAULT_SNAPSHOT_MARKER_ENABLED` in
+         `packages/shared/status/vault-snapshot-marker.ts`. While it is
+         `false`, report the Snapshot marker row as `— Not enabled` and
+         open no issue: the route does not exist yet. When it is `true`, a
+         marker older than 36 hours, a missing marker (404), or a body that
+         is not one timestamp is a finding: open an issue. A stopped timer
+         shows here even when the DigitalOcean volume snapshot still
+         succeeds, which is the point of this check.
+       - Verify the vault environment exists with VAULT_SSH_KEY,
+         VAULT_HOST, VAULT_DEX_GITHUB_CLIENT_ID,
+         VAULT_DEX_GITHUB_CLIENT_SECRET, and VAULT_OIDC_CLIENT_SECRET
+         configured. The root token and the unseal share are never in
+         GitHub.
+       - Check .github/known_hosts contains host keys for vault.fro.bot
+         (ed25519, ecdsa, rsa entries).
+       - Never request a token and never SSH to the host; every check
+         above is unauthenticated or a GitHub API read.
+
 
        Traces:
        - Check the last traces deploy with the deployment-record rule in
@@ -984,6 +1023,11 @@ env:
     | broker | broker.fro.bot/healthz reachable | ✅ 200 / ❌ 5xx/timeout | [HTTP status] |
     | broker | Env secrets/variable | ✅ Set / ⚠️ Missing | [details] |
     | broker | Host keys | ✅ Current / ⚠️ Stale | [details] |
+    | vault | Last deploy-vault run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
+    | vault | vault.fro.bot seal state | ✅ Unsealed / ❌ Sealed / ❌ Uninitialized / ❌ 5xx/timeout | [HTTP status] |
+    | vault | Snapshot marker | ✅ Fresh / ❌ Stale (> 36 h) / ❌ Missing / — Not enabled | [marker time] |
+    | vault | Env secrets | ✅ Set / ⚠️ Missing | [details] |
+    | vault | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | traces | Last deploy-traces run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
     | traces | traces.fro.bot/healthz reachable | ✅ 200 / ❌ 5xx/timeout | [HTTP status] |
     | traces | Ingest route | ✅ As expected / ❌ Unexpected | [HTTP status, TRACES_INGEST_OPEN] |

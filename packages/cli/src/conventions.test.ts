@@ -3707,6 +3707,7 @@ const DEPLOY_HEALTH_APP_SECTIONS = [
   ['dashboard', 'Dashboard:'],
   ['vpn', 'VPN:'],
   ['broker', 'Broker:'],
+  ['vault', 'Vault:'],
   ['traces', 'Traces:'],
 ] as const
 
@@ -4056,7 +4057,17 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
   })
 
   describe('Deploy Pipeline Health: at-gate deploys are table rows only', () => {
-    const DEPLOY_APPS = ['keeweb', 'cliproxy', 'gateway', 'umami', 'dashboard', 'vpn', 'broker', 'traces'] as const
+    const DEPLOY_APPS = [
+      'keeweb',
+      'cliproxy',
+      'gateway',
+      'umami',
+      'dashboard',
+      'vpn',
+      'broker',
+      'traces',
+      'vault',
+    ] as const
 
     it('classifies AT-GATE vs RAN by whether the deploy job ever ran a step', async () => {
       const {strandedCheck} = await loadHealthCategory()
@@ -4109,17 +4120,17 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
       expect(strandedCheck).toMatch(/Either way it stays a table row only — never an issue/)
     })
 
-    it('allows the not-notified suffix on all eight Last deploy-<app> template rows', async () => {
+    it('allows the not-notified suffix on all nine Last deploy-<app> template rows', async () => {
       const {parsed} = await loadFroBotWorkflow()
       const prompt = parsed.env?.SCHEDULE_PROMPT ?? ''
       const rows = prompt.split('\n').filter(line => /\|\s*Last deploy-[\w-]+ run\s*\|/.test(line))
-      expect(rows).toHaveLength(8)
+      expect(rows).toHaveLength(9)
       for (const row of rows) {
         expect(row, `missing not-notified status: ${row.trim()}`).toContain('⏸ At gate — not notified (<outcome>)')
       }
     })
 
-    it('offers the At gate status on all eight Last deploy-<app> template rows', async () => {
+    it('offers the At gate status on all nine Last deploy-<app> template rows', async () => {
       const {parsed} = await loadFroBotWorkflow()
       const prompt = parsed.env?.SCHEDULE_PROMPT ?? ''
       const rows = prompt.split('\n').filter(line => /\|\s*Last deploy-[\w-]+ run\s*\|/.test(line))
@@ -4131,7 +4142,7 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
       }
     })
 
-    it('carries the at-gate table-row-only clause on each of the eight per-app deploy bullets', async () => {
+    it('carries the at-gate table-row-only clause on each of the nine per-app deploy bullets', async () => {
       const {sections} = await loadHealthCategory()
       expect(Object.keys(sections).toSorted()).toEqual([...DEPLOY_APPS].toSorted())
       for (const app of DEPLOY_APPS) {
@@ -4153,7 +4164,17 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
   })
 
   describe('Deploy Pipeline Health: environment deployment records are the last-deploy evidence', () => {
-    const RECORD_APPS = ['keeweb', 'cliproxy', 'gateway', 'umami', 'dashboard', 'vpn', 'broker', 'traces'] as const
+    const RECORD_APPS = [
+      'keeweb',
+      'cliproxy',
+      'gateway',
+      'umami',
+      'dashboard',
+      'vpn',
+      'broker',
+      'traces',
+      'vault',
+    ] as const
 
     it('treats the environment deployment records, not a run listing, as the evidence', async () => {
       const {strandedCheck} = await loadHealthCategory()
@@ -4213,12 +4234,12 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
       )
     })
 
-    it('offers the Unknown status on all eight Last deploy-<app> template rows', async () => {
+    it('offers the Unknown status on all nine Last deploy-<app> template rows', async () => {
       const {parsed} = await loadFroBotWorkflow()
       const rows = (parsed.env?.SCHEDULE_PROMPT ?? '')
         .split('\n')
         .filter(line => /\|\s*Last deploy-[\w-]+ run\s*\|/.test(line))
-      expect(rows).toHaveLength(8)
+      expect(rows).toHaveLength(9)
       for (const row of rows) {
         expect(row, `missing Unknown status: ${row.trim()}`).toContain('❔ Unknown')
       }
@@ -4323,6 +4344,63 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
     })
   })
 
+  describe('Deploy Pipeline Health: vault section', () => {
+    const SEAL_ROW = '| vault | vault.fro.bot seal state |'
+    const MARKER_ROW = '| vault | Snapshot marker |'
+
+    it('checks the last deploy by the shared deployment-record rule on the vault environment', async () => {
+      const {sections} = await loadHealthCategory()
+      const section = sections.vault ?? ''
+      expect(section).toContain('LAST DEPLOY EVIDENCE')
+      expect(section).toContain('environment `vault`')
+    })
+
+    it('treats a sealed, uninitialised or unreachable store as a down-app finding, and never unseals it', async () => {
+      const {sections} = await loadHealthCategory()
+      const section = sections.vault ?? ''
+      expect(section).toContain('https://vault.fro.bot/v1/sys/seal-status')
+      expect(section).toMatch(/`sealed` true.*finding/)
+      expect(section).toMatch(/unseal(?:ing)? needs the operator's offline share, so never attempt it/i)
+      expect(section).toMatch(/never request a token and never SSH to the host/i)
+    })
+
+    it('gates the marker row on the shared switch, so it reads Not enabled until the timer ships', async () => {
+      const {sections} = await loadHealthCategory()
+      const section = sections.vault ?? ''
+      const {VAULT_SNAPSHOT_MARKER_PATH, VAULT_SNAPSHOT_MAX_AGE_MS} =
+        await import('../../shared/status/vault-snapshot-marker')
+      expect(section).toContain('VAULT_SNAPSHOT_MARKER_ENABLED')
+      expect(section).toContain('packages/shared/status/vault-snapshot-marker.ts')
+      expect(section).toMatch(
+        /While it is `false`, report the Snapshot marker row as `— Not enabled` and open no issue/,
+      )
+      expect(section).toContain(`https://vault.fro.bot${VAULT_SNAPSHOT_MARKER_PATH}`)
+      expect(section).toContain(`older than ${VAULT_SNAPSHOT_MAX_AGE_MS / 3_600_000} hours`)
+      expect(section).toMatch(/missing/i)
+      expect(section).toMatch(/volume snapshots? (?:still )?succeeds?/i)
+    })
+
+    it('names exactly the vault deploy secrets, and none of the operator-local ones', async () => {
+      const {sections} = await loadHealthCategory()
+      const section = sections.vault ?? ''
+      const {VAULT_DEPLOY_SECRETS} = await import('../../../apps/vault/src/deploy')
+      for (const name of VAULT_DEPLOY_SECRETS) expect(section, name).toContain(name)
+      for (const name of ['VAULT_ROOT_TOKEN', 'VAULT_SNAPSHOT_DO_TOKEN', 'VAULT_UNSEAL']) {
+        expect(section, name).not.toContain(name)
+      }
+    })
+
+    it('offers the seal-state and marker rows in the template, with the marker row able to read Not enabled', async () => {
+      const {parsed} = await loadFroBotWorkflow()
+      const lines = (parsed.env?.SCHEDULE_PROMPT ?? '').split('\n').map(line => line.trim())
+      const seal = lines.find(line => line.startsWith(SEAL_ROW)) ?? ''
+      const marker = lines.find(line => line.startsWith(MARKER_ROW)) ?? ''
+      for (const state of ['✅ Unsealed', '❌ Sealed', '❌ Uninitialized']) expect(seal, state).toContain(state)
+      for (const state of ['✅ Fresh', '❌ Stale', '❌ Missing', '— Not enabled'])
+        expect(marker, state).toContain(state)
+    })
+  })
+
   describe('Deploy Pipeline Health: status snapshot age row', () => {
     const SNAPSHOT_ROW = /^\s*\|\s*docs\s*\|\s*Status snapshot age\s*\|/
     const LAST_DEPLOY_ROW = /\|\s*Last deploy-[\w-]+ run\s*\|/
@@ -4339,11 +4417,11 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
       expect(LAST_DEPLOY_ROW.test(row)).toBe(false)
     })
 
-    it('leaves exactly eight Last deploy-<app> rows', async () => {
+    it('leaves exactly nine Last deploy-<app> rows', async () => {
       const {parsed} = await loadFroBotWorkflow()
       const rows = (parsed.env?.SCHEDULE_PROMPT ?? '').split('\n').filter(line => LAST_DEPLOY_ROW.test(line))
 
-      expect(rows).toHaveLength(8)
+      expect(rows).toHaveLength(9)
     })
 
     it('names the artifact, the 90-minute threshold and all four outcomes in the decision tree', async () => {

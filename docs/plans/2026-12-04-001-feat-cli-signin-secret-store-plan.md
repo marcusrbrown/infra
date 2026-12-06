@@ -384,7 +384,7 @@ sequenceDiagram
 **Verification:**
 - `bun run provision:vault` then `deploy:vault` produce a reachable, sealed store, and `infra vault status` reports it.
 
-- [ ] **Unit 3b: Status, daily report and docs integration for the store**
+- [x] **Unit 3b: Status, daily report and docs integration for the store**
 
 **Goal:** The store appears in unified status, the daily report, the docs site and the repo docs.
 
@@ -414,7 +414,7 @@ sequenceDiagram
 **Verification:**
 - `infra status` shows the store, and the docs site builds with the new service and diagram.
 
-- [ ] **Unit 4: Store configuration as code**
+- [x] **Unit 4: Store configuration as code**
 
 **Goal:** Auth, policies, SSH roles, audit and KV apply declaratively and idempotently.
 
@@ -548,7 +548,7 @@ sequenceDiagram
 **Verification:**
 - No code path obtains the operator token without the helper's release verb.
 
-- [ ] **Unit 7: `infra login`, logout, revoke-all, status tokens, and the store client**
+- [x] **Unit 7: `infra login`, logout, revoke-all, status tokens, and the store client**
 
 **Goal:** The sign-in and token lifecycle commands, plus a single client every command uses.
 

@@ -121,8 +121,19 @@ export interface SshAccess {
   mode: 'static' | 'certificate'
   /** The login user: the host's own user, or `infra-status`. */
   user: string
-  /** `-i ...` arguments; empty for a static host with no key set, which means the agent. */
+  /**
+   * What a single connection passes: the identity, then `-o ControlMaster=no -o ControlPath=none` for a certificate. The
+   * operator's own ssh config may say `ControlMaster auto`, and ssh takes the first value it gets, so a certificate
+   * connection must not leave it open: it could ride a master that a static key or another tier opened (the
+   * certificate is then never presented), and a master it opened itself outlives the certificate and revoke-all.
+   * Empty for a static host with no key set, which means the agent. A static host is left as it is.
+   */
   args: string[]
+  /**
+   * The identity alone. A command that reuses one connection for many calls names its own `ControlPath` in a private
+   * directory and uses this, so it never carries `ControlPath=none`. Same as `args` for a static host.
+   */
+  identityArgs: string[]
   /** The child environment for ssh. A certificate connection never carries the agent. */
   env: Record<string, string>
   /** Certificate mode: the directory that holds the key and certificate. */
@@ -145,6 +156,9 @@ export type SshAccessFailure =
   | 'directory'
 
 export type SshAccessOutcome = {ok: true; access: SshAccess} | {ok: false; reason: SshAccessFailure; message: string}
+
+/** One connection, no master: whatever the operator's ssh config says. */
+export const NO_MULTIPLEX_ARGS = ['-o', 'ControlMaster=no', '-o', 'ControlPath=none'] as const
 
 const DEFAULT_ROOT = '/tmp'
 const KEY_FILE = 'id'
@@ -174,6 +188,7 @@ function staticAccess(request: SshAccessRequest, env: Record<string, string | un
     mode: 'static',
     user: loginUserFor(request.app),
     args: identity.args,
+    identityArgs: identity.args,
     env: {
       PATH: env.PATH ?? '/usr/bin:/bin',
       HOME: env.HOME ?? '/tmp',
@@ -290,21 +305,23 @@ export async function openSshAccess(request: SshAccessRequest, deps: SshAccessDe
     return fail('directory', 'Could not write the SSH certificate to its private directory.')
   }
 
+  const identityArgs = [
+    '-i',
+    keyPath,
+    '-o',
+    `CertificateFile=${certPath}`,
+    '-o',
+    'IdentitiesOnly=yes',
+    '-o',
+    'IdentityAgent=none',
+  ]
   return {
     ok: true,
     access: {
       mode: 'certificate',
       user: request.tier === 'status' ? STATUS_USER : loginUserFor(request.app),
-      args: [
-        '-i',
-        keyPath,
-        '-o',
-        `CertificateFile=${certPath}`,
-        '-o',
-        'IdentitiesOnly=yes',
-        '-o',
-        'IdentityAgent=none',
-      ],
+      args: [...identityArgs, ...NO_MULTIPLEX_ARGS],
+      identityArgs,
       env: {PATH: env.PATH ?? '/usr/bin:/bin', HOME: env.HOME ?? '/tmp'},
       directory,
       controlPath: join(directory, 'cm'),

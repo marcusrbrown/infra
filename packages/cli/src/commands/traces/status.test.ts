@@ -580,7 +580,7 @@ describe('traces status over a certificate (flag on)', () => {
 
     expect(run.calls).toHaveLength(1)
     expect(run.calls[0]?.argv).toContain('infra-status@traces.example.invalid')
-    expect(run.calls[0]?.argv.some(arg => arg.startsWith('ControlPath='))).toBe(false)
+    expect(run.calls[0]?.argv.filter(arg => arg.startsWith('ControlPath='))).toEqual(['ControlPath=none'])
     expect(fixture.store.calls.map(call => call.path)).toEqual(['ssh/sign/status'])
     expect(fixture.session.calls).toEqual([])
     expect(collection.facts.health).toMatchObject({ok: true})

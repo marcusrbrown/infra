@@ -199,7 +199,7 @@ export async function restoreGatewayCa(
     const control: Control = {
       path: join(directory, 'cm'),
       user: certificate ? ssh.user : 'root',
-      identity: certificate ? ssh.args : [],
+      identity: certificate ? ssh.identityArgs : [],
     }
     // A certificate connection never carries the agent: its environment is the access's own.
     const sshEnv = certificate ? ssh.env : env

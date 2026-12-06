@@ -40,11 +40,15 @@ export const SSH_CONTROL_PERSIST = '120s'
  */
 export const SSH_SCAN_PAUSE_MS = 35_000
 
-// Options that make a call share (or become) the master connection at `control.path`.
-function controlFlags(control: SshControlOptions | undefined): string[] {
-  return control
-    ? ['-o', 'ControlMaster=auto', '-o', `ControlPath=${control.path}`, '-o', `ControlPersist=${control.persist}`]
-    : []
+// Options that make a call share (or become) the master connection at `control.path`. A certificate call with no
+// `control` is one connection of its own: the operator's ssh config may say `ControlMaster auto`, and a certificate
+// call must not ride (or leave) a master that outlives the certificate or that another credential opened.
+function controlFlags(opts: SshExecOptions | undefined): string[] {
+  const control = opts?.control
+  if (control) {
+    return ['-o', 'ControlMaster=auto', '-o', `ControlPath=${control.path}`, '-o', `ControlPersist=${control.persist}`]
+  }
+  return opts?.identityFile && opts.certificateFile ? ['-o', 'ControlMaster=no', '-o', 'ControlPath=none'] : []
 }
 
 // When an identity file is provided, pin it and stop SSH from offering agent keys
@@ -72,7 +76,6 @@ function identityFlags(opts?: SshCommandOptions): string[] {
  * When opts.control is set, adds `ControlMaster=auto`, `ControlPath` and `ControlPersist` after the other options.
  */
 export function ssh(host: string, command: string, user: string, opts?: SshExecOptions): string[] {
-  const control = opts?.control
   return [
     'ssh',
     ...identityFlags(opts),
@@ -82,7 +85,7 @@ export function ssh(host: string, command: string, user: string, opts?: SshExecO
     'StrictHostKeyChecking=accept-new',
     '-o',
     'ConnectTimeout=10',
-    ...controlFlags(control),
+    ...controlFlags(opts),
     `${user}@${host}`,
     command,
   ]
@@ -103,7 +106,7 @@ export function scp(host: string, source: string, target: string, user: string, 
     'StrictHostKeyChecking=accept-new',
     '-o',
     'ConnectTimeout=10',
-    ...controlFlags(opts?.control),
+    ...controlFlags(opts),
     source,
     `${user}@${host}:${target}`,
   ]

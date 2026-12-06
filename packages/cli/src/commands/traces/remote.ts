@@ -127,7 +127,13 @@ export function buildRemoteArgv(
   validateTracesHost(host)
   // With a certificate the identity is the access's key and certificate, the user is its user, and the agent is out.
   const identity =
-    access === undefined ? buildIdentityArgs(process.env.TRACES_SSH_KEY) : {args: access.args, cleanup: () => undefined}
+    access === undefined
+      ? buildIdentityArgs(process.env.TRACES_SSH_KEY)
+      : {
+          // A call in a session names the session's own socket; a lone call passes no-multiplex.
+          args: controlPath === undefined ? access.args : access.identityArgs,
+          cleanup: () => undefined,
+        }
   return {
     argv: [
       'ssh',

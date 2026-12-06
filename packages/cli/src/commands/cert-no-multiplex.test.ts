@@ -1,0 +1,356 @@
+import {Buffer} from 'node:buffer'
+import {existsSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {dirname, join} from 'node:path'
+
+import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
+
+import {certFixture, recordingSpawn, statusScriptOutput} from '../lib/__fixtures__/cert-access'
+import {fetchStatusSections} from '../lib/status-ssh'
+import {streamBrokerLogs} from './broker/logs'
+import {cliproxyLoginAction} from './cliproxy/login'
+import {cliproxyOpenAction} from './cliproxy/open'
+import {streamDashboardLogs} from './dashboard/logs'
+import {backupGatewayCa} from './gateway/backup'
+import {streamGatewayLogs} from './gateway/logs'
+import {restoreGatewayCa} from './gateway/restore'
+import {recordingSpawn as tracesSpawn} from './traces/__fixtures__/remote-fixture'
+import {streamTracesLogs} from './traces/logs'
+import {openTracesTunnel} from './traces/open'
+import {runRemote, withRemoteSession} from './traces/remote'
+import {streamUmamiLogs} from './umami/logs'
+
+/**
+ * The operator's `~/.ssh/config` can say `Host *` / `ControlMaster auto` / `ControlPath ~/.ssh/sockets/%r@%h-%p` /
+ * `ControlPersist yes`. ssh takes the first value it gets and the command line comes first, so a certificate connection
+ * must say for itself what it wants:
+ *
+ * - A single connection passes `-o ControlMaster=no -o ControlPath=none`. Without them a certificate call can ride a
+ *   master that an earlier call opened with another credential (a static key, or another tier), so the certificate is
+ *   never presented, and the master it leaves behind outlives the certificate and revoke-all.
+ * - A command that deliberately reuses one connection for several calls (`traces` sessions, `gateway restore`) names its
+ *   own socket in a private directory instead, and never carries `ControlPath=none`.
+ */
+
+const HOST = 'host.example.test'
+const quiet = (): void => undefined
+
+/** `-o NAME=VALUE` appears exactly once, as an option pair. */
+function optionCount(argv: readonly string[], option: string): number {
+  return argv.filter((arg, index) => arg === option && argv[index - 1] === '-o').length
+}
+
+function expectNoMultiplex(argv: readonly string[]): void {
+  expect(optionCount(argv, 'ControlMaster=no')).toBe(1)
+  expect(optionCount(argv, 'ControlPath=none')).toBe(1)
+  expect(argv.some(arg => arg.startsWith('ControlPath=') && arg !== 'ControlPath=none')).toBe(false)
+  expect(argv.some(arg => arg.startsWith('ControlPersist='))).toBe(false)
+  expect(optionCount(argv, 'ControlMaster=auto')).toBe(0)
+}
+
+let savedTty: boolean | undefined
+beforeEach(() => {
+  savedTty = process.stdin.isTTY
+  Object.defineProperty(process.stdin, 'isTTY', {value: true, configurable: true})
+  delete process.env.CI
+})
+afterEach(() => {
+  Object.defineProperty(process.stdin, 'isTTY', {value: savedTty, configurable: true})
+})
+
+describe('single certificate connections never multiplex', () => {
+  it('status tier: the status script read', async () => {
+    const fixture = certFixture('umami')
+    try {
+      const spawn = recordingSpawn(statusScriptOutput('umami', {compose: '{"Name":"x","State":"running"}'}))
+      const result = await fetchStatusSections('umami', HOST, {spawn: spawn.spawn, access: fixture.access})
+      expect(result.kind).toBe('sections')
+      expect(spawn.calls).toHaveLength(1)
+      expectNoMultiplex(spawn.calls[0]?.argv ?? [])
+      expect(spawn.calls[0]?.argv).toContain(`infra-status@${HOST}`)
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  const logs = [
+    [
+      'gateway',
+      (access: never, spawn: never) =>
+        streamGatewayLogs({host: HOST, service: 'gateway', tail: 10, allowCi: false}, spawn, quiet, quiet, access),
+    ],
+    [
+      'umami',
+      (access: never, spawn: never) =>
+        streamUmamiLogs({host: HOST, service: 'umami', tail: 10, allowCi: false}, spawn, quiet, quiet, access),
+    ],
+    [
+      'dashboard',
+      (access: never, spawn: never) =>
+        streamDashboardLogs({host: HOST, service: 'dashboard', tail: 10, allowCi: false}, spawn, quiet, quiet, access),
+    ],
+    [
+      'broker',
+      (access: never, spawn: never) =>
+        streamBrokerLogs({host: HOST, service: 'broker', tail: 10, allowCi: false}, spawn, quiet, quiet, access),
+    ],
+  ] as const
+
+  it.each(logs)('operator tier: %s logs', async (app, run) => {
+    const fixture = certFixture(app)
+    try {
+      const spawn = recordingSpawn('')
+      await run(fixture.access as never, spawn.spawn as never)
+      expect(spawn.calls).toHaveLength(1)
+      expectNoMultiplex(spawn.calls[0]?.argv ?? [])
+      expect(spawn.calls[0]?.argv.some(arg => arg.startsWith('CertificateFile='))).toBe(true)
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('operator tier: gateway backup (both calls)', async () => {
+    const fixture = certFixture('gateway')
+    const work = mkdtempSync(join(tmpdir(), 'nomux-backup-'))
+    try {
+      const spawn = recordingSpawn('EXISTS\n')
+      await backupGatewayCa(
+        {host: HOST, output: join(work, 'ca.tar'), includeCa: true},
+        spawn.spawn as never,
+        quiet,
+        fixture.access,
+      )
+      expect(spawn.calls.length).toBeGreaterThanOrEqual(1)
+      for (const call of spawn.calls) expectNoMultiplex(call.argv)
+    } finally {
+      rmSync(work, {recursive: true, force: true})
+      fixture.dispose()
+    }
+  })
+
+  it('operator tier: cliproxy open', async () => {
+    const fixture = certFixture('cliproxy')
+    try {
+      const spawn = recordingSpawn('')
+      await cliproxyOpenAction({host: HOST}, spawn.spawn as never, fixture.access)
+      expectNoMultiplex(spawn.calls[0]?.argv ?? [])
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('operator tier: cliproxy login', async () => {
+    const fixture = certFixture('cliproxy')
+    try {
+      const spawn = recordingSpawn('')
+      await cliproxyLoginAction('claude', {host: HOST}, spawn.spawn as never, fixture.access)
+      expectNoMultiplex(spawn.calls[0]?.argv ?? [])
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('operator tier: traces logs, the open tunnel, and a single remote call', async () => {
+    process.env.TRACES_HOST = HOST
+    const logsFixture = certFixture('traces')
+    const openFixture = certFixture('traces')
+    const callFixture = certFixture('traces')
+    try {
+      const logsSpawn = tracesSpawn(() => ({}))
+      await streamTracesLogs(
+        {service: 'collector', tail: 5, host: HOST, allowCi: false} as never,
+        logsSpawn.spawn,
+        quiet,
+        quiet,
+        logsFixture.access,
+      )
+      expectNoMultiplex(logsSpawn.calls[0]?.argv ?? [])
+
+      const openSpawn = tracesSpawn(() => ({}))
+      await openTracesTunnel(HOST, openSpawn.spawn, quiet, openFixture.access)
+      expectNoMultiplex(openSpawn.calls[0]?.argv ?? [])
+      // The -L forwards are the point of this call: they cannot ride anyone else's master.
+      expect(openSpawn.calls[0]?.argv).toContain('-L')
+
+      const callSpawn = tracesSpawn(() => ({}))
+      await runRemote(HOST, 'true', {spawn: callSpawn.spawn, access: callFixture.access, command: 'traces sender list'})
+      expectNoMultiplex(callSpawn.calls[0]?.argv ?? [])
+    } finally {
+      logsFixture.dispose()
+      openFixture.dispose()
+      callFixture.dispose()
+    }
+  })
+})
+
+describe('the commands that reuse one connection keep it private, short and closed', () => {
+  it('a traces session: its own socket, ControlMaster=auto, never ControlPath=none, closed before the directory goes', async () => {
+    const fixture = certFixture('traces')
+    try {
+      const {spawn, calls, closes} = tracesSpawn(() => ({}))
+      let directory = ''
+      let controlPath = ''
+      await withRemoteSession(
+        spawn,
+        async session => {
+          controlPath = session.controlPath
+          directory = dirname(controlPath)
+          await runRemote(HOST, 'one', {spawn, session})
+          await runRemote(HOST, 'two', {spawn, session})
+        },
+        {access: fixture.access, command: 'traces sender list'},
+      )
+      expect(calls).toHaveLength(2)
+      for (const call of calls) {
+        expect(call.argv).toContain('ControlMaster=auto')
+        expect(call.argv).toContain(`ControlPath=${controlPath}`)
+        expect(call.argv).not.toContain('ControlPath=none')
+        expect(call.argv).not.toContain('ControlMaster=no')
+        expect(call.argv.filter(arg => arg.startsWith('ControlPath='))).toHaveLength(1)
+        expect(call.argv.some(arg => arg.startsWith('CertificateFile='))).toBe(true)
+        // Bounded: the master leaves 30 seconds after the last call even if the explicit close never arrives.
+        expect(call.argv).toContain('ControlPersist=30s')
+      }
+      expect(controlPath.startsWith('/tmp/')).toBe(true)
+      expect(Buffer.byteLength(controlPath) + 20).toBeLessThan(104)
+      expect(closes).toHaveLength(1)
+      expect(closes[0]?.argv).toEqual(expect.arrayContaining(['-O', 'exit', `ControlPath=${controlPath}`]))
+      expect(closes[0]?.directoryExisted).toBe(true)
+      expect(existsSync(directory)).toBe(false)
+      expect(fixture.leftovers()).toEqual([])
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('a traces session still closes its master and removes everything when the body throws', async () => {
+    const fixture = certFixture('traces')
+    try {
+      const {spawn, closes} = tracesSpawn(() => ({}))
+      let directory = ''
+      await expect(
+        withRemoteSession(
+          spawn,
+          async session => {
+            directory = dirname(session.controlPath)
+            await runRemote(HOST, 'one', {spawn, session})
+            throw new Error('body failed')
+          },
+          {access: fixture.access, command: 'traces sender list'},
+        ),
+      ).rejects.toThrow('body failed')
+      expect(closes).toHaveLength(1)
+      expect(closes[0]?.directoryExisted).toBe(true)
+      expect(existsSync(directory)).toBe(false)
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('gateway restore: every call names the one private socket, none carries ControlPath=none, the close comes last', async () => {
+    const fixture = certFixture('gateway')
+    const work = mkdtempSync(join(tmpdir(), 'nomux-restore-'))
+    try {
+      const dir = join(work, 'ca')
+      Bun.spawnSync(['mkdir', '-p', dir])
+      writeFileSync(join(dir, 'mitmproxy-ca-cert.pem'), 'CERT\n')
+      writeFileSync(join(dir, 'mitmproxy-ca.pem'), 'KEY\n')
+      const tar = join(work, 'ca.tar')
+      Bun.spawnSync(['tar', '-cf', tar, '-C', dir, 'mitmproxy-ca-cert.pem', 'mitmproxy-ca.pem'])
+
+      const calls: {argv: string[]; directoryExisted: boolean}[] = []
+      const stream = (text: string): ReadableStream<Uint8Array> => new Response(text).body as ReadableStream<Uint8Array>
+      const spawn = (argv: string[]) => {
+        const control = argv.find(arg => arg.startsWith('ControlPath='))?.slice('ControlPath='.length)
+        calls.push({argv, directoryExisted: control !== undefined && existsSync(dirname(control))})
+        const remote = argv.at(-1) ?? ''
+        let stdout = ''
+        if (argv[0] === 'tar') stdout = Buffer.from(Bun.spawnSync(argv).stdout).toString()
+        else if (remote.includes('docker volume inspect')) stdout = 'EXISTS\n'
+        else if (remote.startsWith('mktemp')) stdout = '/tmp/gateway-ca-restore-AAAAAA.tar\n'
+        else if (remote.includes('cat /src/mitmproxy-ca-cert.pem')) stdout = 'CERT\n'
+        else if (remote.includes('cat /src/mitmproxy-ca.pem')) stdout = 'KEY\n'
+        return {stdout: stream(stdout), stderr: stream(''), exited: Promise.resolve(0)}
+      }
+      const result = await restoreGatewayCa(
+        {host: HOST, input: tar, includeCa: true},
+        spawn as never,
+        {closeTimeoutMs: 50},
+        fixture.access,
+      )
+      expect(result).toEqual({ok: true, confirmed: true})
+
+      const remote = calls.filter(call => call.argv[0] === 'ssh' || call.argv[0] === 'scp')
+      const paths = new Set(remote.map(call => call.argv.find(arg => arg.startsWith('ControlPath='))))
+      expect(paths.size).toBe(1)
+      const [path] = [...paths]
+      expect(path).toBeDefined()
+      const socket = (path ?? '').slice('ControlPath='.length)
+      expect(socket.startsWith('/tmp/gw-')).toBe(true)
+      expect(Buffer.byteLength(socket) + 20).toBeLessThan(104)
+      for (const call of remote) {
+        expect(call.argv).not.toContain('ControlPath=none')
+        expect(call.argv).not.toContain('ControlMaster=no')
+        expect(call.argv.filter(arg => arg.startsWith('ControlPath='))).toHaveLength(1)
+      }
+      for (const call of remote.filter(entry => !entry.argv.includes('-O'))) {
+        expect(call.argv).toContain('ControlMaster=auto')
+        expect(call.argv.some(arg => arg.startsWith('CertificateFile='))).toBe(true)
+      }
+      const last = remote.at(-1)
+      expect(last?.argv).toEqual(expect.arrayContaining(['-O', 'exit']))
+      expect(last?.directoryExisted).toBe(true)
+      expect(existsSync(dirname(socket))).toBe(false)
+      expect(fixture.leftovers()).toEqual([])
+    } finally {
+      rmSync(work, {recursive: true, force: true})
+      fixture.dispose()
+    }
+  })
+})
+
+describe('the seam hands out both argument sets', () => {
+  it('args = identity + no-multiplex; identityArgs = identity only, for a caller that names its own socket', async () => {
+    const {openSshAccess} = await import('../lib/ssh-identity')
+    const fixture = certFixture('gateway')
+    try {
+      const opened = await openSshAccess({app: 'gateway', tier: 'status', command: 'gateway status'}, fixture.access)
+      if (!opened.ok) throw new Error(opened.message)
+      try {
+        expectNoMultiplex(opened.access.args)
+        expect(opened.access.args).toEqual([
+          ...opened.access.identityArgs,
+          '-o',
+          'ControlMaster=no',
+          '-o',
+          'ControlPath=none',
+        ])
+        expect(opened.access.identityArgs).not.toContain('ControlPath=none')
+        expect(opened.access.identityArgs).toContain('IdentityAgent=none')
+      } finally {
+        opened.access.cleanup()
+      }
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('a static host (flag off) is left exactly as it was: no Control option is added', async () => {
+    const {openSshAccess} = await import('../lib/ssh-identity')
+    const fixture = certFixture('gateway', {flagOff: true})
+    try {
+      const opened = await openSshAccess(
+        {app: 'gateway', tier: 'operator', command: 'gateway logs', staticKey: 'KEY'},
+        fixture.access,
+      )
+      if (!opened.ok) throw new Error(opened.message)
+      try {
+        expect(opened.access.args.some(arg => arg.startsWith('Control'))).toBe(false)
+      } finally {
+        opened.access.cleanup()
+      }
+    } finally {
+      fixture.dispose()
+    }
+  })
+})

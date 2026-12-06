@@ -178,6 +178,30 @@ describe('droplet-helpers', () => {
       ])
     })
 
+    it('a certificate call with no control is one connection of its own, whatever the ssh config says', () => {
+      const cert = {identityFile: '/tmp/x/id', certificateFile: '/tmp/x/id-cert.pub'}
+      for (const argv of [ssh('1.2.3.4', 'echo hello', 'root', cert), scp('1.2.3.4', '/a', '/b', 'root', cert)]) {
+        expect(argv).toEqual(expect.arrayContaining(['-o', 'ControlMaster=no', '-o', 'ControlPath=none']))
+      }
+    })
+
+    it('a certificate call with a control socket names that socket and never ControlPath=none', () => {
+      const cert = {
+        identityFile: '/tmp/x/id',
+        certificateFile: '/tmp/x/id-cert.pub',
+        control: {path: '/tmp/cm/s', persist: '120s'},
+      }
+      for (const argv of [ssh('1.2.3.4', 'echo hello', 'root', cert), scp('1.2.3.4', '/a', '/b', 'root', cert)]) {
+        expect(argv).toContain('ControlPath=/tmp/cm/s')
+        expect(argv).not.toContain('ControlPath=none')
+        expect(argv).not.toContain('ControlMaster=no')
+      }
+    })
+
+    it('a plain key call (no certificate) gets no Control option from this builder, as before', () => {
+      expect(ssh('1.2.3.4', 'x', 'root', {identityFile: '/tmp/k'}).some(arg => arg.startsWith('Control'))).toBe(false)
+    })
+
     it('ignores a certificateFile with no identityFile: a certificate is never offered on its own', () => {
       expect(ssh('1.2.3.4', 'echo hello', 'root', {certificateFile: '/tmp/x/id-cert.pub'})).toEqual(
         ssh('1.2.3.4', 'echo hello', 'root'),

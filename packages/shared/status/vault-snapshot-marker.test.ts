@@ -48,8 +48,8 @@ describe('the marker contract', () => {
     expect(VAULT_SNAPSHOT_MARKER_PATH).toBe('/snapshot-marker')
   })
 
-  it('ships off: the probe reports nothing until the timer and the route exist', () => {
-    expect(VAULT_SNAPSHOT_MARKER_ENABLED).toBe(false)
+  it('ships on: the timer and the route exist', () => {
+    expect(VAULT_SNAPSHOT_MARKER_ENABLED).toBe(true)
   })
 
   it('adds the snapshot-freshness observation to the vault only when enabled', () => {

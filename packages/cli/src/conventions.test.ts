@@ -4407,20 +4407,49 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
       expect(section).toMatch(/inconclusive failure is a down-app finding/i)
     })
 
-    it('gates the marker row on the shared switch, so it reads Not enabled until the timer ships', async () => {
+    it('reads the marker live: no switch, no Not enabled state, and a sealed store does not excuse it', async () => {
       const {sections} = await loadHealthCategory()
       const section = sections.vault ?? ''
       const {VAULT_SNAPSHOT_MARKER_PATH, VAULT_SNAPSHOT_MAX_AGE_MS} =
         await import('../../shared/status/vault-snapshot-marker')
-      expect(section).toContain('VAULT_SNAPSHOT_MARKER_ENABLED')
-      expect(section).toContain('packages/shared/status/vault-snapshot-marker.ts')
-      expect(section).toMatch(
-        /While it is `false`, report the Snapshot marker row as `— Not enabled` and open no issue/,
-      )
+      expect(section).not.toContain('VAULT_SNAPSHOT_MARKER_ENABLED')
+      expect(section).not.toMatch(/Not enabled/)
       expect(section).toContain(`https://vault.fro.bot${VAULT_SNAPSHOT_MARKER_PATH}`)
       expect(section).toContain(`older than ${VAULT_SNAPSHOT_MAX_AGE_MS / 3_600_000} hours`)
       expect(section).toMatch(/missing/i)
       expect(section).toMatch(/volume snapshots? (?:still )?succeeds?/i)
+      expect(section).toMatch(/a sealed store does not excuse it/)
+    })
+
+    it('reports the backup workflow run, freshness first, the not-configured notice as a no-op, and an unreadable log as Unknown', async () => {
+      const {parsed} = await loadFroBotWorkflow()
+      const prompt = parsed.env?.SCHEDULE_PROMPT ?? ''
+      const section = extractDeployHealthCategory(prompt).sections.vault ?? ''
+      expect(section).toContain('.github/workflows/vault-backup.yaml')
+      expect(section).toMatch(/older than 36 hours is Missing scheduled delivery even if it succeeded/)
+      expect(section).toContain('No-op (not configured)')
+      expect(section).toContain(
+        'VAULT_DEPLOY_ENABLED is not true, so the secret store is treated as not deployed yet. No snapshot was taken.',
+      )
+      expect(section).toMatch(/If the log cannot be retrieved, report Unknown \(log unreadable\), never Healthy/)
+      const row = prompt.split('\n').find(line => line.includes('| vault | Backup scheduled run |'))
+      expect(row).toContain('Unknown (log unreadable)')
+    })
+
+    it('matches the backup alert issue by label and real marker, and ignores rehearsal issues', async () => {
+      const {sections} = await loadHealthCategory()
+      const section = sections.vault ?? ''
+      expect(section).toContain('`vault-backup-failure`')
+      expect(section).toContain('<!-- vault-backup-alert:v1 -->')
+      expect(section).toContain('Secret store backup is failing')
+      expect(section).toContain('vault-backup-alert-rehearsal:v1')
+      expect(section).toMatch(/a labelled issue without the real\s+marker is not the alert/i)
+    })
+
+    it('names the snapshot token only as a repository secret, never as a vault environment secret to find', async () => {
+      const {sections} = await loadHealthCategory()
+      const section = sections.vault ?? ''
+      expect(section).toMatch(/`VAULT_SNAPSHOT_DO_TOKEN`, which is a\s+repository secret and not an environment secret/)
     })
 
     it('names exactly the vault deploy secrets, and none of the operator-local ones', async () => {
@@ -4428,12 +4457,12 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
       const section = sections.vault ?? ''
       const {VAULT_DEPLOY_SECRETS} = await import('../../../apps/vault/src/deploy')
       for (const name of VAULT_DEPLOY_SECRETS) expect(section, name).toContain(name)
-      for (const name of ['VAULT_ROOT_TOKEN', 'VAULT_SNAPSHOT_DO_TOKEN', 'VAULT_UNSEAL']) {
+      for (const name of ['VAULT_ROOT_TOKEN', 'VAULT_UNSEAL']) {
         expect(section, name).not.toContain(name)
       }
     })
 
-    it('offers the seal-state and marker rows in the template, with the marker row able to read Not enabled', async () => {
+    it('offers the seal-state, marker and backup-run rows in the template', async () => {
       const {parsed} = await loadFroBotWorkflow()
       const lines = (parsed.env?.SCHEDULE_PROMPT ?? '').split('\n').map(line => line.trim())
       const seal = lines.find(line => line.startsWith(SEAL_ROW)) ?? ''
@@ -4441,8 +4470,8 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
       for (const state of ['✅ Unsealed', '❌ Sealed', '❌ Uninitialized', '❌ Inconclusive']) {
         expect(seal, state).toContain(state)
       }
-      for (const state of ['✅ Fresh', '❌ Stale', '❌ Missing', '— Not enabled'])
-        expect(marker, state).toContain(state)
+      for (const state of ['✅ Fresh', '❌ Stale', '❌ Missing']) expect(marker, state).toContain(state)
+      expect(marker).not.toContain('Not enabled')
     })
   })
 

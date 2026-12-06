@@ -516,12 +516,8 @@ env:
          needs the operator's offline share, so never attempt it.
        - Snapshot marker: the snapshot timer's freshness marker is served
          at https://vault.fro.bot/snapshot-marker and holds one UTC
-         timestamp, the time of the last successful Raft snapshot. The
-         check is switched by `VAULT_SNAPSHOT_MARKER_ENABLED` in
-         `packages/shared/status/vault-snapshot-marker.ts`. While it is
-         `false`, report the Snapshot marker row as `— Not enabled` and
-         open no issue: the route does not exist yet. When it is `true`,
-         read it with `curl -s --connect-timeout 10 --max-time 20 -w
+         timestamp, the time of the last successful Raft snapshot. Read it
+         with `curl -s --connect-timeout 10 --max-time 20 -w
          "\n%{http_code}" https://vault.fro.bot/snapshot-marker`, which
          puts the HTTP status on the last line, apart from the body. A
          non-zero curl exit is a finding. Check the status first: a 404
@@ -530,7 +526,8 @@ env:
          timestamp. A body that is not exactly one timestamp, or one
          older than 36 hours, is a finding. A stopped timer shows here
          even when the DigitalOcean volume snapshot still succeeds, which
-         is the point of this check.
+         is the point of this check. The marker is served whether the
+         store is sealed or not, so a sealed store does not excuse it.
        - Verify the vault environment exists with VAULT_SSH_KEY,
          VAULT_HOST, VAULT_DEX_GITHUB_CLIENT_ID,
          VAULT_DEX_GITHUB_CLIENT_SECRET, and VAULT_OIDC_CLIENT_SECRET
@@ -538,6 +535,40 @@ env:
          GitHub.
        - Check .github/known_hosts contains host keys for vault.fro.bot
          (ed25519, ecdsa, rsa entries).
+       - Vault backup (reporting only — never remediate): for
+         `.github/workflows/vault-backup.yaml` (daily; job `Snapshot
+         secret store data`), inspect the latest `schedule`-triggered run
+         (`gh run list --workflow=vault-backup.yaml --event schedule`).
+         Never skip a newer failed/pending run and substitute an older
+         success.
+         a. Queued/in progress: report pending.
+         b. Completed with a non-success conclusion: report failing.
+         c. Freshness comes first: a run older than 36 hours is Missing
+            scheduled delivery even if it succeeded.
+         d. Completed successfully and fresh: read the backup job log
+            (`gh run view <run-id> --log --job <job-id>`). With the
+            repository variable `VAULT_DEPLOY_ENABLED` not `true` the
+            script exits green without doing any work and logs a notice:
+            `VAULT_DEPLOY_ENABLED is not true, so the secret store is
+            treated as not deployed yet. No snapshot was taken.` A run
+            that logged it is No-op (not configured): a finding, never
+            Healthy. If the log cannot be retrieved, report Unknown (log
+            unreadable), never Healthy: a failed lookup does not show the
+            notice is absent. Report Healthy only for a fresh successful
+            run whose log was read and has no such notice.
+         Alert issue: match the real one by label AND body marker, never
+         the label alone: label `vault-backup-failure`, marker
+         `<!-- vault-backup-alert:v1 -->`, title `Secret store backup is
+         failing`. Rehearsal issues carry the same label but the marker
+         `vault-backup-alert-rehearsal:v1` and a title starting
+         `[Rehearsal]`; ignore them, and a labelled issue without the real
+         marker is not the alert. A missing real issue is a finding after
+         one failed run. A fresh healthy run should have none open; flag
+         a stale open one as reconciliation drift. The workflow holds
+         only the repository secret `VAULT_SNAPSHOT_DO_TOKEN`, which is a
+         repository secret and not an environment secret: do not flag it
+         as missing from the vault environment. It is the volume snapshot
+         only; the Raft snapshot is the marker check above.
        - Never request a token and never SSH to the host; every check
          above is unauthenticated or a GitHub API read.
 
@@ -1038,7 +1069,8 @@ env:
     | broker | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | vault | Last deploy-vault run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
     | vault | vault.fro.bot seal state | ✅ Unsealed / ❌ Sealed / ❌ Uninitialized / ❌ Inconclusive / ❌ 5xx/timeout | [HTTP status] |
-    | vault | Snapshot marker | ✅ Fresh / ❌ Stale (> 36 h) / ❌ Missing / — Not enabled | [marker time] |
+    | vault | Snapshot marker | ✅ Fresh / ❌ Stale (> 36 h) / ❌ Missing | [marker time] |
+    | vault | Backup scheduled run | ✅ Healthy / ⚠️ Pending / ❌ Failing / ⚠️ No-op (not configured) / ⚠️ Unknown (log unreadable) / — Missing | [run link] |
     | vault | Env secrets | ✅ Set / ⚠️ Missing | [details] |
     | vault | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | traces | Last deploy-traces run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |

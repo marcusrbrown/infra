@@ -21,6 +21,7 @@ import {
   CA_TRUST_DROPIN_PATH,
   interpretCaTrustResult,
   OPERATOR_PRINCIPAL,
+  PENDING_PATH,
   PRINCIPALS_DIR,
   renderCaTrustScript,
   renderSshdDropIn,
@@ -140,7 +141,7 @@ const STUBS: Record<string, string> = {
 echo "sshd $*" >> "$SANDBOX_LOG"
 case "$1" in
   -t)
-    if [ -e "$SANDBOX_CTL/fail-t" ] && grep -q TrustedUserCAKeys "$SANDBOX_ROOT/etc/ssh/sshd_config.d/00-infra-ca-trust.conf"; then exit 1; fi
+    if [ -e "$SANDBOX_CTL/fail-t" ] && grep -qF -- "$(cat "$SANDBOX_CTL/fail-t")" "$SANDBOX_ROOT/etc/ssh/sshd_config.d/00-infra-ca-trust.conf"; then exit 1; fi
     exit 0 ;;
   -T)
     if [ -e "$SANDBOX_CTL/fail-T" ]; then echo 'port 22'; exit 0; fi
@@ -180,6 +181,12 @@ echo "usermod $*" >> "$SANDBOX_LOG"
 echo 'infra-status:*:20000::::::' > "$SANDBOX_CTL/shadow"
 exit 0
 `,
+  // Fails when its arguments contain the text in `fail-install`; otherwise it is the real install.
+  install: `#!/bin/sh
+echo "install $*" >> "$SANDBOX_LOG"
+if [ -e "$SANDBOX_CTL/fail-install" ] && echo "$*" | grep -qF -- "$(cat "$SANDBOX_CTL/fail-install")"; then exit 1; fi
+exec /usr/bin/install "$@"
+`,
   chown: `#!/bin/sh
 echo "chown $*" >> "$SANDBOX_LOG"
 exit 0
@@ -216,6 +223,9 @@ function digest(path: string): string {
     .digest('hex')
 }
 
+/** The sandbox's files belong to whoever runs the tests, and `chown` is stubbed, so that is the owner the script expects. */
+const WHOAMI = `${Bun.spawnSync(['id', '-un']).stdout.toString().trim()}:${Bun.spawnSync(['id', '-gn']).stdout.toString().trim()}`
+
 async function apply(options: Partial<Parameters<typeof renderCaTrustScript>[0]> = {}): Promise<{
   exitCode: number
   stdout: string
@@ -225,6 +235,7 @@ async function apply(options: Partial<Parameters<typeof renderCaTrustScript>[0]>
     caPublicKey: CA_KEY,
     hostType: 'umami',
     prefix: sandbox.root,
+    owner: WHOAMI,
     ...options,
   })
   const child = Bun.spawn(['sh', '-s'], {
@@ -275,7 +286,7 @@ describe('renderCaTrustScript: a fresh host', () => {
     expect(statSync(at(STATUS_SCRIPT_PATH)).mode & 0o777).toBe(0o755)
     expect(statSync(at(SUDOERS_PATH)).mode & 0o777).toBe(0o440)
     expect(statSync(at(CA_PUBLIC_KEY_PATH)).mode & 0o777).toBe(0o644)
-    expect(calls().filter(line => line.startsWith('chown'))).toContain(`chown root:root ${at(STATUS_SCRIPT_PATH)}`)
+    expect(calls().filter(line => line.startsWith('chown'))).toContain(`chown ${WHOAMI} ${at(STATUS_SCRIPT_PATH)}`)
   })
 
   it('creates the account as a system user with no home, a shell sshd can run and no usable password', async () => {
@@ -376,32 +387,32 @@ describe('renderCaTrustScript: the sshd -t gate rolls back', () => {
     foreignUntouched()
   })
 
-  it('on a host with an earlier config: restores it byte for byte and keeps the rejected one', async () => {
+  it('on a host with an earlier config: restores every file byte for byte and keeps the rejected ones', async () => {
     await apply({caPublicKey: OLD_CA_KEY})
+    // A distinct, valid earlier drop-in: the rejected apply must replace it, so the gate has real bytes to put back.
+    const earlierDropIn = `# an earlier valid drop-in\nTrustedUserCAKeys ${CA_PUBLIC_KEY_PATH}\n`
+    writeFileSync(at(CA_TRUST_DROPIN_PATH), earlierDropIn)
     const earlier = {
       ca: digest(CA_PUBLIC_KEY_PATH),
       dropin: digest(CA_TRUST_DROPIN_PATH),
       principal: digest(`${PRINCIPALS_DIR}/root`),
     }
-    writeFileSync(ctl('fail-t'), '')
-    // Make the second run change the drop-in as well as the CA key, so the gate has a drop-in to roll back.
-    const script = renderCaTrustScript({
-      caPublicKey: CA_KEY,
-      hostType: 'umami',
-      prefix: sandbox.root,
-      loginUser: 'ubuntu',
-    })
-    expect(script).toContain('ubuntu')
+    // The stub rejects any drop-in that carries the status restrictions: the new one does, the earlier one does not.
+    writeFileSync(ctl('fail-t'), 'DisableForwarding yes')
     const result = await apply({caPublicKey: CA_KEY, loginUser: 'ubuntu'})
 
     expect(result.exitCode).toBe(1)
     expect(result.stdout).toContain('INFRA_SSHD_INVALID')
-    expect(digest(CA_PUBLIC_KEY_PATH)).toBe(earlier.ca)
+    expect(read(CA_TRUST_DROPIN_PATH)).toBe(earlierDropIn)
     expect(digest(CA_TRUST_DROPIN_PATH)).toBe(earlier.dropin)
+    expect(read(`${CA_TRUST_DROPIN_PATH}.rejected`)).toBe(renderSshdDropIn())
+    expect(digest(CA_PUBLIC_KEY_PATH)).toBe(earlier.ca)
     expect(digest(`${PRINCIPALS_DIR}/root`)).toBe(earlier.principal)
     expect(existsSync(at(`${PRINCIPALS_DIR}/ubuntu`))).toBe(false)
     expect(read(CA_PUBLIC_KEY_PATH)).toBe(`${OLD_CA_KEY}\n`)
     expect(read(`${CA_PUBLIC_KEY_PATH}.rejected`)).toBe(`${CA_KEY}\n`)
+    // No backup is left to be mistaken for state later.
+    expect(existsSync(at(`${CA_TRUST_DROPIN_PATH}.previous`))).toBe(false)
     foreignUntouched()
   })
 
@@ -413,13 +424,163 @@ describe('renderCaTrustScript: the sshd -t gate rolls back', () => {
     expect(existsSync(at(CA_TRUST_DROPIN_PATH))).toBe(false)
     expect(calls().some(line => line.startsWith('systemctl reload'))).toBe(false)
   })
+})
 
-  it('does not roll back a valid config when only the reload fails, and says so', async () => {
-    writeFileSync(ctl('fail-reload'), '')
+/** Every file the script manages, with its digest, or `null` when absent. */
+const MANAGED = [
+  CA_PUBLIC_KEY_PATH,
+  CA_TRUST_DROPIN_PATH,
+  STATUS_SCRIPT_PATH,
+  SUDOERS_PATH,
+  `${PRINCIPALS_DIR}/root`,
+  `${PRINCIPALS_DIR}/${STATUS_USER}`,
+]
+const snapshotManaged = (): Record<string, string | null> =>
+  Object.fromEntries(MANAGED.map(path => [path, existsSync(at(path)) ? digest(path) : null]))
+
+describe('renderCaTrustScript: any failure puts every file back', () => {
+  it('an install that fails partway restores the files it had already replaced', async () => {
+    await apply({caPublicKey: OLD_CA_KEY})
+    const earlier = snapshotManaged()
+    // The CA key is replaced first; the new `ubuntu` principal file is what the install then fails on.
+    writeFileSync(ctl('fail-install'), 'infra-principals/ubuntu')
+    const result = await apply({caPublicKey: CA_KEY, loginUser: 'ubuntu'})
+
+    expect(result.exitCode).toBe(1)
+    expect(result.stdout).toContain('INFRA_INSTALL_FAILED')
+    expect(result.stdout).not.toContain('INFRA_CA_TRUST_')
+    expect(snapshotManaged()).toEqual(earlier)
+    expect(read(CA_PUBLIC_KEY_PATH)).toBe(`${OLD_CA_KEY}\n`)
+    expect(read(`${CA_PUBLIC_KEY_PATH}.rejected`)).toBe(`${CA_KEY}\n`)
+    expect(existsSync(at(`${CA_PUBLIC_KEY_PATH}.previous`))).toBe(false)
+    // sshd never saw the half-installed state: it was not reloaded, and nothing is pending.
+    expect(calls().filter(line => line.startsWith('systemctl reload'))).toHaveLength(1)
+    expect(existsSync(at(PENDING_PATH))).toBe(false)
+    expect(readdirSync(sandbox.tmp)).toEqual([])
+    foreignUntouched()
+  })
+
+  it('an install that fails on a fresh host leaves none of the files live', async () => {
+    writeFileSync(ctl('fail-install'), 'sudoers.d')
     const result = await apply()
     expect(result.exitCode).toBe(1)
+    expect(result.stdout).toContain('INFRA_INSTALL_FAILED')
+    for (const path of MANAGED) expect(existsSync(at(path))).toBe(false)
+    expect(existsSync(at(PENDING_PATH))).toBe(false)
+    foreignUntouched()
+  })
+
+  it('a reload that fails restores the earlier files, keeps the rejected ones and reports the failure', async () => {
+    await apply({caPublicKey: OLD_CA_KEY})
+    const earlier = snapshotManaged()
+    writeFileSync(ctl('fail-reload'), '')
+    const result = await apply({caPublicKey: CA_KEY})
+
+    expect(result.exitCode).toBe(1)
     expect(result.stdout).toContain('INFRA_SSHD_RELOAD_FAILED')
-    expect(read(CA_TRUST_DROPIN_PATH)).toBe(renderSshdDropIn())
+    expect(result.stdout).not.toContain('INFRA_CA_TRUST_APPLIED')
+    expect(snapshotManaged()).toEqual(earlier)
+    expect(read(`${CA_PUBLIC_KEY_PATH}.rejected`)).toBe(`${CA_KEY}\n`)
+    // sshd has not loaded what the files say, so the host is marked until a reload succeeds.
+    expect(existsSync(at(PENDING_PATH))).toBe(true)
+    foreignUntouched()
+  })
+
+  it('a reload that fails on a fresh host removes what it installed', async () => {
+    writeFileSync(ctl('fail-reload'), '')
+    const result = await apply()
+    expect(result.stdout).toContain('INFRA_SSHD_RELOAD_FAILED')
+    for (const path of MANAGED) expect(existsSync(at(path))).toBe(false)
+  })
+
+  it('an identical retry after a reload failure validates and reloads again, and never reports UNCHANGED', async () => {
+    await apply({caPublicKey: OLD_CA_KEY})
+    writeFileSync(ctl('fail-reload'), '')
+    await apply({caPublicKey: CA_KEY})
+    rmSync(ctl('fail-reload'))
+    rmSync(logPath())
+
+    const retry = await apply({caPublicKey: CA_KEY})
+    expect(retry.exitCode).toBe(0)
+    expect(retry.stdout).toContain('INFRA_CA_TRUST_APPLIED')
+    expect(retry.stdout).not.toContain('INFRA_CA_TRUST_UNCHANGED')
+    expect(calls()).toContain('sshd -t')
+    expect(calls().filter(line => line.startsWith('systemctl reload'))).toHaveLength(1)
+    expect(read(CA_PUBLIC_KEY_PATH)).toBe(`${CA_KEY}\n`)
+    expect(existsSync(at(PENDING_PATH))).toBe(false)
+  })
+
+  it('a marker left by a run that never finished (killed) forces validation and reload on an identical rerun', async () => {
+    await apply()
+    writeFileSync(at(PENDING_PATH), '')
+    rmSync(logPath())
+    const rerun = await apply()
+    expect(rerun.stdout).toContain('INFRA_CA_TRUST_APPLIED')
+    expect(rerun.stdout).not.toContain('INFRA_CA_TRUST_UNCHANGED')
+    expect(calls()).toContain('sshd -t')
+    expect(calls().filter(line => line.startsWith('systemctl reload'))).toHaveLength(1)
+    expect(existsSync(at(PENDING_PATH))).toBe(false)
+  })
+
+  it('a marker that is still there after a validation failure stays: the earlier run is still unresolved', async () => {
+    await apply()
+    writeFileSync(at(PENDING_PATH), '')
+    writeFileSync(ctl('fail-t'), 'DisableForwarding yes')
+    const result = await apply({caPublicKey: OLD_CA_KEY})
+    expect(result.stdout).toContain('INFRA_SSHD_INVALID')
+    expect(existsSync(at(PENDING_PATH))).toBe(true)
+  })
+
+  it('a validation failure on its own leaves no marker', async () => {
+    writeFileSync(ctl('fail-t'), 'DisableForwarding yes')
+    await apply()
+    expect(existsSync(at(PENDING_PATH))).toBe(false)
+  })
+})
+
+describe('renderCaTrustScript: owner and mode are part of "the same"', () => {
+  it('repairs a status script with the right content and the wrong mode, and counts it as a change', async () => {
+    await apply()
+    chmodSync(at(STATUS_SCRIPT_PATH), 0o666)
+    rmSync(logPath())
+    const result = await apply()
+    expect(result.stdout).toContain('INFRA_CA_TRUST_APPLIED')
+    expect(statSync(at(STATUS_SCRIPT_PATH)).mode & 0o777).toBe(0o755)
+    // Not an sshd-facing file, so no reload, and a third run is quiet.
+    expect(calls().some(line => line.startsWith('systemctl'))).toBe(false)
+    expect((await apply()).stdout).toContain('INFRA_CA_TRUST_UNCHANGED')
+  })
+
+  it('repairs the sudoers rule and the CA key the same way', async () => {
+    await apply()
+    chmodSync(at(SUDOERS_PATH), 0o666)
+    chmodSync(at(CA_PUBLIC_KEY_PATH), 0o600)
+    const result = await apply()
+    expect(result.stdout).toContain('INFRA_CA_TRUST_APPLIED')
+    expect(statSync(at(SUDOERS_PATH)).mode & 0o777).toBe(0o440)
+    expect(statSync(at(CA_PUBLIC_KEY_PATH)).mode & 0o777).toBe(0o644)
+  })
+
+  it('repairs the owner: a file owned by someone else is chowned back even when its content matches', async () => {
+    await apply()
+    rmSync(logPath())
+    // The expected owner changes, as if the files had been left with a different one.
+    const result = await apply({owner: 'root:wheel'})
+    expect(result.stdout).toContain('INFRA_CA_TRUST_APPLIED')
+    const chowns = calls().filter(line => line.startsWith('chown'))
+    expect(chowns).toContain(`chown root:wheel ${at(STATUS_SCRIPT_PATH)}`)
+    expect(chowns).toContain(`chown root:wheel ${at(SUDOERS_PATH)}`)
+  })
+
+  it('a repair that is rolled back is rolled back with the rest, and the metadata comes back too', async () => {
+    await apply()
+    chmodSync(at(CA_PUBLIC_KEY_PATH), 0o600)
+    writeFileSync(ctl('fail-t'), 'DisableForwarding yes')
+    // Make the drop-in differ so the gate runs and fails.
+    writeFileSync(at(CA_TRUST_DROPIN_PATH), '# earlier\n')
+    const result = await apply()
+    expect(result.stdout).toContain('INFRA_SSHD_INVALID')
+    expect(statSync(at(CA_PUBLIC_KEY_PATH)).mode & 0o777).toBe(0o600)
   })
 })
 
@@ -463,7 +624,7 @@ describe('renderCaTrustScript: it only touches what it owns', () => {
     expect(lines.length).toBeGreaterThan(0)
     for (const line of lines) {
       // Every target is a variable the script defines (`$f`, `$tmp`, `$dropin` ...) or a `.previous` / `.rejected` copy.
-      expect(line).toMatch(/\$tmp|\$f|"\$1|"\$2|\.previous|\.rejected|\$dst/)
+      expect(line).toMatch(/\$tmp|\$f|"\$1|"\$2|\.previous|\.rejected|\$dst|\$pending/)
       expect(line).not.toMatch(/\s\/(etc|usr|root|home|var|opt)\b/)
     }
   })

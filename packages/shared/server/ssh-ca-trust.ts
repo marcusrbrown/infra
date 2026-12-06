@@ -16,10 +16,20 @@ import {renderStatusScript, STATUS_SCRIPT_PATH, STATUS_USER} from './status-scri
  * Existing keys stay authorized: nothing here touches `authorized_keys`. Certificates work beside them until the host's
  * cutover removes the static keys.
  *
- * The gate: every sshd-facing file the script replaces is first copied to `<file>.previous`. When `sshd -t` fails, or
- * the effective settings of the status account (`sshd -T`) lack a restriction the drop-in sets, every one of them is
- * moved to `<file>.rejected` and its previous copy put back, and the script exits 1. Nothing is deleted outright, and
- * sshd is never reloaded onto a config it rejected. A probe that cannot answer is a failure, never a pass.
+ * Rollback: before the script changes a managed file it copies the file to `<file>.previous` (or notes that it did not
+ * exist). An `EXIT` trap, in force until `sshd -t`, the status account's effective settings (`sshd -T`) and the reload
+ * have all passed, puts every recorded file back: the file it wrote is moved to `<file>.rejected` and the copy returns
+ * with its owner and mode. That covers an `sshd -t` failure, a failed reload, an `install` that fails partway and a
+ * signal. Nothing is deleted outright, and sshd is never reloaded onto a config it rejected. A probe that cannot
+ * answer is a failure, never a pass.
+ *
+ * Pending marker (`PENDING_PATH`): created before the first change, removed only after a reload succeeds. A run that
+ * finds it knows an earlier run never got sshd to load the files on disk (a failed reload, or a kill that no trap saw),
+ * so it validates and reloads even when every file already matches, and it never reports UNCHANGED. A failed reload
+ * keeps the marker while it restores the earlier files; a failed validation or install removes the marker it made.
+ *
+ * Owner and mode count as content: a file with the right bytes and the wrong mode or owner is reinstalled, and that is
+ * a change. The account itself (`infra-status`) is not rolled back: it is inert without the drop-in.
  *
  * The script prints exactly one sentinel line; `interpretCaTrustResult` reads it and fails closed on anything else.
  */
@@ -28,6 +38,7 @@ export const CA_PUBLIC_KEY_PATH = '/etc/ssh/infra-ca.pub'
 export const PRINCIPALS_DIR = '/etc/ssh/infra-principals'
 export const CA_TRUST_DROPIN_PATH = '/etc/ssh/sshd_config.d/00-infra-ca-trust.conf'
 export const SUDOERS_PATH = '/etc/sudoers.d/infra-status'
+export const PENDING_PATH = '/etc/ssh/.infra-ca-trust.pending'
 /**
  * The one principal the store's operator role signs (`allowed_users` and `default_user` in
  * `apps/vault/config/roles/ssh-operator.json`; a test pins them). A host's login account lists it in its principals
@@ -83,12 +94,15 @@ export interface CaTrustOptions {
    * directory with it.
    */
   prefix?: string | undefined
+  /** `user:group` the managed files must have. Default `root:root`; tests run as someone else. */
+  owner?: string | undefined
 }
 
 const CA_KEY_LINE =
   /^(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z\d+/]{40,}={0,2}(?: [\u0020-\u007E]{1,128})?$/
 const LOGIN_USER = /^[a-z_][a-z\d_-]{0,31}$/
 const PREFIX = /^(?:\/[\w.+-]+)*$/
+const OWNER = /^[a-z_][\w-]{0,31}:[a-z_][\w-]{0,31}$/
 
 /** A heredoc body must not contain its own delimiter on a line by itself. */
 function heredoc(target: string, delimiter: string, content: string): string {
@@ -112,6 +126,8 @@ export function renderCaTrustScript(options: CaTrustOptions): string {
   }
   const prefix = options.prefix ?? ''
   if (!PREFIX.test(prefix)) throw new Error(`Invalid path prefix: ${JSON.stringify(prefix)}`)
+  const owner = options.owner ?? 'root:root'
+  if (!OWNER.test(owner)) throw new Error(`Invalid owner: ${JSON.stringify(owner)}`)
 
   const statusScript = renderStatusScript(options.hostType, {workspaceProbe: options.workspaceProbe})
   const expected = EXPECTED_STATUS_SETTINGS.map(
@@ -127,8 +143,51 @@ export function renderCaTrustScript(options: CaTrustOptions): string {
     `dropin="$P${CA_TRUST_DROPIN_PATH}"`,
     `status_script="$P${STATUS_SCRIPT_PATH}"`,
     `sudoers="$P${SUDOERS_PATH}"`,
+    `pending="$P${PENDING_PATH}"`,
+    `owner=${sh(owner)}`,
+    'owner_user=${owner%%:*}',
+    'owner_group=${owner##*:}',
     'tmp=$(mktemp -d "${TMPDIR:-/tmp}/infra-ca-trust.XXXXXX")',
-    'trap \'rm -rf "$tmp"\' EXIT',
+    'recorded=""',
+    'changed=0',
+    'sshd_changed=0',
+    'committed=0',
+    'reported=0',
+    'keep_pending=0',
+    'pre_pending=0',
+    'if [ -e "$pending" ]; then pre_pending=1; fi',
+    '',
+    '# Puts every recorded file back: the file written moves to .rejected, its earlier copy returns (owner and mode kept).',
+    'restore_all() {',
+    '  for f in $recorded; do',
+    '    if [ -e "$f" ]; then mv -f "$f" "$f.rejected"; fi',
+    '    if [ -e "$f.previous" ]; then mv -f "$f.previous" "$f"; fi',
+    '  done',
+    '  recorded=""',
+    '}',
+    '',
+    '# Runs on every exit. Until `committed`, a failure puts everything back and says so, whatever failed.',
+    'finish() {',
+    '  rc=$?',
+    '  trap - EXIT HUP INT TERM',
+    '  if [ "$committed" != 1 ]; then',
+    '    restore_all || true',
+    '    if [ "$keep_pending" != 1 ] && [ "$pre_pending" != 1 ]; then rm -f "$pending"; fi',
+    '    if [ "$rc" != 0 ] && [ "$reported" != 1 ]; then echo INFRA_INSTALL_FAILED; fi',
+    '  fi',
+    '  rm -rf "$tmp"',
+    '  exit "$rc"',
+    '}',
+    'trap finish EXIT',
+    "trap 'exit 129' HUP",
+    "trap 'exit 130' INT",
+    "trap 'exit 143' TERM",
+    '',
+    'refuse() {',
+    '  reported=1',
+    '  echo "$1"',
+    '  exit 1',
+    '}',
     '',
     '# --- Stage every file and check what can be checked before anything changes ---',
     heredoc('ca', 'INFRA_EOF_CA', `${caKey}\n`),
@@ -139,12 +198,10 @@ export function renderCaTrustScript(options: CaTrustOptions): string {
     heredoc('sudoers', 'INFRA_EOF_SUDOERS', renderSudoers()),
     '',
     String.raw`if ! grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' "$P/etc/ssh/sshd_config"; then`,
-    '  echo INFRA_NO_INCLUDE',
-    '  exit 1',
+    '  refuse INFRA_NO_INCLUDE',
     'fi',
     'if ! visudo -cf "$tmp/sudoers"; then',
-    '  echo INFRA_SUDOERS_INVALID',
-    '  exit 1',
+    '  refuse INFRA_SUDOERS_INVALID',
     'fi',
     '',
     '# --- The account: made once, and never an account this script did not make ---',
@@ -154,8 +211,7 @@ export function renderCaTrustScript(options: CaTrustOptions): string {
     '  rest=${existing%:*}',
     '  home=${rest##*:}',
     '  if [ "$home" != /nonexistent ] || [ "$shell" != /bin/sh ]; then',
-    '    echo INFRA_ACCOUNT_CONFLICT',
-    '    exit 1',
+    '    refuse INFRA_ACCOUNT_CONFLICT',
     '  fi',
     'else',
     `  useradd --system --no-create-home --home-dir /nonexistent --shell /bin/sh --user-group ${STATUS_USER}`,
@@ -165,43 +221,49 @@ export function renderCaTrustScript(options: CaTrustOptions): string {
     `if [ "$pw" != '*' ]; then usermod -p '*' ${STATUS_USER}; fi`,
     '',
     'mkdir -p "$principals" "$P/etc/ssh/sshd_config.d" "$P/etc/sudoers.d" "$P/usr/local/sbin"',
-    'changed=0',
-    'placed=""',
     '',
-    '# place SRC DST MODE: install SRC at DST unless DST already holds it, keeping the old DST as DST.previous.',
+    '# record FILE: before the first change to FILE, keep it as FILE.previous (or note it did not exist) and mark the host',
+    '# pending, so a run that dies half way is never mistaken for a finished one.',
+    'record() {',
+    '  f=$1',
+    '  case " $recorded " in *" $f "*) return 0 ;; esac',
+    '  if [ ! -e "$pending" ]; then : > "$pending"; fi',
+    '  if [ -e "$f" ]; then cp -p "$f" "$f.previous"; else rm -f "$f.previous"; fi',
+    '  recorded="$recorded $f"',
+    '}',
+    '',
+    '# meta_ok FILE MODE: the file has the owner and the mode it must have.',
+    'meta_ok() {',
+    '  [ -n "$(find "$1" -maxdepth 0 -perm "$2" -user "$owner_user" -group "$owner_group" -print)" ]',
+    '}',
+    '',
+    '# place SRC DST MODE KIND: install SRC at DST unless DST already has its bytes, owner and mode. KIND `sshd` marks a',
+    '# file sshd reads, which needs the sshd -t gate and a reload.',
     'place() {',
     '  src=$1',
     '  dst=$2',
     '  mode=$3',
-    '  if [ -e "$dst" ] && cmp -s "$src" "$dst"; then return 0; fi',
-    '  if [ -e "$dst" ]; then cp -p "$dst" "$dst.previous"; fi',
+    '  kind=$4',
+    '  if [ -e "$dst" ] && cmp -s "$src" "$dst" && meta_ok "$dst" "$mode"; then return 0; fi',
+    '  record "$dst"',
     '  install -m "$mode" "$src" "$dst"',
-    '  chown root:root "$dst"',
+    '  chown "$owner" "$dst"',
     '  changed=1',
-    '  placed="$placed $dst"',
+    '  if [ "$kind" = sshd ]; then sshd_changed=1; fi',
     '}',
     '',
     '# --- Files sshd does not read, or that cannot lock anyone out ---',
-    'place "$tmp/status-script" "$status_script" 0755',
-    'place "$tmp/sudoers" "$sudoers" 0440',
+    'place "$tmp/status-script" "$status_script" 0755 other',
+    'place "$tmp/sudoers" "$sudoers" 0440 other',
     '',
-    '# --- Files sshd reads: replaced together, and put back together ---',
-    'sshd_placed_before="$placed"',
-    'place "$tmp/ca" "$ca" 0644',
-    `place "$tmp/principal-login" "$principals/${loginUser}" 0644`,
-    `place "$tmp/principal-status" "$principals/${STATUS_USER}" 0644`,
-    'place "$tmp/dropin" "$dropin" 0644',
-    'sshd_files=${placed#"$sshd_placed_before"}',
+    '# --- Files sshd reads ---',
+    'place "$tmp/ca" "$ca" 0644 sshd',
+    `place "$tmp/principal-login" "$principals/${loginUser}" 0644 sshd`,
+    `place "$tmp/principal-status" "$principals/${STATUS_USER}" 0644 sshd`,
+    'place "$tmp/dropin" "$dropin" 0644 sshd',
     '',
-    '# Moves every sshd-facing file this run replaced to .rejected and puts its previous copy back.',
-    'rollback() {',
-    '  for f in $sshd_files; do',
-    '    mv -f "$f" "$f.rejected"',
-    '    if [ -e "$f.previous" ]; then mv -f "$f.previous" "$f"; fi',
-    '  done',
-    '}',
-    '',
-    'if [ -n "$sshd_files" ]; then',
+    '# --- The gate. It runs when sshd-facing files changed, or when an earlier run never finished. ---',
+    'if [ "$sshd_changed" = 1 ] || [ "$pre_pending" = 1 ]; then',
     '  ok=1',
     '  sshd -t || ok=0',
     '  if [ "$ok" = 1 ]; then',
@@ -209,20 +271,26 @@ export function renderCaTrustScript(options: CaTrustOptions): string {
     ...expected,
     '  fi',
     '  if [ "$ok" != 1 ]; then',
-    '    rollback',
+    '    restore_all',
+    '    reported=1',
     '    echo INFRA_SSHD_INVALID',
     '    sshd -t || echo INFRA_SSHD_STILL_INVALID',
     '    exit 1',
     '  fi',
     '  if ! systemctl reload ssh && ! systemctl reload sshd; then',
+    '    keep_pending=1',
+    '    restore_all',
+    '    reported=1',
     '    echo INFRA_SSHD_RELOAD_FAILED',
     '    exit 1',
     '  fi',
+    '  changed=1',
     'fi',
     '',
-    'for f in $placed; do',
-    '  if [ -e "$f.previous" ]; then rm -f "$f.previous"; fi',
-    'done',
+    '# --- Committed: sshd has loaded what is on disk. ---',
+    'rm -f "$pending"',
+    'for f in $recorded; do rm -f "$f.previous"; done',
+    'committed=1',
     '',
     'if [ "$changed" = 1 ]; then echo INFRA_CA_TRUST_APPLIED; else echo INFRA_CA_TRUST_UNCHANGED; fi',
     '',
@@ -237,6 +305,7 @@ export type CaTrustOutcome =
   | 'no-include'
   | 'account-conflict'
   | 'reload-failed'
+  | 'install-failed'
   | 'inconclusive'
 
 const FAILURES: Record<string, CaTrustOutcome> = {
@@ -245,6 +314,7 @@ const FAILURES: Record<string, CaTrustOutcome> = {
   INFRA_NO_INCLUDE: 'no-include',
   INFRA_ACCOUNT_CONFLICT: 'account-conflict',
   INFRA_SSHD_RELOAD_FAILED: 'reload-failed',
+  INFRA_INSTALL_FAILED: 'install-failed',
 }
 
 /**

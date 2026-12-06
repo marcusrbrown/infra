@@ -1,8 +1,8 @@
 import type {goke} from 'goke'
 
 import type {ActionCtx} from '../lib/action-ctx'
-import type {CertApp} from '../lib/cert-hosts'
 import type {SshAccessDeps} from '../lib/ssh-identity'
+import type {HostResolution} from '../lib/status-ssh'
 import type {AppCollection} from '../status/collect'
 import type {CollectorOutcome, ProbeOutcome} from '../status/declared'
 import type {FetchLike} from '../status/github-api'
@@ -12,7 +12,7 @@ import type {ProbeOptions, PublicProbeResult} from '../status/public-probes'
 
 import {homedir} from 'node:os'
 import {z} from 'zod'
-import {resolveStatusHost} from '../lib/status-ssh'
+import {HOSTS_LOOKUP_DEADLINE_MS, needsHostLookup, resolveStatusHosts} from '../lib/status-ssh'
 import {DEFAULT_CONSUMER, expiryWarning, readStatusToken, statusTokenPath} from '../lib/vault/status-token-file'
 import {assembleAppStatus, toProbeOutcome, worstResult} from '../status/declared'
 import {NEWER_AT_GATE_REASON, readDeployStates} from '../status/deploy-state'
@@ -55,13 +55,14 @@ export interface StatusDependencies extends GithubReaders {
   getVpnStatusSummary: (host: string, signal?: AbortSignal, access?: SshAccessDeps) => Promise<AppCollection>
   getTracesStatusSummary: (host: string, signal?: AbortSignal, access?: SshAccessDeps) => Promise<AppCollection>
   publicProbes: PublicProbeMap
-  /** Where a host comes from when its env value is unset (the store's config/hosts, on the certificate path). */
-  resolveHost?: (
-    app: CertApp,
-    envKey: string,
-    envValue: string | undefined,
-    access?: SshAccessDeps,
-  ) => Promise<{host: string | undefined; message?: string}>
+  /**
+   * The certificate settings the host lookup uses: which hosts are on certificates, the environment and the store
+   * client. Default: the real ones. A host on a certificate whose env value is unset takes its address from the store's
+   * `config/hosts`, in one read for all of them, run beside the public probes.
+   */
+  hostAccess?: SshAccessDeps
+  /** The most that read may take. Default `HOSTS_LOOKUP_DEADLINE_MS`. */
+  hostLookupDeadlineMs?: number
   /** A line for a status token near the end of its life, or nothing. Defaults to reading the token file. */
   statusTokenWarning?: (now: Date) => string | undefined
   /** Where the status token files are read from. Default: the user's home directory. */
@@ -139,8 +140,23 @@ function describeReason(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
 }
 
+/** What a collector's run reports when it has nothing to run: the host's address is not configured anywhere. */
+const MISSING_CONFIG = Symbol('collector-missing-config')
+
 type Collector =
-  {kind: 'run'; run: (signal: AbortSignal) => Promise<AppCollection>} | {kind: 'missing-config'} | {kind: 'none'}
+  | {kind: 'run'; run: (signal: AbortSignal) => Promise<AppCollection | typeof MISSING_CONFIG>}
+  | {kind: 'missing-config'}
+  | {kind: 'none'}
+
+/** A collector that could not start, with the slug that goes in each of its observations. */
+class CollectorUnavailable extends Error {
+  constructor(
+    readonly reason: string,
+    message: string,
+  ) {
+    super(message)
+  }
+}
 
 const TIMED_OUT = Symbol('collector-timed-out')
 
@@ -159,7 +175,7 @@ function hostCollector(
 async function withDeadline(
   run: Collector & {kind: 'run'},
   deadlineMs: number,
-): Promise<AppCollection | typeof TIMED_OUT> {
+): Promise<AppCollection | typeof MISSING_CONFIG | typeof TIMED_OUT> {
   const controller = new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
   const deadline = new Promise<typeof TIMED_OUT>(resolve => {
@@ -208,7 +224,12 @@ async function collectApp(
   let collectorOutcome: CollectorOutcome = {kind: collector.kind === 'run' ? 'none' : collector.kind}
   if (collectorResult.status === 'rejected') {
     logFailure(`status check failed: ${describeReason(collectorResult.reason)}`)
-    collectorOutcome = {kind: 'failed'}
+    collectorOutcome =
+      collectorResult.reason instanceof CollectorUnavailable
+        ? {kind: 'unavailable', reason: collectorResult.reason.reason}
+        : {kind: 'failed'}
+  } else if (collectorResult.value === MISSING_CONFIG) {
+    collectorOutcome = {kind: 'missing-config'}
   } else if (collectorResult.value === TIMED_OUT) {
     logFailure(`status check timed out after ${deadlineMs}ms`)
     collectorOutcome = {kind: 'timeout'}
@@ -277,16 +298,50 @@ export async function unifiedStatusAction(
   // The status tier holds no CLIProxyAPI management key: those checks report `unknown`, and run in full only through
   // `infra cliproxy status` in the operator tier.
   const cliproxyKey = ''
-  const resolveHost = dependencies.resolveHost ?? resolveStatusHost
-  // An unset host on the certificate path comes from the store's config/hosts. The VPN address is a secret and is not in
-  // it, so that one stays env only.
-  const hostFor = async (app: CertApp, envKey: string): Promise<string> =>
-    (await resolveHost(app, envKey, process.env[envKey])).host ?? ''
-  const gatewayHost = await hostFor('gateway', 'GATEWAY_HOST')
-  const umamiHost = await hostFor('umami', 'UMAMI_DOMAIN')
-  const dashboardHost = await hostFor('dashboard', 'DASHBOARD_DOMAIN')
   const vpnHost = process.env.VPN_HOST ?? ''
-  const tracesHost = await hostFor('traces', 'TRACES_HOST')
+
+  // The hosts of the apps on certificates whose env value is unset come from the store's config/hosts: ONE read for all of
+  // them, started now and awaited only by those apps' collectors, so it runs beside the public probes and every other
+  // collector, and a store that does not answer costs one lookup bound, not one per host. The VPN address is a secret
+  // and is not in config/hosts, so that one stays env only.
+  const hostRequests = (
+    [
+      ['gateway', 'GATEWAY_HOST'],
+      ['umami', 'UMAMI_DOMAIN'],
+      ['dashboard', 'DASHBOARD_DOMAIN'],
+      ['traces', 'TRACES_HOST'],
+    ] as const
+  ).map(([app, envKey]) => ({app, envKey, envValue: process.env[envKey]}))
+  const lookups = new Map(hostRequests.map(request => [request.app, request] as const))
+  const lookup = hostRequests.some(request => needsHostLookup(request, dependencies.hostAccess))
+    ? resolveStatusHosts(
+        hostRequests,
+        dependencies.hostAccess,
+        dependencies.hostLookupDeadlineMs ?? HOSTS_LOOKUP_DEADLINE_MS,
+      )
+    : undefined
+  const hostApp = (
+    app: 'gateway' | 'umami' | 'dashboard' | 'traces',
+    run: (host: string, signal: AbortSignal) => Promise<AppCollection>,
+  ): Collector => {
+    const request = lookups.get(app)
+    const envValue = request?.envValue ?? ''
+    if (envValue !== '') return hostCollector(envValue, run)
+    if (request === undefined || lookup === undefined || !needsHostLookup(request, dependencies.hostAccess)) {
+      return {kind: 'missing-config'}
+    }
+    return {
+      kind: 'run',
+      run: async signal => {
+        const resolution: HostResolution = (await lookup)[app] ?? {host: undefined}
+        if (resolution.host !== undefined) return run(resolution.host, signal)
+        if (resolution.reason !== undefined) {
+          throw new CollectorUnavailable(resolution.reason, resolution.message ?? resolution.reason)
+        }
+        return MISSING_CONFIG
+      },
+    }
+  }
 
   const collectors: Record<AppId, Collector> = {
     keeweb: {kind: 'run', run: signal => dependencies.getKeewebStatusSummary(signal)},
@@ -294,12 +349,12 @@ export async function unifiedStatusAction(
       kind: 'run',
       run: signal => dependencies.getCliproxyStatusSummary(cliproxyBaseUrl, cliproxyKey, signal),
     },
-    gateway: hostCollector(gatewayHost, dependencies.getGatewayStatusSummary),
-    umami: hostCollector(umamiHost, dependencies.getUmamiStatusSummary),
-    dashboard: hostCollector(dashboardHost, dependencies.getDashboardStatusSummary),
+    gateway: hostApp('gateway', (host, signal) => dependencies.getGatewayStatusSummary(host, signal)),
+    umami: hostApp('umami', (host, signal) => dependencies.getUmamiStatusSummary(host, signal)),
+    dashboard: hostApp('dashboard', (host, signal) => dependencies.getDashboardStatusSummary(host, signal)),
     vpn: hostCollector(vpnHost, dependencies.getVpnStatusSummary),
     broker: {kind: 'none'},
-    traces: hostCollector(tracesHost, dependencies.getTracesStatusSummary),
+    traces: hostApp('traces', (host, signal) => dependencies.getTracesStatusSummary(host, signal)),
     // Everything the store shows is public: no SSH collector, no token.
     vault: {kind: 'none'},
   }

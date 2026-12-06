@@ -8,7 +8,7 @@ import {join} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
 import {CERT_HOSTS} from './cert-hosts'
-import {fetchStatusSections, resolveStatusHost} from './status-ssh'
+import {fetchStatusSections, resolveStatusHost, resolveStatusHosts} from './status-ssh'
 import {FAKE_ORIGIN, fakeSessionStore, fakeStore} from './vault/__fixtures__/fakes'
 import {statusTokenPath, writeStatusToken} from './vault/status-token-file'
 
@@ -458,5 +458,68 @@ describe('resolveStatusHost', () => {
     const env = {...ENV, GITHUB_ACTIONS: 'true'}
     const t = deps({access: {flags: ON, env, client: {env, home}}})
     expect(await resolveStatusHost('gateway', 'GATEWAY_HOST', undefined, t.deps.access)).toEqual({host: undefined})
+  })
+})
+
+describe('resolveStatusHosts', () => {
+  it('serves several hosts from one session and one read, and an env value is never overwritten', async () => {
+    writeToken()
+    const t = deps()
+    t.store.set('GET kv/data/config/hosts', {
+      status: 200,
+      body: {
+        data: {
+          data: {GATEWAY_HOST: 'g.example.test', UMAMI_DOMAIN: 'u.example.test', DASHBOARD_DOMAIN: 'd.example.test'},
+        },
+      },
+    })
+    const result = await resolveStatusHosts(
+      [
+        {app: 'gateway', envKey: 'GATEWAY_HOST', envValue: undefined},
+        {app: 'umami', envKey: 'UMAMI_DOMAIN', envValue: 'env-wins.example.test'},
+        {app: 'dashboard', envKey: 'DASHBOARD_DOMAIN', envValue: ''},
+      ],
+      {...t.deps.access, flags: {...CERT_HOSTS, gateway: true, umami: true, dashboard: true}},
+    )
+    expect(result).toEqual({
+      gateway: {host: 'g.example.test'},
+      umami: {host: 'env-wins.example.test'},
+      dashboard: {host: 'd.example.test'},
+    })
+    expect(t.store.calls.filter(call => call.path === 'kv/data/config/hosts')).toHaveLength(1)
+  })
+
+  it('a config/hosts entry named like an internal field is just a value, never a failure', async () => {
+    writeToken()
+    const t = deps()
+    t.store.set('GET kv/data/config/hosts', {
+      status: 200,
+      body: {data: {data: {failure: 'oops', ok: 'false', GATEWAY_HOST: 'g.example.test'}}},
+    })
+    const result = await resolveStatusHosts(
+      [{app: 'gateway', envKey: 'GATEWAY_HOST', envValue: undefined}],
+      t.deps.access,
+    )
+    expect(result).toEqual({gateway: {host: 'g.example.test'}})
+  })
+
+  it('a stalled store ends at the deadline with the timeout reason, for every host that needed it', async () => {
+    writeToken()
+    const t = deps()
+    const stalled = (() => new Promise<Response>(() => undefined)) as unknown as typeof globalThis.fetch
+    const access = {...t.deps.access, client: {...t.deps.access.client, fetch: stalled}}
+    const started = Date.now()
+    const result = await resolveStatusHosts(
+      [
+        {app: 'gateway', envKey: 'GATEWAY_HOST', envValue: undefined},
+        {app: 'umami', envKey: 'UMAMI_DOMAIN', envValue: undefined},
+      ],
+      {...access, flags: {...CERT_HOSTS, gateway: true, umami: true}},
+      100,
+    )
+    expect(Date.now() - started).toBeLessThan(1500)
+    expect(result.gateway).toMatchObject({host: undefined, reason: 'hosts-timeout'})
+    expect(result.umami).toMatchObject({host: undefined, reason: 'hosts-timeout'})
+    expect(result.umami?.message).toContain('UMAMI_DOMAIN')
   })
 })

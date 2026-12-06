@@ -181,36 +181,113 @@ export async function fetchStatusSections(app: CertApp, host: string, deps: Stat
 
 // ─── Host lookup ──────────────────────────────────────────────────────────────
 
+/** One host a status command needs: its env value (which always wins) and the `config/hosts` key it would come from. */
+export interface HostRequest {
+  app: CertApp
+  envKey: string
+  envValue: string | undefined
+}
+
+export interface HostResolution {
+  host: string | undefined
+  /** Why there is no host, in words for a terminal. Set only when a lookup was tried and failed. */
+  message?: string
+  /** The same, as a slug for an observation's `detail.reason`. */
+  reason?: string
+}
+
+/** The most the one `config/hosts` read may take, from the session to the last byte. */
+export const HOSTS_LOOKUP_DEADLINE_MS = 10_000
+
+const hasValue = (value: string | undefined): value is string => value !== undefined && value !== ''
+
 /**
- * The host a status command talks to. An env value always wins. Without one, a host whose certificate flag is on asks the
- * store: `config/hosts` holds the public names, and the status token can read exactly that. A host whose flag is off is
- * env only, as it always was.
- *
- * It never throws. `message` says why there is no host, when the lookup was tried and failed.
+ * Whether a lookup would be tried for this host: its certificate flag is on, there is no env value, and this is not
+ * GitHub Actions (which has the injected env and no store).
  */
+export function needsHostLookup(request: HostRequest, access?: SshAccessDeps): boolean {
+  if (hasValue(request.envValue)) return false
+  if (!certHostEnabled(request.app, access?.flags ?? CERT_HOSTS)) return false
+  return (access?.env ?? process.env).GITHUB_ACTIONS !== 'true'
+}
+
+/**
+ * The hosts a status run talks to. An env value always wins. The rest, for hosts whose certificate flag is on, come from
+ * the store's `config/hosts` (public names, which the status token can read): ONE session and ONE read serve every host
+ * that needs it, and the whole lookup is bounded by `deadlineMs`. A host whose flag is off is env only, as it always was.
+ *
+ * It never throws and never waits longer than the bound. A lookup that fails gives each host that needed it the same
+ * `message` and `reason`; a host with no failure and no value (the key is not in `config/hosts`) has neither.
+ */
+export async function resolveStatusHosts(
+  requests: readonly HostRequest[],
+  access?: SshAccessDeps,
+  deadlineMs: number = HOSTS_LOOKUP_DEADLINE_MS,
+): Promise<Record<string, HostResolution>> {
+  const resolved: Record<string, HostResolution> = {}
+  const pending: HostRequest[] = []
+  for (const request of requests) {
+    if (hasValue(request.envValue)) resolved[request.app] = {host: request.envValue}
+    else if (needsHostLookup(request, access)) pending.push(request)
+    else resolved[request.app] = {host: undefined}
+  }
+  if (pending.length === 0) return resolved
+
+  const failAll = (reason: string, message: (request: HostRequest) => string): Record<string, HostResolution> => {
+    for (const request of pending) resolved[request.app] = {host: undefined, reason, message: message(request)}
+    return resolved
+  }
+  const unknownHost = (request: HostRequest, why: string): string =>
+    `${why}, so the ${request.envKey} address is unknown. Check \`infra vault status\`, or set ${request.envKey}.`
+
+  const env = access?.env ?? process.env
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const expired = new Promise<'expired'>(resolve => {
+    timer = setTimeout(() => resolve('expired'), deadlineMs)
+  })
+  const lookup = (async (): Promise<
+    {ok: true; values: Record<string, string>} | {ok: false; failure: string; message: (request: HostRequest) => string}
+  > => {
+    const opened = await openSession(
+      {tier: 'status', command: 'status'},
+      {...access?.client, env: access?.client?.env ?? env},
+    )
+    if (!opened.ok) return {ok: false, failure: opened.reason, message: () => opened.message}
+    if (opened.session.kind !== 'store') return {ok: true, values: {}}
+    const hosts = await readHosts(opened.session.api)
+    if (!hosts.ok) {
+      return {
+        ok: false,
+        failure: `hosts-${hosts.reason}`,
+        message: request => unknownHost(request, `Could not read config/hosts from the store (${hosts.reason})`),
+      }
+    }
+    return {ok: true, values: hosts.values}
+  })()
+  // A lookup abandoned at the deadline must not surface its late failure as unhandled.
+  lookup.catch(() => undefined)
+  try {
+    const outcome = await Promise.race([lookup, expired])
+    if (outcome === 'expired') {
+      return failAll('hosts-timeout', request => unknownHost(request, 'The store did not answer config/hosts in time'))
+    }
+    if (!outcome.ok) return failAll(outcome.failure, outcome.message)
+    for (const request of pending) resolved[request.app] = {host: outcome.values[request.envKey]}
+    return resolved
+  } catch {
+    return failAll('hosts-unexpected', request => unknownHost(request, 'The store lookup failed'))
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** One host, for a command that needs just its own: the same rules as `resolveStatusHosts`. */
 export async function resolveStatusHost(
   app: CertApp,
   envKey: string,
   envValue: string | undefined,
   access?: SshAccessDeps,
 ): Promise<{host: string | undefined; message?: string}> {
-  if (envValue !== undefined && envValue !== '') return {host: envValue}
-  if (!certHostEnabled(app, access?.flags ?? CERT_HOSTS)) return {host: undefined}
-
-  const env = access?.env ?? process.env
-  if (env.GITHUB_ACTIONS === 'true') return {host: undefined}
-  const opened = await openSession(
-    {tier: 'status', command: `${app} status`},
-    {...access?.client, env: access?.client?.env ?? env},
-  )
-  if (!opened.ok) return {host: undefined, message: opened.message}
-  if (opened.session.kind !== 'store') return {host: undefined}
-  const hosts = await readHosts(opened.session.api)
-  if (!hosts.ok) {
-    return {
-      host: undefined,
-      message: `Could not read config/hosts from the store (${hosts.reason}), so the ${envKey} address is unknown. Check \`infra vault status\`, or set ${envKey}.`,
-    }
-  }
-  return {host: hosts.values[envKey]}
+  const result = (await resolveStatusHosts([{app, envKey, envValue}], access))[app] ?? {host: undefined}
+  return result.message === undefined ? {host: result.host} : {host: result.host, message: result.message}
 }

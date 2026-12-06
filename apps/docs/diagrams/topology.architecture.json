@@ -15,7 +15,7 @@
       "sublabel": "gated deploy workflows",
       "tag": "environment gates",
       "pos": [40, 56],
-      "size": [170, 676]
+      "size": [170, 784]
     },
     {
       "id": "app-keeweb",
@@ -83,6 +83,14 @@
       "size": [190, 64]
     },
     {
+      "id": "app-vault",
+      "type": "security",
+      "label": "Secret store",
+      "sublabel": "OpenBao + Dex + Caddy",
+      "pos": [300, 776],
+      "size": [190, 64]
+    },
+    {
       "id": "operator-browser",
       "type": "external",
       "label": "Operator browser",
@@ -127,6 +135,7 @@
     {"id": "deploy-cliproxy", "from": "gh-actions", "to": "app-cliproxy", "label": "SSH", "variant": "emphasis"},
     {"id": "deploy-broker", "from": "gh-actions", "to": "app-broker", "label": "SSH", "variant": "emphasis"},
     {"id": "deploy-traces", "from": "gh-actions", "to": "app-traces", "label": "SSH", "variant": "emphasis"},
+    {"id": "deploy-vault", "from": "gh-actions", "to": "app-vault", "label": "SSH", "variant": "emphasis"},
     {"id": "browser-dashboard", "from": "operator-browser", "to": "app-dashboard", "label": "HTTPS"},
     {
       "id": "dashboard-gateway",
@@ -138,7 +147,13 @@
     {"id": "ghcr-dashboard", "from": "ghcr", "to": "app-dashboard", "label": "pull", "variant": "dashed"},
     {"id": "ghcr-gateway", "from": "ghcr", "to": "app-gateway", "label": "pull", "variant": "dashed"},
     {"id": "ghcr-traces", "from": "ghcr", "to": "app-traces", "label": "pull", "variant": "dashed"},
-    {"id": "gateway-cliproxy", "from": "app-gateway", "to": "app-cliproxy", "label": "model calls"},
+    {
+      "id": "gateway-cliproxy",
+      "from": "app-gateway",
+      "to": "app-cliproxy",
+      "label": "model calls",
+      "labelAt": [395, 486]
+    },
     {"id": "cliproxy-providers", "from": "app-cliproxy", "to": "providers", "label": "OAuth"},
     {"id": "consumers-cliproxy", "from": "consumers", "to": "app-cliproxy", "label": "API key"},
     {"id": "consumers-broker", "from": "consumers", "to": "app-broker", "label": "OIDC", "variant": "security"},
@@ -157,7 +172,7 @@
       "title": "Deploys",
       "items": [
         "Each app deploys from its own workflow behind a per-app approval gate",
-        "KeeWeb deploys by rsync; the other seven by SSH",
+        "KeeWeb deploys by rsync; the other eight by SSH",
         "Gateway, dashboard and trace collector images come from GHCR, pinned by digest"
       ]
     },

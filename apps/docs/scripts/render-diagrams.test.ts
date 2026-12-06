@@ -21,7 +21,7 @@ const SHALLOW_CHECKOUT =
 const ARCHIFY = join(REPO_ROOT, '.agents/skills/archify')
 const ARCHIFY_BIN = join(ARCHIFY, 'bin/archify.mjs')
 
-const MONITORED_APPS = ['broker', 'cliproxy', 'dashboard', 'gateway', 'keeweb', 'traces', 'umami', 'vpn']
+const MONITORED_APPS = ['broker', 'cliproxy', 'dashboard', 'gateway', 'keeweb', 'traces', 'umami', 'vault', 'vpn']
 const RUNBOOK_MAPS = ['umami-pg-upgrade', 'vpn-key-rotation', 'dashboard-rollback']
 
 const temps: string[] = []

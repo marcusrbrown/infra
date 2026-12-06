@@ -618,7 +618,7 @@ sequenceDiagram
 **Verification:**
 - Every command resolves credentials through the client, and none reads `process.env` for a secret.
 
-- [ ] **Unit 8: Status tier and certificate SSH in the CLI**
+- [x] **Unit 8: Status tier and certificate SSH in the CLI**
 
 **Goal:** Status commands and `infra mcp` run on the status token, and every SSH path can use certificates behind a per-host flag.
 

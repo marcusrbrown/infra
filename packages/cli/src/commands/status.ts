@@ -8,7 +8,9 @@ import type {GithubReaders, GithubReads} from '../status/github-reads'
 import type {AppId, AppStatus, ObservationKind, ObservationResult, StatusEnvelope} from '../status/observation'
 import type {ProbeOptions, PublicProbeResult} from '../status/public-probes'
 
+import {homedir} from 'node:os'
 import {z} from 'zod'
+import {DEFAULT_CONSUMER, expiryWarning, readStatusToken, statusTokenPath} from '../lib/vault/status-token-file'
 import {assembleAppStatus, toProbeOutcome, worstResult} from '../status/declared'
 import {NEWER_AT_GATE_REASON, readDeployStates} from '../status/deploy-state'
 import {resolveGithubToken} from '../status/github-api'
@@ -45,11 +47,27 @@ export interface StatusDependencies extends GithubReaders {
   getVpnStatusSummary: (host: string, signal?: AbortSignal) => Promise<AppCollection>
   getTracesStatusSummary: (host: string, signal?: AbortSignal) => Promise<AppCollection>
   publicProbes: PublicProbeMap
+  /** A line for a status token near the end of its life, or nothing. Defaults to reading the token file. */
+  statusTokenWarning?: (now: Date) => string | undefined
   /** Transport for the GitHub readers; defaults to the global `fetch`. */
   fetch?: FetchLike
   now: () => Date
   /** Per-app collector deadline in milliseconds; the public probes have their own timeouts. */
   collectorDeadlineMs: number
+}
+
+/**
+ * The expiry warning for the workstation status token, from its file alone: no store request. A missing, expired or
+ * unreadable file says nothing here (a host that still uses static keys needs no token); the commands that do need
+ * one name the problem themselves.
+ */
+export function readStatusTokenWarning(
+  home: string,
+  now: Date,
+  consumer: string = DEFAULT_CONSUMER,
+): string | undefined {
+  const file = readStatusToken(statusTokenPath(home, consumer), now)
+  return file.ok ? expiryWarning(file.record, now) : undefined
 }
 
 const DEFAULT_CLIPROXY_URL = 'https://cliproxy.fro.bot'
@@ -234,7 +252,9 @@ export async function unifiedStatusAction(
   dependencies: StatusDependencies = defaultDependencies,
 ): Promise<void> {
   const cliproxyBaseUrl = stripTrailingSlash(process.env.CLIPROXY_URL ?? DEFAULT_CLIPROXY_URL)
-  const cliproxyKey = process.env.CLIPROXY_MANAGEMENT_KEY ?? ''
+  // The status tier holds no CLIProxyAPI management key: those checks report `unknown`, and run in full only through
+  // `infra cliproxy status` in the operator tier.
+  const cliproxyKey = ''
   const gatewayHost = process.env.GATEWAY_HOST ?? ''
   const umamiHost = process.env.UMAMI_DOMAIN ?? ''
   const dashboardHost = process.env.DASHBOARD_DOMAIN ?? ''
@@ -290,6 +310,11 @@ export async function unifiedStatusAction(
     }),
   )
 
+  // A warning goes to stderr in both modes, so stdout stays the table or the one JSON document.
+  const warning = (dependencies.statusTokenWarning ?? (now => readStatusTokenWarning(homedir(), now)))(
+    dependencies.now(),
+  )
+
   if (json) {
     const envelope: StatusEnvelope = {
       schemaVersion: STATUS_SCHEMA_VERSION,
@@ -297,6 +322,7 @@ export async function unifiedStatusAction(
       apps,
     }
     ctx.console.log(JSON.stringify(envelope))
+    if (warning !== undefined) ctx.console.error(warning)
     return
   }
 
@@ -304,6 +330,7 @@ export async function unifiedStatusAction(
   for (const app of apps) {
     ctx.console.log(formatRow(app))
   }
+  if (warning !== undefined) ctx.console.error(warning)
 }
 
 export function registerStatus(

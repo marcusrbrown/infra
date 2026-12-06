@@ -10,6 +10,12 @@ import {join} from 'node:path'
 export interface SshCommandOptions {
   /** Path to a private-key file. When set, the command pins it with `-i` + `IdentitiesOnly=yes`. */
   identityFile?: string
+  /**
+   * Path to an SSH certificate for `identityFile` (a key signed by the store's CA). With it the command also passes
+   * `CertificateFile` and `IdentityAgent=none`, so the agent's static keys are not offered. Ignored without
+   * `identityFile`: a certificate is never offered on its own.
+   */
+  certificateFile?: string
 }
 
 /** OpenSSH connection multiplexing: every call that carries the same `path` shares one TCP connection. */
@@ -44,7 +50,20 @@ function controlFlags(control: SshControlOptions | undefined): string[] {
 // When an identity file is provided, pin it and stop SSH from offering agent keys
 // (avoids MaxAuthTries lockout when many keys are loaded). Empty otherwise.
 function identityFlags(opts?: SshCommandOptions): string[] {
-  return opts?.identityFile ? ['-i', opts.identityFile, '-o', 'IdentitiesOnly=yes'] : []
+  if (!opts?.identityFile) return []
+  if (opts.certificateFile) {
+    return [
+      '-i',
+      opts.identityFile,
+      '-o',
+      `CertificateFile=${opts.certificateFile}`,
+      '-o',
+      'IdentitiesOnly=yes',
+      '-o',
+      'IdentityAgent=none',
+    ]
+  }
+  return ['-i', opts.identityFile, '-o', 'IdentitiesOnly=yes']
 }
 
 /**
@@ -330,7 +349,7 @@ export interface WaitForSshOptions extends RetryOptions, SshCommandOptions {}
 export async function waitForSsh(host: string, user: string, opts?: WaitForSshOptions): Promise<void> {
   const maxAttempts = opts?.maxAttempts ?? 24
   const intervalMs = opts?.intervalMs ?? 5_000
-  const sshOpts: SshCommandOptions = {identityFile: opts?.identityFile}
+  const sshOpts: SshCommandOptions = {identityFile: opts?.identityFile, certificateFile: opts?.certificateFile}
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     const proc = Bun.spawn(ssh(host, 'echo ready', user, sshOpts), {stdout: 'pipe', stderr: 'pipe'})

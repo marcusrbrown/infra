@@ -159,6 +159,31 @@ describe('droplet-helpers', () => {
       expect(ssh('1.2.3.4', 'echo hello', 'root', {})).toEqual(ssh('1.2.3.4', 'echo hello', 'root'))
     })
 
+    it('adds the certificate and drops the agent when certificateFile is set beside identityFile', () => {
+      const result = ssh('1.2.3.4', 'echo hello', 'root', {
+        identityFile: '/tmp/x/id',
+        certificateFile: '/tmp/x/id-cert.pub',
+      })
+      expect(result.slice(0, 10)).toEqual([
+        'ssh',
+        '-i',
+        '/tmp/x/id',
+        '-o',
+        'CertificateFile=/tmp/x/id-cert.pub',
+        '-o',
+        'IdentitiesOnly=yes',
+        '-o',
+        'IdentityAgent=none',
+        '-o',
+      ])
+    })
+
+    it('ignores a certificateFile with no identityFile: a certificate is never offered on its own', () => {
+      expect(ssh('1.2.3.4', 'echo hello', 'root', {certificateFile: '/tmp/x/id-cert.pub'})).toEqual(
+        ssh('1.2.3.4', 'echo hello', 'root'),
+      )
+    })
+
     it('adds the multiplexing options after the host-key options when control is set', () => {
       const result = ssh('1.2.3.4', 'echo hello', 'root', {
         identityFile: '/tmp/x/key',
@@ -240,6 +265,24 @@ describe('droplet-helpers', () => {
 
     it('is byte-identical to the no-opts form when opts omits identityFile', () => {
       expect(scp('1.2.3.4', '/src', '/dst', 'root', {})).toEqual(scp('1.2.3.4', '/src', '/dst', 'root'))
+    })
+
+    it('adds the certificate and drops the agent when certificateFile is set beside identityFile', () => {
+      const result = scp('1.2.3.4', '/local/file', '/remote/path', 'root', {
+        identityFile: '/tmp/x/id',
+        certificateFile: '/tmp/x/id-cert.pub',
+      })
+      expect(result.slice(0, 9)).toEqual([
+        'scp',
+        '-i',
+        '/tmp/x/id',
+        '-o',
+        'CertificateFile=/tmp/x/id-cert.pub',
+        '-o',
+        'IdentitiesOnly=yes',
+        '-o',
+        'IdentityAgent=none',
+      ])
     })
 
     it('adds the same multiplexing options as ssh when control is set, so a copy shares the connection', () => {

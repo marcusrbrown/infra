@@ -1,7 +1,6 @@
 import {mkdtempSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-
 import {renderCaTrustScript} from '@marcusrbrown/infra-shared/server/ssh-ca-trust'
 import {describe, expect, it} from 'bun:test'
 
@@ -346,6 +345,16 @@ describe('planRestrictions', () => {
       stdio.check({exitCode: 255, stdout: '', stderr: 'channel 0: open failed: administratively prohibited'}),
     ).toBeUndefined()
     expect(stdio.check({exitCode: 0, stdout: 'SSH-2.0-OpenSSH_9.6\n', stderr: ''})).toContain('forward')
+    // A connection that failed before the forward was asked for proves nothing about forwarding.
+    for (const stderr of [
+      '',
+      'kex_exchange_identification: read: Connection reset by peer',
+      'Connection closed by 203.0.113.7 port 22',
+      'infra-status@203.0.113.7: Permission denied (publickey).',
+      'Host key verification failed.',
+    ]) {
+      expect(stdio.check({exitCode: 255, stdout: '', stderr})).toContain('inconclusive')
+    }
 
     const remote = byName('no remote tcp')
     expect(remote.argv).toEqual(expect.arrayContaining(['ExitOnForwardFailure=yes']))

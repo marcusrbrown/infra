@@ -255,8 +255,8 @@ export function planOperatorForward(target: Target, files: {keyFile: string; cer
 
 // ─── restrictions the host enforces ───────────────────────────────────────────
 
-const REFUSED =
-  /administratively prohibited|open failed|stdio forwarding failed|forwarding.*(?:failed|refused|prohibited)|Connection (?:closed|reset)/i
+/** What OpenSSH prints when the host refuses a forwarded channel on a connection that authenticated. */
+const CHANNEL_REFUSED = /administratively prohibited|open failed/i
 const EXPECTED_EFFECTIVE = [
   'disableforwarding yes',
   'permittty no',
@@ -264,11 +264,15 @@ const EXPECTED_EFFECTIVE = [
   `forcecommand sudo -n /usr/local/sbin/infra-status`,
 ] as const
 
-/** The ssh result of a forward the host must refuse: failed, and nothing came through. */
+/**
+ * The ssh result of a forward the host must refuse: nothing came through, and ssh reports a channel refusal. A failure
+ * without that text (a reset, a host-key or authentication failure, no output) never reached the forward: inconclusive.
+ */
 function forwardRefused(result: RunResult): string | undefined {
   if (result.stdout.includes('SSH-2.0-')) return 'a forward carried data: it was not refused'
-  if (result.exitCode === 0 && !REFUSED.test(result.stderr)) return 'a forward was accepted: it was not refused'
-  return undefined
+  if (CHANNEL_REFUSED.test(result.stderr)) return undefined
+  if (result.exitCode === 0) return 'a forward was accepted: it was not refused'
+  return `inconclusive: exit ${result.exitCode} without a channel refusal, so the forward may never have been asked for`
 }
 
 export function planRestrictions(

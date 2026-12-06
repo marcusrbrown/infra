@@ -16,7 +16,6 @@
 import {existsSync, mkdirSync, rmSync, statSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
-
 import {afterAll, beforeAll, describe, expect, it} from 'bun:test'
 
 import {resolveHelperSourcePath} from '../src/lib/auth/helper'

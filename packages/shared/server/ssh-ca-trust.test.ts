@@ -141,11 +141,13 @@ function put(root: string, relative: string, content: string): void {
 
 const STUBS: Record<string, string> = {
   // `sshd -t` fails while the live drop-in carries the CA trust and `fail-t` exists. `-T` prints the effective
-  // settings for the status account unless `fail-T` exists.
+  // settings for the status account unless `fail-T` exists. `kill-in-t` kills the script outright (SIGKILL: no trap
+  // runs) as `sshd -t` starts.
   sshd: `#!/bin/sh
 echo "sshd $*" >> "$SANDBOX_LOG"
 case "$1" in
   -t)
+    if [ -e "$SANDBOX_CTL/kill-in-t" ]; then kill -KILL "$PPID"; sleep 1; fi
     if [ -e "$SANDBOX_CTL/fail-t" ] && grep -qF -- "$(cat "$SANDBOX_CTL/fail-t")" "$SANDBOX_ROOT/etc/ssh/sshd_config.d/00-infra-ca-trust.conf"; then exit 1; fi
     exit 0 ;;
   -T)
@@ -582,6 +584,79 @@ describe('renderCaTrustScript: any failure puts every file back', () => {
     writeFileSync(ctl('fail-t'), 'DisableForwarding yes')
     await apply()
     expect(existsSync(at(PENDING_PATH))).toBe(false)
+  })
+})
+
+/** Runs the script until `sshd -t`, where SIGKILL ends it with every file written and nothing committed. */
+async function killedAfterWriting(options: Parameters<typeof apply>[0]): Promise<void> {
+  writeFileSync(ctl('kill-in-t'), '')
+  const result = await apply(options)
+  rmSync(ctl('kill-in-t'))
+  expect(result.stdout).not.toContain('INFRA_CA_TRUST_')
+  expect(existsSync(at(PENDING_PATH))).toBe(true)
+}
+
+describe('renderCaTrustScript: a run that was killed is recovered before a new one starts', () => {
+  const earlierDropIn = `# an earlier valid drop-in\nTrustedUserCAKeys ${CA_PUBLIC_KEY_PATH}\n`
+
+  it('a later run whose validation fails leaves the host on the config it had before the killed run', async () => {
+    await apply({caPublicKey: OLD_CA_KEY})
+    writeFileSync(at(CA_TRUST_DROPIN_PATH), earlierDropIn)
+    const original = snapshotManaged()
+    await killedAfterWriting({caPublicKey: CA_KEY, loginUser: 'ubuntu'})
+    expect(read(CA_TRUST_DROPIN_PATH)).toBe(renderSshdDropIn())
+
+    writeFileSync(ctl('fail-t'), 'DisableForwarding yes')
+    const result = await apply({caPublicKey: CA_KEY, loginUser: 'ubuntu'})
+
+    expect(result.exitCode).toBe(1)
+    expect(result.stdout).toContain('INFRA_SSHD_INVALID')
+    expect(snapshotManaged()).toEqual(original)
+    expect(read(CA_TRUST_DROPIN_PATH)).toBe(earlierDropIn)
+    expect(read(CA_PUBLIC_KEY_PATH)).toBe(`${OLD_CA_KEY}\n`)
+    expect(existsSync(at(`${PRINCIPALS_DIR}/ubuntu`))).toBe(false)
+    foreignUntouched()
+  })
+
+  it('on a fresh host, files the killed run created do not stay live after a later failure', async () => {
+    await killedAfterWriting({})
+    writeFileSync(ctl('fail-t'), 'DisableForwarding yes')
+    const result = await apply()
+
+    expect(result.stdout).toContain('INFRA_SSHD_INVALID')
+    for (const path of MANAGED) expect(existsSync(at(path))).toBe(false)
+    foreignUntouched()
+  })
+
+  it('a later run that succeeds restores, validates and reloads the earlier config, then applies its own', async () => {
+    await apply({caPublicKey: OLD_CA_KEY})
+    await killedAfterWriting({caPublicKey: CA_KEY})
+    rmSync(logPath())
+    const result = await apply({caPublicKey: CA_KEY})
+
+    expect(result.exitCode).toBe(0)
+    expect(result.stdout).toContain('INFRA_CA_TRUST_APPLIED')
+    expect(read(CA_PUBLIC_KEY_PATH)).toBe(`${CA_KEY}\n`)
+    expect(existsSync(at(PENDING_PATH))).toBe(false)
+    expect(existsSync(at(`${CA_PUBLIC_KEY_PATH}.previous`))).toBe(false)
+    // One reload for the recovered config, one for the new one, each after an `sshd -t`.
+    const log = calls()
+    expect(log.filter(line => line.startsWith('systemctl reload'))).toHaveLength(2)
+    expect(log.indexOf('sshd -t')).toBeLessThan(log.findIndex(line => line.startsWith('systemctl reload')))
+    expect(log.filter(line => line === 'sshd -t').length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('stops with the marker kept when the recovered config does not validate', async () => {
+    await apply({caPublicKey: OLD_CA_KEY})
+    await killedAfterWriting({caPublicKey: CA_KEY})
+    rmSync(logPath())
+    writeFileSync(ctl('fail-t'), 'TrustedUserCAKeys')
+    const result = await apply({caPublicKey: CA_KEY})
+
+    expect(result.exitCode).toBe(1)
+    expect(result.stdout).toContain('INFRA_SSHD_INVALID')
+    expect(existsSync(at(PENDING_PATH))).toBe(true)
+    expect(calls().some(line => line.startsWith('systemctl reload'))).toBe(false)
   })
 })
 

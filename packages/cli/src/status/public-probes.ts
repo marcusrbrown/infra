@@ -52,6 +52,11 @@ export interface HttpResponseAttempt {
   durationMs: number
   /** Present only for a 2xx when `readBody` was requested and the read finished; truncated to `MAX_BODY_CHARS`. */
   body?: string
+  /**
+   * Whether `body` holds the whole response: the stream ended within `MAX_BODY_CHARS` and the read did not fail. A
+   * probe that parses the body and must not act on a prefix checks this. Absent when no body was read.
+   */
+  bodyComplete?: boolean
 }
 
 export interface HttpNetworkErrorAttempt {
@@ -90,14 +95,22 @@ function discardBody(response: Response): void {
   }
 }
 
+interface BoundedBody {
+  /** At most `MAX_BODY_CHARS` characters. */
+  text: string
+  /** True only when the stream ended inside the limit. */
+  complete: boolean
+}
+
 /**
- * Read at most `MAX_BODY_CHARS` decoded characters, then cancel the stream. A read error or the abort
- * signal (the request timeout) yields `undefined`; the caller already has the status code.
+ * Read at most `MAX_BODY_CHARS` decoded characters, then cancel the stream, and say whether the stream ended inside
+ * the limit. A read error or the abort signal (the request timeout) yields `undefined`; the caller already has the
+ * status code.
  */
-async function readBoundedBody(response: Response, signal: AbortSignal): Promise<string | undefined> {
+async function readBoundedBody(response: Response, signal: AbortSignal): Promise<BoundedBody | undefined> {
   const reader = response.body?.getReader()
   if (reader === undefined) {
-    return ''
+    return {text: '', complete: true}
   }
 
   const aborted = new Promise<never>((_resolve, reject) => {
@@ -111,16 +124,18 @@ async function readBoundedBody(response: Response, signal: AbortSignal): Promise
   const decoder = new TextDecoder()
   let text = ''
   try {
-    while (text.length < MAX_BODY_CHARS) {
+    let complete = false
+    while (text.length <= MAX_BODY_CHARS) {
       const chunk = await Promise.race([reader.read(), aborted])
       if (chunk.done) {
         text += decoder.decode()
+        complete = text.length <= MAX_BODY_CHARS
         break
       }
       text += decoder.decode(chunk.value, {stream: true})
     }
 
-    return text.slice(0, MAX_BODY_CHARS)
+    return {text: text.slice(0, MAX_BODY_CHARS), complete}
   } catch {
     return undefined
   } finally {
@@ -155,10 +170,13 @@ export async function httpGet(url: string, options: HttpGetOptions): Promise<Htt
     }
 
     let body: string | undefined
+    let bodyComplete: boolean | undefined
     if (!response.ok) {
       discardBody(response)
     } else if (options.readBody === true) {
-      body = await readBoundedBody(response, signal)
+      const read = await readBoundedBody(response, signal)
+      body = read?.text
+      bodyComplete = read?.complete ?? false
     }
 
     return {
@@ -168,6 +186,7 @@ export async function httpGet(url: string, options: HttpGetOptions): Promise<Htt
       ok: response.ok,
       durationMs: Math.max(0, performance.now() - startedAt),
       body,
+      ...(bodyComplete === undefined ? {} : {bodyComplete}),
     }
   }
 
@@ -365,6 +384,7 @@ function vaultObservation(
   options: ProbeOptions,
   judge: (body: string, status: number) => {result: 'pass' | 'fail'; detail?: ObservationDetail},
   onNotOk: (status: number) => ObservationDetail,
+  onIncomplete: ObservationDetail,
 ): Observation {
   const observedAt = (options.now?.() ?? new Date()).toISOString()
   const durationMs = Math.round(attempt.durationMs)
@@ -380,6 +400,10 @@ function vaultObservation(
 
   const base: ObservationDetail = {statusCode: attempt.status, durationMs}
   if (!attempt.ok) return make('fail', {...base, ...onNotOk(attempt.status)})
+
+  // A body that was cut at the size limit, or that could not be read to its end, is never parsed: a valid prefix proves
+  // nothing about the rest.
+  if (attempt.bodyComplete !== true) return make('fail', {...base, ...onIncomplete})
 
   const verdict = judge(attempt.body ?? '', attempt.status)
   return make(verdict.result, {...base, ...verdict.detail})
@@ -436,7 +460,9 @@ export async function probeVault(options: ProbeOptions = {}): Promise<Observatio
       : undefined,
   ])
 
-  const observations = [vaultObservation(VAULT_REACHABILITY, seal, options, judgeSeal, () => ({}))]
+  const observations = [
+    vaultObservation(VAULT_REACHABILITY, seal, options, judgeSeal, () => ({}), {reason: 'unexpected-response'}),
+  ]
   if (marker !== undefined) {
     const now = options.now?.() ?? new Date()
     observations.push(
@@ -451,6 +477,7 @@ export async function probeVault(options: ProbeOptions = {}): Promise<Observatio
           return {result: 'fail', detail: {reason: 'marker-invalid'}}
         },
         status => (status === 404 ? {reason: 'marker-missing'} : {}),
+        {reason: 'marker-invalid'},
       ),
     )
   }

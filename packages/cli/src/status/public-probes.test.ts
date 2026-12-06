@@ -515,6 +515,24 @@ describe('httpGet bounded body reads', () => {
     expect(pulls).toBeLessThan(20)
   })
 
+  it('says whether the body was read to its end', async () => {
+    installFetch(async () => new Response('{"ok":true}', {status: 200}))
+    const whole = await httpGet('https://example.test/', {timeoutMs: 1000, readBody: true})
+    expect(whole.kind === 'response' ? whole.bodyComplete : null).toBe(true)
+
+    installFetch(async () => new Response('x'.repeat(MAX_BODY_CHARS + 1), {status: 200}))
+    const oversized = await httpGet('https://example.test/', {timeoutMs: 1000, readBody: true})
+    expect(oversized.kind === 'response' ? oversized.body?.length : null).toBe(MAX_BODY_CHARS)
+    expect(oversized.kind === 'response' ? oversized.bodyComplete : null).toBe(false)
+  })
+
+  it('counts a body of exactly the limit as complete', async () => {
+    installFetch(async () => new Response('x'.repeat(MAX_BODY_CHARS), {status: 200}))
+    const attempt = await httpGet('https://example.test/', {timeoutMs: 1000, readBody: true})
+    expect(attempt.kind === 'response' ? attempt.body?.length : null).toBe(MAX_BODY_CHARS)
+    expect(attempt.kind === 'response' ? attempt.bodyComplete : null).toBe(true)
+  })
+
   it('decodes multi-byte characters split across chunks', async () => {
     const bytes = new TextEncoder().encode('{"v":"€uro"}')
     const split = bytes.indexOf(0xe2) + 1
@@ -701,6 +719,27 @@ describe('vault probe', () => {
     expect(seen).toEqual([undefined])
   })
 
+  it('fails a body that was cut at the size limit, without parsing the prefix', async () => {
+    const valid = JSON.stringify({initialized: true, sealed: false})
+    const prefix = valid + ' '.repeat(MAX_BODY_CHARS - valid.length)
+
+    // The first 64 KiB parses as an unsealed store; what follows does not.
+    installFetch(async () => new Response(`${prefix}TRAILING-GARBAGE`, {status: 200}))
+    const garbage = await reachability()
+    expect(garbage).toMatchObject({result: 'fail', detail: {statusCode: 200, reason: 'unexpected-response'}})
+    expect(JSON.stringify(garbage)).not.toContain('TRAILING-GARBAGE')
+
+    // An oversized body that is valid JSON end to end is refused too.
+    installFetch(async () => new Response(`${prefix}   `, {status: 200}))
+    expect(await reachability()).toMatchObject({result: 'fail', detail: {reason: 'unexpected-response'}})
+  })
+
+  it('still passes a body of exactly the size limit that is valid unsealed JSON', async () => {
+    const valid = JSON.stringify({initialized: true, sealed: false})
+    installFetch(async () => new Response(valid + ' '.repeat(MAX_BODY_CHARS - valid.length), {status: 200}))
+    expect((await reachability()).result).toBe('pass')
+  })
+
   it('fails a proxy or server error without retrying it', async () => {
     for (const status of [404, 500, 502, 503]) {
       const recorder = installFetch(async () => new Response('SECRET-UPSTREAM-BODY', {status}))
@@ -784,6 +823,11 @@ describe('vault probe', () => {
         expect(observation, body).toMatchObject({result: 'fail', detail: {reason: 'marker-invalid'}})
         expect(JSON.stringify(observation)).not.toContain('SECRET-MARKER-TEXT')
       }
+    })
+
+    it('fails an oversized marker body as invalid, even when it begins with a fresh timestamp', async () => {
+      serve(() => new Response(`${hoursAgo(1)}\n${' '.repeat(MAX_BODY_CHARS)}`))
+      expect(await freshness()).toMatchObject({result: 'fail', detail: {statusCode: 200, reason: 'marker-invalid'}})
     })
 
     it('does not follow a redirect for the marker either', async () => {

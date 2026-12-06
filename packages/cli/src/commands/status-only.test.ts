@@ -1,3 +1,5 @@
+import type {ActionCtx} from '../lib/action-ctx'
+
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
 import {certFixture, recordingSpawn, statusScriptOutput, STORE_HOSTS} from '../lib/__fixtures__/cert-access'
@@ -176,6 +178,55 @@ describe('every allowlisted MCP status tool, with the decoy environment and ever
     const {ctx} = createCapturedCtx()
     await withStatusEnv(() => unifiedStatusAction({json: true}, ctx, dependencies))
     expect(seen).toEqual([undefined])
+  })
+})
+
+describe('status-only with the host flag off and the host variable unset', () => {
+  const unsetEnv = ['GATEWAY_HOST', 'UMAMI_DOMAIN', 'DASHBOARD_DOMAIN', 'VPN_HOST'] as const
+  beforeEach(() => {
+    for (const key of unsetEnv) delete process.env[key]
+  })
+
+  const cases = [
+    [
+      'gateway',
+      (ctx: ActionCtx, spawn: never, access: never) => gatewayStatusAction({}, ctx, spawn, undefined, access),
+    ],
+    ['umami', (ctx: ActionCtx, spawn: never, access: never) => umamiStatusAction({}, ctx, spawn, access)],
+    ['dashboard', (ctx: ActionCtx, spawn: never, access: never) => dashboardStatusAction({}, ctx, spawn, access)],
+    ['vpn', (ctx: ActionCtx, spawn: never, access: never) => vpnStatusAction({}, ctx, spawn, access)],
+  ] as const
+
+  it.each(cases)(
+    '%s: MCP reports the unknown remediation, not "host not set", and spawns nothing',
+    async (app, call) => {
+      const fixture = certFixture([], {noToken: true})
+      try {
+        const spawn = recordingSpawn('')
+        const {ctx, captured} = mcpCtx()
+        await run(() => call(ctx, spawn.spawn as never, fixture.access as never))
+        const text = output(captured)
+        expect(text).toContain('unknown')
+        expect(text).toContain('certificate SSH')
+        expect(text).toContain(`infra ${app} status`)
+        expect(text).not.toContain('host not set')
+        expect(spawn.calls).toEqual([])
+        expect(fixture.store.calls).toEqual([])
+      } finally {
+        fixture.dispose()
+      }
+    },
+  )
+
+  it.each(cases)('%s: a direct call keeps the host-not-set error', async (app, call) => {
+    const fixture = certFixture([], {noToken: true})
+    try {
+      const {ctx, captured} = createCapturedCtx()
+      await run(() => call(ctx, recordingSpawn('').spawn as never, fixture.access as never))
+      expect(output(captured)).toMatch(new RegExp(`${app} host not set`, 'i'))
+    } finally {
+      fixture.dispose()
+    }
   })
 })
 

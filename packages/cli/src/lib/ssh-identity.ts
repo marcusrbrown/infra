@@ -184,7 +184,7 @@ function staticAccess(request: SshAccessRequest, env: Record<string, string | un
 }
 
 /** What the MCP server says when it must not use a static key, the agent or the operator tier. */
-function statusOnlyMessage(request: SshAccessRequest, why: string): string {
+export function statusOnlyMessage(request: SshAccessRequest, why: string): string {
   return `unknown: this host ${why}, and the MCP server uses certificates from the status token only: never a static key or an ssh agent. Run \`infra ${request.command}\` from a terminal.`
 }
 

@@ -8,7 +8,7 @@ import {parseStatusSections} from '@marcusrbrown/infra-shared/server/status-scri
 import {consumerFor} from './access-mode'
 import {CERT_HOSTS, certHostEnabled, statusHostTypeFor} from './cert-hosts'
 import {buildKnownHostsArgs} from './known-hosts'
-import {openSshAccess} from './ssh-identity'
+import {openSshAccess, statusOnlyMessage} from './ssh-identity'
 import {openSession} from './vault/client'
 import {readHosts} from './vault/secrets'
 
@@ -185,6 +185,16 @@ export async function fetchStatusSections(app: CertApp, host: string, deps: Stat
 // ─── Host lookup ──────────────────────────────────────────────────────────────
 
 /**
+ * The MCP server's answer for a host that is not on certificate SSH yet, or `undefined` when the call may go on. A status
+ * command asks it before it looks at the host variable: an unset variable is the same answer as a set one, so "host not
+ * set" must not hide it. A direct call is never refused here.
+ */
+export function statusOnlyRefusal(app: CertApp, access?: SshAccessDeps): string | undefined {
+  if (access?.mode !== 'status-only' || certHostEnabled(app, access.flags ?? CERT_HOSTS)) return undefined
+  return statusOnlyMessage({app, tier: 'status', command: `${app} status`}, 'has not moved to certificate SSH')
+}
+
+/**
  * The host a status command talks to. An env value always wins. Without one, a host whose certificate flag is on asks the
  * store: `config/hosts` holds the public names, and the status token can read exactly that. A host whose flag is off is
  * env only, as it always was. The MCP server has no `.env`, so for it this lookup is the only source.
@@ -198,6 +208,9 @@ export async function resolveStatusHost(
   access?: SshAccessDeps,
 ): Promise<{host: string | undefined; message?: string}> {
   if (envValue !== undefined && envValue !== '') return {host: envValue}
+  // No value: say what the MCP server would say for a host it cannot reach, not "host not set".
+  const refusal = statusOnlyRefusal(app, access)
+  if (refusal !== undefined) return {host: undefined, message: refusal}
   if (!certHostEnabled(app, access?.flags ?? CERT_HOSTS)) return {host: undefined}
 
   const env = access?.env ?? process.env

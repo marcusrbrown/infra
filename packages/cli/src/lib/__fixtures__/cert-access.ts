@@ -44,7 +44,19 @@ export interface CertFixtureOptions {
   env?: Record<string, string>
   /** Turn the flag off, to prove the static path still holds. */
   flagOff?: boolean
+  /** Which consumer's status token file to write. Default `workstation`; the MCP server reads `mcp`. */
+  consumer?: string
+  /** The `config/hosts` the fake store serves. Default: one host per app, under `*.hosts.example.test`. */
+  hosts?: Record<string, string>
 }
+
+export const STORE_HOSTS = {
+  GATEWAY_HOST: 'gateway.hosts.example.test',
+  UMAMI_DOMAIN: 'umami.hosts.example.test',
+  DASHBOARD_DOMAIN: 'dashboard.hosts.example.test',
+  TRACES_HOST: 'traces.hosts.example.test',
+  CLIPROXY_DOMAIN: 'cliproxy.hosts.example.test',
+} as const
 
 export function certFixture(apps: CertApp | CertApp[], options: CertFixtureOptions = {}) {
   const base = mkdtempSync(join(tmpdir(), 'cert-fixture-'))
@@ -53,10 +65,10 @@ export function certFixture(apps: CertApp | CertApp[], options: CertFixtureOptio
   const env = {...CERT_ENV, ...options.env}
   if (options.noToken !== true) {
     writeStatusToken(
-      statusTokenPath(home, 'workstation'),
+      statusTokenPath(home, options.consumer ?? 'workstation'),
       {
         version: 1,
-        consumer: 'workstation',
+        consumer: options.consumer ?? 'workstation',
         origin: FAKE_ORIGIN,
         accessor: 'accessor-0001',
         token: 'hvs.status-token-for-tests-00000001',
@@ -67,6 +79,7 @@ export function certFixture(apps: CertApp | CertApp[], options: CertFixtureOptio
     )
   }
   const store = fakeStore({
+    'GET kv/data/config/hosts': {status: 200, body: {data: {data: options.hosts ?? STORE_HOSTS}}},
     'POST ssh/sign/status': {
       status: 200,
       body: {data: {signed_key: 'ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29t'}},

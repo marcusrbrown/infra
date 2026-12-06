@@ -5,9 +5,12 @@ import type {SshAccessDeps, SshAccessFailure} from './ssh-identity'
 
 import {parseStatusSections} from '@marcusrbrown/infra-shared/server/status-script'
 
-import {statusHostTypeFor} from './cert-hosts'
+import {consumerFor} from './access-mode'
+import {CERT_HOSTS, certHostEnabled, statusHostTypeFor} from './cert-hosts'
 import {buildKnownHostsArgs} from './known-hosts'
 import {openSshAccess} from './ssh-identity'
+import {openSession} from './vault/client'
+import {readHosts} from './vault/secrets'
 
 /**
  * The status tier's SSH read. Every status command asks this for its host's output, and it answers one of three ways:
@@ -58,6 +61,7 @@ export type StatusUnavailableReason =
   | 'status-cert-refused'
   | 'status-unreadable'
   | 'status-timeout'
+  | 'status-only'
   | 'status-connection-failed'
   | 'status-access'
 
@@ -83,6 +87,7 @@ const ACCESS_REASONS: Partial<Record<SshAccessFailure, StatusUnavailableReason>>
   'status-token-expired': 'status-token-expired',
   'status-token-unusable': 'status-token-unusable',
   'origin-mismatch': 'status-token-unusable',
+  'status-only': 'status-only',
   denied: 'status-token-refused',
   unreachable: 'store-unreachable',
 }
@@ -158,4 +163,40 @@ export async function fetchStatusSections(app: CertApp, host: string, deps: Stat
     clearTimeout(timer)
     access.cleanup()
   }
+}
+
+// ─── Host lookup ──────────────────────────────────────────────────────────────
+
+/**
+ * The host a status command talks to. An env value always wins. Without one, a host whose certificate flag is on asks the
+ * store: `config/hosts` holds the public names, and the status token can read exactly that. A host whose flag is off is
+ * env only, as it always was. The MCP server has no `.env`, so for it this lookup is the only source.
+ *
+ * It never throws. `message` says why there is no host, when the lookup was tried and failed.
+ */
+export async function resolveStatusHost(
+  app: CertApp,
+  envKey: string,
+  envValue: string | undefined,
+  access?: SshAccessDeps,
+): Promise<{host: string | undefined; message?: string}> {
+  if (envValue !== undefined && envValue !== '') return {host: envValue}
+  if (!certHostEnabled(app, access?.flags ?? CERT_HOSTS)) return {host: undefined}
+
+  const env = access?.env ?? process.env
+  if (env.GITHUB_ACTIONS === 'true') return {host: undefined}
+  const opened = await openSession(
+    {tier: 'status', command: `${app} status`, consumer: consumerFor(access?.mode)},
+    {...access?.client, env: access?.client?.env ?? env},
+  )
+  if (!opened.ok) return {host: undefined, message: opened.message}
+  if (opened.session.kind !== 'store') return {host: undefined}
+  const hosts = await readHosts(opened.session.api)
+  if (!hosts.ok) {
+    return {
+      host: undefined,
+      message: `Could not read config/hosts from the store (${hosts.reason}), so the ${envKey} address is unknown. Check \`infra vault status\`, or set ${envKey}.`,
+    }
+  }
+  return {host: hosts.values[envKey]}
 }

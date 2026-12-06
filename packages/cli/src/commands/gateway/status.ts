@@ -4,10 +4,11 @@ import type {AppCollection} from '../../status/collect'
 import type {Observation} from '../../status/observation'
 import {z} from 'zod'
 
+import {withAccessMode} from '../../lib/access-mode'
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {redactHost} from '../../lib/redact'
 import {buildIdentityArgs, type SshAccessDeps} from '../../lib/ssh-identity'
-import {fetchStatusSections, type StatusFetch} from '../../lib/status-ssh'
+import {fetchStatusSections, resolveStatusHost, type StatusFetch} from '../../lib/status-ssh'
 import {composeObservation, observe, servicesFact} from '../../status/collect'
 import {declaredObservation} from '../../status/declared'
 // ─── Minimal ctx interface (subset of GokeExecutionContext used by this action) ─
@@ -405,11 +406,16 @@ export async function gatewayStatusAction(
   workspaceTimeoutMs?: number,
   access?: SshAccessDeps,
 ): Promise<void> {
+  const sshAccess = withAccessMode(ctx, access)
   const hostEnvKey = options.key ?? 'GATEWAY_HOST'
-  const host = process.env[hostEnvKey]
+  const resolved = await resolveStatusHost('gateway', hostEnvKey, process.env[hostEnvKey], sshAccess)
+  const host = resolved.host
 
   if (!host) {
-    ctx.console.error(`Gateway host not set. Export ${hostEnvKey} or pass --key <env-name> pointing to a set variable.`)
+    ctx.console.error(
+      resolved.message ??
+        `Gateway host not set. Export ${hostEnvKey} or pass --key <env-name> pointing to a set variable.`,
+    )
     ctx.process.exit(1)
     return
   }
@@ -426,7 +432,7 @@ export async function gatewayStatusAction(
     spawn ?? defaultSpawn,
     workspaceTimeoutMs ?? WORKSPACE_PROBE_TIMEOUT_MS,
     undefined,
-    access,
+    sshAccess,
   )
   const result = await reads.compose()
 

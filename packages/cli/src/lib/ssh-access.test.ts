@@ -435,3 +435,69 @@ describe('the default key generator', () => {
     }
   })
 })
+
+describe('openSshAccess: status-only mode (the MCP server)', () => {
+  const request = {app: 'gateway', tier: 'status', command: 'gateway status', staticKey: 'STATIC-KEY-BYTES'} as const
+
+  it('a host whose flag is off is unknown with remediation: no static key, no agent, no key, no request', async () => {
+    const t = deps({flags: CERT_HOSTS, mode: 'status-only'})
+    const outcome = await openSshAccess(request, t.deps)
+    expect(outcome).toMatchObject({ok: false, reason: 'status-only'})
+    expect(!outcome.ok && outcome.message).toContain('infra gateway status')
+    expect(t.keygen.calls).toEqual([])
+    expect(t.store.calls).toEqual([])
+    expect(t.session.calls).toEqual([])
+    expect(readdirSync(base)).toEqual(['home'])
+  })
+
+  it('refuses the operator tier before any helper call, whatever the flag says', async () => {
+    for (const flags of [CERT_HOSTS, ON]) {
+      const t = deps({flags, mode: 'status-only'})
+      const outcome = await openSshAccess({...request, tier: 'operator', command: 'gateway logs'}, t.deps)
+      expect(outcome).toMatchObject({ok: false, reason: 'status-only'})
+      expect(t.session.calls).toEqual([])
+      expect(t.store.calls).toEqual([])
+    }
+  })
+
+  it('does not fall back to the injected deploy key in GitHub Actions', async () => {
+    const env = {...ENV, GITHUB_ACTIONS: 'true'}
+    const t = deps({mode: 'status-only', env, client: {env, home}})
+    const outcome = await openSshAccess(request, t.deps)
+    expect(outcome).toMatchObject({ok: false, reason: 'status-only'})
+    expect(t.keygen.calls).toEqual([])
+  })
+
+  it('with the flag on, signs with the mcp status token and never offers the agent', async () => {
+    writeToken('mcp')
+    const t = deps({mode: 'status-only'})
+    const outcome = await openSshAccess(request, t.deps)
+    if (!outcome.ok) throw new Error(outcome.message)
+    try {
+      expect(outcome.access.mode).toBe('certificate')
+      expect(outcome.access.env.SSH_AUTH_SOCK).toBeUndefined()
+      expect(t.store.calls.map(call => call.path)).toEqual(['ssh/sign/status'])
+      expect(t.session.calls).toEqual([])
+    } finally {
+      outcome.access.cleanup()
+    }
+  })
+
+  it('does not use the workstation token: only that file exists, so the answer is no-status-token naming mcp', async () => {
+    writeToken('workstation')
+    const t = deps({mode: 'status-only'})
+    const outcome = await openSshAccess(request, t.deps)
+    expect(outcome).toMatchObject({ok: false, reason: 'no-status-token'})
+    expect(!outcome.ok && outcome.message).toContain('mcp')
+    expect(t.store.calls).toEqual([])
+    expect(readdirSync(base)).toEqual(['home'])
+  })
+
+  it('direct mode keeps the workstation consumer: an mcp file alone is not read', async () => {
+    writeToken('mcp')
+    const t = deps()
+    const outcome = await openSshAccess({...request, staticKey: undefined}, t.deps)
+    expect(outcome).toMatchObject({ok: false, reason: 'no-status-token'})
+    expect(!outcome.ok && outcome.message).toContain('workstation')
+  })
+})

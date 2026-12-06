@@ -8,7 +8,7 @@ import {join} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
 import {CERT_HOSTS} from './cert-hosts'
-import {fetchStatusSections} from './status-ssh'
+import {fetchStatusSections, resolveStatusHost} from './status-ssh'
 import {FAKE_ORIGIN, fakeSessionStore, fakeStore} from './vault/__fixtures__/fakes'
 import {statusTokenPath, writeStatusToken} from './vault/status-token-file'
 
@@ -35,12 +35,12 @@ afterEach(() => {
   rmSync(base, {recursive: true, force: true})
 })
 
-function writeToken(): void {
+function writeToken(consumer = 'workstation'): void {
   writeStatusToken(
-    statusTokenPath(home, 'workstation'),
+    statusTokenPath(home, consumer),
     {
       version: 1,
-      consumer: 'workstation',
+      consumer,
       origin: FAKE_ORIGIN,
       accessor: 'accessor-0001',
       token: 'hvs.status-token-for-tests-00000001',
@@ -348,5 +348,136 @@ describe('fetchStatusSections: failures of the connection itself', () => {
   it('the default deadline is 20 seconds', async () => {
     const {STATUS_SSH_DEADLINE_MS} = await import('./status-ssh')
     expect(STATUS_SSH_DEADLINE_MS).toBe(20_000)
+  })
+})
+
+function statusOnlyDeps() {
+  const base = deps()
+  return {...base, deps: {...base.deps, access: {...base.deps.access, mode: 'status-only' as const}}}
+}
+
+describe('fetchStatusSections: status-only mode (the MCP server)', () => {
+  it('a host whose flag is off is unavailable (status-only) with remediation: no spawn, no static key', async () => {
+    const t = deps({access: {flags: CERT_HOSTS, env: ENV, mode: 'status-only', client: {env: ENV, home}}})
+    const run = spawnReturning(GATEWAY_OUTPUT)
+    const result = await fetchStatusSections('gateway', HOST, {...t.deps, spawn: run.spawn})
+    expect(result).toMatchObject({kind: 'unavailable', reason: 'status-only'})
+    expect(result.kind === 'unavailable' && result.remediation).toContain('infra gateway status')
+    expect(run.runs).toEqual([])
+  })
+
+  it('with the flag on it reads through the mcp token and a connection with no agent', async () => {
+    writeStatusToken(
+      statusTokenPath(home, 'mcp'),
+      {
+        version: 1,
+        consumer: 'mcp',
+        origin: FAKE_ORIGIN,
+        accessor: 'accessor-0002',
+        token: 'hvs.mcp-status-token-for-tests-000001',
+        issuedAt: new Date(NOW.getTime() - DAY).toISOString(),
+        expiresAt: new Date(NOW.getTime() + 60 * DAY).toISOString(),
+      },
+      {replace: false},
+    )
+    const t = statusOnlyDeps()
+    const run = spawnReturning(GATEWAY_OUTPUT)
+    const result = await fetchStatusSections('gateway', HOST, {...t.deps, spawn: run.spawn})
+    expect(result.kind).toBe('sections')
+    expect(t.store.calls.map(call => call.token)).toEqual(['hvs.mcp-status-token-for-tests-000001'])
+    expect(run.runs[0]?.env).toEqual({PATH: '/usr/bin:/bin', HOME: '/home/op'})
+  })
+})
+
+describe('resolveStatusHost', () => {
+  const hostsRoute = {
+    status: 200,
+    body: {data: {data: {GATEWAY_HOST: 'gateway.hosts.example.test', UMAMI_DOMAIN: 'umami.hosts.example.test'}}},
+  }
+
+  it('an explicit env value wins and the store is never asked', async () => {
+    writeToken()
+    const t = deps()
+    expect(await resolveStatusHost('gateway', 'GATEWAY_HOST', 'env.example.test', t.deps.access)).toEqual({
+      host: 'env.example.test',
+    })
+    expect(t.store.calls).toEqual([])
+  })
+
+  it('flag off: env only, so no value means no host and no store request', async () => {
+    writeToken()
+    const t = deps({access: {flags: CERT_HOSTS, env: ENV, client: {env: ENV, home}}})
+    expect(await resolveStatusHost('gateway', 'GATEWAY_HOST', undefined, t.deps.access)).toEqual({host: undefined})
+    expect(t.store.calls).toEqual([])
+  })
+
+  it('flag on and no env value: the address comes from config/hosts through the status session', async () => {
+    writeToken()
+    const t = deps()
+    t.store.set('GET kv/data/config/hosts', hostsRoute)
+    expect(await resolveStatusHost('gateway', 'GATEWAY_HOST', undefined, t.deps.access)).toEqual({
+      host: 'gateway.hosts.example.test',
+    })
+    expect(t.store.calls.map(call => [call.method, call.path, call.token])).toEqual([
+      ['GET', 'kv/data/config/hosts', 'hvs.status-token-for-tests-00000001'],
+    ])
+    expect(t.session.calls).toEqual([])
+  })
+
+  it('an empty env value counts as unset', async () => {
+    writeToken()
+    const t = deps()
+    t.store.set('GET kv/data/config/hosts', hostsRoute)
+    expect(await resolveStatusHost('gateway', 'GATEWAY_HOST', '', t.deps.access)).toEqual({
+      host: 'gateway.hosts.example.test',
+    })
+  })
+
+  it('a name the store does not list is no host, with nothing guessed', async () => {
+    writeToken()
+    const t = deps()
+    t.store.set('GET kv/data/config/hosts', hostsRoute)
+    expect(await resolveStatusHost('gateway', 'VPN_HOST', undefined, t.deps.access)).toEqual({host: undefined})
+  })
+
+  it('no status token, a refused read and an unreachable store each say why, and never throw', async () => {
+    const none = deps()
+    expect(await resolveStatusHost('gateway', 'GATEWAY_HOST', undefined, none.deps.access)).toMatchObject({
+      host: undefined,
+      message: expect.stringContaining('status token'),
+    })
+    writeToken()
+    const refused = deps()
+    refused.store.set('GET kv/data/config/hosts', {status: 403})
+    expect(await resolveStatusHost('gateway', 'GATEWAY_HOST', undefined, refused.deps.access)).toMatchObject({
+      host: undefined,
+      message: expect.stringContaining('config/hosts'),
+    })
+    const down = deps()
+    down.deps.access.client.fetch = async () => {
+      throw new Error('connection refused')
+    }
+    expect(await resolveStatusHost('gateway', 'GATEWAY_HOST', undefined, down.deps.access)).toMatchObject({
+      host: undefined,
+      message: expect.stringContaining('config/hosts'),
+    })
+  })
+
+  it('status-only mode looks the host up with the mcp token, never the workstation one', async () => {
+    writeToken('workstation')
+    const t = statusOnlyDeps()
+    t.store.set('GET kv/data/config/hosts', hostsRoute)
+    expect(await resolveStatusHost('gateway', 'GATEWAY_HOST', undefined, t.deps.access)).toMatchObject({
+      host: undefined,
+      message: expect.stringContaining('mcp'),
+    })
+    expect(t.store.calls).toEqual([])
+  })
+
+  it('GitHub Actions: no lookup, the env is the only source', async () => {
+    writeToken()
+    const env = {...ENV, GITHUB_ACTIONS: 'true'}
+    const t = deps({access: {flags: ON, env, client: {env, home}}})
+    expect(await resolveStatusHost('gateway', 'GATEWAY_HOST', undefined, t.deps.access)).toEqual({host: undefined})
   })
 })

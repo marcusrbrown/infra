@@ -1,3 +1,4 @@
+import type {AccessMode} from './access-mode'
 import type {CertApp, CertHostFlags} from './cert-hosts'
 import type {ClientDeps, SessionFailureReason, Tier} from './vault/client'
 
@@ -7,6 +8,7 @@ import {join} from 'node:path'
 import {materializeIdentityFile as sharedMaterializeIdentityFile} from '@marcusrbrown/infra-shared/server/droplet-helpers'
 import {STATUS_USER} from '@marcusrbrown/infra-shared/server/status-script'
 
+import {consumerFor} from './access-mode'
 import {CERT_HOSTS, certHostEnabled, loginUserFor} from './cert-hosts'
 import {openSession} from './vault/client'
 import {signCertificate} from './vault/ssh-cert'
@@ -111,6 +113,8 @@ export interface SshAccessDeps {
   root?: string | undefined
   /** A directory the caller owns and removes. The key and certificate go in it, and only they are removed. */
   directory?: string | undefined
+  /** `status-only` (the MCP server): status tier through a certificate or nothing. Default `direct`. See `access-mode.ts`. */
+  mode?: AccessMode | undefined
 }
 
 export interface SshAccess {
@@ -131,7 +135,14 @@ export interface SshAccess {
 }
 
 export type SshAccessFailure =
-  SessionFailureReason | 'denied' | 'unreachable' | 'unexpected' | 'invalid-key' | 'keygen-failed' | 'directory'
+  | SessionFailureReason
+  | 'status-only'
+  | 'denied'
+  | 'unreachable'
+  | 'unexpected'
+  | 'invalid-key'
+  | 'keygen-failed'
+  | 'directory'
 
 export type SshAccessOutcome = {ok: true; access: SshAccess} | {ok: false; reason: SshAccessFailure; message: string}
 
@@ -172,6 +183,11 @@ function staticAccess(request: SshAccessRequest, env: Record<string, string | un
   }
 }
 
+/** What the MCP server says when it must not use a static key, the agent or the operator tier. */
+function statusOnlyMessage(request: SshAccessRequest, why: string): string {
+  return `unknown: this host ${why}, and the MCP server uses certificates from the status token only: never a static key or an ssh agent. Run \`infra ${request.command}\` from a terminal.`
+}
+
 const DENIED_MESSAGE: Record<Tier, string> = {
   status:
     'The store refused to sign a status certificate (HTTP 403): the status token has expired or been revoked. Issue a new one with `infra auth status-token issue`.',
@@ -181,7 +197,14 @@ const DENIED_MESSAGE: Record<Tier, string> = {
 
 export async function openSshAccess(request: SshAccessRequest, deps: SshAccessDeps = {}): Promise<SshAccessOutcome> {
   const env = deps.env ?? process.env
+  const statusOnly = deps.mode === 'status-only'
+  if (statusOnly && request.tier !== 'status') {
+    return {ok: false, reason: 'status-only', message: statusOnlyMessage(request, 'needs the operator tier')}
+  }
   if (!certHostEnabled(request.app, deps.flags ?? CERT_HOSTS)) {
+    if (statusOnly) {
+      return {ok: false, reason: 'status-only', message: statusOnlyMessage(request, 'has not moved to certificate SSH')}
+    }
     return {ok: true, access: staticAccess(request, env)}
   }
 
@@ -191,13 +214,20 @@ export async function openSshAccess(request: SshAccessRequest, deps: SshAccessDe
       tier: request.tier,
       command: request.command,
       ...(request.target === undefined ? {} : {target: request.target}),
-      ...(request.consumer === undefined ? {} : {consumer: request.consumer}),
+      ...((request.consumer ?? consumerFor(deps.mode)) === undefined
+        ? {}
+        : {consumer: request.consumer ?? consumerFor(deps.mode)}),
     },
     clientDeps,
   )
   if (!opened.ok) return {ok: false, reason: opened.reason, message: opened.message}
   // Actions has no helper and no store: the injected deploy key is the connection, as it is today.
-  if (opened.session.kind === 'actions') return {ok: true, access: staticAccess(request, env)}
+  if (opened.session.kind === 'actions') {
+    if (statusOnly) {
+      return {ok: false, reason: 'status-only', message: statusOnlyMessage(request, 'has no status token here')}
+    }
+    return {ok: true, access: staticAccess(request, env)}
+  }
   const {session} = opened
 
   const owned = deps.directory === undefined

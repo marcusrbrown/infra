@@ -2,11 +2,11 @@ import type {goke} from 'goke'
 import type {ActionCtx} from '../../lib/action-ctx'
 import type {AppCollection} from '../../status/collect'
 import {z} from 'zod'
-
+import {withAccessMode} from '../../lib/access-mode'
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {redactHost} from '../../lib/redact'
 import {buildIdentityArgs, type SshAccessDeps} from '../../lib/ssh-identity'
-import {fetchStatusSections} from '../../lib/status-ssh'
+import {fetchStatusSections, resolveStatusHost} from '../../lib/status-ssh'
 import {composeObservation, observe, servicesFact} from '../../status/collect'
 import {declaredObservation} from '../../status/declared'
 import {validateDashboardHost} from './host'
@@ -233,12 +233,15 @@ export async function dashboardStatusAction(
   spawn?: SpawnFn,
   access?: SshAccessDeps,
 ): Promise<void> {
+  const sshAccess = withAccessMode(ctx, access)
   const hostEnvKey = options.key ?? 'DASHBOARD_DOMAIN'
-  const host = process.env[hostEnvKey]
+  const resolved = await resolveStatusHost('dashboard', hostEnvKey, process.env[hostEnvKey], sshAccess)
+  const host = resolved.host
 
   if (!host) {
     ctx.console.error(
-      'Dashboard host not set. Export DASHBOARD_DOMAIN or pass --key <env-name> pointing to a set variable.',
+      resolved.message ??
+        'Dashboard host not set. Export DASHBOARD_DOMAIN or pass --key <env-name> pointing to a set variable.',
     )
     ctx.process.exit(1)
     return
@@ -250,7 +253,7 @@ export async function dashboardStatusAction(
   let result: DashboardStatusResult
 
   try {
-    result = await getDashboardComposeStatus(host, spawn, undefined, access)
+    result = await getDashboardComposeStatus(host, spawn, undefined, sshAccess)
   } catch (error) {
     ctx.console.error(`Error: ${error instanceof Error ? error.message : String(error)}`)
     ctx.process.exit(1)

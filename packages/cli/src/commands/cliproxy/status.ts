@@ -17,6 +17,7 @@ import privacySnapshotJson from '@marcusrbrown/infra-shared/opencode-go/privacy-
 import openCodeGoSettingsJson from '@marcusrbrown/infra-shared/opencode-go/settings.json'
 import {z} from 'zod'
 
+import {accessModeOf, withAccessMode} from '../../lib/access-mode'
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {redactHost} from '../../lib/redact'
 import {buildIdentityArgs, type SshAccessDeps} from '../../lib/ssh-identity'
@@ -1275,6 +1276,9 @@ export async function cliproxyStatusAction(
   access?: SshAccessDeps,
 ): Promise<void> {
   let errorCount = 0
+  // The MCP server never uses a proxy credential or a static key: those checks are unknown (see lib/access-mode.ts).
+  const statusOnly = accessModeOf(ctx) === 'status-only'
+  const sshAccess = withAccessMode(ctx, access)
   try {
     const verbose = options.verbose === true
     const baseUrl = stripTrailingSlash(options.url ?? process.env.CLIPROXY_URL ?? DEFAULT_CLIPROXY_URL)
@@ -1287,11 +1291,15 @@ export async function cliproxyStatusAction(
 
     // An explicit --key is always honored (operator knows what they're doing).
     // An ambient env key is only forwarded when the resolved baseUrl is trusted.
-    const managementKey = options.key ?? (urlIsExplicitlyOverridden ? undefined : process.env.CLIPROXY_MANAGEMENT_KEY)
+    const managementKey = statusOnly
+      ? undefined
+      : (options.key ?? (urlIsExplicitlyOverridden ? undefined : process.env.CLIPROXY_MANAGEMENT_KEY))
 
     // Provider (downstream) API key for the upstream provider-auth probe.
     // Same trusted-URL guard: ambient CLIPROXY_API_KEY only follows to the trusted URL.
-    const providerKey = options.apiKey ?? (urlIsExplicitlyOverridden ? undefined : process.env.CLIPROXY_API_KEY)
+    const providerKey = statusOnly
+      ? undefined
+      : (options.apiKey ?? (urlIsExplicitlyOverridden ? undefined : process.env.CLIPROXY_API_KEY))
 
     ctx.console.log('CLIProxyAPI status')
     ctx.console.log('')
@@ -1299,7 +1307,7 @@ export async function cliproxyStatusAction(
     const host = new URL(baseUrl).hostname
     const runningCheck = urlIsExplicitlyOverridden
       ? Promise.resolve(getRunningVersionNotChecked(host))
-      : checkRunningVersion(host, spawn, access)
+      : checkRunningVersion(host, spawn, sshAccess)
     const [httpResult, runningResult] = await Promise.all([
       checkHttpReachability(`${baseUrl}/healthz`, verbose),
       runningCheck,
@@ -1314,8 +1322,9 @@ export async function cliproxyStatusAction(
       results.push({
         title: 'Management checks',
         level: 'warning',
-        summary:
-          'CLIPROXY_MANAGEMENT_KEY is not set. Skipping usage stats and version checks. Provide --key or set env var.',
+        summary: statusOnly
+          ? `unknown: ${MANAGEMENT_UNKNOWN_REMEDIATION}`
+          : 'CLIPROXY_MANAGEMENT_KEY is not set. Skipping usage stats and version checks. Provide --key or set env var.',
       })
     } else if (mgmt.kind === 'auth-failure') {
       results.push(mgmt.result)
@@ -1342,7 +1351,9 @@ export async function cliproxyStatusAction(
       results.push({
         title: 'Upstream provider auth',
         level: 'warning',
-        summary: 'CLIPROXY_API_KEY not set — skipping upstream provider probe.',
+        summary: statusOnly
+          ? 'unknown: the upstream provider probe needs the CLIProxyAPI API key, which only the operator tier holds. Run `infra cliproxy status` from a terminal.'
+          : 'CLIPROXY_API_KEY not set — skipping upstream provider probe.',
       })
     }
 

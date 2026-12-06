@@ -1,6 +1,8 @@
 import type {goke} from 'goke'
 
 import type {ActionCtx} from '../lib/action-ctx'
+import type {CertApp} from '../lib/cert-hosts'
+import type {SshAccessDeps} from '../lib/ssh-identity'
 import type {AppCollection} from '../status/collect'
 import type {CollectorOutcome, ProbeOutcome} from '../status/declared'
 import type {FetchLike} from '../status/github-api'
@@ -10,6 +12,8 @@ import type {ProbeOptions, PublicProbeResult} from '../status/public-probes'
 
 import {homedir} from 'node:os'
 import {z} from 'zod'
+import {accessModeOf, consumerFor, withAccessMode} from '../lib/access-mode'
+import {resolveStatusHost} from '../lib/status-ssh'
 import {DEFAULT_CONSUMER, expiryWarning, readStatusToken, statusTokenPath} from '../lib/vault/status-token-file'
 import {assembleAppStatus, toProbeOutcome, worstResult} from '../status/declared'
 import {NEWER_AT_GATE_REASON, readDeployStates} from '../status/deploy-state'
@@ -40,13 +44,25 @@ export type PublicProbeMap = Partial<Record<AppId, (options?: ProbeOptions) => P
  */
 export interface StatusDependencies extends GithubReaders {
   getKeewebStatusSummary: (signal?: AbortSignal) => Promise<AppCollection>
-  getCliproxyStatusSummary: (baseUrl: string, key: string, signal?: AbortSignal) => Promise<AppCollection>
-  getGatewayStatusSummary: (host: string, signal?: AbortSignal) => Promise<AppCollection>
-  getUmamiStatusSummary: (host: string, signal?: AbortSignal) => Promise<AppCollection>
-  getDashboardStatusSummary: (host: string, signal?: AbortSignal) => Promise<AppCollection>
-  getVpnStatusSummary: (host: string, signal?: AbortSignal) => Promise<AppCollection>
-  getTracesStatusSummary: (host: string, signal?: AbortSignal) => Promise<AppCollection>
+  getCliproxyStatusSummary: (
+    baseUrl: string,
+    key: string,
+    signal?: AbortSignal,
+    access?: SshAccessDeps,
+  ) => Promise<AppCollection>
+  getGatewayStatusSummary: (host: string, signal?: AbortSignal, access?: SshAccessDeps) => Promise<AppCollection>
+  getUmamiStatusSummary: (host: string, signal?: AbortSignal, access?: SshAccessDeps) => Promise<AppCollection>
+  getDashboardStatusSummary: (host: string, signal?: AbortSignal, access?: SshAccessDeps) => Promise<AppCollection>
+  getVpnStatusSummary: (host: string, signal?: AbortSignal, access?: SshAccessDeps) => Promise<AppCollection>
+  getTracesStatusSummary: (host: string, signal?: AbortSignal, access?: SshAccessDeps) => Promise<AppCollection>
   publicProbes: PublicProbeMap
+  /** Where a host comes from when its env value is unset (the store's config/hosts, on the certificate path). */
+  resolveHost?: (
+    app: CertApp,
+    envKey: string,
+    envValue: string | undefined,
+    access?: SshAccessDeps,
+  ) => Promise<{host: string | undefined; message?: string}>
   /** A line for a status token near the end of its life, or nothing. Defaults to reading the token file. */
   statusTokenWarning?: (now: Date) => string | undefined
   /** Transport for the GitHub readers; defaults to the global `fetch`. */
@@ -75,12 +91,13 @@ export const COLLECTOR_DEADLINE_MS = 30_000
 
 const defaultDependencies: StatusDependencies = {
   getKeewebStatusSummary,
-  getCliproxyStatusSummary: (baseUrl, key, signal) => getCliproxyStatusSummary(baseUrl, key, undefined, signal),
-  getGatewayStatusSummary: (host, signal) => getGatewayStatusSummary(host, undefined, signal),
-  getUmamiStatusSummary: (host, signal) => getUmamiStatusSummary(host, undefined, signal),
-  getDashboardStatusSummary: (host, signal) => getDashboardStatusSummary(host, undefined, signal),
-  getVpnStatusSummary: (host, signal) => getVpnStatusSummary(host, undefined, signal),
-  getTracesStatusSummary: (host, signal) => getTracesStatusSummary(host, undefined, signal),
+  getCliproxyStatusSummary: (baseUrl, key, signal, access) =>
+    getCliproxyStatusSummary(baseUrl, key, undefined, signal, access),
+  getGatewayStatusSummary: (host, signal, access) => getGatewayStatusSummary(host, undefined, signal, access),
+  getUmamiStatusSummary: (host, signal, access) => getUmamiStatusSummary(host, undefined, signal, access),
+  getDashboardStatusSummary: (host, signal, access) => getDashboardStatusSummary(host, undefined, signal, access),
+  getVpnStatusSummary: (host, signal, access) => getVpnStatusSummary(host, undefined, signal, access),
+  getTracesStatusSummary: (host, signal, access) => getTracesStatusSummary(host, undefined, signal, access),
   publicProbes: PUBLIC_PROBES,
   readDeployStates,
   readMonitorState,
@@ -126,8 +143,12 @@ type Collector =
 
 const TIMED_OUT = Symbol('collector-timed-out')
 
-function hostCollector(host: string, run: (host: string, signal: AbortSignal) => Promise<AppCollection>): Collector {
-  return host === '' ? {kind: 'missing-config'} : {kind: 'run', run: signal => run(host, signal)}
+function hostCollector(
+  host: string,
+  run: (host: string, signal: AbortSignal, access?: SshAccessDeps) => Promise<AppCollection>,
+  access?: SshAccessDeps,
+): Collector {
+  return host === '' ? {kind: 'missing-config'} : {kind: 'run', run: signal => run(host, signal, access)}
 }
 
 /**
@@ -255,24 +276,32 @@ export async function unifiedStatusAction(
   // The status tier holds no CLIProxyAPI management key: those checks report `unknown`, and run in full only through
   // `infra cliproxy status` in the operator tier.
   const cliproxyKey = ''
-  const gatewayHost = process.env.GATEWAY_HOST ?? ''
-  const umamiHost = process.env.UMAMI_DOMAIN ?? ''
-  const dashboardHost = process.env.DASHBOARD_DOMAIN ?? ''
+  // The MCP server's tool call is status-only: certificates from the `mcp` status token, or `unknown`. A direct call
+  // passes no access deps at all, so it is exactly what it was.
+  const access = withAccessMode(ctx, undefined as SshAccessDeps | undefined)
+  const resolveHost = dependencies.resolveHost ?? resolveStatusHost
+  // An unset host on the certificate path comes from the store's config/hosts. The VPN address is a secret and is not in
+  // it, so that one stays env only.
+  const hostFor = async (app: CertApp, envKey: string): Promise<string> =>
+    (await resolveHost(app, envKey, process.env[envKey], access)).host ?? ''
+  const gatewayHost = await hostFor('gateway', 'GATEWAY_HOST')
+  const umamiHost = await hostFor('umami', 'UMAMI_DOMAIN')
+  const dashboardHost = await hostFor('dashboard', 'DASHBOARD_DOMAIN')
   const vpnHost = process.env.VPN_HOST ?? ''
-  const tracesHost = process.env.TRACES_HOST ?? ''
+  const tracesHost = await hostFor('traces', 'TRACES_HOST')
 
   const collectors: Record<AppId, Collector> = {
     keeweb: {kind: 'run', run: signal => dependencies.getKeewebStatusSummary(signal)},
     cliproxy: {
       kind: 'run',
-      run: signal => dependencies.getCliproxyStatusSummary(cliproxyBaseUrl, cliproxyKey, signal),
+      run: signal => dependencies.getCliproxyStatusSummary(cliproxyBaseUrl, cliproxyKey, signal, access),
     },
-    gateway: hostCollector(gatewayHost, dependencies.getGatewayStatusSummary),
-    umami: hostCollector(umamiHost, dependencies.getUmamiStatusSummary),
-    dashboard: hostCollector(dashboardHost, dependencies.getDashboardStatusSummary),
-    vpn: hostCollector(vpnHost, dependencies.getVpnStatusSummary),
+    gateway: hostCollector(gatewayHost, dependencies.getGatewayStatusSummary, access),
+    umami: hostCollector(umamiHost, dependencies.getUmamiStatusSummary, access),
+    dashboard: hostCollector(dashboardHost, dependencies.getDashboardStatusSummary, access),
+    vpn: hostCollector(vpnHost, dependencies.getVpnStatusSummary, access),
     broker: {kind: 'none'},
-    traces: hostCollector(tracesHost, dependencies.getTracesStatusSummary),
+    traces: hostCollector(tracesHost, dependencies.getTracesStatusSummary, access),
     // Everything the store shows is public: no SSH collector, no token.
     vault: {kind: 'none'},
   }
@@ -311,9 +340,10 @@ export async function unifiedStatusAction(
   )
 
   // A warning goes to stderr in both modes, so stdout stays the table or the one JSON document.
-  const warning = (dependencies.statusTokenWarning ?? (now => readStatusTokenWarning(homedir(), now)))(
-    dependencies.now(),
-  )
+  const warning = (
+    dependencies.statusTokenWarning ??
+    (now => readStatusTokenWarning(homedir(), now, consumerFor(accessModeOf(ctx)) ?? DEFAULT_CONSUMER))
+  )(dependencies.now())
 
   if (json) {
     const envelope: StatusEnvelope = {

@@ -3,6 +3,8 @@ import type {ActionCtx} from '../../lib/action-ctx'
 import {requestJson} from '@marcusrbrown/infra-shared/cliproxy/management'
 import {z} from 'zod'
 
+import {accessModeOf} from '../../lib/access-mode'
+
 declare const process: {
   env: Record<string, string | undefined>
 }
@@ -174,11 +176,16 @@ export async function cliproxyModelsAction(options: ModelsOptions, ctx: ActionCt
 
     // An explicit --key is always honored (operator knows what they're doing).
     // An ambient env key is only forwarded when the resolved baseUrl is trusted.
-    const key = options.key ?? (urlIsExplicitlyOverridden ? undefined : process.env.CLIPROXY_API_KEY)
+    // The MCP server ignores every proxy credential, an explicit one included (see lib/access-mode.ts).
+    const key =
+      accessModeOf(ctx) === 'status-only'
+        ? undefined
+        : (options.key ?? (urlIsExplicitlyOverridden ? undefined : process.env.CLIPROXY_API_KEY))
 
     if (!key) {
       // An explicitly untrusted URL withholds the ambient key on purpose: that is a refusal, not an unknown.
-      if (urlIsExplicitlyOverridden) throw new Error('No API key. Provide --key or set CLIPROXY_API_KEY.')
+      if (urlIsExplicitlyOverridden && accessModeOf(ctx) !== 'status-only')
+        throw new Error('No API key. Provide --key or set CLIPROXY_API_KEY.')
 
       // The status tier (the MCP server, which loads no `.env`) holds no API key: only the operator tier does. The
       // answer is `unknown` with the way to get the real one. No session is opened and nothing is requested.

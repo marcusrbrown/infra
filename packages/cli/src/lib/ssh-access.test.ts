@@ -163,7 +163,9 @@ describe('openSshAccess: a host whose flag is on, status tier', () => {
     if (!outcome.ok) throw new Error(outcome.message)
     const {access} = outcome
     try {
-      const [flag, keyPath, o1, certOption, o2, only, o3, agent] = access.args
+      const [noConfig, devNull, flag, keyPath, o1, certOption, o2, only, o3, agent] = access.args
+      // The user's ssh config is never read: only the issued key and certificate can be offered.
+      expect([noConfig, devNull]).toEqual(['-F', '/dev/null'])
       expect([flag, o1, o2, only, o3, agent]).toEqual([
         '-i',
         '-o',

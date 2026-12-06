@@ -118,7 +118,8 @@ export interface SshAccess {
   /** The login user: the host's own user, or `infra-status`. */
   user: string
   /**
-   * What a single connection passes: the identity, then `-o ControlMaster=no -o ControlPath=none` for a certificate. The
+   * What a single connection passes: `-F /dev/null`, the identity, then `-o ControlMaster=no -o ControlPath=none` for a
+   * certificate. The
    * operator's own ssh config may say `ControlMaster auto`, and ssh takes the first value it gets, so a certificate
    * connection must not leave it open: it could ride a master that a static key or another tier opened (the
    * certificate is then never presented), and a master it opened itself outlives the certificate and revoke-all.
@@ -126,7 +127,7 @@ export interface SshAccess {
    */
   args: string[]
   /**
-   * The identity alone. A command that reuses one connection for many calls names its own `ControlPath` in a private
+   * The identity alone (with `-F /dev/null`). A command that reuses one connection for many calls names its own `ControlPath` in a private
    * directory and uses this, so it never carries `ControlPath=none`. Same as `args` for a static host.
    */
   identityArgs: string[]
@@ -145,6 +146,13 @@ export type SshAccessFailure =
   SessionFailureReason | 'denied' | 'unreachable' | 'unexpected' | 'invalid-key' | 'keygen-failed' | 'directory'
 
 export type SshAccessOutcome = {ok: true; access: SshAccess} | {ok: false; reason: SshAccessFailure; message: string}
+
+/**
+ * The user's ssh config is never read: a certificate connection offers the issued identity and nothing else. Without this
+ * a user's `IdentityFile` and `CertificateFile` lines (or a `Host` block that names another key, a `User`, a
+ * `ControlPath`) join the issued ones. With `-i`, ssh adds no default identity of its own.
+ */
+export const NO_USER_CONFIG_ARGS = ['-F', '/dev/null'] as const
 
 /** One connection, no master: whatever the operator's ssh config says. */
 export const NO_MULTIPLEX_ARGS = ['-o', 'ControlMaster=no', '-o', 'ControlPath=none'] as const
@@ -276,6 +284,7 @@ export async function openSshAccess(request: SshAccessRequest, deps: SshAccessDe
   }
 
   const identityArgs = [
+    ...NO_USER_CONFIG_ARGS,
     '-i',
     keyPath,
     '-o',

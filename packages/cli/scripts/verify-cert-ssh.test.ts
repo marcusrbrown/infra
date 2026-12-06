@@ -31,9 +31,6 @@ const target: Target = {
 /** What a step would send to the host, flattened: the ssh argument that is the remote command, and stdin. */
 const remoteCommands = (steps: Step[]): string[] =>
   steps.flatMap(step => (step.remote === undefined ? [] : [step.remote]))
-const everything = (steps: Step[]): string =>
-  steps.map(step => `${step.argv.join(' ')}\n${step.stdin ?? ''}`).join('\n')
-
 describe('parseArgs', () => {
   it('reads a command, valued options and flags', () => {
     expect(parseArgs(['apply', '--host', 'h.example.test', '--plan', '--host-type', 'umami'])).toEqual({
@@ -104,7 +101,13 @@ describe('every step: the host, the keys and the remote text', () => {
   })
 
   it('has no redirect to a device file, whatever the step, in anything sent to the host', () => {
-    expect(everything(all())).not.toMatch(/\/dev\//)
+    // `-F /dev/null` is a local ssh option that names the empty config. What is sent to the host is the remote command
+    // and stdin, and neither may mention a device file.
+    const sent = all()
+      .map(step => `${step.remote ?? ''}\n${step.stdin ?? ''}`)
+      .join('\n')
+    expect(sent).not.toMatch(/\/dev\//)
+    for (const step of all()) expect(step.argv.slice(1, 3)).toEqual(['-F', '/dev/null'])
   })
 
   it('sends no deletion, move, permission change or write from a check step', () => {

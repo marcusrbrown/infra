@@ -164,8 +164,10 @@ describe('droplet-helpers', () => {
         identityFile: '/tmp/x/id',
         certificateFile: '/tmp/x/id-cert.pub',
       })
-      expect(result.slice(0, 10)).toEqual([
+      expect(result.slice(0, 12)).toEqual([
         'ssh',
+        '-F',
+        '/dev/null',
         '-i',
         '/tmp/x/id',
         '-o',
@@ -196,6 +198,11 @@ describe('droplet-helpers', () => {
         expect(argv).not.toContain('ControlPath=none')
         expect(argv).not.toContain('ControlMaster=no')
       }
+    })
+
+    it('a plain key call (no certificate) keeps the user config: no -F', () => {
+      expect(ssh('1.2.3.4', 'x', 'root', {identityFile: '/tmp/k'})).not.toContain('-F')
+      expect(scp('1.2.3.4', '/a', '/b', 'root', {identityFile: '/tmp/k'})).not.toContain('-F')
     })
 
     it('a plain key call (no certificate) gets no Control option from this builder, as before', () => {
@@ -296,8 +303,10 @@ describe('droplet-helpers', () => {
         identityFile: '/tmp/x/id',
         certificateFile: '/tmp/x/id-cert.pub',
       })
-      expect(result.slice(0, 9)).toEqual([
+      expect(result.slice(0, 11)).toEqual([
         'scp',
+        '-F',
+        '/dev/null',
         '-i',
         '/tmp/x/id',
         '-o',

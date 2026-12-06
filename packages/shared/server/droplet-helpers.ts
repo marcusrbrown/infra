@@ -56,7 +56,10 @@ function controlFlags(opts: SshExecOptions | undefined): string[] {
 function identityFlags(opts?: SshCommandOptions): string[] {
   if (!opts?.identityFile) return []
   if (opts.certificateFile) {
+    // `-F /dev/null`: the user's ssh config is not read, so only the issued key and certificate can be offered.
     return [
+      '-F',
+      '/dev/null',
       '-i',
       opts.identityFile,
       '-o',

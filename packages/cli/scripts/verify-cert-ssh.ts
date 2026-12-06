@@ -117,6 +117,9 @@ function sshBase(target: Target): string[] {
   validateHost(target.host)
   return [
     'ssh',
+    // The operator's ssh config is never read: a step offers its own identity and nothing the config adds.
+    '-F',
+    '/dev/null',
     '-o',
     'BatchMode=yes',
     '-o',

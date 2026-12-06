@@ -1,11 +1,11 @@
 import {Buffer} from 'node:buffer'
-import {existsSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
+import {existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {dirname, join} from 'node:path'
 
+import {scp, ssh} from '@marcusrbrown/infra-shared/server/droplet-helpers'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
-
-import {planOperatorForward, planStatus} from '../../scripts/verify-cert-ssh'
+import {planApply, planOperatorForward, planStatus} from '../../scripts/verify-cert-ssh'
 import {certFixture, recordingSpawn, statusScriptOutput} from '../lib/__fixtures__/cert-access'
 import {fetchStatusSections} from '../lib/status-ssh'
 import {streamBrokerLogs} from './broker/logs'
@@ -41,7 +41,15 @@ function optionCount(argv: readonly string[], option: string): number {
   return argv.filter((arg, index) => arg === option && argv[index - 1] === '-o').length
 }
 
+/** `-F /dev/null`: the user's ssh config is never read, so only the issued identity can be offered. */
+function expectNoUserConfig(argv: readonly string[]): void {
+  const at = argv.flatMap((arg, index) => (arg === '-F' ? [index] : []))
+  expect(at).toHaveLength(1)
+  expect(argv[(at[0] ?? 0) + 1]).toBe('/dev/null')
+}
+
 function expectNoMultiplex(argv: readonly string[]): void {
+  expectNoUserConfig(argv)
   expect(optionCount(argv, 'ControlMaster=no')).toBe(1)
   expect(optionCount(argv, 'ControlPath=none')).toBe(1)
   expect(argv.some(arg => arg.startsWith('ControlPath=') && arg !== 'ControlPath=none')).toBe(false)
@@ -203,6 +211,7 @@ describe('the commands that reuse one connection keep it private, short and clos
       )
       expect(calls).toHaveLength(2)
       for (const call of calls) {
+        expectNoUserConfig(call.argv)
         expect(call.argv).toContain('ControlMaster=auto')
         expect(call.argv).toContain(`ControlPath=${controlPath}`)
         expect(call.argv).not.toContain('ControlPath=none')
@@ -289,6 +298,7 @@ describe('the commands that reuse one connection keep it private, short and clos
       const socket = (path ?? '').slice('ControlPath='.length)
       expect(socket.startsWith('/tmp/gw-')).toBe(true)
       expect(Buffer.byteLength(socket) + 20).toBeLessThan(104)
+      for (const call of remote.filter(entry => !entry.argv.includes('-O'))) expectNoUserConfig(call.argv)
       for (const call of remote) {
         expect(call.argv).not.toContain('ControlPath=none')
         expect(call.argv).not.toContain('ControlMaster=no')
@@ -328,6 +338,7 @@ describe('the seam hands out both argument sets', () => {
         ])
         expect(opened.access.identityArgs).not.toContain('ControlPath=none')
         expect(opened.access.identityArgs).toContain('IdentityAgent=none')
+        expectNoUserConfig(opened.access.identityArgs)
       } finally {
         opened.access.cleanup()
       }
@@ -364,18 +375,59 @@ describe('the seam hands out both argument sets', () => {
  */
 const HAS_SSH = Bun.which('ssh') !== null
 
-function effective(argv: readonly string[], config: string): Record<string, string> {
+/** The key and certificate a call was handed: the `-i` file and the `CertificateFile=` option. */
+function issued(argv: readonly string[]): {key: string; cert: string} {
+  return {
+    key: argv[argv.indexOf('-i') + 1] ?? '',
+    cert: argv.find(arg => arg.startsWith('CertificateFile='))?.slice('CertificateFile='.length) ?? '',
+  }
+}
+
+/**
+ * `ssh -G` drops an identity file it cannot read, and a command's own key directory is gone when the command returns.
+ * So the files an argv names are put back for the length of the check, and taken away again.
+ */
+function withFiles<T>(argv: readonly string[], run: () => T): T {
+  const {key, cert} = issued(argv)
+  const made: string[] = []
+  const madeDirs: string[] = []
+  for (const path of [key, cert]) {
+    if (path === '' || existsSync(path)) continue
+    if (!existsSync(dirname(path))) {
+      mkdirSync(dirname(path), {recursive: true, mode: 0o700})
+      madeDirs.push(dirname(path))
+    }
+    writeFileSync(path, '', {mode: 0o600})
+    made.push(path)
+  }
+  try {
+    return run()
+  } finally {
+    for (const path of made) rmSync(path, {force: true})
+    for (const dir of madeDirs) rmSync(dir, {recursive: true, force: true})
+  }
+}
+
+function effectiveAll(argv: readonly string[], config: string): Record<string, string[]> {
+  return withFiles(argv, () => effectiveAllNow(argv, config))
+}
+
+function effectiveAllNow(argv: readonly string[], config: string): Record<string, string[]> {
   // `ssh <options> user@host <remote command>`: keep the options and the destination, drop the remote command.
   const destination = argv.findIndex(arg => /^[\w-]+@[\w.-]+$/.test(arg))
   const kept = argv.slice(1, destination + 1)
   const run = Bun.spawnSync(['ssh', '-F', config, '-G', ...kept], {env: {PATH: process.env.PATH ?? '/usr/bin:/bin'}})
   expect(run.exitCode).toBe(0)
-  const out: Record<string, string> = {}
+  const out: Record<string, string[]> = {}
   for (const line of run.stdout.toString().split('\n')) {
     const [key, ...rest] = line.split(' ')
-    if (key !== undefined && key !== '' && !(key in out)) out[key] = rest.join(' ')
+    if (key !== undefined && key !== '') (out[key] ??= []).push(rest.join(' '))
   }
   return out
+}
+
+function effective(argv: readonly string[], config: string): Record<string, string> {
+  return Object.fromEntries(Object.entries(effectiveAll(argv, config)).map(([key, values]) => [key, values[0] ?? '']))
 }
 
 describe.skipIf(!HAS_SSH)('against the operator ssh config (Host * / ControlMaster auto / ControlPersist yes)', () => {
@@ -386,7 +438,16 @@ describe.skipIf(!HAS_SSH)('against the operator ssh config (Host * / ControlMast
     config = join(work, 'ssh_config')
     writeFileSync(
       config,
-      `Host *\n  ControlMaster auto\n  ControlPath ${work}/sockets/%r@%h-%p\n  ControlPersist yes\n`,
+      [
+        'Host *',
+        '  ControlMaster auto',
+        `  ControlPath ${work}/sockets/%r@%h-%p`,
+        '  ControlPersist yes',
+        `  IdentityFile ${work}/user-key`,
+        `  CertificateFile ${work}/user-key-cert.pub`,
+        '  User someone-else',
+        '',
+      ].join('\n'),
     )
   })
   afterEach(() => {
@@ -453,6 +514,132 @@ describe.skipIf(!HAS_SSH)('against the operator ssh config (Host * / ControlMast
     }
   })
 
+  it('sanity: without -F /dev/null the config does add its own IdentityFile and CertificateFile', () => {
+    const resolved = effectiveAll(['ssh', '-i', `${work}/issued`, 'root@host.example.test', 'true'], config)
+    expect(resolved.identityfile).toEqual([`${work}/issued`, `${work}/user-key`])
+    expect(resolved.certificatefile).toEqual([`${work}/user-key-cert.pub`])
+  })
+
+  it('a status-tier connection offers only the issued identity and certificate, not the config’s', async () => {
+    const fixture = certFixture('umami')
+    try {
+      const spawn = recordingSpawn(statusScriptOutput('umami', {compose: '{"Name":"x","State":"running"}'}))
+      await fetchStatusSections('umami', HOST, {spawn: spawn.spawn, access: fixture.access})
+      const argv = spawn.calls[0]?.argv ?? []
+      const resolved = effectiveAll(argv, config)
+      expect(resolved.identityfile).toEqual([issued(argv).key])
+      expect(resolved.certificatefile).toEqual([issued(argv).cert])
+      // The config's `User` is ignored too: the destination in the argv is the account.
+      expect(resolved.user).toEqual(['infra-status'])
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('an operator-tier connection offers only the issued identity and certificate', async () => {
+    const fixture = certFixture('gateway')
+    try {
+      const spawn = recordingSpawn('')
+      await streamGatewayLogs(
+        {host: HOST, service: 'gateway', tail: 5, allowCi: false},
+        spawn.spawn as never,
+        quiet,
+        quiet,
+        fixture.access,
+      )
+      const argv = spawn.calls[0]?.argv ?? []
+      const resolved = effectiveAll(argv, config)
+      expect(resolved.identityfile).toEqual([issued(argv).key])
+      expect(resolved.certificatefile).toEqual([issued(argv).cert])
+      expect(resolved.user).toEqual(['root'])
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('a traces session offers only the issued identity, and still uses its own master and socket', async () => {
+    const fixture = certFixture('traces')
+    try {
+      const {spawn, calls} = tracesSpawn(() => ({}))
+      let socket = ''
+      await withRemoteSession(
+        spawn,
+        async session => {
+          socket = session.controlPath
+          await runRemote(HOST, 'one', {spawn, session})
+        },
+        {access: fixture.access, command: 'traces sender list'},
+      )
+      const argv = calls[0]?.argv ?? []
+      const resolved = effectiveAll(argv, config)
+      expect(resolved.identityfile).toEqual([issued(argv).key])
+      expect(resolved.certificatefile).toEqual([issued(argv).cert])
+      expect(resolved.controlmaster).toEqual(['auto'])
+      expect(resolved.controlpath).toEqual([socket])
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('the shared ssh and scp builders offer only the issued identity when a certificate is set', () => {
+    const cert = {identityFile: `${work}/issued`, certificateFile: `${work}/issued-cert.pub`}
+    const sshArgv = ssh('203.0.113.7', 'true', 'root', cert)
+    // `scp` has no `-G`: the options it passes before the paths are the ones ssh gets, so they are checked as ssh options.
+    const scpArgv = scp('203.0.113.7', 'local-file', 'remote-file', 'root', cert)
+    for (const argv of [sshArgv, scpArgv]) expectNoUserConfig(argv)
+    const scpOptions = scpArgv.slice(1, scpArgv.indexOf('local-file'))
+    for (const options of [sshArgv.slice(1, sshArgv.indexOf('root@203.0.113.7')), scpOptions]) {
+      const resolved = effectiveAll(['ssh', ...options, 'root@203.0.113.7'], config)
+      expect(resolved.identityfile).toEqual([`${work}/issued`])
+      expect(resolved.certificatefile).toEqual([`${work}/issued-cert.pub`])
+    }
+  })
+
+  it('the flag-off static path still honours the user config, as before (no -F, the config IdentityFile is offered)', async () => {
+    const fixture = certFixture('gateway', {flagOff: true})
+    const saved = process.env.GATEWAY_SSH_KEY
+    process.env.GATEWAY_SSH_KEY = '-----BEGIN OPENSSH PRIVATE KEY-----\nstatic\n-----END OPENSSH PRIVATE KEY-----\n'
+    try {
+      const spawn = recordingSpawn('')
+      await streamGatewayLogs(
+        {host: HOST, service: 'gateway', tail: 5, allowCi: false},
+        spawn.spawn as never,
+        quiet,
+        quiet,
+        fixture.access,
+      )
+      const argv = spawn.calls[0]?.argv ?? []
+      expect(argv).not.toContain('-F')
+      const resolved = effectiveAll(argv, config)
+      expect(resolved.identityfile).toContain(`${work}/user-key`)
+    } finally {
+      if (saved === undefined) delete process.env.GATEWAY_SSH_KEY
+      else process.env.GATEWAY_SSH_KEY = saved
+      fixture.dispose()
+    }
+  })
+
+  it('every step of the disposable-host driver offers only its own identity', () => {
+    const target = {
+      host: '203.0.113.7',
+      hostType: 'umami',
+      loginUser: 'root',
+      bootstrapUser: 'root',
+      knownHostsFile: '/work/kh',
+    } as const
+    for (const step of planApply(target, {
+      identityFile: `${work}/boot`,
+      caPublicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl x',
+    })) {
+      expectNoUserConfig(step.argv)
+      expect(effectiveAll(step.argv, config).identityfile).toEqual([`${work}/boot`])
+    }
+    for (const step of planStatus(target, {keyFile: `${work}/k`, certFile: `${work}/k-cert.pub`})) {
+      expectNoUserConfig(step.argv)
+      expect(effectiveAll(step.argv, config).identityfile).toEqual([`${work}/k`])
+    }
+  })
+
   it('every step of the disposable-host driver resolves to no master and no socket', () => {
     const target = {
       host: '203.0.113.7',
@@ -461,7 +648,7 @@ describe.skipIf(!HAS_SSH)('against the operator ssh config (Host * / ControlMast
       bootstrapUser: 'root',
       knownHostsFile: '/work/kh',
     } as const
-    const files = {keyFile: '/work/k/id', certFile: '/work/k/id-cert.pub'}
+    const files = {keyFile: `${work}/k-id`, certFile: `${work}/k-id-cert.pub`}
     for (const step of [...planStatus(target, files), ...planOperatorForward(target, files)]) {
       const resolved = effective(step.argv, config)
       expect(resolved.controlmaster).toBe('false')

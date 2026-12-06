@@ -71,6 +71,8 @@ function fakeHost(options: HostOptions = {}) {
         : ok('VAULT_VOLUME_OK\n')
     }
     if (script.includes('# vault-step:verify-dirs')) return ok('VAULT_DIRS_OK\n')
+    if (script.includes('# vault-step:snapshot-dirs')) return ok('VAULT_SNAPSHOT_DIRS_OK\n')
+    if (script.includes('# vault-step:snapshot-timer')) return ok('VAULT_SNAPSHOT_TIMER_ACTIVE\n')
     const file = /# vault-step:file:(\S+)/.exec(script)?.[1]
     if (file !== undefined) {
       const name = [...stale].find(candidate => file.endsWith(candidate))
@@ -279,6 +281,11 @@ describe('deploy: order and gates', () => {
     expect(steps(h.calls)).toEqual([
       'verify-volume',
       'verify-dirs',
+      'snapshot-dirs',
+      'file:/opt/vault/raft-snapshot',
+      'file:/etc/systemd/system/vault-raft-snapshot.service',
+      'file:/etc/systemd/system/vault-raft-snapshot.timer',
+      'snapshot-timer',
       'file:/opt/vault/docker-compose.yaml',
       'file:/opt/vault/config/openbao.hcl',
       'file:/opt/vault/config/dex.yaml',
@@ -317,7 +324,8 @@ describe('deploy: order and gates', () => {
       'system prune',
       'rm -rf',
       'mkfs',
-      'raft',
+      'operator raft',
+      'storage/raft',
     ]) {
       expect(everything, forbidden).not.toContain(forbidden)
     }

@@ -47,6 +47,7 @@ import {materializeIdentityFile} from '@marcusrbrown/infra-shared/server/droplet
 import {validateVaultHost} from './host'
 import {readStackSecrets} from './inputs'
 import {makeControlDir, runStep, withRemote} from './remote'
+import {installSnapshotTimer} from './snapshot'
 import {
   composeUp,
   configPending,
@@ -259,6 +260,9 @@ export async function deploy(options: {env?: EnvLike; deps?: Partial<DeployDeps>
       log('Checking the volume')
       await verifyVolume(exec)
       await verifyDataDirs(exec)
+
+      log('Installing the snapshot timer')
+      await installSnapshotTimer(exec, APP_ROOT)
 
       log('Writing the stack files')
       await syncStack(exec, loadStackFiles(APP_ROOT, inputs))

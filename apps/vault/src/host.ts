@@ -93,6 +93,30 @@ export const VAULT_DATA_DIRS = {
   caddyConfig: {path: `${VAULT_VOLUME_MOUNT}/caddy/config`, uid: 0, gid: 0, mode: '0700'},
 } as const satisfies Record<string, DataDir>
 
+/**
+ * Where the snapshot timer writes. Both live on the volume and are created by the deploy, not by provisioning, so a host
+ * provisioned before the timer existed still passes the data-directory check. The snapshot directory is root-only. The
+ * marker directory is mounted read-only into Caddy, which serves `snapshot-marker` from it.
+ */
+export const VAULT_SNAPSHOT_DIR = `${VAULT_VOLUME_MOUNT}/snapshots`
+export const VAULT_MARKER_DIR = `${VAULT_VOLUME_MOUNT}/marker`
+
+/** How many Raft snapshots stay on the volume. The oldest beyond this count go after each successful snapshot. */
+export const VAULT_SNAPSHOT_KEEP = 7
+
+/**
+ * The snapshot-only token the timer reads, as a curl header file (`X-Vault-Token: <token>`), root-owned, mode 0600, on
+ * the root disk. It lives only on this host. The accessor is not secret: reissuing uses it to revoke the old token.
+ */
+export const VAULT_SNAPSHOT_TOKEN_FILE = `${VAULT_APP_DIR}/snapshot-token`
+export const VAULT_SNAPSHOT_TOKEN_ACCESSOR_FILE = `${VAULT_APP_DIR}/snapshot-token.accessor`
+
+/** The script the snapshot service runs, rendered by `snapshot.ts` and installed by the deploy. */
+export const VAULT_SNAPSHOT_SCRIPT = `${VAULT_APP_DIR}/raft-snapshot`
+
+/** The systemd units, installed from `config/` by the deploy. */
+export const VAULT_SNAPSHOT_UNIT = 'vault-raft-snapshot'
+
 /** The compose services. `caddy` is in the `edge` profile and starts only after init. */
 export const VAULT_SERVICES = ['openbao', 'dex', 'caddy'] as const
 

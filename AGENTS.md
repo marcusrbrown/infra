@@ -17,6 +17,7 @@ Bun workspace monorepo for personal infrastructure — KeeWeb deploy automation,
 ├── apps/vpn/           WireGuard VPN egress box (see apps/vpn/AGENTS.md)
 ├── apps/broker/        OIDC credential broker (see apps/broker/AGENTS.md)
 ├── apps/traces/        Trace collection stack, ingest open (see apps/traces/AGENTS.md)
+├── apps/vault/         OpenBao and Dex secret store (see apps/vault/AGENTS.md)
 ├── apps/agent/         Operator-run AWS S3 durable-storage provisioner (see apps/agent/AGENTS.md)
 ├── apps/docs/          Public docs site, not deployable (see apps/docs/AGENTS.md)
 ├── packages/cli/       @marcusrbrown/infra CLI (see packages/cli/AGENTS.md)

@@ -82,7 +82,8 @@ export function buildIdentityArgs(privateKey: string | undefined): IdentityArgs 
  * static path, as today.
  */
 
-export type KeygenFn = (keyPath: string, comment: string) => Promise<{ok: boolean}>
+/** Makes the key pair at `keyPath`. A generator that spawns a child ends it when `signal` aborts. */
+export type KeygenFn = (keyPath: string, comment: string, signal?: AbortSignal) => Promise<{ok: boolean}>
 
 export interface SshAccessRequest {
   app: CertApp
@@ -107,6 +108,11 @@ export interface SshAccessDeps {
   root?: string | undefined
   /** A directory the caller owns and removes. The key and certificate go in it, and only they are removed. */
   directory?: string | undefined
+  /**
+   * Cancels the open. An abort removes the key and certificate at once, and a step that finishes later stops there and
+   * returns `cancelled`. An already-aborted signal does nothing at all.
+   */
+  signal?: AbortSignal | undefined
 }
 
 export interface SshAccess {
@@ -139,7 +145,14 @@ export interface SshAccess {
 }
 
 export type SshAccessFailure =
-  SessionFailureReason | 'denied' | 'unreachable' | 'unexpected' | 'invalid-key' | 'keygen-failed' | 'directory'
+  | SessionFailureReason
+  | 'denied'
+  | 'unreachable'
+  | 'unexpected'
+  | 'invalid-key'
+  | 'keygen-failed'
+  | 'directory'
+  | 'cancelled'
 
 export type SshAccessOutcome = {ok: true; access: SshAccess} | {ok: false; reason: SshAccessFailure; message: string}
 
@@ -184,12 +197,13 @@ function untrackLiveCleanup(cleanup: () => void): void {
   process.off('SIGTERM', onSigterm)
 }
 
-async function defaultKeygen(keyPath: string, comment: string): Promise<{ok: boolean}> {
+async function defaultKeygen(keyPath: string, comment: string, signal?: AbortSignal): Promise<{ok: boolean}> {
   try {
     const child = Bun.spawn(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', comment, '-f', keyPath], {
       env: {PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp'},
       stdout: 'pipe',
       stderr: 'pipe',
+      ...(signal === undefined ? {} : {signal}),
     })
     const [, , exitCode] = await Promise.all([
       new Response(child.stdout).text(),
@@ -225,8 +239,14 @@ const DENIED_MESSAGE: Record<Tier, string> = {
     'The store refused to sign an operator certificate (HTTP 403): the session has expired or been revoked, or the policy does not allow it. Run `infra login`.',
 }
 
+const CANCELLED_MESSAGE = 'The SSH access request was cancelled.'
+
 export async function openSshAccess(request: SshAccessRequest, deps: SshAccessDeps = {}): Promise<SshAccessOutcome> {
   const env = deps.env ?? process.env
+  const {signal} = deps
+  const aborted = (): boolean => signal?.aborted === true
+  const cancelled = (): SshAccessOutcome => ({ok: false, reason: 'cancelled', message: CANCELLED_MESSAGE})
+  if (aborted()) return cancelled()
   if (!certHostEnabled(request.app, deps.flags ?? CERT_HOSTS)) {
     return {ok: true, access: staticAccess(request, env)}
   }
@@ -245,6 +265,7 @@ export async function openSshAccess(request: SshAccessRequest, deps: SshAccessDe
   // Actions has no helper and no store: the injected deploy key is the connection, as it is today.
   if (opened.session.kind === 'actions') return {ok: true, access: staticAccess(request, env)}
   const {session} = opened
+  if (aborted()) return cancelled()
 
   const owned = deps.directory === undefined
   let directory: string
@@ -258,6 +279,7 @@ export async function openSshAccess(request: SshAccessRequest, deps: SshAccessDe
   const certPath = join(directory, CERT_FILE)
   const cleanup = (): void => {
     untrackLiveCleanup(cleanup)
+    signal?.removeEventListener('abort', cleanup)
     try {
       if (owned) {
         rmSync(directory, {recursive: true, force: true})
@@ -269,13 +291,20 @@ export async function openSshAccess(request: SshAccessRequest, deps: SshAccessDe
     }
   }
   trackLiveCleanup(cleanup)
+  // An abort removes the key and certificate at once; each step below that finishes later then stops.
+  signal?.addEventListener('abort', cleanup, {once: true})
   const fail = (reason: SshAccessFailure, message: string): SshAccessOutcome => {
     cleanup()
     return {ok: false, reason, message}
   }
+  const stopIfCancelled = (): SshAccessOutcome | undefined =>
+    aborted() ? fail('cancelled', CANCELLED_MESSAGE) : undefined
 
   const keygen = deps.keygen ?? defaultKeygen
-  if (!(await keygen(keyPath, `infra-${request.tier}`)).ok) {
+  const generated = await keygen(keyPath, `infra-${request.tier}`, signal)
+  const stoppedAfterKeygen = stopIfCancelled()
+  if (stoppedAfterKeygen !== undefined) return stoppedAfterKeygen
+  if (!generated.ok) {
     return fail('keygen-failed', 'ssh-keygen could not make a key for this command. Is OpenSSH installed?')
   }
   // Whatever the generator and the umask left, the private key is the user's alone before anything is signed or used.
@@ -292,6 +321,8 @@ export async function openSshAccess(request: SshAccessRequest, deps: SshAccessDe
   }
 
   const signed = await signCertificate(session.api, request.tier, publicKey)
+  const stoppedAfterSigning = stopIfCancelled()
+  if (stoppedAfterSigning !== undefined) return stoppedAfterSigning
   if (!signed.ok) {
     switch (signed.reason) {
       case 'denied': {

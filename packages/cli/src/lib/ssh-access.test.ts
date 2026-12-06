@@ -491,6 +491,74 @@ describe('openSshAccess: termination signals', () => {
   })
 })
 
+async function waitFor(condition: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 200 && !condition(); attempt += 1)
+    await new Promise(resolve => setTimeout(resolve, 5))
+}
+
+describe('openSshAccess: cancellation', () => {
+  it('does nothing for a signal that is already aborted', async () => {
+    writeToken()
+    const t = deps()
+    const controller = new AbortController()
+    controller.abort()
+    const outcome = await openSshAccess(
+      {app: 'gateway', tier: 'status', command: 'gateway status'},
+      {...t.deps, signal: controller.signal},
+    )
+    expect(outcome).toMatchObject({ok: false, reason: 'cancelled'})
+    expect(t.keygen.calls).toEqual([])
+    expect(t.store.calls).toEqual([])
+    expect(readdirSync(base)).toEqual(['home'])
+  })
+
+  it('removes the directory when the signal aborts while signing, and stops when signing returns', async () => {
+    writeToken()
+    const t = deps()
+    let release = (): void => undefined
+    const gate = new Promise<void>(resolve => {
+      release = resolve
+    })
+    let started = false
+    t.store.set('POST ssh/sign/status', async () => {
+      started = true
+      await gate
+      return {status: 200, body: {data: {signed_key: CERTIFICATE}}}
+    })
+    const controller = new AbortController()
+    const pending = openSshAccess(
+      {app: 'gateway', tier: 'status', command: 'gateway status'},
+      {...t.deps, signal: controller.signal},
+    )
+    await waitFor(() => started)
+    expect(readdirSync(base).some(name => name.startsWith('infra-ssh-'))).toBe(true)
+    controller.abort()
+    expect(readdirSync(base)).toEqual(['home'])
+    release()
+    expect(await pending).toMatchObject({ok: false, reason: 'cancelled'})
+    expect(readdirSync(base)).toEqual(['home'])
+  })
+
+  it('hands the signal to the key generator', async () => {
+    writeToken()
+    let seen: AbortSignal | undefined
+    const keygen: KeygenFn = async (path, _comment, signal) => {
+      seen = signal
+      writeFileSync(path, 'PRIVATE\n', {mode: 0o600})
+      writeFileSync(`${path}.pub`, `${PUBLIC_KEY}\n`)
+      return {ok: true}
+    }
+    const controller = new AbortController()
+    const outcome = await openSshAccess(
+      {app: 'gateway', tier: 'status', command: 'gateway status'},
+      {...deps({keygen}).deps, signal: controller.signal},
+    )
+    if (!outcome.ok) throw new Error(outcome.message)
+    outcome.access.cleanup()
+    expect(seen).toBe(controller.signal)
+  })
+})
+
 describe('the default key generator', () => {
   it('makes an ed25519 key pair that the store request accepts', async () => {
     if (Bun.which('ssh-keygen') === null) return

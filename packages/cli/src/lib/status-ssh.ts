@@ -1,7 +1,7 @@
 import type {SectionOutput} from '@marcusrbrown/infra-shared/server/status-script'
 
 import type {CertApp} from './cert-hosts'
-import type {SshAccessDeps, SshAccessFailure} from './ssh-identity'
+import type {SshAccess, SshAccessDeps, SshAccessFailure} from './ssh-identity'
 
 import {parseStatusSections} from '@marcusrbrown/infra-shared/server/status-script'
 
@@ -96,33 +96,13 @@ function defaultSpawn(cmd: string[], options: StatusSpawnOptions): ReturnType<St
 }
 
 export async function fetchStatusSections(app: CertApp, host: string, deps: StatusSshDeps = {}): Promise<StatusFetch> {
-  const opened = await openSshAccess({app, tier: 'status', command: `${app} status`}, deps.access)
-  if (!opened.ok) {
-    return {kind: 'unavailable', reason: ACCESS_REASONS[opened.reason] ?? 'status-access', remediation: opened.message}
-  }
-  const {access} = opened
-  if (access.mode === 'static') {
-    access.cleanup()
-    return {kind: 'static'}
-  }
-
-  const argv = [
-    'ssh',
-    '-o',
-    'BatchMode=yes',
-    '-o',
-    'StrictHostKeyChecking=yes',
-    '-o',
-    'ConnectTimeout=10',
-    ...buildKnownHostsArgs(),
-    ...access.args,
-    `${access.user}@${host}`,
-    'status',
-  ]
-  // The deadline covers the whole connection and combines with the caller's signal. The abort kills the child; the race
-  // makes the wait end even for a child (or a stream) that ignores the abort.
+  // The deadline covers certificate preparation and the whole connection, and combines with the caller's signal. The
+  // abort kills the key generator and the child, and removes the key; the race makes the wait end even for a step (a
+  // signing request, a child, a stream) that ignores the abort.
   const controller = new AbortController()
   const signal = deps.signal === undefined ? controller.signal : AbortSignal.any([controller.signal, deps.signal])
+  const timedOut = (): StatusFetch => ({kind: 'unavailable', reason: 'status-timeout', remediation: TIMED_OUT})
+  if (signal.aborted) return timedOut()
   let timer: ReturnType<typeof setTimeout> | undefined
   const expired = new Promise<'expired'>(resolve => {
     timer = setTimeout(() => {
@@ -132,10 +112,41 @@ export async function fetchStatusSections(app: CertApp, host: string, deps: Stat
     signal.addEventListener('abort', () => resolve('expired'), {once: true})
   })
 
+  let access: SshAccess | undefined
   try {
+    const opening = openSshAccess({app, tier: 'status', command: `${app} status`}, {...deps.access, signal})
+    // An open abandoned at the cutoff has already removed its key; its late result is not an error.
+    opening.catch(() => undefined)
+    const opened = await Promise.race([opening, expired])
+    if (opened === 'expired') return timedOut()
+    if (!opened.ok) {
+      if (opened.reason === 'cancelled') return timedOut()
+      return {
+        kind: 'unavailable',
+        reason: ACCESS_REASONS[opened.reason] ?? 'status-access',
+        remediation: opened.message,
+      }
+    }
+    const certificate = opened.access
+    access = certificate
+    if (certificate.mode === 'static') return {kind: 'static'}
+
+    const argv = [
+      'ssh',
+      '-o',
+      'BatchMode=yes',
+      '-o',
+      'StrictHostKeyChecking=yes',
+      '-o',
+      'ConnectTimeout=10',
+      ...buildKnownHostsArgs(),
+      ...certificate.args,
+      `${certificate.user}@${host}`,
+      'status',
+    ]
     let child: ReturnType<StatusSpawn> | undefined
     const read = async (): Promise<{stdout: string; exitCode: number}> => {
-      child = (deps.spawn ?? defaultSpawn)(argv, {env: access.env, stdout: 'pipe', stderr: 'pipe', signal})
+      child = (deps.spawn ?? defaultSpawn)(argv, {env: certificate.env, stdout: 'pipe', stderr: 'pipe', signal})
       const [stdout, , exitCode] = await Promise.all([
         new Response(child.stdout).text(),
         new Response(child.stderr).text(),
@@ -165,17 +176,17 @@ export async function fetchStatusSections(app: CertApp, host: string, deps: Stat
       } catch {
         // Already gone.
       }
-      return {kind: 'unavailable', reason: 'status-timeout', remediation: TIMED_OUT}
+      return timedOut()
     }
     const {stdout, exitCode} = outcome
     if (exitCode === SSH_FAILURE) return {kind: 'unavailable', reason: 'status-cert-refused', remediation: CERT_REFUSED}
     if (exitCode !== 0) return {kind: 'unavailable', reason: 'status-unreadable', remediation: UNREADABLE}
     const parsed = parseStatusSections(stdout, statusHostTypeFor(app))
     if (!parsed.ok) return {kind: 'unavailable', reason: 'status-unreadable', remediation: UNREADABLE}
-    return {kind: 'sections', sections: parsed.sections, warning: access.warning}
+    return {kind: 'sections', sections: parsed.sections, warning: certificate.warning}
   } finally {
     clearTimeout(timer)
-    access.cleanup()
+    access?.cleanup()
   }
 }
 

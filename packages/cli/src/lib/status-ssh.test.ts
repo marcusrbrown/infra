@@ -379,6 +379,109 @@ describe('fetchStatusSections: failures of the connection itself', () => {
   })
 })
 
+/** A signing request that waits for `release()`, and a flag that says it has started. */
+function slowSigning(t: ReturnType<typeof deps>) {
+  let release = (): void => undefined
+  const gate = new Promise<void>(resolve => {
+    release = resolve
+  })
+  const state = {started: false, release: (): void => release()}
+  t.store.set('POST ssh/sign/status', async () => {
+    state.started = true
+    await gate
+    return {status: 200, body: {data: {signed_key: CERTIFICATE}}}
+  })
+  return state
+}
+const waitFor = async (condition: () => boolean): Promise<void> => {
+  for (let attempt = 0; attempt < 200 && !condition(); attempt += 1)
+    await new Promise(resolve => setTimeout(resolve, 5))
+}
+const hung = async <T>(pending: Promise<T>): Promise<T | 'hung'> =>
+  Promise.race([pending, new Promise<'hung'>(resolve => setTimeout(() => resolve('hung'), 1000))])
+
+describe('fetchStatusSections: certificate preparation is bounded like the connection', () => {
+  it('a caller abort during signing ends the call at once and leaves no key directory, even after signing finishes', async () => {
+    writeToken()
+    const t = deps()
+    const signing = slowSigning(t)
+    const run = spawnReturning(GATEWAY_OUTPUT)
+    const caller = new AbortController()
+    const pending = fetchStatusSections('gateway', HOST, {...t.deps, spawn: run.spawn, signal: caller.signal})
+    try {
+      await waitFor(() => signing.started)
+      caller.abort()
+      expect(await hung(pending)).toMatchObject({kind: 'unavailable', reason: 'status-timeout'})
+      expect(readdirSync(base)).toEqual(['home'])
+    } finally {
+      signing.release()
+    }
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(readdirSync(base)).toEqual(['home'])
+    expect(run.runs).toEqual([])
+  })
+
+  it('the deadline covers signing: a stalled signature ends the call and leaves no key directory', async () => {
+    writeToken()
+    const t = deps()
+    const signing = slowSigning(t)
+    const run = spawnReturning(GATEWAY_OUTPUT)
+    try {
+      expect(
+        await hung(fetchStatusSections('gateway', HOST, {...t.deps, spawn: run.spawn, deadlineMs: 50})),
+      ).toMatchObject({
+        kind: 'unavailable',
+        reason: 'status-timeout',
+      })
+      expect(readdirSync(base)).toEqual(['home'])
+    } finally {
+      signing.release()
+    }
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(readdirSync(base)).toEqual(['home'])
+    expect(run.runs).toEqual([])
+  })
+
+  it('the deadline and the caller abort reach the key generator, which may stop its child', async () => {
+    writeToken()
+    let seen: AbortSignal | undefined
+    const stalled: KeygenFn = async (_path, _comment, signal) => {
+      seen = signal
+      await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), {once: true}))
+      return {ok: false}
+    }
+    const t = deps()
+    t.deps.access.keygen = stalled
+    const run = spawnReturning(GATEWAY_OUTPUT)
+    expect(
+      await hung(fetchStatusSections('gateway', HOST, {...t.deps, spawn: run.spawn, deadlineMs: 50})),
+    ).toMatchObject({
+      kind: 'unavailable',
+      reason: 'status-timeout',
+    })
+    expect(seen?.aborted).toBe(true)
+    expect(readdirSync(base)).toEqual(['home'])
+    expect(t.store.calls).toEqual([])
+  })
+
+  it('an already-aborted caller signal does nothing: no store request, no key, no connection', async () => {
+    writeToken()
+    const t = deps()
+    const run = spawnReturning(GATEWAY_OUTPUT)
+    const caller = new AbortController()
+    caller.abort()
+    expect(
+      await fetchStatusSections('gateway', HOST, {...t.deps, spawn: run.spawn, signal: caller.signal}),
+    ).toMatchObject({
+      kind: 'unavailable',
+      reason: 'status-timeout',
+    })
+    expect(t.store.calls).toEqual([])
+    expect(readdirSync(base)).toEqual(['home'])
+    expect(run.runs).toEqual([])
+  })
+})
+
 describe('resolveStatusHost', () => {
   const hostsRoute = {
     status: 200,

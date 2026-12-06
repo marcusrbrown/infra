@@ -24,6 +24,7 @@ const target: Target = {
   host: '203.0.113.7',
   hostType: 'umami',
   loginUser: 'root',
+  bootstrapUser: 'root',
   knownHostsFile: '/work/known_hosts',
 }
 
@@ -130,6 +131,118 @@ describe('planApply', () => {
     expect(run(steps[1], 0, 'INFRA_CA_TRUST_APPLIED\n')).toContain('changed')
     expect(run(steps[0], 1, 'INFRA_SSHD_INVALID\n')).toContain('sshd-invalid')
     expect(run(steps[0], 255, '')).toContain('inconclusive')
+  })
+})
+
+describe('the bootstrap user is not the certificate login user', () => {
+  const ubuntu: Target = {...target, hostType: 'vpn', loginUser: 'ubuntu', bootstrapUser: 'ubuntu'}
+  const applyAsUbuntu = planApply(ubuntu, {identityFile: '/work/id', caPublicKey: CA_KEY})
+
+  it('a bootstrap user that is not root runs apply through sudo -n, with the same script on stdin', () => {
+    expect(remoteCommands(applyAsUbuntu)).toEqual(['sudo -n sh -s', 'sudo -n sh -s'])
+    expect(applyAsUbuntu[0]?.argv.at(-2)).toBe('ubuntu@203.0.113.7')
+    expect(applyAsUbuntu[0]?.argv.at(-1)).toBe('sudo -n sh -s')
+    expect(applyAsUbuntu[0]?.stdin).toBe(applyAsUbuntu[1]?.stdin)
+  })
+
+  it('root runs apply with no sudo, as before', () => {
+    expect(remoteCommands(planApply(target, {identityFile: '/work/id', caPublicKey: CA_KEY}))).toEqual([
+      'sh -s',
+      'sh -s',
+    ])
+  })
+
+  it('the principals file is for the certificate login user, whatever the bootstrap user is', () => {
+    const rootBootstrap = planApply({...ubuntu, bootstrapUser: 'root'}, {identityFile: '/work/id', caPublicKey: CA_KEY})
+    expect(rootBootstrap[0]?.stdin).toBe(applyAsUbuntu[0]?.stdin)
+    expect(rootBootstrap[0]?.argv.at(-2)).toBe('root@203.0.113.7')
+    const other = planApply({...ubuntu, loginUser: 'deploy'}, {identityFile: '/work/id', caPublicKey: CA_KEY})
+    expect(other[0]?.stdin).toContain('infra-principals')
+    expect(other[0]?.stdin).not.toBe(applyAsUbuntu[0]?.stdin)
+  })
+
+  it('the effective-config check logs in as the bootstrap user and runs sshd through sudo -n', () => {
+    const restrictions = planRestrictions(ubuntu, {
+      identityFile: '/work/id',
+      keyFile: '/work/k/id',
+      certFile: '/work/k/id-cert.pub',
+    })
+    const effective = restrictions.find(step => step.name.startsWith('effective'))
+    expect(effective?.argv.at(-2)).toBe('ubuntu@203.0.113.7')
+    expect(effective?.remote).toBe('sudo -n sshd -T -C user=infra-status,host=localhost,addr=127.0.0.1')
+    // And nothing else in the restrictions plan uses the bootstrap user or sudo.
+    for (const step of restrictions.filter(entry => entry !== effective)) {
+      expect(step.argv).not.toContain('ubuntu@203.0.113.7')
+      expect(step.remote ?? '').not.toContain('sudo')
+    }
+  })
+
+  it('the operator forward still logs in as the certificate login user', () => {
+    const forward = planOperatorForward(ubuntu, {keyFile: '/work/k/id', certFile: '/work/k/id-cert.pub'})
+    expect(forward[0]?.argv.at(-1)).toBe('ubuntu@203.0.113.7')
+    const rootBoot = planOperatorForward(
+      {...ubuntu, loginUser: 'root', bootstrapUser: 'ubuntu'},
+      {keyFile: 'k', certFile: 'c'},
+    )
+    expect(rootBoot[0]?.argv.at(-1)).toBe('root@203.0.113.7')
+  })
+
+  it('--bootstrap-user is read from the arguments, and defaults to the host login user', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'verify-bootstrap-'))
+    try {
+      const caFile = join(dir, 'ca.pub')
+      writeFileSync(caFile, `${CA_KEY}\n`)
+      const base = [
+        'apply',
+        '--host',
+        '203.0.113.7',
+        '--host-type',
+        'vpn',
+        '--ca-file',
+        caFile,
+        '--identity',
+        '/work/id',
+        '--known-hosts',
+        '/work/kh',
+        '--plan',
+      ]
+      const lines: string[] = []
+      await main(base, line => lines.push(line))
+      expect(lines.join('\n')).toContain('ubuntu@203.0.113.7 sudo -n sh -s')
+
+      const explicit: string[] = []
+      await main([...base, '--bootstrap-user', 'root'], line => explicit.push(line))
+      expect(explicit.join('\n')).toContain('root@203.0.113.7 sh -s')
+      expect(explicit.join('\n')).not.toContain('sudo')
+    } finally {
+      rmSync(dir, {recursive: true, force: true})
+    }
+  })
+
+  it('refuses a bootstrap user that could be an ssh option or a path', async () => {
+    for (const bad of ['-oProxyCommand=x', 'a/b', 'a b', '']) {
+      await expect(
+        main(
+          [
+            'apply',
+            '--host',
+            '203.0.113.7',
+            '--host-type',
+            'vpn',
+            '--ca-file',
+            '/x',
+            '--identity',
+            '/y',
+            '--known-hosts',
+            '/z',
+            '--bootstrap-user',
+            bad,
+            '--plan',
+          ],
+          () => undefined,
+        ),
+      ).rejects.toThrow(/bootstrap-user|needs a value/)
+    }
   })
 })
 

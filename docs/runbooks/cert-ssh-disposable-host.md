@@ -4,7 +4,9 @@ These checks need a real sshd, so they run against a throwaway droplet. Never ru
 
 ## Before you start
 
-- A disposable DigitalOcean droplet (Ubuntu, the smallest size) that accepts a bootstrap SSH key you hold as `root`. For the `vpn` host type, log in as `ubuntu`, pass `--login-user ubuntu`, and note the store signs the operator certificate for principal `root` only: the host maps it to `ubuntu` through that account's principals file, so no store change is needed.
+- A disposable droplet (Ubuntu, the smallest size) that accepts a bootstrap SSH key you hold. Two accounts matter, and they can differ:
+  - The **bootstrap user** (`--bootstrap-user B`) is the account your bootstrap key logs in as, to apply the trust. When B is `root` the script runs as is. When B is anything else (the VPN box refuses root and uses `ubuntu`), `apply` runs `sudo -n sh -s` and the `sshd -T` check runs through `sudo -n`, so B needs passwordless sudo. Default: the login user.
+  - The **login user** (`--login-user U`) is the account the operator certificate logs in as: `root` by default, `ubuntu` for the `vpn` type. The store signs the operator certificate for principal `root` only, and the host maps it to U through U's principals file, so no store change is needed.
 - A `known_hosts` file that holds only that droplet's host key. Make it from the console's reported key. Do not use `.github/known_hosts`.
 - A signed-in session: `infra login` (operator tier) and a status token (`infra auth status-token issue`).
 - `export H=<droplet ip>` `T=umami` (any host type: `gateway umami dashboard cliproxy vpn traces broker vault`), `KH=<known_hosts file>`, `ID=<bootstrap private key>`. Docker is not needed: sections that need it report a non-zero exit, and the checks look for the script's markers.
@@ -31,18 +33,20 @@ This rotates the host's CA key in place, to a CA you hold.
 2. `$V apply --host $H --host-type $T --ca-file /tmp/test-ca/ca.pub --identity $ID --known-hosts $KH`
 3. `$V restrictions --host $H --host-type $T --known-hosts $KH --identity $ID --ca-dir /tmp/test-ca`
 
+Add `--bootstrap-user ubuntu` (and `--login-user ubuntu` for a non-root login) to `apply` and `restrictions` when the host refuses root. `status` and `operator-forward` use only the certificate, so they need `--login-user` and no bootstrap user.
+
 Pass: the host runs only the status script for a certificate that grants everything, gives no pty, refuses stdio, TCP and Unix-socket forwards, and `sshd -T` reports `disableforwarding yes` for `infra-status`. Agent and X11 forwarding are shown as evidence; `DisableForwarding` is what ends them.
 
 ## What the script sends to the host
 
 | Command | Remote text |
 | --- | --- |
-| `apply` | `sh -s`, twice, with the script from `render` on stdin |
+| `apply` | `sh -s` (`sudo -n sh -s` when the bootstrap user is not root), twice, with the script from `render` on stdin |
 | `status` | `status`, then `id; echo SHOULD-NOT-RUN` |
 | `operator-forward` | none: a forward to `127.0.0.1:22` |
-| `restrictions` | `id; echo SHOULD-NOT-RUN`; none (pty, stdio forward, TCP and Unix-socket remote forwards); `status` with `-A -X`; as root: `sshd -T -C user=infra-status,host=localhost,addr=127.0.0.1` |
+| `restrictions` | `id; echo SHOULD-NOT-RUN`; none (pty, stdio forward, TCP and Unix-socket remote forwards); `status` with `-A -X`; as the bootstrap user, through `sudo -n` unless it is root: `sshd -T -C user=infra-status,host=localhost,addr=127.0.0.1` |
 
-No check step deletes, moves or changes anything on the host. The `apply` script changes only the files it owns: `/etc/ssh/infra-ca.pub`, `/etc/ssh/infra-principals/`, `/etc/ssh/sshd_config.d/00-infra-ca-trust.conf`, `/usr/local/sbin/infra-status`, `/etc/sudoers.d/infra-status`, the `infra-status` account, and its own temporary directory. If `sshd -t` rejects the result, it puts every file back and keeps the rejected copy as `<file>.rejected`.
+No check step deletes, moves or changes anything on the host. The `apply` script changes only the files it owns: `/etc/ssh/infra-ca.pub`, `/etc/ssh/infra-principals/`, `/etc/ssh/sshd_config.d/00-infra-ca-trust.conf`, `/usr/local/sbin/infra-status`, `/etc/sudoers.d/infra-status`, the `infra-status` account, the pending marker, and its own temporary directory. If `sshd -t`, the `sshd -T` check, an install step or the reload fails, it puts every file back and keeps the rejected copy as `<file>.rejected`. A failed reload also leaves `/etc/ssh/.infra-ca-trust.pending`, which makes the next run validate and reload even when every file already matches; the next run that reloads successfully removes it. The marker is the one extra file the script owns.
 
 ## Clean up
 

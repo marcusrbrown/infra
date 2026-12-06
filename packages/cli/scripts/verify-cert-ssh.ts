@@ -17,8 +17,10 @@
  *   new-test-ca        --dir DIR
  *       Local only. Makes a throwaway CA key pair (DIR/ca, DIR/ca.pub) for the `restrictions` check.
  *
- *   apply              --host H --host-type T --ca-file FILE --identity FILE --known-hosts FILE [--login-user U]
- *       Runs the script `ssh-ca-trust.ts` renders: as root, over the bootstrap identity, with `sh -s`. Run twice: the
+ *   apply              --host H --host-type T --ca-file FILE --identity FILE --known-hosts FILE [--login-user U] [--bootstrap-user B]
+ *       Runs the script `ssh-ca-trust.ts` renders, over the bootstrap identity, with `sh -s`: as B directly when B is root, through
+ *       `sudo -n sh -s` otherwise. B is the account your bootstrap key logs in as (default: U). U is the account the operator
+ *       certificate logs in as (default `root`, `ubuntu` for the vpn type). Run twice: the
  *       second run must report nothing changed. FILE holds one CA public key: the store's (`curl -s
  *       https://<vault>/v1/ssh/public_key`) or the test CA's.
  *
@@ -30,7 +32,7 @@
  *       The operator tier: asks Touch ID, signs with the operator role, and checks the certificate carries
  *       permit-port-forwarding (a forward to the host's own sshd gets its banner). This is what `traces open` needs.
  *
- *   restrictions       --host H --host-type T --known-hosts FILE --identity FILE --ca-dir DIR
+ *   restrictions       --host H --host-type T --known-hosts FILE --identity FILE --ca-dir DIR [--login-user U] [--bootstrap-user B]
  *       A certificate with NO restrictions in it (signed locally by the test CA, principal infra-status) still runs only
  *       the status script, with no pty and no forwarding, because sshd enforces it. Needs the test CA applied.
  *
@@ -38,11 +40,12 @@
  * place): new-test-ca, apply, restrictions. Destroy the droplet afterwards.
  *
  * Remote commands, all of them (the ssh argument after the host):
- *   apply             `sh -s`, twice, with the rendered script on stdin
+ *   apply             `sh -s` (`sudo -n sh -s` when B is not root), twice, with the rendered script on stdin
  *   status            `status`, and `id; echo SHOULD-NOT-RUN` (the host must ignore it)
  *   operator-forward  none: a forward to 127.0.0.1:22 on the host (`ssh -W`)
  *   restrictions      `id; echo SHOULD-NOT-RUN`, none (a pty request), a stdio forward, two remote forwards (TCP and Unix
- *                     socket), `status` with -A and -X, and as root: `sshd -T -C user=infra-status,host=localhost,addr=127.0.0.1`
+ *                     socket), `status` with -A and -X, and as the bootstrap user (through `sudo -n` unless root):
+ *                     `sshd -T -C user=infra-status,host=localhost,addr=127.0.0.1`
  * No step deletes, moves or changes the mode of anything on the host except what `apply` renders, and that script touches only
  * the files it owns (see `ssh-ca-trust.ts`).
  */
@@ -74,7 +77,10 @@ declare const process: {
 export interface Target {
   host: string
   hostType: StatusHostType
+  /** The account the operator certificate logs in as (`root`; `ubuntu` on the VPN box). */
   loginUser: string
+  /** The account the bootstrap key logs in as, to apply the trust. Not root on a host that refuses root: then sudo -n. */
+  bootstrapUser: string
   /** A known_hosts file holding the disposable host's key. Never the pinned repo file, which does not know it. */
   knownHostsFile: string
 }
@@ -136,6 +142,11 @@ function certIdentity(files: {keyFile: string; certFile: string}): string[] {
   ]
 }
 
+/** The remote text for something that needs root: as is for root, through `sudo -n` (never a prompt) for anyone else. */
+function asRoot(target: Target, command: string): string {
+  return target.bootstrapUser === 'root' ? command : `sudo -n ${command}`
+}
+
 function bootstrapIdentity(identityFile: string): string[] {
   return ['-i', identityFile, '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none']
 }
@@ -156,11 +167,17 @@ export function planApply(
     loginUser: target.loginUser,
     workspaceProbe: options.workspaceProbe,
   })
-  const argv = [...sshBase(target), ...bootstrapIdentity(options.identityFile), `root@${target.host}`, 'sh -s']
+  const remote = asRoot(target, 'sh -s')
+  const argv = [
+    ...sshBase(target),
+    ...bootstrapIdentity(options.identityFile),
+    `${target.bootstrapUser}@${target.host}`,
+    remote,
+  ]
   const first: Step = {
     name: 'apply CA trust',
     argv,
-    remote: 'sh -s',
+    remote,
     stdin: script,
     check: result => {
       const outcome = interpretCaTrustResult(result)
@@ -319,10 +336,10 @@ export function planRestrictions(
       argv: [
         ...sshBase(target),
         ...bootstrapIdentity(files.identityFile),
-        `root@${target.host}`,
-        'sshd -T -C user=infra-status,host=localhost,addr=127.0.0.1',
+        `${target.bootstrapUser}@${target.host}`,
+        asRoot(target, 'sshd -T -C user=infra-status,host=localhost,addr=127.0.0.1'),
       ],
-      remote: 'sshd -T -C user=infra-status,host=localhost,addr=127.0.0.1',
+      remote: asRoot(target, 'sshd -T -C user=infra-status,host=localhost,addr=127.0.0.1'),
       check: result => {
         if (result.exitCode !== 0) return `exit ${result.exitCode}: ${result.stderr.trim().slice(0, 200)}`
         const lines = new Set(result.stdout.split('\n').map(line => line.trim()))
@@ -416,15 +433,26 @@ function need(options: Record<string, string>, name: string): string {
   return value
 }
 
+const ACCOUNT = /^[a-z_][a-z\d_-]{0,31}$/
+
 function targetOf(options: Record<string, string>): Target {
   const hostType = need(options, 'host-type')
   if (!(STATUS_HOST_TYPES as readonly string[]).includes(hostType)) {
     throw new Error(`--host-type must be one of ${STATUS_HOST_TYPES.join(', ')}`)
   }
+  const loginUser = options['login-user'] ?? loginUserFor(hostType as CertApp)
+  const bootstrapUser = options['bootstrap-user'] ?? loginUser
+  for (const [name, value] of [
+    ['login-user', loginUser],
+    ['bootstrap-user', bootstrapUser],
+  ] as const) {
+    if (!ACCOUNT.test(value)) throw new Error(`--${name} must be a plain account name`)
+  }
   return {
     host: need(options, 'host'),
     hostType: hostType as StatusHostType,
-    loginUser: options['login-user'] ?? loginUserFor(hostType as CertApp),
+    loginUser,
+    bootstrapUser,
     knownHostsFile: need(options, 'known-hosts'),
   }
 }

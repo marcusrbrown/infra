@@ -45,6 +45,23 @@ export interface StatusScriptOptions {
    * caller supplies it rather than this module copying it.
    */
   workspaceProbe?: string | undefined
+  /** The remote deadline for the gateway workspace probe, in whole seconds. Default 10. */
+  workspaceTimeoutSeconds?: number | undefined
+}
+
+const DEFAULT_WORKSPACE_TIMEOUT_SECONDS = 10
+
+/**
+ * The probe runs under `timeout`: a stalled probe ends with a non-zero exit (124, or 137 after the grace), which the
+ * section's end marker carries, so the compose result before it survives and the client reads the workspace as unknown.
+ * The probe text goes through `sh -c` in single quotes, so nothing in it can end the quoting.
+ */
+function withDeadline(probe: string, seconds: number | undefined): string {
+  const limit = seconds ?? DEFAULT_WORKSPACE_TIMEOUT_SECONDS
+  if (!Number.isInteger(limit) || limit < 1 || limit > 120) {
+    throw new Error('workspaceTimeoutSeconds must be a whole number of seconds from 1 to 120.')
+  }
+  return `timeout -k 2 ${limit} sh -c '${probe.replaceAll("'", String.raw`'\''`)}'`
 }
 
 /** The compose project directory on each host, as the matching deploy lays it out. */
@@ -70,7 +87,7 @@ export function statusSectionsFor(type: StatusHostType, options: StatusScriptOpt
       }
       return [
         {name: 'compose', command: composePs('gateway')},
-        {name: 'workspace', command: options.workspaceProbe},
+        {name: 'workspace', command: withDeadline(options.workspaceProbe, options.workspaceTimeoutSeconds)},
       ]
     }
     case 'umami':

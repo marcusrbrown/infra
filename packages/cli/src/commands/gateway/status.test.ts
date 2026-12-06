@@ -1467,6 +1467,16 @@ describe('gateway status over a certificate (flag on)', () => {
     expect(fixture.leftovers()).toEqual([])
   })
 
+  it('a stalled workspace probe (the script ends its section with 124) keeps the compose result and leaves the workspace unknown', async () => {
+    const run = recordingSpawn(scriptOutput({workspace: {body: '', exitCode: 124}}))
+    const collection = await getGatewayStatusSummary('gateway.example.com', run.spawn, undefined, fixture.access)
+    expect(Object.fromEntries(collection.observations.map(entry => [entry.id, entry.result]))).toEqual({
+      'compose-services': 'pass',
+      'workspace-memory': 'unknown',
+    })
+    expect(collection.facts.services).toHaveLength(3)
+  })
+
   it('reports unknown with remediation, not a crash, when the host refuses the certificate', async () => {
     const run = recordingSpawn('', 255, 'root@gateway.example.com: Permission denied (publickey).')
     const collection = await getGatewayStatusSummary('gateway.example.com', run.spawn, undefined, fixture.access)

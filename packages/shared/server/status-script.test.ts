@@ -1,6 +1,7 @@
+import {Buffer} from 'node:buffer'
 import {chmodSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {dirname, join} from 'node:path'
 import {describe, expect, it} from 'bun:test'
 
 import {
@@ -202,4 +203,60 @@ describe('the vpn section', () => {
       rmSync(dir, {recursive: true, force: true})
     }
   })
+})
+
+describe('the gateway workspace section has its own remote deadline', () => {
+  const hasTimeout = Bun.which('timeout') !== null
+
+  it('is wrapped in timeout(1), 10 seconds by default, and the probe text is carried through intact', () => {
+    const probe = `echo "it's fine"\nexit 0`
+    const command =
+      statusSectionsFor('gateway', {workspaceProbe: probe}).find(s => s.name === 'workspace')?.command ?? ''
+    expect(command).toMatch(/^timeout -k 2 10 sh -c '/)
+    expect(command).toContain(String.raw`echo "it'\''s fine"`)
+  })
+
+  it('takes the deadline from an option', () => {
+    const command =
+      statusSectionsFor('gateway', {workspaceProbe: 'true', workspaceTimeoutSeconds: 3}).find(
+        s => s.name === 'workspace',
+      )?.command ?? ''
+    expect(command).toMatch(/^timeout -k 2 3 sh -c /)
+  })
+
+  it('refuses a deadline that is not a small positive integer', () => {
+    for (const bad of [0, -1, 1.5, 3600, Number.NaN]) {
+      expect(() => statusSectionsFor('gateway', {workspaceProbe: 'true', workspaceTimeoutSeconds: bad})).toThrow(
+        /workspaceTimeoutSeconds/,
+      )
+    }
+  })
+
+  it.skipIf(!hasTimeout)(
+    'a stalled probe ends at the deadline with a failure marker, and the compose result survives',
+    () => {
+      const dir = mkdtempSync(join(tmpdir(), 'ws-stall-'))
+      try {
+        writeFileSync(join(dir, 'docker'), '#!/bin/sh\necho \'{"Name":"gateway","State":"running"}\'\n')
+        chmodSync(join(dir, 'docker'), 0o755)
+        const script = renderStatusScript('gateway', {workspaceProbe: 'sleep 30', workspaceTimeoutSeconds: 1}).replace(
+          /^PATH=.*$/m,
+          `PATH=${dir}:${dirname(Bun.which('timeout') ?? '/usr/bin/timeout')}:/usr/bin:/bin`,
+        )
+        const started = Date.now()
+        const run = Bun.spawnSync(['sh', '-s'], {
+          stdin: Buffer.from(script),
+          env: {PATH: `${dir}:${process.env.PATH ?? '/usr/bin:/bin'}`},
+        })
+        expect(Date.now() - started).toBeLessThan(8000)
+        const parsed = parseStatusSections(run.stdout.toString(), 'gateway', {workspaceProbe: 'x'})
+        expect(parsed.ok).toBe(true)
+        if (!parsed.ok) return
+        expect(parsed.sections.get('compose')).toEqual({exitCode: 0, stdout: '{"Name":"gateway","State":"running"}\n'})
+        expect(parsed.sections.get('workspace')?.exitCode).toBe(124)
+      } finally {
+        rmSync(dir, {recursive: true, force: true})
+      }
+    },
+  )
 })

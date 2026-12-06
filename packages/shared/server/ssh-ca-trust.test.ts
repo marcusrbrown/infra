@@ -238,7 +238,8 @@ async function apply(options: Partial<Parameters<typeof renderCaTrustScript>[0]>
     owner: WHOAMI,
     ...options,
   })
-  const child = Bun.spawn(['sh', '-s'], {
+  // `CA_TRUST_TEST_SHELL=/bin/dash` runs the suite under dash, the shell of the Debian and Ubuntu hosts.
+  const child = Bun.spawn([process.env.CA_TRUST_TEST_SHELL ?? 'sh', '-s'], {
     stdin: Buffer.from(script),
     stdout: 'pipe',
     stderr: 'pipe',

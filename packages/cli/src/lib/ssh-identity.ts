@@ -253,6 +253,12 @@ export async function openSshAccess(request: SshAccessRequest, deps: SshAccessDe
   if (!(await keygen(keyPath, `infra-${request.tier}`)).ok) {
     return fail('keygen-failed', 'ssh-keygen could not make a key for this command. Is OpenSSH installed?')
   }
+  // Whatever the generator and the umask left, the private key is the user's alone before anything is signed or used.
+  try {
+    chmodSync(keyPath, 0o600)
+  } catch {
+    return fail('keygen-failed', 'The SSH key for this command could not be made private to you.')
+  }
   let publicKey: string
   try {
     publicKey = (await Bun.file(`${keyPath}.pub`).text()).trim()
@@ -279,6 +285,8 @@ export async function openSshAccess(request: SshAccessRequest, deps: SshAccessDe
   }
   try {
     writeFileSync(certPath, signed.certificate, {mode: 0o600})
+    // `mode` applies only to a file this call creates: a file that was already there keeps its own.
+    chmodSync(certPath, 0o600)
   } catch {
     return fail('directory', 'Could not write the SSH certificate to its private directory.')
   }

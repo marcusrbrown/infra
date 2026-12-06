@@ -1,7 +1,17 @@
 import type {CertHostFlags} from './cert-hosts'
 import type {KeygenFn} from './ssh-identity'
 import {Buffer} from 'node:buffer'
-import {existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
@@ -432,6 +442,69 @@ describe('the default key generator', () => {
       const sent = (t.store.calls[0]?.body as {public_key: string}).public_key
       expect(sent).toMatch(/^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA\S+ infra-status$/)
       expect(statSync(`${outcome.access.directory}/id`).mode & 0o777).toBe(0o600)
+    } finally {
+      outcome.access.cleanup()
+    }
+  })
+})
+
+describe("openSshAccess: the key and certificate are the user's alone", () => {
+  /** A generator that leaves the key readable by others, as a loose umask or a different `ssh-keygen` might. */
+  const looseKeygen: KeygenFn = async path => {
+    writeFileSync(path, '-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n-----END OPENSSH PRIVATE KEY-----\n', {mode: 0o644})
+    chmodSync(path, 0o644)
+    writeFileSync(`${path}.pub`, `${PUBLIC_KEY}\n`, {mode: 0o644})
+    return {ok: true}
+  }
+
+  it('sets the private key to 0600 before it is used, whatever the generator left, and the certificate too', async () => {
+    writeToken()
+    const modes: {key: number; cert: number}[] = []
+    const t = deps({keygen: looseKeygen})
+    // The key must be 0600 when the store is asked to sign, not only when the command returns.
+    const store = t.store
+    const fetchWas = t.deps.client.fetch
+    t.deps.client.fetch = (async (input: unknown, init?: unknown) => {
+      const dir = readdirSync(base).find(name => name.startsWith('infra-ssh-'))
+      if (dir !== undefined) modes.push({key: statSync(`${base}/${dir}/id`).mode & 0o777, cert: -1})
+      return fetchWas(input as never, init as never)
+    }) as never
+    const outcome = await openSshAccess({app: 'gateway', tier: 'status', command: 'gateway status'}, t.deps)
+    if (!outcome.ok) throw new Error(outcome.message)
+    try {
+      expect(modes).toEqual([{key: 0o600, cert: -1}])
+      expect(statSync(`${outcome.access.directory}/id`).mode & 0o777).toBe(0o600)
+      expect(statSync(`${outcome.access.directory}/id-cert.pub`).mode & 0o777).toBe(0o600)
+      expect(store.calls).toHaveLength(1)
+    } finally {
+      outcome.access.cleanup()
+    }
+  })
+
+  it('stops, and removes the directory, when the key cannot be made private', async () => {
+    writeToken()
+    // A generator that reports success but leaves no key file: chmod has nothing to act on.
+    const noKey: KeygenFn = async path => {
+      writeFileSync(`${path}.pub`, `${PUBLIC_KEY}\n`)
+      return {ok: true}
+    }
+    const t = deps({keygen: noKey})
+    const outcome = await openSshAccess({app: 'gateway', tier: 'status', command: 'gateway status'}, t.deps)
+    expect(outcome).toMatchObject({ok: false, reason: 'keygen-failed'})
+    expect(t.store.calls).toEqual([])
+    expect(readdirSync(base)).toEqual(['home'])
+  })
+
+  it('the directory a caller owns keeps its own mode; only the key and certificate are tightened', async () => {
+    writeToken()
+    const owned = join(base, 'session')
+    mkdirSync(owned, {mode: 0o700})
+    const t = deps({directory: owned, keygen: looseKeygen})
+    const outcome = await openSshAccess({app: 'gateway', tier: 'status', command: 'gateway status'}, t.deps)
+    if (!outcome.ok) throw new Error(outcome.message)
+    try {
+      expect(statSync(join(owned, 'id')).mode & 0o777).toBe(0o600)
+      expect(statSync(join(owned, 'id-cert.pub')).mode & 0o777).toBe(0o600)
     } finally {
       outcome.access.cleanup()
     }

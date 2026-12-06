@@ -38,6 +38,8 @@ export type StatusSpawn = (
   stdout: ReadableStream<Uint8Array>
   stderr: ReadableStream<Uint8Array>
   exited: Promise<number>
+  /** Ends the process. A real `Bun.spawn` child has it; the abort signal already does the same for one. */
+  kill?: () => void
 }
 
 /** The most one status connection may take, from spawn to the last byte. The caller's own signal can only shorten it. */
@@ -134,8 +136,9 @@ export async function fetchStatusSections(app: CertApp, host: string, deps: Stat
   })
 
   try {
+    let child: ReturnType<StatusSpawn> | undefined
     const read = async (): Promise<{stdout: string; exitCode: number}> => {
-      const child = (deps.spawn ?? defaultSpawn)(argv, {env: access.env, stdout: 'pipe', stderr: 'pipe', signal})
+      child = (deps.spawn ?? defaultSpawn)(argv, {env: access.env, stdout: 'pipe', stderr: 'pipe', signal})
       const [stdout, , exitCode] = await Promise.all([
         new Response(child.stdout).text(),
         new Response(child.stderr).text(),
@@ -150,9 +153,23 @@ export async function fetchStatusSections(app: CertApp, host: string, deps: Stat
     try {
       outcome = await Promise.race([pending, expired])
     } catch {
+      // A failed read says nothing about the child: it may still be running. End it before the key is removed.
+      controller.abort()
+      try {
+        child?.kill?.()
+      } catch {
+        // Already gone.
+      }
       return {kind: 'unavailable', reason: 'status-connection-failed', remediation: CONNECTION_FAILED}
     }
-    if (outcome === 'expired') return {kind: 'unavailable', reason: 'status-timeout', remediation: TIMED_OUT}
+    if (outcome === 'expired') {
+      try {
+        child?.kill?.()
+      } catch {
+        // Already gone.
+      }
+      return {kind: 'unavailable', reason: 'status-timeout', remediation: TIMED_OUT}
+    }
     const {stdout, exitCode} = outcome
     if (exitCode === SSH_FAILURE) return {kind: 'unavailable', reason: 'status-cert-refused', remediation: CERT_REFUSED}
     if (exitCode !== 0) return {kind: 'unavailable', reason: 'status-unreadable', remediation: UNREADABLE}

@@ -307,6 +307,34 @@ describe('fetchStatusSections: failures of the connection itself', () => {
     expect(readdirSync(base)).toEqual(['home'])
   })
 
+  it('a stream that rejects while the child is still alive kills the child and aborts its signal', async () => {
+    writeToken()
+    const t = deps()
+    let killed = 0
+    let signal: AbortSignal | undefined
+    const spawn: StatusSpawn = (_argv, options) => {
+      signal = options.signal
+      return {
+        stdout: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.error(new Error('stream broke'))
+          },
+        }),
+        stderr: new ReadableStream<Uint8Array>({start() {}}),
+        // The child never exits on its own.
+        exited: new Promise<number>(() => undefined),
+        kill: () => {
+          killed += 1
+        },
+      }
+    }
+    const result = await fetchStatusSections('gateway', HOST, {...t.deps, spawn})
+    expect(result).toMatchObject({kind: 'unavailable', reason: 'status-connection-failed'})
+    expect(killed).toBe(1)
+    expect(signal?.aborted).toBe(true)
+    expect(readdirSync(base)).toEqual(['home'])
+  })
+
   it('a hung connection is killed at the deadline and reports unavailable', async () => {
     writeToken()
     const t = deps()

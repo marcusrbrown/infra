@@ -1,8 +1,17 @@
 import type {AppStatus} from './observation'
 import {OBSERVATION_KINDS_BY_ID} from '@marcusrbrown/infra-shared/status/history-schema'
+import {VAULT_SNAPSHOT_MARKER_ENABLED} from '@marcusrbrown/infra-shared/status/vault-snapshot-marker'
 import {describe, expect, it} from 'bun:test'
 import {composeObservation, notMeasured, observe} from './collect'
-import {assembleAppStatus, DECLARED_OBSERVATIONS, declaredObservation, worstResult} from './declared'
+import {
+  assembleAppStatus,
+  DECLARED_OBSERVATIONS,
+  declaredObservation,
+  declaredVaultObservations,
+  resolveObservation,
+  toProbeOutcome,
+  worstResult,
+} from './declared'
 import {APP_IDS, appStatusSchema, observationSchema} from './observation'
 
 const NOW = new Date('2026-11-01T12:00:00.000Z')
@@ -75,6 +84,20 @@ describe('DECLARED_OBSERVATIONS', () => {
     expect(failed.observations[0]).toMatchObject({source: 'tcp', result: 'unknown', detail: {reason: 'check-failed'}})
   })
 
+  it('declares the vault as two probe-owned public measurements and the deploy state, the marker only when it is on', () => {
+    expect(declaredVaultObservations(false).map(entry => entry.id)).toEqual(['public-reachability', 'deploy-state'])
+    expect(declaredVaultObservations(true)).toEqual([
+      {id: 'public-reachability', kind: 'reachability', source: 'http', owner: 'probe'},
+      {id: 'snapshot-freshness', kind: 'reachability', source: 'http', owner: 'probe'},
+      {id: 'deploy-state', kind: 'deploy-state', source: 'github-api', owner: 'github'},
+    ])
+    expect(DECLARED_OBSERVATIONS.vault).toEqual(declaredVaultObservations(VAULT_SNAPSHOT_MARKER_ENABLED))
+  })
+
+  it('declares nothing for the vault that needs SSH or a token: the public history never holds more than the probe sees', () => {
+    for (const entry of DECLARED_OBSERVATIONS.vault) expect(['probe', 'github']).toContain(entry.owner)
+  })
+
   it('looks up a declaration and rejects an undeclared id', () => {
     expect(declaredObservation('gateway', 'workspace-memory')).toMatchObject({kind: 'resource', owner: 'collector'})
     expect(() => declaredObservation('keeweb', 'workspace-memory')).toThrow('keeweb does not declare')
@@ -113,6 +136,46 @@ describe('assembleAppStatus', () => {
       result: 'not_measured',
       observedAt: null,
     })
+  })
+})
+
+describe('a probe that returns more than one observation', () => {
+  const reachability = observe({id: 'public-reachability', kind: 'reachability', source: 'http'}, 'pass', {now: NOW})
+  const freshness = observe({id: 'snapshot-freshness', kind: 'reachability', source: 'http'}, 'fail', {
+    now: NOW,
+    detail: {reason: 'marker-stale'},
+  })
+  const declared = declaredVaultObservations(true)
+  const resolve = (id: string, probe: ReturnType<typeof toProbeOutcome>) => {
+    const entry = declared.find(candidate => candidate.id === id)
+    if (entry === undefined) throw new Error(`no declaration for ${id}`)
+    return resolveObservation(entry, probe, {kind: 'none'}, [], NOW)
+  }
+
+  it('hands each declared probe observation its own result by id', () => {
+    const probe = toProbeOutcome([reachability, freshness])
+
+    expect(resolve('public-reachability', probe)).toEqual(reachability)
+    expect(resolve('snapshot-freshness', probe)).toEqual(freshness)
+  })
+
+  it('reports a declared observation the probe did not return as unknown/missing-result', () => {
+    expect(resolve('snapshot-freshness', toProbeOutcome([reachability]))).toMatchObject({
+      id: 'snapshot-freshness',
+      result: 'unknown',
+      detail: {reason: 'missing-result'},
+    })
+  })
+
+  it('keeps a single observation as it was: the probe-owned declaration takes it whatever its id', () => {
+    expect(toProbeOutcome(reachability)).toEqual({kind: 'ok', observation: reachability})
+    expect(assembleAppStatus('keeweb', toProbeOutcome(reachability), {kind: 'none'}, NOW).observations[0]).toEqual(
+      reachability,
+    )
+  })
+
+  it('treats an empty list as no result', () => {
+    expect(toProbeOutcome([])).toEqual({kind: 'none'})
   })
 })
 

@@ -12,6 +12,7 @@ import {
   probeKeeweb,
   probeTraces,
   probeUmami,
+  probeVault,
   probeVpn,
   PUBLIC_PROBES,
   VPN_PROBE_PORT,
@@ -97,6 +98,7 @@ describe('PUBLIC_PROBES', () => {
       'keeweb',
       'traces',
       'umami',
+      'vault',
       'vpn',
     ])
   })
@@ -513,6 +515,24 @@ describe('httpGet bounded body reads', () => {
     expect(pulls).toBeLessThan(20)
   })
 
+  it('says whether the body was read to its end', async () => {
+    installFetch(async () => new Response('{"ok":true}', {status: 200}))
+    const whole = await httpGet('https://example.test/', {timeoutMs: 1000, readBody: true})
+    expect(whole.kind === 'response' ? whole.bodyComplete : null).toBe(true)
+
+    installFetch(async () => new Response('x'.repeat(MAX_BODY_CHARS + 1), {status: 200}))
+    const oversized = await httpGet('https://example.test/', {timeoutMs: 1000, readBody: true})
+    expect(oversized.kind === 'response' ? oversized.body?.length : null).toBe(MAX_BODY_CHARS)
+    expect(oversized.kind === 'response' ? oversized.bodyComplete : null).toBe(false)
+  })
+
+  it('counts a body of exactly the limit as complete', async () => {
+    installFetch(async () => new Response('x'.repeat(MAX_BODY_CHARS), {status: 200}))
+    const attempt = await httpGet('https://example.test/', {timeoutMs: 1000, readBody: true})
+    expect(attempt.kind === 'response' ? attempt.body?.length : null).toBe(MAX_BODY_CHARS)
+    expect(attempt.kind === 'response' ? attempt.bodyComplete : null).toBe(true)
+  })
+
   it('decodes multi-byte characters split across chunks', async () => {
     const bytes = new TextEncoder().encode('{"v":"€uro"}')
     const split = bytes.indexOf(0xe2) + 1
@@ -591,6 +611,256 @@ describe('traces probe', () => {
 
     installFetch(async () => new Response(JSON.stringify({ok: true, at}), {status: 200}))
     expect(JSON.stringify(await probeTraces(baseOptions))).not.toContain(at)
+  })
+})
+
+// ─── Vault: seal state and the snapshot freshness marker ──────────────────────
+
+const SEAL_URL = 'https://vault.fro.bot/v1/sys/seal-status'
+const MARKER_URL = 'https://vault.fro.bot/snapshot-marker'
+const sealBody = (initialized: boolean, sealed: boolean): string =>
+  JSON.stringify({initialized, sealed, version: '2.7.3', cluster_name: 'SECRET-CLUSTER'})
+
+// The marker probe is switched by the shared constant; these tests name the state they test.
+const markerOff: ProbeOptions = {...baseOptions, snapshotMarker: false}
+
+async function reachability(options: ProbeOptions = markerOff) {
+  const [first, ...rest] = await probeVault(options)
+  expect(rest).toEqual([])
+  if (first === undefined) throw new Error('the vault probe returned nothing')
+  return first
+}
+
+function serve(
+  marker: () => Response | Promise<Response>,
+  seal: () => Response = () => new Response(sealBody(true, false)),
+) {
+  return installFetch(async url => {
+    if (url === SEAL_URL) return seal()
+    if (url === MARKER_URL) return marker()
+    throw new Error(`unexpected request: ${url}`)
+  })
+}
+
+describe('vault probe', () => {
+  it('reads the seal state from the public seal-status path with no credential', async () => {
+    const recorder = installFetch(async () => new Response(sealBody(true, false), {status: 200}))
+
+    const observation = await reachability()
+
+    expect(recorder.urls).toEqual([SEAL_URL])
+    expect(observation).toMatchObject({
+      id: 'public-reachability',
+      kind: 'reachability',
+      source: 'http',
+      result: 'pass',
+      observedAt: '2026-11-01T12:00:00.000Z',
+    })
+    expect(observation.detail?.statusCode).toBe(200)
+    expect(observationSchema.safeParse(observation).success).toBe(true)
+  })
+
+  it('fails a sealed store, which is reachable but unusable', async () => {
+    installFetch(async () => new Response(sealBody(true, true), {status: 200}))
+    expect(await reachability()).toMatchObject({result: 'fail', detail: {statusCode: 200, reason: 'sealed'}})
+  })
+
+  it('fails an uninitialised store, which also reports sealed', async () => {
+    installFetch(async () => new Response(sealBody(false, true), {status: 200}))
+    expect(await reachability()).toMatchObject({result: 'fail', detail: {reason: 'uninitialized'}})
+  })
+
+  it('fails a 200 that is not a seal-status answer, and never copies any of the body', async () => {
+    for (const body of ['<html>SECRET-CLUSTER</html>', '{}', '{"initialized":"yes","sealed":false}', '[]', '']) {
+      installFetch(async () => new Response(body, {status: 200}))
+      const observation = await reachability()
+      expect(observation, body).toMatchObject({result: 'fail', detail: {reason: 'unexpected-response'}})
+      expect(JSON.stringify(observation)).not.toContain('SECRET-CLUSTER')
+    }
+  })
+
+  it('passes only a 200: any other 2xx fails, even with a valid unsealed body', async () => {
+    installFetch(async () => new Response(sealBody(true, false), {status: 201}))
+    expect(await reachability()).toMatchObject({
+      result: 'fail',
+      detail: {statusCode: 201, reason: 'unexpected-response'},
+    })
+
+    installFetch(async () => new Response(null, {status: 204}))
+    expect(await reachability()).toMatchObject({
+      result: 'fail',
+      detail: {statusCode: 204, reason: 'unexpected-response'},
+    })
+  })
+
+  it('does not follow a redirect, and never classifies the body of one', async () => {
+    const seen: RequestInit['redirect'][] = []
+    const recorder = installFetch(async (_url, init) => {
+      seen.push(init?.redirect)
+      return new Response(sealBody(true, false), {status: 302, headers: {location: 'https://elsewhere.example.test/'}})
+    })
+
+    const observation = await reachability()
+
+    expect(seen).toEqual(['manual'])
+    expect(recorder.urls).toEqual([SEAL_URL])
+    expect(observation).toMatchObject({result: 'fail', detail: {statusCode: 302}})
+    expect(observation.detail?.reason).toBeUndefined()
+    expect(JSON.stringify(observation)).not.toContain('elsewhere')
+  })
+
+  it('leaves the other apps probes following redirects', async () => {
+    const seen: RequestInit['redirect'][] = []
+    installFetch(async (_url, init) => {
+      seen.push(init?.redirect)
+      return new Response('ok', {status: 200})
+    })
+    await probeCliproxy(baseOptions)
+    expect(seen).toEqual([undefined])
+  })
+
+  it('fails a body that was cut at the size limit, without parsing the prefix', async () => {
+    const valid = JSON.stringify({initialized: true, sealed: false})
+    const prefix = valid + ' '.repeat(MAX_BODY_CHARS - valid.length)
+
+    // The first 64 KiB parses as an unsealed store; what follows does not.
+    installFetch(async () => new Response(`${prefix}TRAILING-GARBAGE`, {status: 200}))
+    const garbage = await reachability()
+    expect(garbage).toMatchObject({result: 'fail', detail: {statusCode: 200, reason: 'unexpected-response'}})
+    expect(JSON.stringify(garbage)).not.toContain('TRAILING-GARBAGE')
+
+    // An oversized body that is valid JSON end to end is refused too.
+    installFetch(async () => new Response(`${prefix}   `, {status: 200}))
+    expect(await reachability()).toMatchObject({result: 'fail', detail: {reason: 'unexpected-response'}})
+  })
+
+  it('still passes a body of exactly the size limit that is valid unsealed JSON', async () => {
+    const valid = JSON.stringify({initialized: true, sealed: false})
+    installFetch(async () => new Response(valid + ' '.repeat(MAX_BODY_CHARS - valid.length), {status: 200}))
+    expect((await reachability()).result).toBe('pass')
+  })
+
+  it('fails a proxy or server error without retrying it', async () => {
+    for (const status of [404, 500, 502, 503]) {
+      const recorder = installFetch(async () => new Response('SECRET-UPSTREAM-BODY', {status}))
+      const observation = await reachability()
+      expect(observation.result).toBe('fail')
+      expect(observation.detail?.statusCode).toBe(status)
+      expect(recorder.urls).toHaveLength(1)
+      expect(JSON.stringify(observation)).not.toContain('SECRET-UPSTREAM-BODY')
+    }
+  })
+
+  it('is unknown when the store cannot be reached, after one retry', async () => {
+    const recorder = installFetch(async () => {
+      throw new TypeError('connect failed')
+    })
+    expect(await reachability()).toMatchObject({result: 'unknown', detail: {reason: 'network-error'}})
+    expect(recorder.urls).toHaveLength(2)
+  })
+
+  it('is unknown with a timeout reason when the store never answers', async () => {
+    installFetch((_url, init) => hangUntilAborted(init))
+    expect(await reachability({...markerOff, timeoutMs: 20})).toMatchObject({
+      result: 'unknown',
+      detail: {reason: 'timeout'},
+    })
+  })
+
+  it('follows the base URL override, with the probe paths appended', async () => {
+    const recorder = installFetch(async () => new Response(sealBody(true, false), {status: 200}))
+    await reachability({...markerOff, baseUrl: 'https://vault.example.test/'})
+    expect(recorder.urls).toEqual(['https://vault.example.test/v1/sys/seal-status'])
+  })
+
+  describe('snapshot marker', () => {
+    const hoursAgo = (hours: number): string => new Date(NOW.getTime() - hours * 3_600_000).toISOString()
+    const on: ProbeOptions = {...baseOptions, snapshotMarker: true}
+
+    async function freshness(options: ProbeOptions = on) {
+      const observations = await probeVault(options)
+      expect(observations.map(observation => observation.id)).toEqual(['public-reachability', 'snapshot-freshness'])
+      const observation = observations[1]
+      if (observation === undefined) throw new Error('no snapshot-freshness observation')
+      expect(observationSchema.safeParse(observation).success).toBe(true)
+      return observation
+    }
+
+    it('reports nothing while it is off: no marker request and no second observation', async () => {
+      const recorder = serve(() => new Response(hoursAgo(1)))
+      const observations = await probeVault(markerOff)
+      expect(observations.map(observation => observation.id)).toEqual(['public-reachability'])
+      expect(recorder.urls).toEqual([SEAL_URL])
+    })
+
+    it('passes a marker inside the threshold, and records when it was written', async () => {
+      const recorder = serve(() => new Response(`${hoursAgo(3)}\n`))
+      const observation = await freshness()
+      expect(recorder.urls).toEqual([SEAL_URL, MARKER_URL])
+      expect(observation).toMatchObject({
+        kind: 'reachability',
+        source: 'http',
+        result: 'pass',
+        detail: {statusCode: 200, since: hoursAgo(3)},
+      })
+    })
+
+    it('alerts on a marker older than the threshold, even though the store and its volume snapshots are fine', async () => {
+      serve(() => new Response(hoursAgo(40)))
+      const observation = await freshness()
+      expect(observation).toMatchObject({result: 'fail', detail: {reason: 'marker-stale', since: hoursAgo(40)}})
+    })
+
+    it('alerts on a missing marker', async () => {
+      serve(() => new Response('not found', {status: 404}))
+      expect(await freshness()).toMatchObject({result: 'fail', detail: {statusCode: 404, reason: 'marker-missing'}})
+    })
+
+    it('alerts on a marker that is not one timestamp, and never copies its content', async () => {
+      for (const body of ['', 'SECRET-MARKER-TEXT', `${hoursAgo(1)}\nSECRET-MARKER-TEXT`]) {
+        serve(() => new Response(body))
+        const observation = await freshness()
+        expect(observation, body).toMatchObject({result: 'fail', detail: {reason: 'marker-invalid'}})
+        expect(JSON.stringify(observation)).not.toContain('SECRET-MARKER-TEXT')
+      }
+    })
+
+    it('fails an oversized marker body as invalid, even when it begins with a fresh timestamp', async () => {
+      serve(() => new Response(`${hoursAgo(1)}\n${' '.repeat(MAX_BODY_CHARS)}`))
+      expect(await freshness()).toMatchObject({result: 'fail', detail: {statusCode: 200, reason: 'marker-invalid'}})
+    })
+
+    it('does not follow a redirect for the marker either', async () => {
+      const seen: RequestInit['redirect'][] = []
+      installFetch(async (url, init) => {
+        seen.push(init?.redirect)
+        return url === SEAL_URL
+          ? new Response(sealBody(true, false))
+          : new Response(hoursAgo(1), {status: 302, headers: {location: 'https://elsewhere.example.test/'}})
+      })
+      expect(await freshness()).toMatchObject({result: 'fail', detail: {statusCode: 302}})
+      expect(seen).toEqual(['manual', 'manual'])
+    })
+
+    it('alerts on any other failure to serve the marker, and is unknown when the host cannot be reached', async () => {
+      serve(() => new Response('boom', {status: 502}))
+      expect(await freshness()).toMatchObject({result: 'fail', detail: {statusCode: 502}})
+
+      installFetch(async () => {
+        throw new TypeError('connect failed')
+      })
+      const observations = await probeVault(on)
+      expect(observations.map(observation => observation.result)).toEqual(['unknown', 'unknown'])
+    })
+
+    it('reads the marker of a sealed store: the route needs no unseal', async () => {
+      serve(
+        () => new Response(hoursAgo(2)),
+        () => new Response(sealBody(true, true)),
+      )
+      const observations = await probeVault(on)
+      expect(observations.map(observation => observation.result)).toEqual(['fail', 'pass'])
+    })
   })
 })
 

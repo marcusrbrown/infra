@@ -38,6 +38,22 @@ export interface StatusDeps {
 
 const PROBE_TIMEOUT_MS = 10_000
 
+/**
+ * The store's state from one `sys/seal-status` answer: its HTTP status and parsed JSON body (`undefined` when the body
+ * could not be read). Claims sealed or unsealed only from an `initialized` and a `sealed` that are both booleans, and
+ * checks `initialized` first, because an uninitialised store also reports sealed. The status probe shares this.
+ */
+export function classifySealResponse(status: number, body: unknown): VaultState {
+  if (status === 502 || status === 503 || status === 504) return 'unreachable'
+  if (status !== 200) return 'unknown'
+  if (typeof body !== 'object' || body === null) return 'unknown'
+
+  const {initialized, sealed} = body as {initialized?: unknown; sealed?: unknown}
+  if (typeof initialized !== 'boolean' || typeof sealed !== 'boolean') return 'unknown'
+  if (!initialized) return 'uninitialized'
+  return sealed ? 'sealed' : 'unsealed'
+}
+
 async function get(fetchFn: FetchFn, url: string, timeoutMs: number): Promise<Response | undefined> {
   try {
     return await fetchFn(url, {method: 'GET', signal: AbortSignal.timeout(timeoutMs), redirect: 'manual'})
@@ -60,24 +76,17 @@ export async function readVaultStatus(origin: string, deps: StatusDeps = {}): Pr
 
   const response = await get(fetchFn, `${origin}/v1/sys/seal-status`, timeoutMs)
   if (response === undefined) return {state: 'unreachable', audit: 'not-checked'}
-  if (response.status === 502 || response.status === 503 || response.status === 504) {
-    return {state: 'unreachable', audit: 'not-checked'}
-  }
-  if (response.status !== 200) return {state: 'unknown', audit: 'not-checked'}
 
   let body: unknown
-  try {
-    body = await response.json()
-  } catch {
-    return {state: 'unknown', audit: 'not-checked'}
+  if (response.status === 200) {
+    try {
+      body = await response.json()
+    } catch {
+      body = undefined
+    }
   }
-  if (typeof body !== 'object' || body === null) return {state: 'unknown', audit: 'not-checked'}
-  const {initialized, sealed} = body as {initialized?: unknown; sealed?: unknown}
-  if (typeof initialized !== 'boolean' || typeof sealed !== 'boolean') return {state: 'unknown', audit: 'not-checked'}
-
-  // An uninitialised store also reports sealed, so this comes first.
-  if (!initialized) return {state: 'uninitialized', audit: 'not-checked'}
-  if (sealed) return {state: 'sealed', audit: 'not-checked'}
+  const state = classifySealResponse(response.status, body)
+  if (state !== 'unsealed') return {state, audit: 'not-checked'}
 
   const probe = await get(fetchFn, `${origin}/v1/sys/mounts`, timeoutMs)
   if (probe === undefined) return {state: 'unsealed', audit: 'unknown'}

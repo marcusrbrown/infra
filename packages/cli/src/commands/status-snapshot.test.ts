@@ -106,9 +106,9 @@ describe('status snapshot', () => {
     expect(captured.stderr).toEqual([])
     expect(captured.stdout).toHaveLength(4)
     expect(captured.stdout[0]).toBe(
-      'samples: keeweb=1 cliproxy=1 gateway=1 umami=1 dashboard=1 vpn=1 broker=1 traces=1',
+      'samples: keeweb=1 cliproxy=1 gateway=1 umami=1 dashboard=1 vpn=1 broker=1 traces=1 vault=1',
     )
-    expect(captured.stdout[1]).toBe('added: 8')
+    expect(captured.stdout[1]).toBe('added: 9')
     expect(captured.stdout[2]).toBe('trimmed: 0')
     expect(captured.stdout[3]).toMatch(/^bytes: \d+$/)
 
@@ -238,7 +238,9 @@ describe('status snapshot', () => {
     const second = await run({}, {env: runEnv('1002')})
 
     expect(second.exit).toBeNull()
-    expect(second.stdout[0]).toBe('samples: keeweb=2 cliproxy=2 gateway=2 umami=2 dashboard=2 vpn=2 broker=2 traces=2')
+    expect(second.stdout[0]).toBe(
+      'samples: keeweb=2 cliproxy=2 gateway=2 umami=2 dashboard=2 vpn=2 broker=2 traces=2 vault=2',
+    )
     const meta = historyMetaSchema.parse(JSON.parse(await readFile(join(history, 'meta.json'), 'utf8')))
     expect(meta.lastSampleAt).toBe(FIXED_NOW.toISOString())
   })
@@ -253,7 +255,9 @@ describe('status snapshot', () => {
 
     expect(second.exit).toBeNull()
     expect(second.stderr).toEqual([])
-    expect(second.stdout[0]).toBe('samples: keeweb=2 cliproxy=2 gateway=2 umami=2 dashboard=2 vpn=2 broker=2 traces=1')
+    expect(second.stdout[0]).toBe(
+      'samples: keeweb=2 cliproxy=2 gateway=2 umami=2 dashboard=2 vpn=2 broker=2 traces=1 vault=2',
+    )
     const loaded = await loadHistory(history, 'existing')
     expect(loaded?.apps.traces.map(entry => entry.run)).toEqual(['1002'])
     for (const app of APP_IDS.filter(id => id !== 'traces')) {
@@ -277,7 +281,7 @@ describe('status snapshot', () => {
     await run({bootstrap: true}, {env: runEnv('1001', '1')})
     const retry = await run({}, {env: runEnv('1001', '2')})
 
-    expect(retry.stdout[1]).toBe('added: 8')
+    expect(retry.stdout[1]).toBe('added: 9')
   })
 
   it('identifies a local run by its own timestamp and keeps the stable id for a GitHub run', async () => {
@@ -303,9 +307,9 @@ describe('status snapshot', () => {
 
     expect(captured.exit).toBeNull()
     expect(captured.stdout[0]).toBe(
-      'samples: keeweb=2 cliproxy=2 gateway=2 umami=2 dashboard=2 vpn=2 broker=2 traces=2',
+      'samples: keeweb=2 cliproxy=2 gateway=2 umami=2 dashboard=2 vpn=2 broker=2 traces=2 vault=2',
     )
-    expect(captured.stdout[1]).toBe('added: 8')
+    expect(captured.stdout[1]).toBe('added: 9')
     const loaded = await loadHistory(history, 'existing')
     expect(loaded?.apps.keeweb.map(entry => entry.run)).toEqual([
       `local-${first.toISOString()}`,
@@ -322,10 +326,10 @@ describe('status snapshot', () => {
     expect(captured.exit).toBeNull()
     expect(captured.stderr).toEqual([])
     expect(captured.stdout[0]).toBe(
-      'samples: keeweb=1 cliproxy=1 gateway=1 umami=1 dashboard=1 vpn=1 broker=1 traces=1',
+      'samples: keeweb=1 cliproxy=1 gateway=1 umami=1 dashboard=1 vpn=1 broker=1 traces=1 vault=1',
     )
-    expect(captured.stdout[1]).toBe('added: 8')
-    expect(captured.stdout[2]).toBe('trimmed: 8')
+    expect(captured.stdout[1]).toBe('added: 9')
+    expect(captured.stdout[2]).toBe('trimmed: 9')
     const loaded = await loadHistory(history, 'existing')
     expect(loaded?.apps.keeweb[0]).toMatchObject({t: FIXED_NOW.toISOString(), run: `local-${FIXED_NOW.toISOString()}`})
   })
@@ -436,9 +440,9 @@ describe('status snapshot', () => {
 
     expect(captured.exit).toBeNull()
     expect(captured.stdout[0]).toBe(
-      'samples: keeweb=2 cliproxy=2 gateway=2 umami=2 dashboard=2 vpn=2 broker=2 traces=2',
+      'samples: keeweb=2 cliproxy=2 gateway=2 umami=2 dashboard=2 vpn=2 broker=2 traces=2 vault=2',
     )
-    expect(captured.stdout[2]).toBe('trimmed: 8')
+    expect(captured.stdout[2]).toBe('trimmed: 9')
   })
 
   it('uses --now as the sample time', async () => {
@@ -779,9 +783,9 @@ describe('status snapshot for an app that is not yet deployed', () => {
     expect(probed.toSorted()).toEqual([...DEPLOYED].toSorted())
     expect(deployReadsFor).toEqual([DEPLOYED])
     expect(captured.stdout[0]).toBe(
-      'samples: keeweb=1 cliproxy=1 gateway=1 umami=1 dashboard=1 vpn=1 broker=1 traces=0',
+      'samples: keeweb=1 cliproxy=1 gateway=1 umami=1 dashboard=1 vpn=1 broker=1 traces=0 vault=1',
     )
-    expect(captured.stdout[1]).toBe('added: 7')
+    expect(captured.stdout[1]).toBe('added: 8')
     const loaded = await loadHistory(history, 'existing')
     expect(loaded?.apps.traces).toEqual([])
     for (const app of DEPLOYED) expect(loaded?.apps[app]).toHaveLength(1)
@@ -818,7 +822,7 @@ describe('status snapshot for an app that is not yet deployed', () => {
 
     expect(probed.toSorted()).toEqual([...APP_IDS].toSorted())
     expect(deployReadsFor).toEqual([APP_IDS])
-    expect(captured.stdout[1]).toBe('added: 8')
+    expect(captured.stdout[1]).toBe('added: 9')
   })
 
   it('asks GitHub about no deployment environment of it, with the real deploy-state reader', async () => {
@@ -853,7 +857,7 @@ describe('status snapshot for an app that is not yet deployed', () => {
 
     expect(probed.toSorted()).toEqual([...APP_IDS].toSorted())
     expect(deployReadsFor).toEqual([APP_IDS])
-    expect(captured.stdout[1]).toBe('added: 8')
+    expect(captured.stdout[1]).toBe('added: 9')
     const loaded = await loadHistory(history, 'existing')
     expect(loaded?.apps.traces).toHaveLength(1)
     expect(loaded?.apps.keeweb).toHaveLength(1)

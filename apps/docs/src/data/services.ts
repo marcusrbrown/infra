@@ -73,6 +73,13 @@ export const SERVICES: Record<AppId, ServiceInfo> = {
     runbooks: ['trace-collection'],
     dashboard: false,
   },
+  vault: {
+    title: 'Secret store',
+    summary:
+      'OpenBao behind Caddy, with Dex for GitHub sign-in. Public surface: the seal-status path and the sign-in endpoints. The status page shows whether the store is reachable and unsealed.',
+    runbooks: [],
+    dashboard: false,
+  },
 }
 
 export const cliStatusCommand = (app: AppId): string => `bunx @marcusrbrown/infra ${app} status`

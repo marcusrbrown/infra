@@ -3,7 +3,7 @@ import type {FetchFn} from './status'
 import {describe, expect, it} from 'bun:test'
 
 import {createCapturedCtx, MockProcessExit} from '../../lib/mcp-ctx-fixture'
-import {readVaultStatus, vaultStatusAction} from './status'
+import {classifySealResponse, readVaultStatus, vaultStatusAction} from './status'
 
 const ORIGIN = 'https://vault.example.test'
 
@@ -33,6 +33,25 @@ function fetcher(routes: Route): {fetch: FetchFn; requests: {url: string; method
   }
   return {fetch, requests}
 }
+
+describe('classifySealResponse', () => {
+  it('maps a seal-status body to a state, checking initialised before sealed', () => {
+    expect(classifySealResponse(200, {initialized: true, sealed: false})).toBe('unsealed')
+    expect(classifySealResponse(200, {initialized: true, sealed: true})).toBe('sealed')
+    expect(classifySealResponse(200, {initialized: false, sealed: true})).toBe('uninitialized')
+  })
+
+  it('maps a proxy error to unreachable and any other non-200 to unknown', () => {
+    for (const status of [502, 503, 504]) expect(classifySealResponse(status, undefined)).toBe('unreachable')
+    for (const status of [301, 403, 404, 500]) expect(classifySealResponse(status, undefined)).toBe('unknown')
+  })
+
+  it('claims nothing from a body that is not exactly two booleans', () => {
+    for (const body of [undefined, null, 'ok', [], {}, {sealed: false}, {initialized: 'yes', sealed: false}]) {
+      expect(classifySealResponse(200, body), JSON.stringify(body)).toBe('unknown')
+    }
+  })
+})
 
 describe('readVaultStatus', () => {
   it('reports an unsealed store whose audit device writes', async () => {

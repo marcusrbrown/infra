@@ -1,6 +1,6 @@
 import type {History, HistorySample} from '@marcusrbrown/infra-shared/status/history-schema'
 
-import {APP_IDS, APPS_NOT_YET_DEPLOYED} from '@marcusrbrown/infra-shared/status/history-schema'
+import {APP_IDS, APPS_NOT_YET_DEPLOYED, OBSERVATION_KINDS_BY_ID} from '@marcusrbrown/infra-shared/status/history-schema'
 import {describe, expect, it} from 'bun:test'
 
 import {
@@ -590,9 +590,57 @@ describe('generatedAt staleness', () => {
   })
 })
 
+describe('the vault view', () => {
+  const state = (reachability: 'p' | 'f', detail?: {statusCode: number; reason: string}) =>
+    buildAppView(
+      'vault',
+      [
+        sample(
+          0,
+          {
+            ...Object.fromEntries(Object.keys(OBSERVATION_KINDS_BY_ID.vault).map(id => [id, 'p' as const])),
+            'public-reachability': reachability,
+          },
+          {...(detail === undefined ? {} : {'public-reachability': detail}), 'deploy-state': {since: at(-60)}},
+        ),
+      ],
+      new Date(at(0)),
+    )
+
+  it('passes a reachable, unsealed store whose last deploy succeeded', () => {
+    expect(state('p').verdict).toBe('pass')
+  })
+
+  it('fails a sealed store and shows the reason, since it is reachable but unusable', () => {
+    const view = state('f', {statusCode: 200, reason: 'sealed'})
+
+    expect(view.verdict).toBe('fail')
+    expect(view.observations.find(observation => observation.id === 'public-reachability')?.detail).toEqual({
+      statusCode: 200,
+      reason: 'sealed',
+    })
+  })
+
+  it('shows exactly the observations the shared contract declares for it', () => {
+    expect(state('p').observations.map(observation => observation.id)).toEqual(
+      Object.keys(OBSERVATION_KINDS_BY_ID.vault),
+    )
+  })
+})
+
 describe('buildHistoryView', () => {
   it('builds a view for every app, with no samples reading as unknown', () => {
-    const empty = {keeweb: [], cliproxy: [], gateway: [], umami: [], dashboard: [], vpn: [], broker: [], traces: []}
+    const empty = {
+      keeweb: [],
+      cliproxy: [],
+      gateway: [],
+      umami: [],
+      dashboard: [],
+      vpn: [],
+      broker: [],
+      traces: [],
+      vault: [],
+    }
     const views = buildHistoryView({meta: {schemaVersion: 1, lastSampleAt: at(0)}, apps: empty}, new Date(at(0)))
 
     expect(Object.keys(views)).toEqual([
@@ -604,6 +652,7 @@ describe('buildHistoryView', () => {
       'vpn',
       'broker',
       'traces',
+      'vault',
     ])
     expect(views.keeweb.verdict).toBe('unknown')
     expect(views.keeweb.latestSampleAt).toBeUndefined()

@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Secret Store Stack",
+    "output": "apps/docs/.diagrams/apps-vault.html",
+    "quality_profile": "showcase",
+    "locale": "en"
+  },
+  "components": [
+    {
+      "id": "operator",
+      "type": "external",
+      "label": "Operator CLI",
+      "sublabel": "sign-in, status, unseal",
+      "pos": [40, 200],
+      "size": [150, 60]
+    },
+    {
+      "id": "caddy",
+      "type": "cloud",
+      "label": "Caddy",
+      "sublabel": "/v1 and /dex only",
+      "pos": [310, 200],
+      "size": [150, 60]
+    },
+    {
+      "id": "openbao",
+      "type": "security",
+      "label": "OpenBao",
+      "sublabel": "Raft store, file audit",
+      "pos": [580, 200],
+      "size": [150, 60]
+    },
+    {
+      "id": "dex",
+      "type": "security",
+      "label": "Dex",
+      "sublabel": "GitHub sign-in",
+      "pos": [580, 360],
+      "size": [150, 60]
+    },
+    {
+      "id": "github",
+      "type": "external",
+      "label": "GitHub",
+      "sublabel": "OAuth identity",
+      "pos": [850, 360],
+      "size": [150, 60]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "security-group",
+      "label": "Droplet, Compose stack",
+      "wraps": ["caddy", "openbao", "dex"],
+      "pad": 20
+    }
+  ],
+  "connections": [
+    {"id": "https", "from": "operator", "to": "caddy", "label": "HTTPS", "variant": "emphasis"},
+    {"id": "api", "from": "caddy", "to": "openbao", "label": "/v1", "variant": "emphasis"},
+    {"id": "signin", "from": "caddy", "to": "dex", "label": "/dex"},
+    {"id": "oauth", "from": "dex", "to": "github", "label": "OAuth", "variant": "security"}
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Public surface",
+      "items": [
+        "Caddy serves the store API and the sign-in endpoints; every other path is 404",
+        "The init endpoint is refused at the proxy, so a store is initialised only on the host",
+        "The status page reads the seal state from the public seal-status path, with no token"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Sealed by default",
+      "items": [
+        "A reboot or an image bump leaves the store sealed until the operator unseals it",
+        "Port 443 opens only after the store is initialised",
+        "The unseal share and the root token live in the offline kit, never in GitHub"
+      ]
+    }
+  ]
+}

@@ -1,5 +1,7 @@
 import {z} from 'zod'
 
+import {VAULT_SNAPSHOT_MARKER_ENABLED, vaultObservationKinds} from './vault-snapshot-marker'
+
 /**
  * The public status history contract, shared by the CLI (writer) and the docs site (reader): the app ids,
  * the compact sample / meta / app-file schemas, and the observation-kind of each id the history can carry.
@@ -10,14 +12,24 @@ export const HISTORY_SCHEMA_VERSION = 1 as const
 export const HISTORY_WINDOW_DAYS = 90
 export const HISTORY_WINDOW_MS = HISTORY_WINDOW_DAYS * 24 * 60 * 60_000
 
-export const APP_IDS = ['keeweb', 'cliproxy', 'gateway', 'umami', 'dashboard', 'vpn', 'broker', 'traces'] as const
+export const APP_IDS = [
+  'keeweb',
+  'cliproxy',
+  'gateway',
+  'umami',
+  'dashboard',
+  'vpn',
+  'broker',
+  'traces',
+  'vault',
+] as const
 export type AppId = (typeof APP_IDS)[number]
 
 /**
  * Apps added to `APP_IDS` after schema v1 shipped: an artifact written before one existed has no file for it, which
  * reads as no samples; every other app's file is required. Add a new app here in the same change that adds it above.
  */
-export const APPS_ADDED_AFTER_V1: readonly AppId[] = ['traces']
+export const APPS_ADDED_AFTER_V1: readonly AppId[] = ['traces', 'vault']
 
 /**
  * Apps whose host is not deployed yet. Empty: no app is held, so every app is probed and shown on the public status
@@ -140,4 +152,5 @@ export const OBSERVATION_KINDS_BY_ID: Record<AppId, Readonly<Record<string, Obse
   },
   broker: {'public-reachability': 'reachability', 'deploy-state': 'deploy-state'},
   traces: {'public-reachability': 'reachability', 'deploy-state': 'deploy-state'},
+  vault: vaultObservationKinds(VAULT_SNAPSHOT_MARKER_ENABLED),
 }

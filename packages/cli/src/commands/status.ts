@@ -5,18 +5,11 @@ import type {AppCollection} from '../status/collect'
 import type {CollectorOutcome, ProbeOutcome} from '../status/declared'
 import type {FetchLike} from '../status/github-api'
 import type {GithubReaders, GithubReads} from '../status/github-reads'
-import type {
-  AppId,
-  AppStatus,
-  Observation,
-  ObservationKind,
-  ObservationResult,
-  StatusEnvelope,
-} from '../status/observation'
-import type {ProbeOptions} from '../status/public-probes'
+import type {AppId, AppStatus, ObservationKind, ObservationResult, StatusEnvelope} from '../status/observation'
+import type {ProbeOptions, PublicProbeResult} from '../status/public-probes'
 
 import {z} from 'zod'
-import {assembleAppStatus, worstResult} from '../status/declared'
+import {assembleAppStatus, toProbeOutcome, worstResult} from '../status/declared'
 import {NEWER_AT_GATE_REASON, readDeployStates} from '../status/deploy-state'
 import {resolveGithubToken} from '../status/github-api'
 import {githubObservationsFor, runGithubReads} from '../status/github-reads'
@@ -37,7 +30,7 @@ declare const process: {
   env: Record<string, string | undefined>
 }
 
-export type PublicProbeMap = Partial<Record<AppId, (options?: ProbeOptions) => Promise<Observation>>>
+export type PublicProbeMap = Partial<Record<AppId, (options?: ProbeOptions) => Promise<PublicProbeResult>>>
 
 /**
  * Each collector gets a signal that aborts when its deadline fires, so it can kill any child it spawned.
@@ -149,7 +142,7 @@ async function withDeadline(
 /** Failure detail goes to stderr only in table mode; in JSON mode it is already inside the observation. */
 async function collectApp(
   app: AppId,
-  probe: (() => Promise<Observation>) | undefined,
+  probe: (() => Promise<PublicProbeResult>) | undefined,
   collector: Collector,
   options: {ctx: ActionCtx; now: () => Date; deadlineMs: number; json: boolean; githubReads: Promise<GithubReads>},
 ): Promise<AppStatus> {
@@ -169,7 +162,7 @@ async function collectApp(
     logFailure(app === 'vpn' ? 'status check failed' : `status check failed: ${describeReason(probeResult.reason)}`)
     probeOutcome = {kind: 'failed'}
   } else if (probeResult.value !== undefined) {
-    probeOutcome = {kind: 'ok', observation: probeResult.value}
+    probeOutcome = toProbeOutcome(probeResult.value)
   }
 
   let collectorOutcome: CollectorOutcome = {kind: collector.kind === 'run' ? 'none' : collector.kind}
@@ -209,10 +202,23 @@ function gateNote(app: AppStatus, kind: ObservationKind): string {
   return parked ? GATE_NOTE : ''
 }
 
+/** A sealed or uninitialised store is reachable but unusable: say so, so it does not read like a 502. */
+function sealNote(app: AppStatus, kind: ObservationKind): string {
+  if (app.app !== 'vault' || kind !== 'reachability') return ''
+
+  const reason = app.observations.find(
+    observation =>
+      observation.kind === kind &&
+      observation.result === 'fail' &&
+      (observation.detail?.reason === 'sealed' || observation.detail?.reason === 'uninitialized'),
+  )?.detail?.reason
+  return reason === undefined ? '' : ` (${reason})`
+}
+
 function formatRow(app: AppStatus): string {
   const cells = TABLE_COLUMNS.map(({kind}) => {
     const worst = worstResult(app, kind)
-    return worst === undefined ? UNDECLARED_CELL : `${RESULT_CELLS[worst]}${gateNote(app, kind)}`
+    return worst === undefined ? UNDECLARED_CELL : `${RESULT_CELLS[worst]}${gateNote(app, kind)}${sealNote(app, kind)}`
   })
 
   return `| ${[app.app, ...cells].join(' | ')} |`
@@ -247,6 +253,8 @@ export async function unifiedStatusAction(
     vpn: hostCollector(vpnHost, dependencies.getVpnStatusSummary),
     broker: {kind: 'none'},
     traces: hostCollector(tracesHost, dependencies.getTracesStatusSummary),
+    // Everything the store shows is public: no SSH collector, no token.
+    vault: {kind: 'none'},
   }
 
   // The cliproxy URL can be overridden for the SSH and management checks, so its probe follows it.

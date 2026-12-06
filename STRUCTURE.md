@@ -14,6 +14,7 @@ Where things live and where to put new code. For system shape, data flow, and in
 │   ├── vpn/                    WireGuard egress box (AWS Lightsail eu-west-1, native wg-quick@wg0)
 │   ├── broker/                 OIDC credential broker (DigitalOcean + Docker Compose)
 │   ├── traces/                 Trace collection stack, ingest open (DigitalOcean + Docker Compose, encrypted data volume)
+│   ├── vault/                  Secret store: OpenBao, Dex and Caddy (DigitalOcean + Docker Compose, attached volume)
 │   └── agent/                  Operator-run AWS provisioner for fro-bot/agent S3 durable storage (no deploy step)
 ├── packages/                   Reusable libraries (never import from apps/)
 │   ├── cli/                    @marcusrbrown/infra goke CLI + MCP bridge + VPN peer model + repo-local workflow scripts
@@ -28,7 +29,7 @@ Where things live and where to put new code. For system shape, data flow, and in
 
 ### `apps/`
 
-One subdirectory per deployable. Each app owns its Compose/build config (or native systemd config for VPN), a TypeScript deploy script (`src/deploy.ts`; KeeWeb uses `src/build.ts` + `deploy.sh`), a provisioning script (except keeweb — `server/provision-droplet.ts` for the DigitalOcean Docker apps including dashboard and broker, `server/provision.ts` for the `@aws-sdk/client-lightsail` VPN box and for the trace stack's droplet and volume), a deploy-side host validator (`src/host.ts` where the deploy spawns SSH), and an `AGENTS.md` runbook. Apps never share code by importing each other — shared logic lives in `packages/shared`, and the VPN peer model is published from `packages/cli`. `apps/agent` is the non-deployable exception: a `private: true` operator-run AWS provisioner with no `src/deploy.ts`, no `src/host.ts`, and no deploy workflow — just `server/provision.ts` (IAM + S3 convergence) and `src/key-layout.ts` (S3 key layout the Action uses).
+One subdirectory per deployable. Each app owns its Compose/build config (or native systemd config for VPN), a TypeScript deploy script (`src/deploy.ts`; KeeWeb uses `src/build.ts` + `deploy.sh`), a provisioning script (except keeweb — `server/provision-droplet.ts` for the DigitalOcean Docker apps including dashboard and broker, `server/provision.ts` for the `@aws-sdk/client-lightsail` VPN box and for the trace stack's and the secret store's droplet and volume), a deploy-side host validator (`src/host.ts` where the deploy spawns SSH), and an `AGENTS.md` runbook. Apps never share code by importing each other — shared logic lives in `packages/shared`, and the VPN peer model is published from `packages/cli`. `apps/agent` is the non-deployable exception: a `private: true` operator-run AWS provisioner with no `src/deploy.ts`, no `src/host.ts`, and no deploy workflow — just `server/provision.ts` (IAM + S3 convergence) and `src/key-layout.ts` (S3 key layout the Action uses).
 
 ### `packages/`
 
@@ -74,6 +75,9 @@ OpenCode slash commands (Markdown). The `generating-project-docs` skill (`.agent
 | `apps/traces/config/prometheus/` | Prometheus scrape config (four jobs, no rules) |
 | `apps/traces/src/__fixtures__/` | The Langfuse Topics table definitions (v4.86.0) that the retention tests read |
 | `apps/traces/config/grafana/alerting/` | Provisioned Grafana alerting: Discord contact point, notification policy, alert rules |
+| `apps/vault/server/provision.ts` | Secret store droplet, volume and cloud firewall provisioning; initialises the store before 443 opens |
+| `apps/vault/config/` | OpenBao, Dex and Caddy config, plus the policies and roles that `apps/vault/src/configure.ts` applies |
+| `packages/shared/status/vault-snapshot-marker.ts` | The snapshot freshness marker contract (path, threshold, parser, on/off switch) shared by the status probe and the vault host |
 | `apps/agent/server/provision.ts` | Operator-run AWS IAM + S3 convergence for `fro-bot/agent` durable storage; no deploy step |
 | `apps/agent/src/key-layout.ts` | S3 session/coordination-lock key layout the Action uses, independent of the Action version |
 | `apps/<name>/src/host.ts` | Deploy-side host validator (rejects `-`-prefixed / invalid hosts) |

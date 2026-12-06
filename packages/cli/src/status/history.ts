@@ -115,6 +115,7 @@ export function recordByApp<T>(build: (app: AppId) => T): Record<AppId, T> {
     vpn: build('vpn'),
     broker: build('broker'),
     traces: build('traces'),
+    vault: build('vault'),
   }
 }
 

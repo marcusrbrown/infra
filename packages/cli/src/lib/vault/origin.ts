@@ -35,6 +35,8 @@ export function checkOrigin(issuedBy: string, destination: string, credential: C
     ? {ok: false, message: `This session ${where}: log in again, or unset VAULT_HOST. Nothing was sent.`}
     : {
         ok: false,
-        message: `The ${credential.consumer} status token ${where}: issue a new one with \`infra auth status-token issue --consumer ${credential.consumer} --replace\`, or unset VAULT_HOST. Nothing was sent.`,
+        // `issue --replace` and `revoke --consumer` refuse a file from another vault, so neither is the way out: the
+        // token is ended on the vault that issued it.
+        message: `The ${credential.consumer} status token ${where}: point VAULT_HOST back at ${issuedBy} to use it, or sign in to ${issuedBy} and run \`infra auth status-token revoke --consumer ${credential.consumer}\` before issuing one for ${destination}. Nothing was sent.`,
       }
 }

@@ -14,6 +14,7 @@ import {HOSTS_PATH, KV_MOUNT} from '../../lib/vault/secrets'
 import {
   DEFAULT_CONSUMER,
   isConsumerName,
+  legacyFileGuidance,
   peekRecord,
   STATUS_TOKEN_DAYS,
   statusTokenPath,
@@ -98,7 +99,7 @@ function refuseFile(
   if (file.origin === undefined) {
     return {
       ok: false,
-      message: `This token file has no recorded vault: revoke its accessor ${file.accessor} from the vault that issued it with \`infra auth status-token revoke ${file.accessor}\`, then delete ${path}. Nothing was sent.`,
+      message: `${legacyFileGuidance(file.accessor, path)} Nothing was sent.`,
     }
   }
   const destination = destinationOrigin(deps)

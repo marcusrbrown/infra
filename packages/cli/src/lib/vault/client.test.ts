@@ -190,7 +190,7 @@ describe('openSession: a credential is bound to the vault that issued it', () =>
   })
 
   describe('status tier', () => {
-    it('sends nothing when the token file came from another vault, and says to reissue it', async () => {
+    it('sends nothing when the token file came from another vault, and does not suggest a replace the file would refuse', async () => {
       writeStatusToken(
         statusTokenPath(home, 'workstation'),
         {
@@ -210,31 +210,57 @@ describe('openSession: a credential is bound to the vault that issued it', () =>
       expect(!outcome.ok && outcome.message).toContain(
         `status token was issued by ${OTHER}, but VAULT_HOST resolves to ${ORIGIN}`,
       )
-      expect(!outcome.ok && outcome.message).toContain('infra auth status-token issue --consumer workstation --replace')
-      expect(!outcome.ok && outcome.message).toContain('or unset VAULT_HOST')
+      expect(!outcome.ok && outcome.message).toContain(
+        `point VAULT_HOST back at ${OTHER} to use it, or sign in to ${OTHER} and run \`infra auth status-token revoke --consumer workstation\` before issuing one for ${ORIGIN}`,
+      )
+      // `issue --replace` refuses a file from another vault, so it is not the advice.
+      expect(!outcome.ok && outcome.message).not.toContain('--replace')
       expect([...store.calls, ...store.renewals]).toEqual([])
     })
 
-    it('refuses a file with no recorded origin, with the reissue command, and sends nothing', async () => {
-      mkdirSync(join(home, '.config', 'infra'), {recursive: true, mode: 0o700})
-      writeFileSync(
-        statusTokenPath(home, 'workstation'),
-        JSON.stringify({
-          version: 1,
-          consumer: 'workstation',
-          accessor: 'accessor-0001',
-          token: 'hvs.status-token-for-tests-00000001',
-          issuedAt: new Date(NOW.getTime() - DAY).toISOString(),
-          expiresAt: new Date(NOW.getTime() + 60 * DAY).toISOString(),
-        }),
-        {mode: 0o600},
-      )
-      const store = fakeStore({})
-      const outcome = await open('status', store)
-      expect(outcome).toMatchObject({ok: false, reason: 'status-token-unusable'})
-      expect(!outcome.ok && outcome.message).toContain('no recorded origin')
-      expect(!outcome.ok && outcome.message).toContain('infra auth status-token issue --consumer workstation --replace')
-      expect([...store.calls, ...store.renewals]).toEqual([])
+    describe('a file with no recorded vault', () => {
+      const legacy = (consumer: string) => {
+        mkdirSync(join(home, '.config', 'infra'), {recursive: true, mode: 0o700})
+        writeFileSync(
+          statusTokenPath(home, consumer),
+          JSON.stringify({
+            version: 1,
+            consumer,
+            accessor: 'accessor-0001',
+            token: 'hvs.status-token-for-tests-00000001',
+            issuedAt: new Date(NOW.getTime() - DAY).toISOString(),
+            expiresAt: new Date(NOW.getTime() + 60 * DAY).toISOString(),
+          }),
+          {mode: 0o600},
+        )
+      }
+
+      it('is refused with the recovery steps, the same ones `revoke --consumer` and `issue --replace` give, and sends nothing', async () => {
+        legacy('workstation')
+        const store = fakeStore({})
+        const outcome = await open('status', store)
+        expect(outcome).toMatchObject({ok: false, reason: 'status-token-unusable'})
+        const message = outcome.ok ? '' : outcome.message
+        const path = statusTokenPath(home, 'workstation')
+        // 1. revoke the accessor on the vault that issued it, 2. delete the file, 3. issue a new token.
+        // The first two are the sentence the revoke and replace refusals use.
+        expect(message).toContain(
+          `This token file has no recorded vault: revoke its accessor accessor-0001 from the vault that issued it with \`infra auth status-token revoke accessor-0001\`, then delete ${path}`,
+        )
+        expect(message).toContain('Then run `infra auth status-token issue`.')
+        expect(message).not.toContain('--consumer')
+        expect(message).not.toContain('--replace')
+        expect([...store.calls, ...store.renewals]).toEqual([])
+      })
+
+      it('names the consumer in the issue command when it is not the default', async () => {
+        legacy('mcp')
+        const outcome = await open('status', fakeStore({}), fakeSessionStore(), {consumer: 'mcp'})
+        const message = outcome.ok ? '' : outcome.message
+        expect(message).toContain(`then delete ${statusTokenPath(home, 'mcp')}`)
+        expect(message).toContain('Then run `infra auth status-token issue --consumer mcp`.')
+        expect(message).not.toContain('--replace')
+      })
     })
 
     it('works, and reports the origin, when the file came from this vault', async () => {

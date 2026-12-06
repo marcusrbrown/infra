@@ -634,6 +634,7 @@ describe('a token file is acted on only by the vault that issued it', () => {
       const result = await runStatusTokenRevoke({consumer: 'mcp'}, h.deps)
       expect(result.ok).toBe(false)
       expect(result.ok === false && result.message).toContain(guidance('acc-legacy', 'mcp'))
+      expect(result.ok === false && result.message).not.toContain('--replace')
       expect(sent(h)).toEqual([])
       expect(h.session.calls).toEqual([])
       expect(bytes('mcp')).toBe(before)

@@ -6,7 +6,14 @@ import {resolveVaultOrigin} from '../../commands/vault/host'
 import {isPresenceRefusal, needsLogin} from '../auth/helper'
 import {createSessionStore} from '../auth/session-store'
 import {checkOrigin} from './origin'
-import {DEFAULT_CONSUMER, expiryWarning, readStatusToken, statusTokenPath} from './status-token-file'
+import {
+  DEFAULT_CONSUMER,
+  expiryWarning,
+  legacyFileGuidance,
+  peekRecord,
+  readStatusToken,
+  statusTokenPath,
+} from './status-token-file'
 
 /**
  * The store client every command goes through. It owns three things: the HTTP transport to OpenBao, the choice of
@@ -257,12 +264,18 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
           reason: 'no-status-token',
           message: `No status token for ${consumer}. ${STATUS_TOKEN_GUIDANCE}`,
         }
-      case 'no-origin':
+      case 'no-origin': {
+        const path = statusTokenPath(home, consumer)
+        // `no-origin` means the file parsed without one, so the accessor is readable. The steps are the ones the
+        // revoke and replace refusals give, ending with the command that issues a token that records its vault.
+        const accessor = peekRecord(path)?.accessor ?? '<accessor>'
+        const issue = `infra auth status-token issue${consumer === DEFAULT_CONSUMER ? '' : ` --consumer ${consumer}`}`
         return {
           ok: false,
           reason: 'status-token-unusable',
-          message: `The ${consumer} status token file has no recorded origin (it was written before origins were recorded), so it was not used. Issue a new one: \`infra auth status-token issue --consumer ${consumer} --replace\`. ${STATUS_TOKEN_GUIDANCE}`,
+          message: `${legacyFileGuidance(accessor, path)} Then run \`${issue}\`. The ${consumer} status token was not used.`,
         }
+      }
       case 'expired':
         return {
           ok: false,

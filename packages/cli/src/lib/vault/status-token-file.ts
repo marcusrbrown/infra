@@ -80,7 +80,7 @@ export function readStatusToken(path: string, now: Date): ReadStatusToken {
   }
   const parsed = recordSchema.safeParse(raw)
   if (!parsed.success) {
-    // A well-formed record that only lacks `origin` is an older file: say so, so the operator knows to issue it again.
+    // A well-formed record that only lacks `origin` is an older file: say so, so the client can give the recovery steps.
     const hasOrigin = typeof raw === 'object' && raw !== null && 'origin' in raw
     return {ok: false, reason: !hasOrigin && legacyRecordSchema.safeParse(raw).success ? 'no-origin' : 'invalid'}
   }
@@ -200,6 +200,15 @@ export function expiryWarning(record: StatusTokenRecord, now: Date): string | un
   const days = Math.ceil((Date.parse(record.expiresAt) - now.getTime()) / DAY_MS)
   if (days > EXPIRY_WARNING_DAYS) return undefined
   return `The ${record.consumer} status token expires in ${days} ${days === 1 ? 'day' : 'days'}. Rotate it with \`infra auth status-token issue --consumer ${record.consumer} --replace\`.`
+}
+
+/**
+ * The steps for a file that records no vault (written before origins were recorded). No command may infer the vault, so
+ * the operator ends the token on the vault that issued it and removes the file by hand. One sentence, shared by every
+ * message that refuses such a file.
+ */
+export function legacyFileGuidance(accessor: string, path: string): string {
+  return `This token file has no recorded vault: revoke its accessor ${accessor} from the vault that issued it with \`infra auth status-token revoke ${accessor}\`, then delete ${path}.`
 }
 
 /**

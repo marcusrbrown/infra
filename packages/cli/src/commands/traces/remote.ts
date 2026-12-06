@@ -240,8 +240,7 @@ export async function prepareRemoteArgv(
   validateTracesHost(host)
   const resolved = await resolveAccess(options)
   if (!resolved.ok) return resolved
-  const built = buildRemoteArgv(host, remoteCommand, undefined, resolved.access)
-  return {ok: true, argv: withAccessCleanup(built, resolved.access)}
+  return buildOrRelease(() => buildRemoteArgv(host, remoteCommand, undefined, resolved.access), resolved.access)
 }
 
 /** `buildTunnelArgv` for `traces open`. */
@@ -253,8 +252,20 @@ export async function prepareTunnelArgv(
   validateTracesHost(host)
   const resolved = await resolveAccess(options)
   if (!resolved.ok) return resolved
-  const built = buildTunnelArgv(host, ports, resolved.access)
-  return {ok: true, argv: withAccessCleanup(built, resolved.access)}
+  return buildOrRelease(() => buildTunnelArgv(host, ports, resolved.access), resolved.access)
+}
+
+/** Builds the argv for an access that is already open. If building throws (a missing host pin), the access is removed. */
+function buildOrRelease(
+  build: () => SshArgv,
+  access: SshAccess | undefined,
+): {ok: true; argv: SshArgv} | {ok: false; message: string} {
+  try {
+    return {ok: true, argv: withAccessCleanup(build(), access)}
+  } catch (error) {
+    access?.cleanup()
+    return {ok: false, message: error instanceof Error ? error.message : String(error)}
+  }
 }
 
 function withAccessCleanup(built: SshArgv, access: SshAccess | undefined): SshArgv {

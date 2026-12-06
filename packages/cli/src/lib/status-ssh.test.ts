@@ -5,9 +5,10 @@ import type {StatusSpawn} from './status-ssh'
 import {existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
+import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test'
 
 import {CERT_HOSTS} from './cert-hosts'
+import * as knownHosts from './known-hosts'
 import {fetchStatusSections, resolveStatusHost, resolveStatusHosts} from './status-ssh'
 import {FAKE_ORIGIN, fakeSessionStore, fakeStore} from './vault/__fixtures__/fakes'
 import {statusTokenPath, writeStatusToken} from './vault/status-token-file'
@@ -399,6 +400,41 @@ const waitFor = async (condition: () => boolean): Promise<void> => {
 }
 const hung = async <T>(pending: Promise<T>): Promise<T | 'hung'> =>
   Promise.race([pending, new Promise<'hung'>(resolve => setTimeout(() => resolve('hung'), 1000))])
+
+describe('fetchStatusSections: host pins', () => {
+  it('a missing pin file is unavailable before anything is signed: no store request, no key, no connection', async () => {
+    writeToken()
+    const t = deps()
+    const run = spawnReturning(GATEWAY_OUTPUT)
+    const pins = spyOn(knownHosts, 'buildKnownHostsArgs').mockImplementation(() => {
+      throw new Error('Pinned SSH known_hosts file not found')
+    })
+    try {
+      const result = await fetchStatusSections('gateway', HOST, {...t.deps, spawn: run.spawn})
+      expect(result).toMatchObject({kind: 'unavailable', reason: 'status-access'})
+      expect(result.kind === 'unavailable' && result.remediation).toContain('known_hosts')
+      expect(t.store.calls).toEqual([])
+      expect(readdirSync(base)).toEqual(['home'])
+      expect(run.runs).toEqual([])
+    } finally {
+      pins.mockRestore()
+    }
+  })
+
+  it('a host whose flag is off does not need the pin file here', async () => {
+    const t = deps({access: {flags: CERT_HOSTS, env: ENV, client: {env: ENV, home}}})
+    const pins = spyOn(knownHosts, 'buildKnownHostsArgs').mockImplementation(() => {
+      throw new Error('Pinned SSH known_hosts file not found')
+    })
+    try {
+      expect(await fetchStatusSections('gateway', HOST, {...t.deps, spawn: spawnReturning('').spawn})).toEqual({
+        kind: 'static',
+      })
+    } finally {
+      pins.mockRestore()
+    }
+  })
+})
 
 describe('fetchStatusSections: certificate preparation is bounded like the connection', () => {
   it('a caller abort during signing ends the call at once and leaves no key directory, even after signing finishes', async () => {

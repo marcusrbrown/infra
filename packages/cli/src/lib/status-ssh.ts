@@ -96,6 +96,22 @@ function defaultSpawn(cmd: string[], options: StatusSpawnOptions): ReturnType<St
 }
 
 export async function fetchStatusSections(app: CertApp, host: string, deps: StatusSshDeps = {}): Promise<StatusFetch> {
+  // The host pins come first: with none, nothing is signed and no key is made. A host on its static path needs none here.
+  let pinArgs: string[] = []
+  if (
+    certHostEnabled(app, deps.access?.flags ?? CERT_HOSTS) &&
+    (deps.access?.env ?? process.env).GITHUB_ACTIONS !== 'true'
+  ) {
+    try {
+      pinArgs = buildKnownHostsArgs()
+    } catch (error) {
+      return {
+        kind: 'unavailable',
+        reason: 'status-access',
+        remediation: error instanceof Error ? error.message : CONNECTION_FAILED,
+      }
+    }
+  }
   // The deadline covers certificate preparation and the whole connection, and combines with the caller's signal. The
   // abort kills the key generator and the child, and removes the key; the race makes the wait end even for a step (a
   // signing request, a child, a stream) that ignores the abort.
@@ -139,7 +155,7 @@ export async function fetchStatusSections(app: CertApp, host: string, deps: Stat
       'StrictHostKeyChecking=yes',
       '-o',
       'ConnectTimeout=10',
-      ...buildKnownHostsArgs(),
+      ...pinArgs,
       ...certificate.args,
       `${certificate.user}@${host}`,
       'status',

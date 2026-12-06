@@ -1,9 +1,10 @@
 import {Buffer} from 'node:buffer'
 import {existsSync, statSync} from 'node:fs'
 import {dirname} from 'node:path'
-import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
+import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test'
 
 import {certFixture} from '../../lib/__fixtures__/cert-access'
+import * as knownHosts from '../../lib/known-hosts'
 import {refusal} from '../../lib/vault/__fixtures__/fakes'
 import {CAN_LOCK, controlPathOf, controlPaths, createScratchHost, recordingSpawn} from './__fixtures__/remote-fixture'
 import {TRACES_APP_DIR} from './host'
@@ -923,6 +924,26 @@ describe('traces remote calls over a certificate (flag on)', () => {
     expect(prepared.argv.env?.SSH_AUTH_SOCK).toBeUndefined()
     prepared.argv.cleanup()
     expect(fixture.leftovers()).toEqual([])
+  })
+
+  it('a missing host pin is a failed result, and the key and certificate are removed', async () => {
+    const pins = spyOn(knownHosts, 'buildKnownHostsArgs').mockImplementation(() => {
+      throw new Error('Pinned SSH known_hosts file not found')
+    })
+    try {
+      const tunnel = await prepareTunnelArgv(
+        HOST,
+        {langfuse: 3000, grafana: 3001},
+        {access: fixture.access, command: 'traces open'},
+      )
+      expect(tunnel).toMatchObject({ok: false, message: expect.stringContaining('known_hosts')})
+      expect(fixture.leftovers()).toEqual([])
+      const logs = await prepareRemoteArgv(HOST, 'true', {access: fixture.access, command: 'traces logs'})
+      expect(logs).toMatchObject({ok: false, message: expect.stringContaining('known_hosts')})
+      expect(fixture.leftovers()).toEqual([])
+    } finally {
+      pins.mockRestore()
+    }
   })
 
   it('a host whose flag is off never signs: the static argv and the agent stay', async () => {

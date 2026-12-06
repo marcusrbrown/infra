@@ -14,7 +14,7 @@ import {
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
-import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
+import {afterEach, beforeEach, describe, expect, it, setDefaultTimeout} from 'bun:test'
 
 import {
   CA_PUBLIC_KEY_PATH,
@@ -28,6 +28,10 @@ import {
   SUDOERS_PATH,
 } from './ssh-ca-trust'
 import {STATUS_SCRIPT_PATH, STATUS_USER} from './status-script'
+
+// Each test runs the rendered script in a real shell with a dozen stub commands, about 1.5 seconds on a busy machine, and
+// bun's 5-second default timed out now and then under load. A slow run is not a failure.
+setDefaultTimeout(30_000)
 
 const CA_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl vault-ssh-ca'
 const OLD_CA_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA old-ca'

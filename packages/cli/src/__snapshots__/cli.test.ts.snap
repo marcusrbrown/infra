@@ -296,6 +296,9 @@ Commands:
     --rotate-oidc-secret                         Write the OIDC client secret (VAULT_OIDC_CLIENT_SECRET, required with this flag) again even if nothing else changed. OpenBao cannot read it back, so a rotated secret needs this. (default: false)
     --dry-run                                    Print what would run, with input names and no values, and ask for nothing. (default: false)
 
+  vault snapshot-token                           Issue the snapshot-only token the vault host's Raft snapshot timer reads, install it on the host over SSH stdin (root, 0600), prove it there, run one snapshot, and revoke the token it replaces. Needs the operator session (Touch ID). The token lives on the host only and is never printed. It lasts 360 days and is not renewable: reissue before then, and after every restore or revoke-all.
+    --address [address]                          Connect to this IPv4 address or DNS name instead of the name VAULT_HOST resolves to. Host keys are still checked against the pinned name.
+
   status                                         Show status of all deployments
     --json                                       Output a schema-versioned JSON envelope: schemaVersion, generatedAt, and one entry per app with typed observations (id, kind, result, observedAt, source) and facts. The gateway workspace memory status is in facts.workspace.
 

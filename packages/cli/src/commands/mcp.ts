@@ -55,6 +55,7 @@ import {createMcpAction} from '@goke/mcp'
  * - `vault deploy`           — mutating: deploys the secret store stack to a live droplet; CLI-only
  * - `vault unseal`           — secret-bearing: takes the store's unseal share at a hidden prompt; CLI-only
  * - `vault configure`        — secret-bearing: takes the init root token at a hidden prompt, shows the operator's TOTP seed once, writes the store's auth and policies, and (with `--revoke-root`) revokes the root token; CLI-only
+ * - `vault snapshot-token`   — secret-bearing: issues the host's snapshot token, installs it on the vault host over SSH stdin and revokes the one it replaces; CLI-only
  * - `login`                  — secret-bearing: Touch ID, GitHub sign-in and the phone TOTP code, then stores the operator session; an agent must never start it; CLI-only
  * - `logout`                 — mutating: revokes the operator session token and clears the Keychain item; CLI-only
  * - `auth revoke-all`        — mutating: revokes every token in the store, the operator's own last; CLI-only

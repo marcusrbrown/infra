@@ -84,6 +84,7 @@
     "infra_vault_deploy": "deny",
     "infra_vault_unseal": "deny",
     "infra_vault_configure": "deny",
+    "infra_vault_snapshot-token": "deny",
     "infra_cliproxy_monitor": "deny",
     "infra_cliproxy_reset-quota": "deny",
     // Auth: sign-in, session and token lifecycle — CLI-only (defense-in-depth backstop). An agent never starts a login,

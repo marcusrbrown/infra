@@ -51,6 +51,7 @@ const AGENT_MUTATING_COMMANDS = [
 //   vault deploy         — mutating: deploys the secret store stack to a live droplet
 //   vault unseal         — secret-bearing: takes the store's unseal share
 //   vault configure      — secret-bearing: takes the init root token and shows the operator's TOTP seed
+//   vault snapshot-token — secret-bearing: issues a snapshot token and installs it on the vault host
 //   agent plugin systematic — mutating: writes FRO_BOT_SYSTEMATIC_CONFIG repository variables across repositories
 //
 // Defense-in-depth (secondary layer — opencode.jsonc `permission: deny`):
@@ -97,6 +98,7 @@ const SENSITIVE_MCP_COMMANDS: readonly string[] = [
   'vault deploy',
   'vault unseal',
   'vault configure',
+  'vault snapshot-token',
   'cliproxy monitor',
   'cliproxy reset-quota',
   // Auth: secret-bearing / mutating / sensitive — CLI-only. No auth command is in MCP_ALLOWLIST.
@@ -1241,6 +1243,11 @@ const SSH_UNMULTIPLEXED_ALLOWLIST: readonly SshUnmultiplexedEntry[] = [
     file: 'packages/cli/src/commands/broker/logs.ts',
     maxSites: 1,
     reason: 'one streaming `docker compose logs` session',
+  },
+  {
+    file: 'packages/cli/src/commands/vault/snapshot-token.ts',
+    maxSites: 1,
+    reason: 'one remote install script, run once per command',
   },
   {
     file: 'packages/cli/src/commands/cliproxy/login.ts',
@@ -8098,11 +8105,13 @@ describe('vault deploy: workflow inputs are one contract', () => {
 })
 
 describe('vault: the CLI commands are gated like the other sensitive commands', () => {
-  it('exposes only `vault status` over MCP, and keeps `vault deploy`, `vault unseal` and `vault configure` CLI-only', () => {
+  it('exposes only `vault status` over MCP, and keeps `vault deploy`, `vault unseal`, `vault configure` and `vault snapshot-token` CLI-only', () => {
     expect(MCP_ALLOWLIST.has('vault status')).toBe(true)
     expect(MCP_ALLOWLIST.has('vault deploy')).toBe(false)
     expect(MCP_ALLOWLIST.has('vault unseal')).toBe(false)
     expect(MCP_ALLOWLIST.has('vault configure')).toBe(false)
+    expect(MCP_ALLOWLIST.has('vault snapshot-token')).toBe(false)
+    expect(SENSITIVE_MCP_COMMANDS).toContain('vault snapshot-token')
     expect(SENSITIVE_MCP_COMMANDS).toContain('vault deploy')
     expect(SENSITIVE_MCP_COMMANDS).toContain('vault unseal')
     expect(SENSITIVE_MCP_COMMANDS).toContain('vault configure')

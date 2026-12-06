@@ -1,5 +1,6 @@
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
+import {certFixture} from '../../lib/__fixtures__/cert-access'
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {recordingSpawn} from './__fixtures__/remote-fixture'
 import {TUNNEL_PORTS} from './host'
@@ -122,5 +123,47 @@ describe('traces open', () => {
     const {argv, cleanup} = buildTunnelArgv('traces.example.invalid', TUNNEL_PORTS)
     cleanup()
     expect(argv.filter(arg => arg === '-L')).toHaveLength(2)
+  })
+})
+
+describe('traces open over a certificate (flag on)', () => {
+  it('forwards the same two ports with a fresh operator certificate, which carries permit-port-forwarding', async () => {
+    const fixture = certFixture('traces')
+    try {
+      const {spawn, calls} = recordingSpawn(() => ({}))
+      await openTracesTunnel('traces.example.invalid', spawn, () => undefined, fixture.access)
+      expect(fixture.session.reasons).toEqual(['traces open'])
+      // The operator role is the one whose certificate carries permit-port-forwarding; the status role has none.
+      expect(fixture.store.calls.map(call => call.path)).toEqual(['ssh/sign/operator'])
+      const argv = calls[0]?.argv ?? []
+      expect(argv.flatMap((arg, index) => (arg === '-L' ? [argv[index + 1]] : []))).toEqual([
+        '127.0.0.1:3000:127.0.0.1:3000',
+        '127.0.0.1:3001:127.0.0.1:3001',
+      ])
+      expect(argv.at(-1)).toBe('root@traces.example.invalid')
+      expect(argv).toContain('IdentityAgent=none')
+      expect(calls[0]?.options.env.SSH_AUTH_SOCK).toBeUndefined()
+      expect(fixture.leftovers()).toEqual([])
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('does not print the URLs or open a tunnel when the certificate cannot be had', async () => {
+    const fixture = certFixture('traces')
+    try {
+      fixture.session.store.release = async () => ({
+        ok: false,
+        failure: {kind: 'cancelled', message: 'Touch ID was cancelled.'},
+      })
+      const {spawn, calls} = recordingSpawn(() => ({}))
+      const printed: string[] = []
+      const result = await openTracesTunnel('traces.example.invalid', spawn, line => printed.push(line), fixture.access)
+      expect(result.exitCode).toBe(1)
+      expect(calls).toEqual([])
+      expect(printed.join('\n')).not.toContain('localhost')
+    } finally {
+      fixture.dispose()
+    }
   })
 })

@@ -1,6 +1,9 @@
 import {resolve} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
+import {certFixture} from '../../lib/__fixtures__/cert-access'
+import {cliproxyOpenAction} from './open'
+
 const cliDir = resolve(import.meta.dir, '../../..')
 
 const envKeys = ['CLIPROXY_DOMAIN', 'HOME', 'PATH'] as const
@@ -128,5 +131,67 @@ describe('cliproxy open', () => {
       const {resolveHost} = await import('./open')
       expect(resolveHost()).toBe('cliproxy.fro.bot')
     })
+  })
+})
+
+describe('cliproxy open over a certificate (flag on)', () => {
+  let savedTty: boolean | undefined
+  beforeEach(() => {
+    savedTty = process.stdin.isTTY
+    Object.defineProperty(process.stdin, 'isTTY', {value: true, configurable: true})
+  })
+  afterEach(() => {
+    Object.defineProperty(process.stdin, 'isTTY', {value: savedTty, configurable: true})
+  })
+
+  const spawnRecorder = (exitCode = 0) => {
+    const calls: {cmd: string[]; env: Record<string, string>}[] = []
+    const spawn = (cmd: string[], opts: {env: Record<string, string>}) => {
+      calls.push({cmd, env: opts.env})
+      return {exited: Promise.resolve(exitCode)}
+    }
+    return {spawn, calls}
+  }
+
+  it('asks Touch ID for this command and connects with the operator certificate, a pty and no agent', async () => {
+    const fixture = certFixture('cliproxy')
+    try {
+      const {spawn, calls} = spawnRecorder()
+      await cliproxyOpenAction({host: 'cliproxy.example.test'}, spawn as never, fixture.access)
+      expect(fixture.session.reasons).toEqual([expect.stringContaining('cliproxy open')])
+      expect(calls[0]?.cmd).toContain('-tt')
+      expect(calls[0]?.cmd).toContain('root@cliproxy.example.test')
+      expect(calls[0]?.cmd.some(arg => arg.startsWith('CertificateFile='))).toBe(true)
+      expect(calls[0]?.env.SSH_AUTH_SOCK).toBeUndefined()
+      expect(fixture.leftovers()).toEqual([])
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('removes the key after a failed TUI too', async () => {
+    const fixture = certFixture('cliproxy')
+    try {
+      const {spawn} = spawnRecorder(3)
+      await expect(cliproxyOpenAction({host: 'cliproxy.example.test'}, spawn as never, fixture.access)).rejects.toThrow(
+        'exit code 3',
+      )
+      expect(fixture.leftovers()).toEqual([])
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('flag off: today’s argv and environment (PATH and HOME only), and no store request', async () => {
+    const off = certFixture('cliproxy', {flagOff: true})
+    try {
+      const {spawn, calls} = spawnRecorder()
+      await cliproxyOpenAction({host: 'cliproxy.example.test'}, spawn as never, off.access)
+      expect(calls[0]?.cmd.some(arg => arg.startsWith('CertificateFile='))).toBe(false)
+      expect(Object.keys(calls[0]?.env ?? {}).sort()).toEqual(['HOME', 'PATH'])
+      expect(off.store.calls).toEqual([])
+    } finally {
+      off.dispose()
+    }
   })
 })

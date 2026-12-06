@@ -13,12 +13,16 @@
 //     them all over one multiplexed connection (`withRemoteSession`). A command that is itself one long-lived
 //     connection, `traces open` and `traces logs`, stays on a plain one.
 
-import {mkdtempSync, rmSync} from 'node:fs'
-import {join} from 'node:path'
+import type {SshAccess, SshAccessDeps} from '../../lib/ssh-identity'
+import type {Tier} from '../../lib/vault/client'
 
+import {mkdtempSync, rmSync} from 'node:fs'
+import {dirname, join} from 'node:path'
+
+import {CERT_HOSTS, certHostEnabled} from '../../lib/cert-hosts'
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {redactHost} from '../../lib/redact'
-import {buildIdentityArgs} from '../../lib/ssh-identity'
+import {buildIdentityArgs, openSshAccess} from '../../lib/ssh-identity'
 import {TRACES_APP_DIR, validateTracesHost} from './host'
 
 declare const process: {
@@ -106,25 +110,35 @@ export interface SshArgv {
   argv: string[]
   /** Removes the temporary identity file, if one was written. */
   cleanup: () => void
+  /** The child environment, when it is not the default one: a certificate connection never carries the agent. */
+  env?: Record<string, string> | undefined
 }
 
 /**
  * `ssh ... root@host '<remote command>'`. The host is validated here, once, for every caller. With a
  * `controlPath` the call is multiplexed over that socket; without one it is a plain connection.
  */
-export function buildRemoteArgv(host: string, remoteCommand: string, controlPath?: string): SshArgv {
+export function buildRemoteArgv(
+  host: string,
+  remoteCommand: string,
+  controlPath?: string,
+  access?: SshAccess,
+): SshArgv {
   validateTracesHost(host)
-  const identity = buildIdentityArgs(process.env.TRACES_SSH_KEY)
+  // With a certificate the identity is the access's key and certificate, the user is its user, and the agent is out.
+  const identity =
+    access === undefined ? buildIdentityArgs(process.env.TRACES_SSH_KEY) : {args: access.args, cleanup: () => undefined}
   return {
     argv: [
       'ssh',
       ...baseSshArgs(),
       ...(controlPath === undefined ? [] : controlArgs(controlPath)),
       ...identity.args,
-      `${REMOTE_USER}@${host}`,
+      `${access?.user ?? REMOTE_USER}@${host}`,
       remoteCommand,
     ],
     cleanup: identity.cleanup,
+    ...(access === undefined ? {} : {env: access.env}),
   }
 }
 
@@ -146,9 +160,10 @@ export interface TunnelPorts {
  * `ssh -N -L ...` forwarding exactly the two given loopback ports to the same loopback ports on the host.
  * No command runs on the host. Nothing is forwarded unless it is listed here.
  */
-export function buildTunnelArgv(host: string, ports: TunnelPorts): SshArgv {
+export function buildTunnelArgv(host: string, ports: TunnelPorts, access?: SshAccess): SshArgv {
   validateTracesHost(host)
-  const identity = buildIdentityArgs(process.env.TRACES_SSH_KEY)
+  const identity =
+    access === undefined ? buildIdentityArgs(process.env.TRACES_SSH_KEY) : {args: access.args, cleanup: () => undefined}
   const forward = (port: number): string => `127.0.0.1:${port}:127.0.0.1:${port}`
   return {
     argv: [
@@ -164,9 +179,86 @@ export function buildTunnelArgv(host: string, ports: TunnelPorts): SshArgv {
       '-L',
       forward(ports.grafana),
       ...identity.args,
-      `${REMOTE_USER}@${host}`,
+      `${access?.user ?? REMOTE_USER}@${host}`,
     ],
     cleanup: identity.cleanup,
+    ...(access === undefined ? {} : {env: access.env}),
+  }
+}
+
+// ─── Certificate access ───────────────────────────────────────────────────────────────────────
+
+/** Which tier a call runs in, and what its Touch ID prompt says. The tier is `operator` unless a command says otherwise. */
+export interface RemoteAccessOptions {
+  /** The infra command, without `infra`. Names the prompt. Default `traces`. */
+  command?: string | undefined
+  tier?: Tier | undefined
+  /** What it acts on. Never a secret. */
+  target?: string | undefined
+  /** The store client and certificate settings; tests inject their own. */
+  access?: SshAccessDeps | undefined
+}
+
+export type AccessResolution = {ok: true; access: SshAccess | undefined} | {ok: false; message: string}
+
+/**
+ * The certificate access for one connection, or `undefined` for the static path: the traces flag is off, or this is
+ * GitHub Actions. `directory` is where the key and certificate go; a session passes its own, so the key sits beside the
+ * control socket and goes with it.
+ */
+async function resolveAccess(options: RemoteAccessOptions, directory?: string): Promise<AccessResolution> {
+  if (!certHostEnabled('traces', options.access?.flags ?? CERT_HOSTS)) return {ok: true, access: undefined}
+  const opened = await openSshAccess(
+    {
+      app: 'traces',
+      tier: options.tier ?? 'operator',
+      command: options.command ?? 'traces',
+      ...(options.target === undefined ? {} : {target: options.target}),
+    },
+    {...options.access, ...(directory === undefined ? {} : {directory})},
+  )
+  if (!opened.ok) return {ok: false, message: opened.message}
+  if (opened.access.mode === 'static') {
+    opened.access.cleanup()
+    return {ok: true, access: undefined}
+  }
+  return {ok: true, access: opened.access}
+}
+
+/** `buildRemoteArgv` for a command that runs attached to the terminal (`traces logs`): the certificate is resolved first. */
+export async function prepareRemoteArgv(
+  host: string,
+  remoteCommand: string,
+  options: RemoteAccessOptions = {},
+): Promise<{ok: true; argv: SshArgv} | {ok: false; message: string}> {
+  validateTracesHost(host)
+  const resolved = await resolveAccess(options)
+  if (!resolved.ok) return resolved
+  const built = buildRemoteArgv(host, remoteCommand, undefined, resolved.access)
+  return {ok: true, argv: withAccessCleanup(built, resolved.access)}
+}
+
+/** `buildTunnelArgv` for `traces open`. */
+export async function prepareTunnelArgv(
+  host: string,
+  ports: TunnelPorts,
+  options: RemoteAccessOptions = {},
+): Promise<{ok: true; argv: SshArgv} | {ok: false; message: string}> {
+  validateTracesHost(host)
+  const resolved = await resolveAccess(options)
+  if (!resolved.ok) return resolved
+  const built = buildTunnelArgv(host, ports, resolved.access)
+  return {ok: true, argv: withAccessCleanup(built, resolved.access)}
+}
+
+function withAccessCleanup(built: SshArgv, access: SshAccess | undefined): SshArgv {
+  if (access === undefined) return built
+  return {
+    ...built,
+    cleanup: () => {
+      built.cleanup()
+      access.cleanup()
+    },
   }
 }
 
@@ -202,10 +294,19 @@ export interface RemoteSession {
   readonly host: () => string | undefined
   /** Resolves once every call started through `run` has settled, whether it returned or threw. Never rejects. */
   readonly settled: () => Promise<void>
+  /**
+   * The session's certificate access, opened on the first call that needs it and shared by the rest, so a session
+   * signs once and asks Touch ID once. `undefined` access is the static path. Opens nothing for a session that makes
+   * no call. The key and certificate live in the session's directory, beside the control socket.
+   */
+  readonly access: () => Promise<AccessResolution>
+  /** Removes the session's key and certificate. The directory itself is removed by `withRemoteSession`. */
+  readonly releaseAccess: () => void
 }
 
-function createRemoteSession(controlPath: string): RemoteSession {
+function createRemoteSession(controlPath: string, options: RemoteAccessOptions): RemoteSession {
   let started = false
+  let resolved: Promise<AccessResolution> | undefined
   let sessionHost: string | undefined
   let masterUp = false
   // Whether a call is trying to become the master, and the calls waiting for it to finish.
@@ -241,6 +342,18 @@ function createRemoteSession(controlPath: string): RemoteSession {
 
   return {
     controlPath,
+    access: () => {
+      resolved ??= resolveAccess(options, dirname(controlPath))
+      return resolved
+    },
+    releaseAccess: () => {
+      resolved?.then(
+        result => {
+          if (result.ok) result.access?.cleanup()
+        },
+        () => undefined,
+      )
+    },
     used: () => started,
     host: () => sessionHost,
     settled: async () => {
@@ -269,7 +382,7 @@ function createRemoteSession(controlPath: string): RemoteSession {
 }
 
 /** The part of a command's dependencies that decides how ssh is reached. */
-export interface RemoteDeps {
+export interface RemoteDeps extends RemoteAccessOptions {
   spawn?: SpawnFn | undefined
   session?: RemoteSession | undefined
 }
@@ -282,9 +395,10 @@ export interface RemoteDeps {
 export async function withRemoteSession<T>(
   spawn: SpawnFn | undefined,
   body: (session: RemoteSession) => Promise<T>,
+  access: RemoteAccessOptions = {},
 ): Promise<T> {
   const directory = mkdtempSync(join(CONTROL_ROOT, 'tr-'))
-  const session = createRemoteSession(join(directory, 'cm'))
+  const session = createRemoteSession(join(directory, 'cm'), access)
   try {
     return await body(session)
   } finally {
@@ -294,6 +408,7 @@ export async function withRemoteSession<T>(
       await session.settled()
       await closeMaster(session, spawn ?? defaultSpawn)
     } finally {
+      session.releaseAccess()
       rmSync(directory, {recursive: true, force: true})
     }
   }
@@ -341,11 +456,18 @@ export async function runRemote(
 ): Promise<RemoteResult> {
   const {session} = options
   const execute = async (): Promise<RemoteResult> => {
-    const {argv, cleanup} = buildRemoteArgv(host, remoteCommand, session?.controlPath)
+    // A session shares one access across its calls. A call with no session opens its own and removes it after.
+    const resolved = session === undefined ? await resolveAccess(options) : await session.access()
+    if (!resolved.ok) {
+      // Nothing was sent. Exit 255 is what ssh itself gives for a connection that could not be made.
+      return {exitCode: SSH_FAILURE, stdout: '', stderr: resolved.message}
+    }
+    const {access} = resolved
+    const {argv, cleanup, env} = buildRemoteArgv(host, remoteCommand, session?.controlPath, access)
     const spawn = options.spawn ?? defaultSpawn
     try {
       const child = spawn(argv, {
-        env: childEnv(),
+        env: env ?? childEnv(),
         stdout: 'pipe',
         stderr: 'pipe',
         ...(options.stdin === undefined ? {} : {stdin: new TextEncoder().encode(options.stdin)}),
@@ -359,6 +481,7 @@ export async function runRemote(
       return {exitCode, stdout, stderr: redactHost(stderr.trim(), host)}
     } finally {
       cleanup()
+      if (session === undefined) access?.cleanup()
     }
   }
   return session === undefined ? execute() : session.run(host, execute, result => result.exitCode !== SSH_FAILURE)
@@ -370,7 +493,7 @@ export async function runRemote(
  */
 export async function runAttached(argv: SshArgv, spawn: SpawnFn = defaultSpawn): Promise<number> {
   try {
-    const child = spawn(argv.argv, {env: childEnv(), stdout: 'inherit', stderr: 'inherit'})
+    const child = spawn(argv.argv, {env: argv.env ?? childEnv(), stdout: 'inherit', stderr: 'inherit'})
     return await child.exited
   } finally {
     argv.cleanup()

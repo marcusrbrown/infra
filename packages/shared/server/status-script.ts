@@ -6,8 +6,8 @@
  * the exit code of that section's command, in a fixed order. A client parses what it needs from the sections and
  * treats anything it cannot read as `unknown`.
  *
- * It emits only what today's status commands read over SSH: compose service states, the `wg show` summary, the
- * running image names, the trace stack's health verdict and the gateway's workspace memory block.
+ * It emits only what today's status commands read over SSH: compose service states, a `wg show` summary (the server
+ * key and a peer count, never a peer), the running image names, the trace stack's health verdict and the gateway's workspace memory block.
  *
  * Section command text is repeated from the CLI's status commands (`packages/` modules cannot import each other's
  * apps). A CLI test pins each command to the constant it repeats.
@@ -83,7 +83,18 @@ export function statusSectionsFor(type: StatusHostType, options: StatusScriptOpt
       return [{name: 'containers', command: `docker ps --format '{{.Image}}'`}]
     }
     case 'vpn': {
-      return [{name: 'wg', command: 'wg show wg0'}]
+      // A summary, not `wg show wg0`: peer keys, endpoints and tunnel addresses stay in the operator tier.
+      return [
+        {
+          name: 'wg',
+          command: [
+            'summary=$(wg show wg0) || exit 1',
+            'echo "interface: wg0"',
+            String.raw`printf '%s\n' "$summary" | grep '^  public key: ' || true`,
+            String.raw`echo "peer-count: $(printf '%s\n' "$summary" | grep -c '^peer:' || true)"`,
+          ].join('\n'),
+        },
+      ]
     }
     case 'traces': {
       return [

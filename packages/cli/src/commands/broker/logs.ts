@@ -3,6 +3,7 @@ import type {goke} from 'goke'
 import {z} from 'zod'
 
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
+import {openSshAccess, type SshAccessDeps} from '../../lib/ssh-identity'
 import {validateBrokerHost} from './host'
 
 declare const process: {
@@ -47,6 +48,7 @@ export async function streamBrokerLogs(
   spawn: LogsSpawnFn = defaultLogsSpawn,
   printOut?: (msg: string) => void,
   printErr?: (msg: string) => void,
+  access?: SshAccessDeps,
 ): Promise<StreamBrokerLogsResult> {
   const isCI = process.env.CI === 'true'
 
@@ -70,6 +72,22 @@ export async function streamBrokerLogs(
 
   validateBrokerHost(opts.host)
 
+  // The operator tier: with the host's certificate flag on, this is where Touch ID is asked.
+  const opened = await openSshAccess(
+    {app: 'broker', tier: 'operator', command: 'broker logs', target: opts.service},
+    access,
+  )
+  if (!opened.ok) {
+    if (printErr) {
+      printErr(opened.message)
+    } else {
+      console.error(opened.message)
+    }
+
+    return {refused: true}
+  }
+  const ssh = opened.access
+
   const sshCmd = [
     'ssh',
     '-o',
@@ -77,18 +95,18 @@ export async function streamBrokerLogs(
     '-o',
     'StrictHostKeyChecking=yes',
     ...buildKnownHostsArgs(),
-    `root@${opts.host}`,
+    ...ssh.args,
+    `${ssh.user}@${opts.host}`,
     `docker compose -f /opt/broker/docker-compose.yaml logs ${opts.service} --no-log-prefix --tail ${opts.tail}`,
   ]
 
-  const env: Record<string, string> = {
-    PATH: process.env.PATH ?? '/usr/bin:/bin',
-    HOME: process.env.HOME ?? '/tmp',
-    ...(process.env.SSH_AUTH_SOCK ? {SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK} : {}),
+  let exitCode: number
+  try {
+    const child = spawn(sshCmd, {env: ssh.env, stdout: 'inherit', stderr: 'inherit'})
+    exitCode = await child.exited
+  } finally {
+    ssh.cleanup()
   }
-
-  const child = spawn(sshCmd, {env, stdout: 'inherit', stderr: 'inherit'})
-  const exitCode = await child.exited
 
   return {refused: false, exitCode}
 }

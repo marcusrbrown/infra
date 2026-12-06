@@ -1,5 +1,6 @@
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
+import {certFixture, recordingSpawn, statusScriptOutput} from '../../lib/__fixtures__/cert-access'
 import {createCapturedCtx, expectCapturedToInclude, MockProcessExit} from '../../lib/mcp-ctx-fixture'
 import {vpnStatusAction} from './status'
 
@@ -138,5 +139,27 @@ describe('vpnStatusAction — ctx capture', () => {
 
     expect(expectCapturedToInclude(captured, 'DEGRADED')).toBe(true)
     expect(captured.exit?.code).toBe(1)
+  })
+})
+
+describe('vpnStatusAction over a certificate (flag on)', () => {
+  it('prints the summary from the one connection', async () => {
+    const fixture = certFixture('vpn')
+    const saved = process.env.VPN_HOST
+    process.env.VPN_HOST = '1.2.3.4'
+    try {
+      const run = recordingSpawn(
+        statusScriptOutput('vpn', {wg: 'interface: wg0\n  public key: serverpubkey==\npeer-count: 3\n'}),
+      )
+      const {ctx, captured} = createCapturedCtx()
+      await vpnStatusAction({}, ctx, run.spawn, fixture.access)
+      expect(run.calls).toHaveLength(1)
+      expect(expectCapturedToInclude(captured, 'Peers: 3')).toBe(true)
+      expect(expectCapturedToInclude(captured, 'Status: OK')).toBe(true)
+    } finally {
+      if (saved === undefined) delete process.env.VPN_HOST
+      else process.env.VPN_HOST = saved
+      fixture.dispose()
+    }
   })
 })

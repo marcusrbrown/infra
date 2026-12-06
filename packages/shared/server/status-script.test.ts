@@ -1,3 +1,6 @@
+import {chmodSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
 import {describe, expect, it} from 'bun:test'
 
 import {
@@ -143,5 +146,60 @@ describe('parseStatusSections', () => {
     ].join('\n')
     const parsed = parseStatusSections(output, type)
     expect(parsed.ok && [...parsed.sections.keys()]).toEqual(names)
+  })
+})
+
+describe('the vpn section', () => {
+  // The status tier sees the interface, the server public key and a peer count. Peer keys, endpoints and tunnel
+  // addresses stay out of it: the CLI lists those only in the operator tier (`vpn client list`).
+  it('prints a summary of wg show and none of the peer details', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wg-stub-'))
+    try {
+      writeFileSync(
+        join(dir, 'wg'),
+        [
+          '#!/bin/sh',
+          "cat <<'EOF'",
+          'interface: wg0',
+          '  public key: SERVERPUBKEY=',
+          '  private key: (hidden)',
+          '  listening port: 51820',
+          '',
+          'peer: PEERONEKEY=',
+          '  endpoint: 203.0.113.9:40000',
+          '  allowed ips: 10.8.0.2/32',
+          '',
+          'peer: PEERTWOKEY=',
+          '  endpoint: 203.0.113.10:40001',
+          '  allowed ips: 10.8.0.3/32',
+          'EOF',
+          '',
+        ].join('\n'),
+      )
+      chmodSync(join(dir, 'wg'), 0o755)
+      const command = statusSectionsFor('vpn')[0]?.command ?? ''
+      const run = Bun.spawnSync(['sh', '-c', command], {env: {PATH: `${dir}:/usr/bin:/bin`}})
+      const text = run.stdout.toString()
+      expect(run.exitCode).toBe(0)
+      expect(text).toContain('interface: wg0')
+      expect(text).toContain('public key: SERVERPUBKEY=')
+      expect(text).toContain('peer-count: 2')
+      expect(text).not.toMatch(/PEER|endpoint|allowed ips|203\.0\.113|10\.8\.|private key|listening/)
+    } finally {
+      rmSync(dir, {recursive: true, force: true})
+    }
+  })
+
+  it('fails the section when wg fails, so the client sees an interface that is down, not an empty summary', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wg-stub-'))
+    try {
+      writeFileSync(join(dir, 'wg'), '#!/bin/sh\nexit 1\n')
+      chmodSync(join(dir, 'wg'), 0o755)
+      const command = statusSectionsFor('vpn')[0]?.command ?? ''
+      const run = Bun.spawnSync(['sh', '-c', command], {env: {PATH: `${dir}:/usr/bin:/bin`}})
+      expect(run.exitCode).not.toBe(0)
+    } finally {
+      rmSync(dir, {recursive: true, force: true})
+    }
   })
 })

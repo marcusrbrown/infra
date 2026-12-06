@@ -1,5 +1,6 @@
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
+import {certFixture, recordingSpawn, statusScriptOutput} from '../../lib/__fixtures__/cert-access'
 import {getVpnStatusSummary, parseWgShowOutput, type WgShowResult} from './shared'
 
 // ─── parseWgShowOutput ────────────────────────────────────────────────────────
@@ -507,5 +508,61 @@ describe('getVpnStatusSummary abort signal', () => {
     await getVpnStatusSummary('1.2.3.4', spawn)
 
     expect(seen.flat()).not.toContain('signal')
+  })
+})
+
+// ─── Certificate path: the host's flag is on ─────────────────────────────────
+
+describe('vpn status over a certificate (flag on)', () => {
+  const wg = 'interface: wg0\n  public key: serverpubkey==\npeer-count: 2\n'
+  let fixture: ReturnType<typeof certFixture>
+  beforeEach(() => {
+    fixture = certFixture('vpn')
+  })
+  afterEach(() => {
+    fixture.dispose()
+  })
+
+  it('connects as infra-status (not ubuntu) with the status token only, in one connection', async () => {
+    const run = recordingSpawn(statusScriptOutput('vpn', {wg}))
+    const collection = await getVpnStatusSummary('1.2.3.4', run.spawn, undefined, fixture.access)
+
+    expect(run.calls).toHaveLength(1)
+    expect(run.calls[0]?.argv).toContain('infra-status@1.2.3.4')
+    expect(run.calls[0]?.argv.join(' ')).not.toContain('ubuntu@')
+    expect(run.calls[0]?.argv.join(' ')).not.toContain('sudo')
+    expect(fixture.store.calls.map(call => call.path)).toEqual(['ssh/sign/status'])
+    expect(fixture.session.calls).toEqual([])
+    expect(collection.observations[0]).toMatchObject({id: 'wireguard-interface', result: 'pass'})
+    expect(collection.facts).toEqual({peerCount: 2, serverPublicKey: 'serverpubkey=='})
+    expect(fixture.leftovers()).toEqual([])
+  })
+
+  it('fails the observation when the host answered but wg0 is down', async () => {
+    const run = recordingSpawn(statusScriptOutput('vpn', {wg: {body: '', exitCode: 1}}))
+    const collection = await getVpnStatusSummary('1.2.3.4', run.spawn, undefined, fixture.access)
+    expect(collection.observations[0]).toMatchObject({result: 'fail', detail: {reason: 'interface-down'}})
+  })
+
+  it('reports unknown with remediation when the host refuses the certificate', async () => {
+    const run = recordingSpawn('', 255, 'ubuntu@1.2.3.4: Permission denied (publickey).')
+    const collection = await getVpnStatusSummary('1.2.3.4', run.spawn, undefined, fixture.access)
+    expect(collection.observations[0]).toMatchObject({result: 'unknown', detail: {reason: 'status-cert-refused'}})
+    expect(collection.facts).toMatchObject({statusAccess: {reason: 'status-cert-refused'}})
+    expect(JSON.stringify(collection)).not.toContain('1.2.3.4')
+  })
+
+  it('leaves the static path alone when the flag is off', async () => {
+    const off = certFixture('vpn', {flagOff: true})
+    try {
+      const run = recordingSpawn('interface: wg0\n  public key: k==\n')
+      const collection = await getVpnStatusSummary('1.2.3.4', run.spawn, undefined, off.access)
+      expect(collection.observations[0]?.result).toBe('pass')
+      expect(run.calls[0]?.argv).toContain('ubuntu@1.2.3.4')
+      expect(run.calls[0]?.argv.at(-1)).toBe('sudo wg show wg0')
+      expect(off.store.calls).toEqual([])
+    } finally {
+      off.dispose()
+    }
   })
 })

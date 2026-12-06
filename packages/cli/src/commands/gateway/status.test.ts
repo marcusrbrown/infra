@@ -1,5 +1,6 @@
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
+import {certFixture, recordingSpawn, statusScriptOutput} from '../../lib/__fixtures__/cert-access'
 import {createCapturedCtx, expectCapturedToInclude, MockProcessExit} from '../../lib/mcp-ctx-fixture'
 import {DEGRADED_BODY, LIMIT_BYTES, MIB, STARTED_AT, workspaceStdout} from './__fixtures__/workspace-probe'
 import {
@@ -1422,5 +1423,120 @@ describe('abort signal pass-through', () => {
     await getGatewayStatusSummary('gateway.example.com', spawn)
 
     expect(seen.flat()).not.toContain('signal')
+  })
+})
+
+// ─── Certificate path: the host's flag is on ─────────────────────────────────
+
+describe('gateway status over a certificate (flag on)', () => {
+  const composeNdjson = [
+    '{"Name":"gateway","State":"running","Health":"healthy"}',
+    '{"Name":"workspace","State":"running","Health":""}',
+    '{"Name":"mitmproxy","State":"running","Health":"healthy"}',
+  ].join('\n')
+  const scriptOutput = (overrides: Parameters<typeof statusScriptOutput>[1] = {}) =>
+    statusScriptOutput('gateway', {compose: composeNdjson, workspace: workspaceStdout(), ...overrides})
+
+  let fixture: ReturnType<typeof certFixture>
+  let savedKey: string | undefined
+  beforeEach(() => {
+    fixture = certFixture('gateway')
+    savedKey = process.env.GATEWAY_SSH_KEY
+    process.env.GATEWAY_SSH_KEY = '-----BEGIN OPENSSH PRIVATE KEY-----\nstatic\n-----END OPENSSH PRIVATE KEY-----\n'
+  })
+  afterEach(() => {
+    fixture.dispose()
+    if (savedKey === undefined) delete process.env.GATEWAY_SSH_KEY
+    else process.env.GATEWAY_SSH_KEY = savedKey
+  })
+
+  it('uses only the status token and the infra-status user, and makes one SSH connection', async () => {
+    const run = recordingSpawn(scriptOutput())
+    const collection = await getGatewayStatusSummary('gateway.example.com', run.spawn, undefined, fixture.access)
+
+    expect(run.calls).toHaveLength(1)
+    expect(run.calls[0]?.argv).toContain('infra-status@gateway.example.com')
+    expect(run.calls[0]?.argv.join(' ')).not.toContain('infra-ssh-key-')
+    expect(fixture.store.calls.map(call => call.path)).toEqual(['ssh/sign/status'])
+    expect(fixture.session.calls).toEqual([])
+    expect(Object.fromEntries(collection.observations.map(entry => [entry.id, entry.result]))).toEqual({
+      'compose-services': 'pass',
+      'workspace-memory': 'pass',
+    })
+    expect(collection.facts.workspace).toMatchObject({status: 'ok', opencode: 'ready'})
+    expect(fixture.leftovers()).toEqual([])
+  })
+
+  it('reports unknown with remediation, not a crash, when the host refuses the certificate', async () => {
+    const run = recordingSpawn('', 255, 'root@gateway.example.com: Permission denied (publickey).')
+    const collection = await getGatewayStatusSummary('gateway.example.com', run.spawn, undefined, fixture.access)
+
+    expect(collection.observations.map(entry => [entry.id, entry.result, entry.detail?.reason])).toEqual([
+      ['compose-services', 'unknown', 'status-cert-refused'],
+      ['workspace-memory', 'unknown', 'status-cert-refused'],
+    ])
+    expect(collection.facts.statusAccess).toMatchObject({reason: 'status-cert-refused'})
+    expect(JSON.stringify(collection)).not.toContain('gateway.example.com')
+    expect(fixture.leftovers()).toEqual([])
+  })
+
+  it('keeps compose results when the workspace section fails, and says only that the workspace is unknown', async () => {
+    const run = recordingSpawn(scriptOutput({workspace: {body: '', exitCode: 1}}))
+    const collection = await getGatewayStatusSummary('gateway.example.com', run.spawn, undefined, fixture.access)
+    expect(Object.fromEntries(collection.observations.map(entry => [entry.id, entry.result]))).toEqual({
+      'compose-services': 'pass',
+      'workspace-memory': 'unknown',
+    })
+  })
+
+  it('marks container health failed for a service that is not running, as the static path does', async () => {
+    const run = recordingSpawn(scriptOutput({compose: '{"Name":"gateway","State":"exited","Health":""}'}))
+    const collection = await getGatewayStatusSummary('gateway.example.com', run.spawn, undefined, fixture.access)
+    expect(collection.observations[0]?.result).toBe('fail')
+  })
+
+  it('prints the table and the workspace block from the one connection', async () => {
+    const run = recordingSpawn(scriptOutput())
+    const {ctx, captured} = createCapturedCtx()
+    const saved = process.env.GATEWAY_HOST
+    process.env.GATEWAY_HOST = 'gateway.example.com'
+    try {
+      await gatewayStatusAction({}, ctx, run.spawn, undefined, fixture.access)
+    } finally {
+      if (saved === undefined) delete process.env.GATEWAY_HOST
+      else process.env.GATEWAY_HOST = saved
+    }
+    expect(run.calls).toHaveLength(1)
+    expect(expectCapturedToInclude(captured, 'Status: OK')).toBe(true)
+    expect(expectCapturedToInclude(captured, 'mitmproxy')).toBe(true)
+  })
+
+  it('exits 1 with the remediation when the status tier cannot read the host', async () => {
+    const run = recordingSpawn('', 255)
+    const {ctx, captured} = createCapturedCtx()
+    const saved = process.env.GATEWAY_HOST
+    process.env.GATEWAY_HOST = 'gateway.example.com'
+    try {
+      await expect(gatewayStatusAction({}, ctx, run.spawn, undefined, fixture.access)).rejects.toThrow(MockProcessExit)
+    } finally {
+      if (saved === undefined) delete process.env.GATEWAY_HOST
+      else process.env.GATEWAY_HOST = saved
+    }
+    expect(captured.stderr.join('')).toContain('infra vault status')
+  })
+
+  it('leaves the static path alone when the flag is off, even with a status token on disk', async () => {
+    const off = certFixture('gateway', {flagOff: true})
+    try {
+      const {spawn} = makeRouter(
+        () => proc(composeJson),
+        () => proc(workspaceStdout()),
+      )
+      const collection = await getGatewayStatusSummary('gateway.example.com', spawn, undefined, off.access)
+      expect(collection.observations.map(entry => entry.result)).toEqual(['pass', 'pass'])
+      expect(off.store.calls).toEqual([])
+    } finally {
+      off.dispose()
+    }
   })
 })

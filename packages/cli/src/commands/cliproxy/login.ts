@@ -2,6 +2,7 @@ import type {goke} from 'goke'
 
 import {z} from 'zod'
 
+import {openSshAccess, type SshAccessDeps} from '../../lib/ssh-identity'
 import {validateCliproxyHost} from './host'
 
 const DEFAULT_HOST = 'cliproxy.fro.bot'
@@ -46,6 +47,7 @@ export async function cliproxyLoginAction(
   provider: string,
   options: LoginOptions,
   spawnFn: SpawnFn = Bun.spawn,
+  access?: SshAccessDeps,
 ): Promise<void> {
   if (!Object.prototype.hasOwnProperty.call(PROVIDER_FLAGS, provider)) {
     throw new Error(`Unsupported provider "${provider}". Supported: ${SUPPORTED_PROVIDERS_DISPLAY}.`)
@@ -57,7 +59,30 @@ export async function cliproxyLoginAction(
   }
 
   const host = validateCliproxyHost(resolveHost(options.host))
-  const sshAuthSock = requireSshAuthSock()
+  // The operator tier: with the host's certificate flag on, this is where Touch ID is asked, and no agent is needed.
+  const opened = await openSshAccess(
+    {app: 'cliproxy', tier: 'operator', command: 'cliproxy login', target: provider},
+    access,
+  )
+  if (!opened.ok) throw new Error(opened.message)
+  const ssh = opened.access
+  const certificate = ssh.mode === 'certificate'
+  try {
+    await runLogin(provider, providerFlag, host, spawnFn, ssh, certificate)
+  } finally {
+    ssh.cleanup()
+  }
+}
+
+async function runLogin(
+  provider: string,
+  providerFlag: string,
+  host: string,
+  spawnFn: SpawnFn,
+  ssh: {args: string[]; user: string; env: Record<string, string>},
+  certificate: boolean,
+): Promise<void> {
+  const sshAuthSock = certificate ? undefined : requireSshAuthSock()
   const path = process.env.PATH
   const home = process.env.HOME
 
@@ -82,13 +107,19 @@ export async function cliproxyLoginAction(
   const remoteCommand = `cd /opt/cliproxy && docker compose exec cli-proxy-api /CLIProxyAPI/CLIProxyAPI --no-browser ${providerFlag}`
 
   const child = spawnFn(
-    ['ssh', '-tt', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', `${DEFAULT_REMOTE_USER}@${host}`, remoteCommand],
+    [
+      'ssh',
+      '-tt',
+      '-o',
+      'BatchMode=yes',
+      '-o',
+      'ConnectTimeout=10',
+      ...(certificate ? ssh.args : []),
+      `${certificate ? ssh.user : DEFAULT_REMOTE_USER}@${host}`,
+      remoteCommand,
+    ],
     {
-      env: {
-        PATH: path,
-        HOME: home,
-        SSH_AUTH_SOCK: sshAuthSock,
-      },
+      env: certificate ? ssh.env : {PATH: path, HOME: home, SSH_AUTH_SOCK: sshAuthSock ?? ''},
       stdin: 'inherit',
       stdout: 'inherit',
       stderr: 'inherit',

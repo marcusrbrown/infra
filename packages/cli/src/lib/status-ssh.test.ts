@@ -1,0 +1,268 @@
+import type {CertHostFlags} from './cert-hosts'
+import type {KeygenFn} from './ssh-identity'
+import type {StatusSpawn} from './status-ssh'
+
+import {existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
+
+import {CERT_HOSTS} from './cert-hosts'
+import {fetchStatusSections} from './status-ssh'
+import {FAKE_ORIGIN, fakeSessionStore, fakeStore} from './vault/__fixtures__/fakes'
+import {statusTokenPath, writeStatusToken} from './vault/status-token-file'
+
+const NOW = new Date('2026-12-05T12:00:00Z')
+const DAY = 86_400_000
+const PUBLIC_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl infra-test'
+const CERTIFICATE = 'ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29t'
+const ENV = {
+  VAULT_HOST: 'vault.example.test',
+  PATH: '/usr/bin:/bin',
+  HOME: '/home/op',
+  SSH_AUTH_SOCK: '/tmp/agent.sock',
+}
+const HOST = 'gateway.example.test'
+
+let base: string
+let home: string
+beforeEach(() => {
+  base = mkdtempSync(join(tmpdir(), 'status-ssh-'))
+  home = join(base, 'home')
+  mkdirSync(home)
+})
+afterEach(() => {
+  rmSync(base, {recursive: true, force: true})
+})
+
+function writeToken(): void {
+  writeStatusToken(
+    statusTokenPath(home, 'workstation'),
+    {
+      version: 1,
+      consumer: 'workstation',
+      origin: FAKE_ORIGIN,
+      accessor: 'accessor-0001',
+      token: 'hvs.status-token-for-tests-00000001',
+      issuedAt: new Date(NOW.getTime() - 10 * DAY).toISOString(),
+      expiresAt: new Date(NOW.getTime() + 60 * DAY).toISOString(),
+    },
+    {replace: false},
+  )
+}
+
+const keygen: KeygenFn = async path => {
+  writeFileSync(path, 'PRIVATE\n', {mode: 0o600})
+  writeFileSync(`${path}.pub`, `${PUBLIC_KEY}\n`)
+  return {ok: true}
+}
+
+interface Run {
+  argv: string[]
+  env: Record<string, string>
+  signal: AbortSignal | undefined
+  directoryExistedDuringCall: boolean
+}
+
+function spawnReturning(stdout: string, exitCode = 0, stderr = ''): {spawn: StatusSpawn; runs: Run[]} {
+  const runs: Run[] = []
+  const spawn: StatusSpawn = (argv, options) => {
+    const keyIndex = argv.indexOf('-i')
+    runs.push({
+      argv,
+      env: options.env,
+      signal: options.signal,
+      directoryExistedDuringCall: keyIndex !== -1 && existsSync(argv[keyIndex + 1] ?? ''),
+    })
+    const stream = (text: string): ReadableStream<Uint8Array> =>
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(text))
+          controller.close()
+        },
+      })
+    return {stdout: stream(stdout), stderr: stream(stderr), exited: Promise.resolve(exitCode)}
+  }
+  return {spawn, runs}
+}
+
+const GATEWAY_OUTPUT = [
+  '@@infra-status-begin 1 gateway@@',
+  '{"Name":"gateway","State":"running","Health":"healthy"}',
+  '',
+  '@@infra-status-end compose 0@@',
+  'workspace-body',
+  '',
+  '@@infra-status-end workspace 0@@',
+  '',
+].join('\n')
+
+const ON: CertHostFlags = {...CERT_HOSTS, gateway: true}
+
+function deps(overrides: Record<string, unknown> = {}) {
+  const store = fakeStore({'POST ssh/sign/status': {status: 200, body: {data: {signed_key: CERTIFICATE}}}})
+  const session = fakeSessionStore()
+  return {
+    store,
+    session,
+    deps: {
+      access: {
+        flags: ON,
+        env: ENV,
+        root: base,
+        keygen,
+        client: {env: ENV, fetch: store.fetch, session: session.store, home, now: () => NOW},
+      },
+      ...overrides,
+    },
+  }
+}
+
+describe('fetchStatusSections', () => {
+  it('leaves a host whose flag is off to its static path: no spawn, no store request', async () => {
+    const t = deps({access: {flags: CERT_HOSTS, env: ENV, client: {env: ENV, home}}})
+    const run = spawnReturning(GATEWAY_OUTPUT)
+    expect(await fetchStatusSections('gateway', HOST, {...t.deps, spawn: run.spawn})).toEqual({kind: 'static'})
+    expect(run.runs).toEqual([])
+    expect(t.store.calls).toEqual([])
+  })
+
+  it('makes one SSH connection as infra-status with the status token only, and reads the sections', async () => {
+    writeToken()
+    const t = deps()
+    const run = spawnReturning(GATEWAY_OUTPUT)
+    const result = await fetchStatusSections('gateway', HOST, {...t.deps, spawn: run.spawn})
+
+    expect(run.runs).toHaveLength(1)
+    const [call] = run.runs
+    expect(call?.argv.at(-2)).toBe(`infra-status@${HOST}`)
+    // The client sends a fixed word. The host ignores it (ForceCommand), so it carries no meaning.
+    expect(call?.argv.at(-1)).toBe('status')
+    expect(call?.argv).toContain('StrictHostKeyChecking=yes')
+    expect(call?.argv).toContain('BatchMode=yes')
+    expect(call?.argv).toContain('IdentityAgent=none')
+    expect(call?.env).toEqual({PATH: '/usr/bin:/bin', HOME: '/home/op'})
+    // Status token only: the sign request used it, and nothing asked for Touch ID or the operator role.
+    expect(t.store.calls.map(entry => [entry.path, entry.token])).toEqual([
+      ['ssh/sign/status', 'hvs.status-token-for-tests-00000001'],
+    ])
+    expect(t.session.calls).toEqual([])
+    expect(result.kind).toBe('sections')
+    if (result.kind !== 'sections') return
+    expect([...result.sections.keys()]).toEqual(['compose', 'workspace'])
+    expect(result.sections.get('compose')?.exitCode).toBe(0)
+  })
+
+  it('passes the abort signal to the connection', async () => {
+    writeToken()
+    const t = deps()
+    const run = spawnReturning(GATEWAY_OUTPUT)
+    const controller = new AbortController()
+    await fetchStatusSections('gateway', HOST, {...t.deps, spawn: run.spawn, signal: controller.signal})
+    expect(run.runs[0]?.signal).toBe(controller.signal)
+  })
+
+  it('removes the key, certificate and directory after success and after failure', async () => {
+    writeToken()
+    for (const run of [spawnReturning(GATEWAY_OUTPUT), spawnReturning('', 255, 'Permission denied')]) {
+      const t = deps()
+      await fetchStatusSections('gateway', HOST, {...t.deps, spawn: run.spawn})
+      expect(run.runs[0]?.directoryExistedDuringCall).toBe(true)
+      expect(readdirSync(base)).toEqual(['home'])
+    }
+  })
+
+  it('reports a certificate the host refuses as unknown with remediation, and never the host name', async () => {
+    writeToken()
+    const t = deps()
+    const run = spawnReturning('', 255, `root@${HOST}: Permission denied (publickey).`)
+    const result = await fetchStatusSections('gateway', HOST, {...t.deps, spawn: run.spawn})
+    expect(result).toMatchObject({kind: 'unavailable', reason: 'status-cert-refused'})
+    if (result.kind !== 'unavailable') return
+    expect(result.remediation).toContain('CA')
+    expect(result.remediation).toContain('infra vault status')
+    expect(result.remediation).not.toContain(HOST)
+  })
+
+  it('fails closed on output that is not the status script: a wrong host type, a cut-off script, plain text', async () => {
+    writeToken()
+    for (const output of [
+      '@@infra-status-begin 1 umami@@\n@@infra-status-end compose 0@@\n',
+      '@@infra-status-begin 1 gateway@@\npartial',
+      'Welcome to Ubuntu\n',
+      '',
+    ]) {
+      const t = deps()
+      const run = spawnReturning(output)
+      expect(await fetchStatusSections('gateway', HOST, {...t.deps, spawn: run.spawn})).toMatchObject({
+        kind: 'unavailable',
+        reason: 'status-unreadable',
+      })
+    }
+  })
+
+  it('treats a script that ran and failed (exit 1: sudo refused) as unreadable, not as a result', async () => {
+    writeToken()
+    const t = deps()
+    const run = spawnReturning(GATEWAY_OUTPUT, 1)
+    expect(await fetchStatusSections('gateway', HOST, {...t.deps, spawn: run.spawn})).toMatchObject({
+      kind: 'unavailable',
+      reason: 'status-unreadable',
+    })
+  })
+
+  it('stops before any connection when there is no status token, and says how to get one', async () => {
+    const t = deps()
+    const run = spawnReturning(GATEWAY_OUTPUT)
+    const result = await fetchStatusSections('gateway', HOST, {...t.deps, spawn: run.spawn})
+    expect(result).toMatchObject({kind: 'unavailable', reason: 'status-token-missing'})
+    expect(result.kind === 'unavailable' && result.remediation).toContain('infra auth status-token issue')
+    expect(run.runs).toEqual([])
+    expect(t.store.calls).toEqual([])
+  })
+
+  it('maps a refused signing request and an unreachable store to their own reasons', async () => {
+    writeToken()
+    const refused = deps()
+    refused.store.set('POST ssh/sign/status', {status: 403})
+    expect(
+      await fetchStatusSections('gateway', HOST, {...refused.deps, spawn: spawnReturning(GATEWAY_OUTPUT).spawn}),
+    ).toMatchObject({kind: 'unavailable', reason: 'status-token-refused'})
+
+    const down = deps()
+    down.deps.access.client.fetch = async () => {
+      throw new Error('connection refused')
+    }
+    expect(
+      await fetchStatusSections('gateway', HOST, {...down.deps, spawn: spawnReturning(GATEWAY_OUTPUT).spawn}),
+    ).toMatchObject({kind: 'unavailable', reason: 'store-unreachable'})
+  })
+
+  it('uses the static path in GitHub Actions even with the flag on', async () => {
+    writeToken()
+    const env = {...ENV, GITHUB_ACTIONS: 'true'}
+    const t = deps({access: {flags: ON, env, root: base, keygen, client: {env, home}}})
+    expect(
+      await fetchStatusSections('gateway', HOST, {...t.deps, spawn: spawnReturning(GATEWAY_OUTPUT).spawn}),
+    ).toEqual({kind: 'static'})
+  })
+
+  it('carries the status token expiry warning', async () => {
+    writeStatusToken(
+      statusTokenPath(home, 'workstation'),
+      {
+        version: 1,
+        consumer: 'workstation',
+        origin: FAKE_ORIGIN,
+        accessor: 'accessor-0001',
+        token: 'hvs.status-token-for-tests-00000001',
+        issuedAt: new Date(NOW.getTime() - 80 * DAY).toISOString(),
+        expiresAt: new Date(NOW.getTime() + 5 * DAY).toISOString(),
+      },
+      {replace: false},
+    )
+    const t = deps()
+    const result = await fetchStatusSections('gateway', HOST, {...t.deps, spawn: spawnReturning(GATEWAY_OUTPUT).spawn})
+    expect(result.kind === 'sections' && result.warning).toContain('status token')
+  })
+})

@@ -37,10 +37,15 @@ export type StatusSpawn = (
   exited: Promise<number>
 }
 
+/** The most one status connection may take, from spawn to the last byte. The caller's own signal can only shorten it. */
+export const STATUS_SSH_DEADLINE_MS = 20_000
+
 export interface StatusSshDeps {
   spawn?: StatusSpawn | undefined
   signal?: AbortSignal | undefined
   access?: SshAccessDeps | undefined
+  /** Test seam for the deadline. Default `STATUS_SSH_DEADLINE_MS`. */
+  deadlineMs?: number | undefined
 }
 
 /** Slug-shaped, so it can sit in an observation's `detail.reason`. */
@@ -52,6 +57,8 @@ export type StatusUnavailableReason =
   | 'store-unreachable'
   | 'status-cert-refused'
   | 'status-unreadable'
+  | 'status-timeout'
+  | 'status-connection-failed'
   | 'status-access'
 
 export type StatusFetch =
@@ -64,6 +71,10 @@ const SSH_FAILURE = 255
 
 const CERT_REFUSED =
   'The host did not accept the status certificate, or could not be reached. Check `infra vault status`; if the store is up, the host may not trust the infra SSH CA yet.'
+const TIMED_OUT =
+  'The status connection did not finish in time and was stopped. The host may be down or stalled; check it with `infra <app> status` from a terminal.'
+const CONNECTION_FAILED =
+  'The status connection could not be run or read. Check that `ssh` is installed and the host is reachable.'
 const UNREADABLE =
   "The host's status script gave output this CLI cannot read. Re-apply the CA trust for this host so its status script is current."
 
@@ -104,24 +115,47 @@ export async function fetchStatusSections(app: CertApp, host: string, deps: Stat
     `${access.user}@${host}`,
     'status',
   ]
+  // The deadline covers the whole connection and combines with the caller's signal. The abort kills the child; the race
+  // makes the wait end even for a child (or a stream) that ignores the abort.
+  const controller = new AbortController()
+  const signal = deps.signal === undefined ? controller.signal : AbortSignal.any([controller.signal, deps.signal])
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const expired = new Promise<'expired'>(resolve => {
+    timer = setTimeout(() => {
+      controller.abort()
+      resolve('expired')
+    }, deps.deadlineMs ?? STATUS_SSH_DEADLINE_MS)
+    signal.addEventListener('abort', () => resolve('expired'), {once: true})
+  })
+
   try {
-    const child = (deps.spawn ?? defaultSpawn)(argv, {
-      env: access.env,
-      stdout: 'pipe',
-      stderr: 'pipe',
-      ...(deps.signal === undefined ? {} : {signal: deps.signal}),
-    })
-    const [stdout, , exitCode] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ])
+    const read = async (): Promise<{stdout: string; exitCode: number}> => {
+      const child = (deps.spawn ?? defaultSpawn)(argv, {env: access.env, stdout: 'pipe', stderr: 'pipe', signal})
+      const [stdout, , exitCode] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ])
+      return {stdout, exitCode}
+    }
+    const pending = read()
+    // A late failure of an abandoned read must not surface as an unhandled rejection.
+    pending.catch(() => undefined)
+    let outcome: Awaited<typeof pending> | 'expired'
+    try {
+      outcome = await Promise.race([pending, expired])
+    } catch {
+      return {kind: 'unavailable', reason: 'status-connection-failed', remediation: CONNECTION_FAILED}
+    }
+    if (outcome === 'expired') return {kind: 'unavailable', reason: 'status-timeout', remediation: TIMED_OUT}
+    const {stdout, exitCode} = outcome
     if (exitCode === SSH_FAILURE) return {kind: 'unavailable', reason: 'status-cert-refused', remediation: CERT_REFUSED}
     if (exitCode !== 0) return {kind: 'unavailable', reason: 'status-unreadable', remediation: UNREADABLE}
     const parsed = parseStatusSections(stdout, statusHostTypeFor(app))
     if (!parsed.ok) return {kind: 'unavailable', reason: 'status-unreadable', remediation: UNREADABLE}
     return {kind: 'sections', sections: parsed.sections, warning: access.warning}
   } finally {
+    clearTimeout(timer)
     access.cleanup()
   }
 }

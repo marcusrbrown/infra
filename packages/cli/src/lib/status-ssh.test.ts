@@ -153,13 +153,16 @@ describe('fetchStatusSections', () => {
     expect(result.sections.get('compose')?.exitCode).toBe(0)
   })
 
-  it('passes the abort signal to the connection', async () => {
+  it("passes an abort signal that follows the caller's to the connection", async () => {
     writeToken()
     const t = deps()
     const run = spawnReturning(GATEWAY_OUTPUT)
     const controller = new AbortController()
     await fetchStatusSections('gateway', HOST, {...t.deps, spawn: run.spawn, signal: controller.signal})
-    expect(run.runs[0]?.signal).toBe(controller.signal)
+    // The connection's signal combines the caller's with the deadline: the caller aborting aborts it.
+    expect(run.runs[0]?.signal?.aborted).toBe(false)
+    controller.abort()
+    expect(run.runs[0]?.signal?.aborted).toBe(true)
   })
 
   it('removes the key, certificate and directory after success and after failure', async () => {
@@ -264,5 +267,86 @@ describe('fetchStatusSections', () => {
     const t = deps()
     const result = await fetchStatusSections('gateway', HOST, {...t.deps, spawn: spawnReturning(GATEWAY_OUTPUT).spawn})
     expect(result.kind === 'sections' && result.warning).toContain('status token')
+  })
+})
+
+describe('fetchStatusSections: failures of the connection itself', () => {
+  it('a spawn that throws is unavailable with remediation, and the key directory is still removed', async () => {
+    writeToken()
+    const t = deps()
+    const spawn: StatusSpawn = () => {
+      throw new Error('spawn ssh ENOENT')
+    }
+    const result = await fetchStatusSections('gateway', HOST, {...t.deps, spawn})
+    expect(result).toMatchObject({kind: 'unavailable', reason: 'status-connection-failed'})
+    expect(result.kind === 'unavailable' && result.remediation).toContain('ssh')
+    expect(result.kind === 'unavailable' && result.remediation).not.toContain(HOST)
+    expect(readdirSync(base)).toEqual(['home'])
+  })
+
+  it('a stream that fails mid-read is unavailable, not a rejection', async () => {
+    writeToken()
+    const t = deps()
+    const spawn: StatusSpawn = () => ({
+      stdout: new ReadableStream({
+        start(controller) {
+          controller.error(new Error('stream broke'))
+        },
+      }),
+      stderr: new ReadableStream({
+        start(controller) {
+          controller.close()
+        },
+      }),
+      exited: Promise.resolve(0),
+    })
+    expect(await fetchStatusSections('gateway', HOST, {...t.deps, spawn})).toMatchObject({
+      kind: 'unavailable',
+      reason: 'status-connection-failed',
+    })
+    expect(readdirSync(base)).toEqual(['home'])
+  })
+
+  it('a hung connection is killed at the deadline and reports unavailable', async () => {
+    writeToken()
+    const t = deps()
+    let aborted = false
+    const spawn: StatusSpawn = (_argv, options) => {
+      options.signal?.addEventListener('abort', () => {
+        aborted = true
+      })
+      // Never answers and never closes its streams, whatever the signal: the deadline must not wait for it.
+      return {
+        stdout: new ReadableStream<Uint8Array>({start() {}}),
+        stderr: new ReadableStream<Uint8Array>({start() {}}),
+        exited: new Promise<number>(() => undefined),
+      }
+    }
+    const started = Date.now()
+    const result = await fetchStatusSections('gateway', HOST, {...t.deps, spawn, deadlineMs: 50})
+    expect(Date.now() - started).toBeLessThan(2000)
+    expect(result).toMatchObject({kind: 'unavailable', reason: 'status-timeout'})
+    expect(aborted).toBe(true)
+    expect(readdirSync(base)).toEqual(['home'])
+  })
+
+  it('combines the deadline with the caller signal: the caller aborting ends the wait too', async () => {
+    writeToken()
+    const t = deps()
+    const caller = new AbortController()
+    const spawn: StatusSpawn = () => ({
+      stdout: new ReadableStream<Uint8Array>({start() {}}),
+      stderr: new ReadableStream<Uint8Array>({start() {}}),
+      exited: new Promise<number>(() => undefined),
+    })
+    const pending = fetchStatusSections('gateway', HOST, {...t.deps, spawn, signal: caller.signal})
+    setTimeout(() => caller.abort(), 20)
+    expect(await pending).toMatchObject({kind: 'unavailable', reason: 'status-timeout'})
+    expect(readdirSync(base)).toEqual(['home'])
+  })
+
+  it('the default deadline is 20 seconds', async () => {
+    const {STATUS_SSH_DEADLINE_MS} = await import('./status-ssh')
+    expect(STATUS_SSH_DEADLINE_MS).toBe(20_000)
   })
 })

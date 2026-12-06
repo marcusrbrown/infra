@@ -883,6 +883,17 @@ describe('traces remote calls over a certificate (flag on)', () => {
     }
   })
 
+  it('an invalid host is refused before any access opens, so no key or certificate is left behind', async () => {
+    const {spawn, calls} = recordingSpawn(() => ({}))
+    await expect(
+      runRemote('-oProxyCommand=evil', 'true', {spawn, access: fixture.access, command: 'traces sender list'}),
+    ).rejects.toThrow()
+    expect(calls).toEqual([])
+    expect(fixture.store.calls).toEqual([])
+    expect(fixture.session.calls).toEqual([])
+    expect(fixture.leftovers()).toEqual([])
+  })
+
   it('prepareRemoteArgv gives the logs command a certificate argv, and its cleanup removes the key', async () => {
     const prepared = await prepareRemoteArgv(HOST, REMOTE_COMMANDS.logs('collector', 10), {
       access: fixture.access,

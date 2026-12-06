@@ -1,11 +1,12 @@
 import {Buffer} from 'node:buffer'
-import {existsSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
+import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
 import {certFixture, recordingSpawn} from '../lib/__fixtures__/cert-access'
+import {refusal} from '../lib/vault/__fixtures__/fakes'
 import {streamBrokerLogs} from './broker/logs'
 import {streamDashboardLogs} from './dashboard/logs'
 import {backupGatewayCa} from './gateway/backup'
@@ -242,7 +243,9 @@ describe('gateway backup', () => {
     try {
       const {spawn, calls} = backupSpawn()
       const output = join(work, 'ca.tar')
-      await backupGatewayCa({host: HOST, output, includeCa: true}, spawn as never, quiet, fixture.access)
+      const result = await backupGatewayCa({host: HOST, output, includeCa: true}, spawn as never, quiet, fixture.access)
+      expect(result).toEqual({ok: true, output, bytesWritten: 'TARBYTES'.length})
+      expect(readFileSync(output, 'utf8')).toBe('TARBYTES')
       expect(calls).toHaveLength(2)
       expect(fixture.session.reasons).toEqual([expect.stringContaining('gateway backup')])
       expect(fixture.store.calls).toHaveLength(1)
@@ -251,6 +254,24 @@ describe('gateway backup', () => {
         expect(call.argv.some(arg => arg.startsWith('CertificateFile='))).toBe(true)
         expect(call.env.SSH_AUTH_SOCK).toBeUndefined()
       }
+      expect(fixture.leftovers()).toEqual([])
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('flag on, access refused: no remote call is made and no output file is created', async () => {
+    const fixture = certFixture('gateway')
+    try {
+      fixture.session.store.release = async () => refusal('no-session', 'There is no operator session.')
+      const {spawn, calls} = backupSpawn()
+      const output = join(work, 'ca.tar')
+      const result = await backupGatewayCa({host: HOST, output, includeCa: true}, spawn as never, quiet, fixture.access)
+      expect(result.ok).toBe(false)
+      if (!result.ok) expect(result.error).toContain('There is no operator session.')
+      expect(calls).toEqual([])
+      expect(existsSync(output)).toBe(false)
+      expect(readdirSync(work)).toEqual([])
       expect(fixture.leftovers()).toEqual([])
     } finally {
       fixture.dispose()

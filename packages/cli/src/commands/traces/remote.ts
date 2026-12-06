@@ -462,6 +462,8 @@ export async function runRemote(
 ): Promise<RemoteResult> {
   const {session} = options
   const execute = async (): Promise<RemoteResult> => {
+    // Validate before opening access: a bad host must not leave a signed key and certificate behind.
+    validateTracesHost(host)
     // A session shares one access across its calls. A call with no session opens its own and removes it after.
     const resolved = session === undefined ? await resolveAccess(options) : await session.access()
     if (!resolved.ok) {

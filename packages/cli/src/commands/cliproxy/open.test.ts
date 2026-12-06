@@ -1,7 +1,8 @@
 import {resolve} from 'node:path'
-import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
+import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test'
 
 import {certFixture} from '../../lib/__fixtures__/cert-access'
+import * as knownHosts from '../../lib/known-hosts'
 import {cliproxyOpenAction} from './open'
 
 const cliDir = resolve(import.meta.dir, '../../..')
@@ -169,6 +170,41 @@ describe('cliproxy open over a certificate (flag on)', () => {
     }
   })
 
+  it('verifies the host against the repo pins with strict checking, before the identity options', async () => {
+    const fixture = certFixture('cliproxy')
+    try {
+      const {spawn, calls} = spawnRecorder()
+      await cliproxyOpenAction({host: 'cliproxy.example.test'}, spawn as never, fixture.access)
+      const cmd = calls[0]?.cmd ?? []
+      const pins = knownHosts.buildKnownHostsArgs()
+      expect(cmd).toContain('StrictHostKeyChecking=yes')
+      expect(cmd.join(' ')).toContain(pins.join(' '))
+      expect(cmd.indexOf('StrictHostKeyChecking=yes')).toBeLessThan(cmd.indexOf('IdentityAgent=none'))
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('a missing host pin stops before any prompt or signing request, and leaves no key', async () => {
+    const fixture = certFixture('cliproxy')
+    const pins = spyOn(knownHosts, 'buildKnownHostsArgs').mockImplementation(() => {
+      throw new Error('Pinned SSH known_hosts file not found')
+    })
+    try {
+      const {spawn, calls} = spawnRecorder()
+      await expect(cliproxyOpenAction({host: 'cliproxy.example.test'}, spawn as never, fixture.access)).rejects.toThrow(
+        'known_hosts',
+      )
+      expect(fixture.session.reasons).toEqual([])
+      expect(fixture.store.calls).toEqual([])
+      expect(calls).toEqual([])
+      expect(fixture.leftovers()).toEqual([])
+    } finally {
+      pins.mockRestore()
+      fixture.dispose()
+    }
+  })
+
   it('removes the key after a failed TUI too', async () => {
     const fixture = certFixture('cliproxy')
     try {
@@ -188,6 +224,7 @@ describe('cliproxy open over a certificate (flag on)', () => {
       const {spawn, calls} = spawnRecorder()
       await cliproxyOpenAction({host: 'cliproxy.example.test'}, spawn as never, off.access)
       expect(calls[0]?.cmd.some(arg => arg.startsWith('CertificateFile='))).toBe(false)
+      expect(calls[0]?.cmd).not.toContain('StrictHostKeyChecking=yes')
       expect(Object.keys(calls[0]?.env ?? {}).sort()).toEqual(['HOME', 'PATH'])
       expect(off.store.calls).toEqual([])
     } finally {

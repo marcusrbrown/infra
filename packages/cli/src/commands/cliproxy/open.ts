@@ -2,6 +2,8 @@ import type {goke} from 'goke'
 
 import {z} from 'zod'
 
+import {CERT_HOSTS, certHostEnabled} from '../../lib/cert-hosts'
+import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {openSshAccess, type SshAccessDeps} from '../../lib/ssh-identity'
 import {validateCliproxyHost} from './host'
 
@@ -61,6 +63,9 @@ export async function cliproxyOpenAction(
 
   const remoteCommand = 'cd /opt/cliproxy && docker compose exec cli-proxy-api /CLIProxyAPI/CLIProxyAPI --tui'
 
+  // A certificate connection verifies the host against the repo pins whatever `--host` says. They come first: with none,
+  // nothing is signed and no key is made.
+  const knownHostsArgs = certHostEnabled('cliproxy', access?.flags ?? CERT_HOSTS) ? buildKnownHostsArgs() : []
   // The operator tier: with the host's certificate flag on, this is where Touch ID is asked.
   const opened = await openSshAccess({app: 'cliproxy', tier: 'operator', command: 'cliproxy open'}, access)
   if (!opened.ok) throw new Error(opened.message)
@@ -76,7 +81,7 @@ export async function cliproxyOpenAction(
         'BatchMode=yes',
         '-o',
         'ConnectTimeout=10',
-        ...(certificate ? ssh.args : []),
+        ...(certificate ? ['-o', 'StrictHostKeyChecking=yes', ...knownHostsArgs, ...ssh.args] : []),
         `${certificate ? ssh.user : DEFAULT_REMOTE_USER}@${host}`,
         remoteCommand,
       ],

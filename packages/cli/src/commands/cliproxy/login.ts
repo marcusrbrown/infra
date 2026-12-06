@@ -2,6 +2,8 @@ import type {goke} from 'goke'
 
 import {z} from 'zod'
 
+import {CERT_HOSTS, certHostEnabled} from '../../lib/cert-hosts'
+import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {openSshAccess, type SshAccessDeps} from '../../lib/ssh-identity'
 import {validateCliproxyHost} from './host'
 
@@ -59,6 +61,9 @@ export async function cliproxyLoginAction(
   }
 
   const host = validateCliproxyHost(resolveHost(options.host))
+  // A certificate connection verifies the host against the repo pins whatever `--host` says. They come first: with none,
+  // nothing is signed and no key is made.
+  const knownHostsArgs = certHostEnabled('cliproxy', access?.flags ?? CERT_HOSTS) ? buildKnownHostsArgs() : []
   // The operator tier: with the host's certificate flag on, this is where Touch ID is asked, and no agent is needed.
   const opened = await openSshAccess(
     {app: 'cliproxy', tier: 'operator', command: 'cliproxy login', target: provider},
@@ -68,7 +73,7 @@ export async function cliproxyLoginAction(
   const ssh = opened.access
   const certificate = ssh.mode === 'certificate'
   try {
-    await runLogin(provider, providerFlag, host, spawnFn, ssh, certificate)
+    await runLogin(provider, providerFlag, host, spawnFn, ssh, certificate, knownHostsArgs)
   } finally {
     ssh.cleanup()
   }
@@ -81,6 +86,7 @@ async function runLogin(
   spawnFn: SpawnFn,
   ssh: {args: string[]; user: string; env: Record<string, string>},
   certificate: boolean,
+  knownHostsArgs: string[],
 ): Promise<void> {
   const sshAuthSock = certificate ? undefined : requireSshAuthSock()
   const path = process.env.PATH
@@ -114,7 +120,7 @@ async function runLogin(
       'BatchMode=yes',
       '-o',
       'ConnectTimeout=10',
-      ...(certificate ? ssh.args : []),
+      ...(certificate ? ['-o', 'StrictHostKeyChecking=yes', ...knownHostsArgs, ...ssh.args] : []),
       `${certificate ? ssh.user : DEFAULT_REMOTE_USER}@${host}`,
       remoteCommand,
     ],

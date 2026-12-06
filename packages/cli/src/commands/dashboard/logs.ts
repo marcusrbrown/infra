@@ -3,7 +3,7 @@ import type {goke} from 'goke'
 import {z} from 'zod'
 
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
-import {buildIdentityArgs} from '../../lib/ssh-identity'
+import {openSshAccess, type SshAccessDeps} from '../../lib/ssh-identity'
 import {validateDashboardHost} from './host'
 
 declare const process: {
@@ -63,6 +63,7 @@ export async function streamDashboardLogs(
   spawn: LogsSpawnFn = defaultLogsSpawn,
   printOut?: (msg: string) => void,
   printErr?: (msg: string) => void,
+  access?: SshAccessDeps,
 ): Promise<StreamLogsResult> {
   // Validate service at the top so direct callers cannot bypass the guard.
   validateService(opts.service)
@@ -89,7 +90,29 @@ export async function streamDashboardLogs(
 
   validateDashboardHost(opts.host)
 
-  const {args: identityArgs, cleanup} = buildIdentityArgs(process.env.DASHBOARD_SSH_KEY)
+  // The operator tier: with the host's certificate flag on, this is where Touch ID is asked.
+  // The host pins come first: with none, nothing is signed and no key is made.
+  const knownHostsArgs = buildKnownHostsArgs()
+  const opened = await openSshAccess(
+    {
+      app: 'dashboard',
+      tier: 'operator',
+      command: 'dashboard logs',
+      target: opts.service,
+      staticKey: process.env.DASHBOARD_SSH_KEY,
+    },
+    access,
+  )
+  if (!opened.ok) {
+    if (printErr) {
+      printErr(opened.message)
+    } else {
+      console.error(opened.message)
+    }
+
+    return {refused: true}
+  }
+  const ssh = opened.access
 
   const sshCmd = [
     'ssh',
@@ -99,24 +122,18 @@ export async function streamDashboardLogs(
     'ConnectTimeout=10',
     '-o',
     'StrictHostKeyChecking=yes',
-    ...buildKnownHostsArgs(),
-    ...identityArgs,
-    `root@${opts.host}`,
+    ...knownHostsArgs,
+    ...ssh.args,
+    `${ssh.user}@${opts.host}`,
     `docker compose --project-directory ${COMPOSE_PROJECT_DIR} logs --no-color --tail=${opts.tail} ${opts.service}`,
   ]
 
-  const env: Record<string, string> = {
-    PATH: process.env.PATH ?? '/usr/bin:/bin',
-    HOME: process.env.HOME ?? '/tmp',
-    ...(process.env.SSH_AUTH_SOCK ? {SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK} : {}),
-  }
-
   let exitCode: number
   try {
-    const child = spawn(sshCmd, {env, stdout: 'inherit', stderr: 'inherit'})
+    const child = spawn(sshCmd, {env: ssh.env, stdout: 'inherit', stderr: 'inherit'})
     exitCode = await child.exited
   } finally {
-    cleanup()
+    ssh.cleanup()
   }
 
   return {refused: false, exitCode}

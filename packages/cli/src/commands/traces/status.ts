@@ -1,12 +1,15 @@
 import type {goke} from 'goke'
 import type {ActionCtx} from '../../lib/action-ctx'
+import type {SshAccessDeps} from '../../lib/ssh-identity'
+import type {StatusSpawn} from '../../lib/status-ssh'
 import type {AppCollection} from '../../status/collect'
 import type {RemoteDeps, RemoteResult, SpawnFn} from './remote'
 
 import {z} from 'zod'
 
+import {fetchStatusSections, resolveStatusHost} from '../../lib/status-ssh'
 import {servicesFact} from '../../status/collect'
-import {resolveTracesHost} from './host'
+import {resolveTracesHost, validateTracesHost} from './host'
 import {DETAIL_SENTINEL, REMOTE_COMMANDS, runRemote, withRemoteSession} from './remote'
 
 declare const process: {
@@ -34,6 +37,8 @@ export interface TracesComposeResult {
   ok: boolean
   services: ServiceRow[]
   error?: string
+  /** The status tier could not read the host: why, and what to do. The static path never sets it. */
+  unavailable?: {reason: string; remediation: string}
 }
 
 function normalizeHealth(raw: string): HealthStatus {
@@ -74,6 +79,11 @@ export async function getTracesComposeStatus(
 ): Promise<TracesComposeResult> {
   const result = await runRemote(host, REMOTE_COMMANDS.composePs, {...remote, signal})
 
+  return composeResultFrom(result)
+}
+
+/** The compose result for one `docker compose ps` run, however it was reached. */
+function composeResultFrom(result: RemoteResult): TracesComposeResult {
   if (result.exitCode !== 0) {
     return {
       ok: false,
@@ -213,12 +223,49 @@ export function ingestLines(ingest: IngestCounts): string[] {
 
 // ─── Unified status aggregator export ────────────────────────────────────────
 
-/** The compose state and the reporter's verdict, read side by side over one connection. */
-function readBoth(
+/** The remote spawner as the status tier's reader expects it: both output streams always exist. */
+function toStatusSpawn(spawn: SpawnFn | undefined): StatusSpawn | undefined {
+  if (spawn === undefined) return undefined
+  const empty = (): ReadableStream<Uint8Array> => new Response('').body as ReadableStream<Uint8Array>
+  return (cmd, options) => {
+    const child = spawn(cmd, options)
+    return {stdout: child.stdout ?? empty(), stderr: child.stderr ?? empty(), exited: child.exited}
+  }
+}
+
+/**
+ * The compose state and the reporter's verdict. With the host's certificate flag off, they are read side by side over
+ * one multiplexed connection, as today. With it on, the status script runs once as `infra-status` and both come from its
+ * sections: one connection, no master.
+ */
+async function readBoth(
   host: string,
   spawn: SpawnFn | undefined,
   signal?: AbortSignal,
+  access?: SshAccessDeps,
 ): Promise<[TracesComposeResult, DetailOutcome]> {
+  validateTracesHost(host)
+  const fetched = await fetchStatusSections('traces', host, {spawn: toStatusSpawn(spawn), signal, access})
+
+  if (fetched.kind === 'unavailable') {
+    return [
+      {
+        ok: false,
+        services: [],
+        error: fetched.remediation,
+        unavailable: {reason: fetched.reason, remediation: fetched.remediation},
+      },
+      {ok: false, reason: 'ssh-failed'},
+    ]
+  }
+  if (fetched.kind === 'sections') {
+    const asResult = (name: string): RemoteResult => {
+      const section = fetched.sections.get(name)
+      return {exitCode: section?.exitCode ?? 1, stdout: section?.stdout ?? '', stderr: ''}
+    }
+    return [composeResultFrom(asResult('compose')), parseDetailOutput(asResult('detail'))]
+  }
+
   return withRemoteSession(spawn, session =>
     Promise.all([
       getTracesComposeStatus(host, {spawn, session}, signal),
@@ -237,8 +284,9 @@ export async function getTracesStatusSummary(
   host: string,
   spawn?: SpawnFn,
   signal?: AbortSignal,
+  access?: SshAccessDeps,
 ): Promise<AppCollection> {
-  const [compose, detail] = await readBoth(host, spawn, signal)
+  const [compose, detail] = await readBoth(host, spawn, signal, access)
 
   return {
     observations: [],
@@ -254,6 +302,7 @@ export async function getTracesStatusSummary(
               .map(entry => entry.id),
           }
         : {ok: false, unreadable: true},
+      ...(compose.unavailable === undefined ? {} : {statusAccess: compose.unavailable}),
     },
   }
 }
@@ -264,12 +313,20 @@ export async function tracesStatusAction(
   options: {key?: string | undefined; json?: boolean | undefined},
   ctx: ActionCtx,
   spawn?: SpawnFn,
+  access?: SshAccessDeps,
 ): Promise<void> {
   const json = options.json === true
 
   let host: string
   try {
-    host = resolveTracesHost(process.env, options.key)
+    // With the certificate flag on, an unset TRACES_HOST comes from config/hosts. The default host is the last resort.
+    const hostEnvKey = options.key ?? 'TRACES_HOST'
+    const resolved = await resolveStatusHost('traces', hostEnvKey, process.env[hostEnvKey], access)
+    if (resolved.host === undefined && resolved.message !== undefined) throw new Error(resolved.message)
+    host = resolveTracesHost(
+      {...process.env, ...(resolved.host === undefined ? {} : {[hostEnvKey]: resolved.host})},
+      options.key,
+    )
   } catch (error) {
     ctx.console.error(error instanceof Error ? error.message : String(error))
     ctx.process.exit(1)
@@ -277,7 +334,7 @@ export async function tracesStatusAction(
   }
 
   // The connection is closed when the reads are done; the exits below come after it, because an exit skips clean-up.
-  const [compose, detail] = await readBoth(host, spawn)
+  const [compose, detail] = await readBoth(host, spawn, undefined, access)
 
   if (compose.services.length === 0 && !detail.ok) {
     ctx.console.error(`Error: ${compose.error ?? 'No services reported by docker compose ps'}`)

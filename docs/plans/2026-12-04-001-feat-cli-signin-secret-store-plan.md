@@ -10,7 +10,7 @@ origin: docs/brainstorms/2026-12-04-cli-signin-secret-store-requirements.md
 
 ## Overview
 
-Replace the repo-root `.env` with a self-hosted OpenBao store, with Dex in the same compose stack for GitHub sign-in. The `infra` CLI gets two access tiers. A read-only status tier serves the operator, local agents and `infra mcp` with no prompt. An operator session covers everything else. It is issued after GitHub sign-in and a phone TOTP code, held in the Keychain, and released by a local helper only after Touch ID. Commands fetch only their declared secrets and reach hosts with short-lived SSH certificates. A disposable proof of concept gated all of it and passed.
+Replace the repo-root `.env` with a self-hosted OpenBao store, with Dex in the same compose stack for GitHub sign-in. The `infra` CLI gets two access tiers. A read-only status tier serves status commands for the operator and local agents with no prompt. An operator session covers everything else. It is issued after GitHub sign-in and a phone TOTP code, held in the Keychain, and released by a local helper only after Touch ID. Commands fetch only their declared secrets and reach hosts with short-lived SSH certificates. A disposable proof of concept gated all of it and passed.
 
 ## Problem Frame
 
@@ -173,7 +173,7 @@ See origin. In short: 78 keys live in one `.env` that Bun loads into every Bun p
   - Each host gets an `infra-status` account. Its `AuthorizedPrincipalsFile` accepts only the `infra-status` principal.
   - sshd matches the account (`Match User infra-status`) with `ForceCommand` to a root-owned status script, `DisableForwarding yes` (TCP, agent, X11 and Unix-socket forwarding) and `PermitTTY no`. The restriction holds whatever the certificate contains.
   - The account has one sudoers rule: NOPASSWD, no arguments, for that script only. The script ignores the client's command. It emits only what today's status commands read: compose service states, `wg show` summary, the health verdict and workspace memory.
-  - CLIProxyAPI management and model checks need real keys. In the status tier they report `unknown` with a remediation, and they run in full only in the operator tier. The MCP tool `cliproxy models` stays and returns `unknown` with remediation in the status tier, with no prompt.
+  - CLIProxyAPI management and model checks need real keys. In the status tier they report `unknown` with a remediation, and they run in full only in the operator tier. The MCP tool `cliproxy models` stays; it takes its key from `--key` or `CLIPROXY_API_KEY` and makes no prompt.
   - Logs, open, backup and restore commands run in the operator tier.
 - **Certificates.**
   - Ed25519 keys are generated per command. The private key exists only as a temp file in a 0700 per-run directory, removed on exit. The SSH ControlPath socket lives in the same directory, whose path stays under macOS's 104-byte Unix-socket limit. Status and operator never share a master.
@@ -223,7 +223,7 @@ See origin. In short: 78 keys live in one `.env` that Bun loads into every Bun p
 - Sign-in path: OpenBao OIDC plus co-located Dex, confirmed by the operator.
 - Unseal model: one Shamir share, manual unseal through `infra vault unseal`.
 - Touch ID mechanism: a locally built, ad-hoc signed Swift helper that owns a legacy-keychain item. The proof of concept verified it.
-- `infra mcp` status token: delivered by `infra auth status-token issue --consumer mcp` to a 0600 file under `~/.config/infra/`. The MCP server reads that file. Rotation issues the new token, verifies it, then revokes the old one.
+- `infra mcp` status token: delivered by `infra auth status-token issue --consumer mcp` to a 0600 file under `~/.config/infra/`. Status commands the MCP server runs read that file when a host's certificate flag is on. Rotation issues the new token, verifies it, then revokes the old one.
 - CLIProxyAPI checks under the status tier: reported as `unknown`.
 - OIDC claim binding for Dex's nested federated claims: `user_claim: /federated_claims/user_id` with `user_claim_json_pointer: true`, and `bound_claims` keyed by JSON pointer on `connector_id` and `user_id`, with the `federated:id` scope. Verified against a real token in Unit 2.
 - Login MFA flow: the callback returns an MFA requirement, then the CLI calls `sys/mfa/validate`. OpenBao 2.7.3 also accepts the `X-Vault-MFA` header.
@@ -283,7 +283,7 @@ sequenceDiagram
 
 **Approach:**
 - Spawn with `bun --no-env-file`, either running the entry script directly or as `bun --no-env-file run src/deploy.ts` with cwd set to the app dir. Keep each app's existing allowlist.
-- The `infra mcp` launch change lands in Unit 8, once the status tier exists. Until then MCP still needs host keys from `.env`.
+- The `infra mcp` launch change lands in Unit 8. From then on the server does not load the repo-root `.env`.
 
 **Patterns to follow:**
 - `getDashboardLocalDeployCommand` and its subprocess test (#2213).
@@ -618,7 +618,7 @@ sequenceDiagram
 **Verification:**
 - Every command resolves credentials through the client, and none reads `process.env` for a secret.
 
-- [ ] **Unit 8: Status tier and certificate SSH in the CLI**
+- [x] **Unit 8: Status tier and certificate SSH in the CLI**
 
 **Goal:** Status commands and `infra mcp` run on the status token, and every SSH path can use certificates behind a per-host flag.
 
@@ -642,8 +642,8 @@ sequenceDiagram
 - Logs, open, backup, restore and deploy commands run in the operator tier and use the operator certificate.
 - The private key is a temp file in a 0700 per-run directory, removed on exit. The SSH ControlPath socket lives in the same directory, and each command closes its master on exit. The directory path stays short, because macOS limits Unix-socket paths to 104 bytes. Status and operator never share a master.
 - A host whose flag is off keeps its static-key path. The flag is per host. A host's flag flips in Unit 9, as part of that host's cutover.
-- The MCP launch gets `--no-env-file` in this unit. A host whose flag is still off reports `unknown` with remediation through MCP until Unit 9 cuts it over.
-- The MCP tool `cliproxy models` stays in the allowlist. In the status tier it returns `unknown` with remediation and no prompt. It runs in full only in the operator tier.
+- The MCP launch gets `--no-env-file` in this unit, so the server does not load the repo-root `.env`. It otherwise has the same credentials as the CLI: its inherited environment, gh login, SSH agent, keys and the status token file. A host whose flag is off uses its static key from that environment.
+- The MCP tool `cliproxy models` stays in the allowlist. It takes its key from `--key` or `CLIPROXY_API_KEY` and makes no prompt.
 - The flag-on path is tested against a disposable target host that gets trust from `ssh-ca-trust.ts`. The host is destroyed afterwards.
 
 **Test scenarios:**
@@ -651,8 +651,8 @@ sequenceDiagram
 - Error path: a status cert refused by the host produces an `unknown` observation with remediation, not a crash.
 - Happy path: in the status tier, `status` marks the CLIProxyAPI management and model checks `unknown`, and they run in the operator tier.
 - Happy path: `status` warns when the status token has 14 days or less left, and stays quiet otherwise.
-- Happy path: the MCP tool `cliproxy models`, called in the status tier, returns `unknown` with remediation and makes no helper call and no prompt.
-- Integration: `infra mcp`, launched with `--no-env-file`, serves every allowlisted tool using only the status token file.
+- Happy path: the MCP tool `cliproxy models` makes no helper call and no prompt.
+- Integration: `infra mcp`, launched with `--no-env-file`, serves every allowlisted tool, and a decoy repo-root `.env` never reaches a tool.
 - Integration (disposable host): `traces open` works with a fresh operator cert, which carries `permit-port-forwarding`.
 - Integration (disposable host): a certificate with no restrictions in it, principal `infra-status`, still runs only the status script and gets no pty and no agent, X11, Unix-socket or TCP forwarding, because sshd enforces it.
 - Edge case: a host with its flag off uses the static-key path, and a host with its flag on never reads a static key.
@@ -660,7 +660,7 @@ sequenceDiagram
 - Edge case: the ControlPath is under 104 bytes, including under a long `$TMPDIR`.
 
 **Verification:**
-- No status path can reach a secret or an operator certificate, and `infra mcp` works with no `.env`.
+- No status path can reach a secret or an operator certificate, and `infra mcp` serves its tools with no repo-root `.env` loaded.
 
 ### Phase E: Hosts and migration
 

@@ -3,6 +3,7 @@ import type {goke} from 'goke'
 import {z} from 'zod'
 
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
+import {openSshAccess, type SshAccessDeps} from '../../lib/ssh-identity'
 import {validateGatewayHost} from './host'
 
 declare const process: {
@@ -60,6 +61,7 @@ export async function streamGatewayLogs(
   spawn: LogsSpawnFn = defaultLogsSpawn,
   printOut?: (msg: string) => void,
   printErr?: (msg: string) => void,
+  access?: SshAccessDeps,
 ): Promise<StreamLogsResult> {
   const isCI = process.env.CI === 'true'
 
@@ -83,25 +85,43 @@ export async function streamGatewayLogs(
 
   validateGatewayHost(opts.host)
 
+  // The operator tier: with the host's certificate flag on, this is where Touch ID is asked.
+  // The host pins come first: with none, nothing is signed and no key is made.
+  const knownHostsArgs = buildKnownHostsArgs()
+  const opened = await openSshAccess(
+    {app: 'gateway', tier: 'operator', command: 'gateway logs', target: opts.service},
+    access,
+  )
+  if (!opened.ok) {
+    if (printErr) {
+      printErr(opened.message)
+    } else {
+      console.error(opened.message)
+    }
+
+    return {refused: true}
+  }
+  const ssh = opened.access
+
   const sshCmd = [
     'ssh',
     '-o',
     'BatchMode=yes',
     '-o',
     'StrictHostKeyChecking=yes',
-    ...buildKnownHostsArgs(),
-    `root@${opts.host}`,
+    ...knownHostsArgs,
+    ...ssh.args,
+    `${ssh.user}@${opts.host}`,
     `docker compose --project-directory ${COMPOSE_PROJECT_DIR} logs --no-color --tail=${opts.tail} ${opts.service}`,
   ]
 
-  const env: Record<string, string> = {
-    PATH: process.env.PATH ?? '/usr/bin:/bin',
-    HOME: process.env.HOME ?? '/tmp',
-    ...(process.env.SSH_AUTH_SOCK ? {SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK} : {}),
+  let exitCode: number
+  try {
+    const child = spawn(sshCmd, {env: ssh.env, stdout: 'inherit', stderr: 'inherit'})
+    exitCode = await child.exited
+  } finally {
+    ssh.cleanup()
   }
-
-  const child = spawn(sshCmd, {env, stdout: 'inherit', stderr: 'inherit'})
-  const exitCode = await child.exited
 
   return {refused: false, exitCode}
 }

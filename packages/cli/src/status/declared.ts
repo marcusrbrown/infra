@@ -121,6 +121,8 @@ export type CollectorOutcome =
   | {kind: 'missing-config'}
   | {kind: 'failed'}
   | {kind: 'timeout'}
+  /** The collector could not start, and says why: a slug that lands in each of its observations' `detail.reason`. */
+  | {kind: 'unavailable'; reason: string}
   | {kind: 'none'}
 
 function unknown(declared: DeclaredObservation, reason: string, now: Date): Observation {
@@ -152,6 +154,7 @@ export function resolveObservation(
       if (collector.kind === 'missing-config') return notMeasured(declared, 'missing-config')
       if (collector.kind === 'failed') return unknown(declared, 'check-failed', now)
       if (collector.kind === 'timeout') return unknown(declared, 'timeout', now)
+      if (collector.kind === 'unavailable') return unknown(declared, collector.reason, now)
       if (collector.kind === 'none') return unknown(declared, 'missing-result', now)
       return (
         collector.collection.observations.find(observation => observation.id === declared.id) ??

@@ -159,6 +159,62 @@ describe('droplet-helpers', () => {
       expect(ssh('1.2.3.4', 'echo hello', 'root', {})).toEqual(ssh('1.2.3.4', 'echo hello', 'root'))
     })
 
+    it('adds the certificate and drops the agent when certificateFile is set beside identityFile', () => {
+      const result = ssh('1.2.3.4', 'echo hello', 'root', {
+        identityFile: '/tmp/x/id',
+        certificateFile: '/tmp/x/id-cert.pub',
+      })
+      expect(result.slice(0, 12)).toEqual([
+        'ssh',
+        '-F',
+        '/dev/null',
+        '-i',
+        '/tmp/x/id',
+        '-o',
+        'CertificateFile=/tmp/x/id-cert.pub',
+        '-o',
+        'IdentitiesOnly=yes',
+        '-o',
+        'IdentityAgent=none',
+        '-o',
+      ])
+    })
+
+    it('a certificate call with no control is one connection of its own, whatever the ssh config says', () => {
+      const cert = {identityFile: '/tmp/x/id', certificateFile: '/tmp/x/id-cert.pub'}
+      for (const argv of [ssh('1.2.3.4', 'echo hello', 'root', cert), scp('1.2.3.4', '/a', '/b', 'root', cert)]) {
+        expect(argv).toEqual(expect.arrayContaining(['-o', 'ControlMaster=no', '-o', 'ControlPath=none']))
+      }
+    })
+
+    it('a certificate call with a control socket names that socket and never ControlPath=none', () => {
+      const cert = {
+        identityFile: '/tmp/x/id',
+        certificateFile: '/tmp/x/id-cert.pub',
+        control: {path: '/tmp/cm/s', persist: '120s'},
+      }
+      for (const argv of [ssh('1.2.3.4', 'echo hello', 'root', cert), scp('1.2.3.4', '/a', '/b', 'root', cert)]) {
+        expect(argv).toContain('ControlPath=/tmp/cm/s')
+        expect(argv).not.toContain('ControlPath=none')
+        expect(argv).not.toContain('ControlMaster=no')
+      }
+    })
+
+    it('a plain key call (no certificate) keeps the user config: no -F', () => {
+      expect(ssh('1.2.3.4', 'x', 'root', {identityFile: '/tmp/k'})).not.toContain('-F')
+      expect(scp('1.2.3.4', '/a', '/b', 'root', {identityFile: '/tmp/k'})).not.toContain('-F')
+    })
+
+    it('a plain key call (no certificate) gets no Control option from this builder, as before', () => {
+      expect(ssh('1.2.3.4', 'x', 'root', {identityFile: '/tmp/k'}).some(arg => arg.startsWith('Control'))).toBe(false)
+    })
+
+    it('ignores a certificateFile with no identityFile: a certificate is never offered on its own', () => {
+      expect(ssh('1.2.3.4', 'echo hello', 'root', {certificateFile: '/tmp/x/id-cert.pub'})).toEqual(
+        ssh('1.2.3.4', 'echo hello', 'root'),
+      )
+    })
+
     it('adds the multiplexing options after the host-key options when control is set', () => {
       const result = ssh('1.2.3.4', 'echo hello', 'root', {
         identityFile: '/tmp/x/key',
@@ -240,6 +296,26 @@ describe('droplet-helpers', () => {
 
     it('is byte-identical to the no-opts form when opts omits identityFile', () => {
       expect(scp('1.2.3.4', '/src', '/dst', 'root', {})).toEqual(scp('1.2.3.4', '/src', '/dst', 'root'))
+    })
+
+    it('adds the certificate and drops the agent when certificateFile is set beside identityFile', () => {
+      const result = scp('1.2.3.4', '/local/file', '/remote/path', 'root', {
+        identityFile: '/tmp/x/id',
+        certificateFile: '/tmp/x/id-cert.pub',
+      })
+      expect(result.slice(0, 11)).toEqual([
+        'scp',
+        '-F',
+        '/dev/null',
+        '-i',
+        '/tmp/x/id',
+        '-o',
+        'CertificateFile=/tmp/x/id-cert.pub',
+        '-o',
+        'IdentitiesOnly=yes',
+        '-o',
+        'IdentityAgent=none',
+      ])
     })
 
     it('adds the same multiplexing options as ssh when control is set, so a copy shares the connection', () => {

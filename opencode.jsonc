@@ -1,12 +1,11 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
-    // Secrets (CLIPROXY_MANAGEMENT_KEY, CLIPROXY_DOMAIN, GATEWAY_HOST, UMAMI_DOMAIN, TRACES_HOST)
-    // are NOT set here. The MCP subprocess inherits them: Bun auto-loads repo-root
-    // .env locally; CI/harness inherits the parent process env. No values in this file.
+    // `--no-env-file` keeps the repo-root .env out of the MCP server. Otherwise it has the same credentials as the
+    // CLI: its inherited environment, gh login, SSH agent, keys and the status token file. No values in this file.
     "infra": {
       "type": "local",
-      "command": ["bun", "run", "packages/cli/src/cli.ts", "mcp"],
+      "command": ["bun", "--no-env-file", "run", "packages/cli/src/cli.ts", "mcp"],
       "enabled": true,
     },
     "discord": {

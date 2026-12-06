@@ -1,8 +1,11 @@
 import {Buffer} from 'node:buffer'
 import {existsSync, statSync} from 'node:fs'
 import {dirname} from 'node:path'
-import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
+import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test'
 
+import {certFixture} from '../../lib/__fixtures__/cert-access'
+import * as knownHosts from '../../lib/known-hosts'
+import {refusal} from '../../lib/vault/__fixtures__/fakes'
 import {CAN_LOCK, controlPathOf, controlPaths, createScratchHost, recordingSpawn} from './__fixtures__/remote-fixture'
 import {TRACES_APP_DIR} from './host'
 import {
@@ -15,6 +18,8 @@ import {
   ingestStateSentinel,
   LOCK_BUSY_SENTINEL,
   OPEN_REFUSED_SENTINEL,
+  prepareRemoteArgv,
+  prepareTunnelArgv,
   REMOTE_COMMANDS,
   runRemote,
   SERVER_ALIVE_COUNT_MAX,
@@ -775,5 +780,194 @@ describe('hasSentinel', () => {
     expect(hasSentinel(result('prefixTRACES_INGEST_STATE_SET=held\n'), 'TRACES_INGEST_STATE_SET=held')).toBe(false)
     expect(hasSentinel(result('TRACES_INGEST_STATE_SET=open\n'), 'TRACES_INGEST_STATE_SET=held')).toBe(false)
     expect(hasSentinel(result(''), 'TRACES_INGEST_STATE_SET=held')).toBe(false)
+  })
+})
+
+// ─── Certificate path: the host's flag is on ─────────────────────────────────
+
+describe('traces remote calls over a certificate (flag on)', () => {
+  let fixture: ReturnType<typeof certFixture>
+  beforeEach(() => {
+    fixture = certFixture('traces')
+    process.env.TRACES_SSH_KEY = '-----BEGIN OPENSSH PRIVATE KEY-----\nstatic\n-----END OPENSSH PRIVATE KEY-----\n'
+  })
+  afterEach(() => {
+    fixture.dispose()
+  })
+
+  const certArgs = (argv: string[]): string[] => argv.filter(arg => arg.startsWith('CertificateFile='))
+
+  it('a single call asks Touch ID once, names the command, signs with the operator role and logs in as root', async () => {
+    const {spawn, calls} = recordingSpawn(() => ({}))
+    await runRemote(HOST, 'true', {spawn, access: fixture.access, command: 'traces sender list'})
+
+    expect(fixture.session.calls).toEqual(['release'])
+    expect(fixture.session.reasons).toEqual(['traces sender list'])
+    expect(fixture.store.calls.map(call => call.path)).toEqual(['ssh/sign/operator'])
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.argv.at(-2)).toBe(`root@${HOST}`)
+    expect(certArgs(calls[0]?.argv ?? [])).toHaveLength(1)
+    expect(calls[0]?.argv).toContain('IdentityAgent=none')
+    expect(calls[0]?.argv.join(' ')).not.toContain('infra-ssh-key-')
+    expect(Object.keys(calls[0]?.options.env ?? {}).sort()).toEqual(['HOME', 'PATH'])
+    expect(fixture.leftovers()).toEqual([])
+  })
+
+  it('the status tier connects as infra-status and never asks for Touch ID', async () => {
+    const {spawn, calls} = recordingSpawn(() => ({}))
+    await runRemote(HOST, 'true', {spawn, access: fixture.access, tier: 'status', command: 'traces status'})
+    expect(calls[0]?.argv.at(-2)).toBe(`infra-status@${HOST}`)
+    expect(fixture.session.calls).toEqual([])
+    expect(fixture.store.calls.map(call => call.path)).toEqual(['ssh/sign/status'])
+  })
+
+  it('a session signs once for all its calls, keeps the key beside the control socket, and removes both at the end', async () => {
+    const {spawn, calls} = recordingSpawn(() => ({}))
+    let directory = ''
+    await withRemoteSession(
+      spawn,
+      async session => {
+        directory = dirname(session.controlPath)
+        await runRemote(HOST, 'one', {spawn, session})
+        await runRemote(HOST, 'two', {spawn, session})
+        await runRemote(HOST, 'three', {spawn, session})
+        expect(existsSync(`${directory}/id`)).toBe(true)
+        expect(existsSync(`${directory}/id-cert.pub`)).toBe(true)
+      },
+      {access: fixture.access, command: 'traces ingest hold'},
+    )
+
+    expect(calls).toHaveLength(3)
+    expect(fixture.session.calls).toEqual(['release'])
+    expect(fixture.store.calls).toHaveLength(1)
+    expect(controlPaths(calls)).toEqual([`${directory}/cm`])
+    for (const call of calls) expect(certArgs(call.argv)).toEqual([`CertificateFile=${directory}/id-cert.pub`])
+    expect(existsSync(directory)).toBe(false)
+  })
+
+  it('a session that makes no call asks for no prompt and signs nothing', async () => {
+    const {spawn} = recordingSpawn(() => ({}))
+    await withRemoteSession(spawn, async () => undefined, {access: fixture.access, command: 'traces ingest hold'})
+    expect(fixture.session.calls).toEqual([])
+    expect(fixture.store.calls).toEqual([])
+  })
+
+  it('removes the directory when a call throws', async () => {
+    const {spawn} = recordingSpawn(() => {
+      throw new Error('boom')
+    })
+    let directory = ''
+    await expect(
+      withRemoteSession(
+        spawn,
+        async session => {
+          directory = dirname(session.controlPath)
+          await runRemote(HOST, 'one', {spawn, session})
+        },
+        {access: fixture.access, command: 'traces ingest hold'},
+      ),
+    ).rejects.toThrow('boom')
+    expect(existsSync(directory)).toBe(false)
+  })
+
+  it('with no operator session, a call is not made: it reports 255 with the login guidance', async () => {
+    const {spawn, calls} = recordingSpawn(() => ({}))
+    const noSession = certFixture('traces')
+    try {
+      noSession.session.store.release = async () => refusal('no-session', 'There is no operator session.')
+      const result = await runRemote(HOST, 'true', {spawn, access: noSession.access, command: 'traces sender add'})
+      expect(result.exitCode).toBe(255)
+      expect(result.stderr).toContain('There is no operator session.')
+      expect(calls).toEqual([])
+    } finally {
+      noSession.dispose()
+    }
+  })
+
+  it('an invalid host is refused before any access opens, so no key or certificate is left behind', async () => {
+    const {spawn, calls} = recordingSpawn(() => ({}))
+    await expect(
+      runRemote('-oProxyCommand=evil', 'true', {spawn, access: fixture.access, command: 'traces sender list'}),
+    ).rejects.toThrow()
+    expect(calls).toEqual([])
+    expect(fixture.store.calls).toEqual([])
+    expect(fixture.session.calls).toEqual([])
+    expect(fixture.leftovers()).toEqual([])
+  })
+
+  it('prepareRemoteArgv gives the logs command a certificate argv, and its cleanup removes the key', async () => {
+    const prepared = await prepareRemoteArgv(HOST, REMOTE_COMMANDS.logs('collector', 10), {
+      access: fixture.access,
+      command: 'traces logs',
+      target: 'collector',
+    })
+    if (!prepared.ok) throw new Error(prepared.message)
+    expect(fixture.session.reasons).toEqual(['traces logs on collector'])
+    expect(prepared.argv.argv.at(-2)).toBe(`root@${HOST}`)
+    expect(certArgs(prepared.argv.argv)).toHaveLength(1)
+    expect(prepared.argv.env).toEqual({PATH: '/usr/bin:/bin', HOME: '/home/op'})
+    prepared.argv.cleanup()
+    expect(fixture.leftovers()).toEqual([])
+  })
+
+  it('prepareTunnelArgv forwards only the two loopback ports, with the operator certificate', async () => {
+    const prepared = await prepareTunnelArgv(
+      HOST,
+      {langfuse: 3000, grafana: 3001},
+      {access: fixture.access, command: 'traces open'},
+    )
+    if (!prepared.ok) throw new Error(prepared.message)
+    const forwards = prepared.argv.argv.filter((_, index, all) => all[index - 1] === '-L')
+    expect(forwards).toEqual(['127.0.0.1:3000:127.0.0.1:3000', '127.0.0.1:3001:127.0.0.1:3001'])
+    expect(prepared.argv.argv).toContain('-N')
+    expect(fixture.store.calls.map(call => call.path)).toEqual(['ssh/sign/operator'])
+    expect(prepared.argv.env?.SSH_AUTH_SOCK).toBeUndefined()
+    prepared.argv.cleanup()
+    expect(fixture.leftovers()).toEqual([])
+  })
+
+  it('a missing host pin fails every certificate call before anything is signed, and leaves no key', async () => {
+    const pins = spyOn(knownHosts, 'buildKnownHostsArgs').mockImplementation(() => {
+      throw new Error('Pinned SSH known_hosts file not found')
+    })
+    try {
+      const tunnel = await prepareTunnelArgv(
+        HOST,
+        {langfuse: 3000, grafana: 3001},
+        {access: fixture.access, command: 'traces open'},
+      )
+      expect(tunnel).toMatchObject({ok: false, message: expect.stringContaining('known_hosts')})
+      const logs = await prepareRemoteArgv(HOST, 'true', {access: fixture.access, command: 'traces logs'})
+      expect(logs).toMatchObject({ok: false, message: expect.stringContaining('known_hosts')})
+      const {spawn, calls} = recordingSpawn(() => ({}))
+      const remote = await runRemote(HOST, 'true', {spawn, access: fixture.access, command: 'traces sender list'})
+      expect(remote).toMatchObject({exitCode: 255, stderr: expect.stringContaining('known_hosts')})
+      expect(calls).toEqual([])
+      // Nothing was signed or prompted for, and no key was made.
+      expect(fixture.store.calls).toEqual([])
+      expect(fixture.session.calls).toEqual([])
+      expect(fixture.leftovers()).toEqual([])
+    } finally {
+      pins.mockRestore()
+    }
+  })
+
+  it('a host whose flag is off never signs: the static argv and the agent stay', async () => {
+    const off = certFixture('traces', {flagOff: true})
+    try {
+      const {spawn, calls} = recordingSpawn(() => ({}))
+      await runRemote(HOST, 'true', {spawn, access: off.access, command: 'traces sender list'})
+      expect(off.store.calls).toEqual([])
+      expect(off.session.calls).toEqual([])
+      expect(calls[0]?.argv.some(arg => arg.startsWith('CertificateFile='))).toBe(false)
+      expect(calls[0]?.argv).toContain('IdentitiesOnly=yes')
+
+      const prepared = await prepareRemoteArgv(HOST, 'true', {access: off.access, command: 'traces logs'})
+      if (!prepared.ok) throw new Error(prepared.message)
+      expect(prepared.argv.argv.at(-2)).toBe(`root@${HOST}`)
+      prepared.argv.cleanup()
+    } finally {
+      off.dispose()
+    }
   })
 })

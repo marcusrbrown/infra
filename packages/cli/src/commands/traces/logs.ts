@@ -1,10 +1,11 @@
 import type {goke} from 'goke'
+import type {SshAccessDeps} from '../../lib/ssh-identity'
 import type {SpawnFn} from './remote'
 
 import {z} from 'zod'
 
 import {resolveTracesHost, TRACES_SERVICES, type TracesService} from './host'
-import {buildRemoteArgv, REMOTE_COMMANDS, runAttached} from './remote'
+import {prepareRemoteArgv, REMOTE_COMMANDS, runAttached} from './remote'
 
 declare const process: {
   env: Record<string, string | undefined>
@@ -49,6 +50,7 @@ export async function streamTracesLogs(
   spawn?: SpawnFn,
   printOut: (message: string) => void = message => console.log(message),
   printErr: (message: string) => void = message => console.error(message),
+  access?: SshAccessDeps,
 ): Promise<StreamLogsResult> {
   // Validate at the top so a direct caller cannot bypass the guards.
   validateService(opts.service)
@@ -62,8 +64,17 @@ export async function streamTracesLogs(
   // Warn on every run: logs are sensitive in any context.
   printErr(SENSITIVE_WARNING)
 
-  const argv = buildRemoteArgv(opts.host, REMOTE_COMMANDS.logs(opts.service, opts.tail))
-  const exitCode = await runAttached(argv, spawn)
+  // Logs run in the operator tier: with the host's certificate flag on, this is where Touch ID is asked.
+  const prepared = await prepareRemoteArgv(opts.host, REMOTE_COMMANDS.logs(opts.service, opts.tail), {
+    command: 'traces logs',
+    target: opts.service,
+    access,
+  })
+  if (!prepared.ok) {
+    printErr(prepared.message)
+    return {refused: true}
+  }
+  const exitCode = await runAttached(prepared.argv, spawn)
   return {refused: false, exitCode}
 }
 

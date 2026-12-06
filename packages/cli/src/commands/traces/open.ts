@@ -1,10 +1,11 @@
 import type {goke} from 'goke'
+import type {SshAccessDeps} from '../../lib/ssh-identity'
 import type {SpawnFn} from './remote'
 
 import {z} from 'zod'
 
 import {resolveTracesHost, TUNNEL_PORTS} from './host'
-import {buildTunnelArgv, runAttached} from './remote'
+import {prepareTunnelArgv, runAttached} from './remote'
 
 declare const process: {
   env: Record<string, string | undefined>
@@ -33,9 +34,17 @@ export async function openTracesTunnel(
   host: string,
   spawn?: SpawnFn,
   print: (line: string) => void = line => console.log(line),
+  access?: SshAccessDeps,
+  printErr: (line: string) => void = line => console.error(line),
 ): Promise<OpenResult> {
-  // Validates the host before anything is printed or spawned.
-  const argv = buildTunnelArgv(host, TUNNEL_PORTS)
+  // Validates the host before anything is printed or spawned. The tunnel needs the operator certificate, whose
+  // extensions include `permit-port-forwarding`; with the host's flag on, this is where Touch ID is asked.
+  const prepared = await prepareTunnelArgv(host, TUNNEL_PORTS, {command: 'traces open', access})
+  if (!prepared.ok) {
+    printErr(prepared.message)
+    return {exitCode: 1}
+  }
+  const {argv} = prepared
 
   print(`Langfuse: ${TUNNEL_URLS.langfuse}`)
   print(`Grafana:  ${TUNNEL_URLS.grafana}`)

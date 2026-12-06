@@ -140,6 +140,8 @@ export function makeStatusDependencies(overrides: Partial<StatusDependencies> = 
     getVpnStatusSummary: async () => healthyVpn,
     getTracesStatusSummary: async () => healthyTraces,
     publicProbes,
+    // Never read the real token file of whoever runs the tests.
+    statusTokenWarning: () => undefined,
     readDeployStates: async () => Object.fromEntries(APP_IDS.map(app => [app, deployObservation()])),
     readMonitorState: async () => [routeObservation(), goRouteObservation()],
     now: () => FIXED_NOW,

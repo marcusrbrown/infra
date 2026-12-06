@@ -1,5 +1,6 @@
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
+import {certFixture, recordingSpawn, statusScriptOutput} from '../../lib/__fixtures__/cert-access'
 import {createCapturedCtx, MockProcessExit} from '../../lib/mcp-ctx-fixture'
 import {
   getUmamiComposeStatus,
@@ -684,5 +685,97 @@ describe('getUmamiStatusSummary abort signal', () => {
     await getUmamiStatusSummary('metrics.fro.bot', spawn)
 
     expect(seen.flat()).not.toContain('signal')
+  })
+})
+
+// ─── Certificate path: the host's flag is on ─────────────────────────────────
+
+describe('umami status over a certificate (flag on)', () => {
+  const compose = '{"Name":"umami","State":"running","Health":"healthy"}\n{"Name":"db","State":"running","Health":""}'
+  let fixture: ReturnType<typeof certFixture>
+  let savedKey: string | undefined
+  let savedHost: string | undefined
+  beforeEach(() => {
+    fixture = certFixture('umami')
+    savedKey = process.env.UMAMI_SSH_KEY
+    savedHost = process.env.UMAMI_DOMAIN
+    process.env.UMAMI_SSH_KEY = '-----BEGIN OPENSSH PRIVATE KEY-----\nstatic\n-----END OPENSSH PRIVATE KEY-----\n'
+    process.env.UMAMI_DOMAIN = 'umami.example.test'
+  })
+  afterEach(() => {
+    fixture.dispose()
+    if (savedKey === undefined) delete process.env.UMAMI_SSH_KEY
+    else process.env.UMAMI_SSH_KEY = savedKey
+    if (savedHost === undefined) delete process.env.UMAMI_DOMAIN
+    else process.env.UMAMI_DOMAIN = savedHost
+  })
+
+  it('uses only the status token and the infra-status user, and makes one SSH connection', async () => {
+    const run = recordingSpawn(statusScriptOutput('umami', {compose}))
+    const collection = await getUmamiStatusSummary('umami.example.test', run.spawn, undefined, fixture.access)
+
+    expect(run.calls).toHaveLength(1)
+    expect(run.calls[0]?.argv).toContain('infra-status@umami.example.test')
+    expect(run.calls[0]?.argv.join(' ')).not.toContain('infra-ssh-key-')
+    expect(run.calls[0]?.env.SSH_AUTH_SOCK).toBeUndefined()
+    expect(fixture.store.calls.map(call => call.path)).toEqual(['ssh/sign/status'])
+    expect(fixture.session.calls).toEqual([])
+    expect(collection.observations.map(entry => entry.result)).toEqual(['pass'])
+    expect(collection.facts.services).toEqual([
+      {service: 'umami', state: 'running', health: 'healthy'},
+      {service: 'db', state: 'running', health: 'n-a'},
+    ])
+    expect(fixture.leftovers()).toEqual([])
+  })
+
+  it('reports unknown with remediation, not a crash, when the host refuses the certificate', async () => {
+    const run = recordingSpawn('', 255, 'root@umami.example.test: Permission denied (publickey).')
+    const collection = await getUmamiStatusSummary('umami.example.test', run.spawn, undefined, fixture.access)
+    expect(collection.observations.map(entry => [entry.result, entry.detail?.reason])).toEqual([
+      ['unknown', 'status-cert-refused'],
+    ])
+    expect(collection.facts.statusAccess).toMatchObject({reason: 'status-cert-refused'})
+    expect(JSON.stringify(collection)).not.toContain('umami.example.test')
+    expect(fixture.leftovers()).toEqual([])
+  })
+
+  it('reports a status script that failed as unknown, never as a result', async () => {
+    const run = recordingSpawn(statusScriptOutput('umami', {compose: {body: '', exitCode: 1}}))
+    const collection = await getUmamiStatusSummary('umami.example.test', run.spawn, undefined, fixture.access)
+    expect(collection.observations[0]?.result).toBe('unknown')
+  })
+
+  it('prints the table from the one connection', async () => {
+    const run = recordingSpawn(statusScriptOutput('umami', {compose}))
+    const {ctx, captured} = createCapturedCtx()
+    await umamiStatusAction({}, ctx, run.spawn, fixture.access)
+    expect(run.calls).toHaveLength(1)
+    expect(captured.stdout.join('\n')).toContain('Status: OK')
+  })
+
+  it('exits 1 with the remediation when the status tier cannot read the host', async () => {
+    const noToken = certFixture('umami', {noToken: true})
+    try {
+      const run = recordingSpawn(statusScriptOutput('umami', {compose}))
+      const {ctx, captured} = createCapturedCtx()
+      await expect(umamiStatusAction({}, ctx, run.spawn, noToken.access)).rejects.toThrow(MockProcessExit)
+      expect(run.calls).toEqual([])
+      expect(captured.stderr.join('\n')).toContain('infra auth status-token issue')
+    } finally {
+      noToken.dispose()
+    }
+  })
+
+  it('leaves the static path alone when the flag is off', async () => {
+    const off = certFixture('umami', {flagOff: true})
+    try {
+      const run = recordingSpawn(compose)
+      const collection = await getUmamiStatusSummary('umami.example.test', run.spawn, undefined, off.access)
+      expect(collection.observations[0]?.result).toBe('pass')
+      expect(run.calls[0]?.argv).toContain('root@umami.example.test')
+      expect(off.store.calls).toEqual([])
+    } finally {
+      off.dispose()
+    }
   })
 })

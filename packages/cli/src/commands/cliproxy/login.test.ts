@@ -1,6 +1,9 @@
 import type {SpawnFn} from './login'
 
-import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
+import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test'
+
+import {certFixture} from '../../lib/__fixtures__/cert-access'
+import * as knownHosts from '../../lib/known-hosts'
 
 const envKeys = ['CLIPROXY_DOMAIN', 'HOME', 'PATH', 'SSH_AUTH_SOCK'] as const
 
@@ -416,5 +419,117 @@ describe('cliproxy login', () => {
       const allOutput = logLines.join('\n')
       expect(allOutput).not.toMatch(/openai\.com/)
     })
+  })
+})
+
+describe('cliproxy login over a certificate (flag on)', () => {
+  beforeEach(() => {
+    originalEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]))
+    originalIsTTY = process.stdin.isTTY
+  })
+  afterEach(() => {
+    restoreManagedEnv()
+    Object.defineProperty(process.stdin, 'isTTY', {value: originalIsTTY, configurable: true})
+  })
+
+  it('asks Touch ID for this command, uses the operator certificate with a pty and no agent, and needs no SSH_AUTH_SOCK', async () => {
+    const {cliproxyLoginAction} = await import('./login')
+    const fixture = certFixture('cliproxy')
+    try {
+      const {spawnFn, calls} = makeSpawnOk(0)
+      Object.defineProperty(process.stdin, 'isTTY', {value: true, configurable: true})
+      delete process.env.SSH_AUTH_SOCK
+      process.env.PATH = process.env.PATH ?? '/usr/bin'
+      process.env.HOME = process.env.HOME ?? '/root'
+
+      await cliproxyLoginAction('claude', {}, spawnFn, fixture.access)
+
+      const call = defined(calls[0], 'recorded spawn call')
+      expect(fixture.session.reasons).toEqual([expect.stringContaining('cliproxy login')])
+      expect(fixture.store.calls.map(entry => entry.path)).toEqual(['ssh/sign/operator'])
+      expect(call.cmd).toContain('-tt')
+      expect(call.cmd.some(arg => arg.startsWith('CertificateFile='))).toBe(true)
+      expect(call.cmd).toContain('IdentityAgent=none')
+      expect(call.cmd).toContain('root@cliproxy.fro.bot')
+      expect((call.opts as {env: Record<string, string>}).env.SSH_AUTH_SOCK).toBeUndefined()
+      expect(fixture.leftovers()).toEqual([])
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('verifies the host against the repo pins with strict checking, before the identity options', async () => {
+    const {cliproxyLoginAction} = await import('./login')
+    const fixture = certFixture('cliproxy')
+    try {
+      const {spawnFn, calls} = makeSpawnOk(0)
+      setValidEnv()
+      Object.defineProperty(process.stdin, 'isTTY', {value: true, configurable: true})
+      await cliproxyLoginAction('claude', {}, spawnFn, fixture.access)
+      const cmd = defined(calls[0], 'recorded spawn call').cmd
+      expect(cmd).toContain('StrictHostKeyChecking=yes')
+      expect(cmd.join(' ')).toContain(knownHosts.buildKnownHostsArgs().join(' '))
+      expect(cmd.indexOf('StrictHostKeyChecking=yes')).toBeLessThan(cmd.indexOf('IdentityAgent=none'))
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('a missing host pin stops before any prompt or signing request, and leaves no key', async () => {
+    const {cliproxyLoginAction} = await import('./login')
+    const fixture = certFixture('cliproxy')
+    const pins = spyOn(knownHosts, 'buildKnownHostsArgs').mockImplementation(() => {
+      throw new Error('Pinned SSH known_hosts file not found')
+    })
+    try {
+      const {spawnFn, calls} = makeSpawnOk(0)
+      setValidEnv()
+      Object.defineProperty(process.stdin, 'isTTY', {value: true, configurable: true})
+      await expect(cliproxyLoginAction('claude', {}, spawnFn, fixture.access)).rejects.toThrow('known_hosts')
+      expect(fixture.session.reasons).toEqual([])
+      expect(fixture.store.calls).toEqual([])
+      expect(calls).toEqual([])
+      expect(fixture.leftovers()).toEqual([])
+    } finally {
+      pins.mockRestore()
+      fixture.dispose()
+    }
+  })
+
+  it('stops with the login guidance, and runs no ssh, when there is no operator session', async () => {
+    const {cliproxyLoginAction} = await import('./login')
+    const fixture = certFixture('cliproxy')
+    try {
+      fixture.session.store.release = async () => ({
+        ok: false,
+        failure: {kind: 'no-session', message: 'There is no operator session.'},
+      })
+      const {spawnFn, calls} = makeSpawnOk(0)
+      setValidEnv()
+      await expect(cliproxyLoginAction('claude', {}, spawnFn, fixture.access)).rejects.toThrow(
+        'There is no operator session.',
+      )
+      expect(calls).toEqual([])
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('flag off: SSH_AUTH_SOCK is still required, and the argv is unchanged', async () => {
+    const {cliproxyLoginAction} = await import('./login')
+    const off = certFixture('cliproxy', {flagOff: true})
+    try {
+      const {spawnFn, calls} = makeSpawnOk(0)
+      Object.defineProperty(process.stdin, 'isTTY', {value: true, configurable: true})
+      delete process.env.SSH_AUTH_SOCK
+      await expect(cliproxyLoginAction('claude', {}, spawnFn, off.access)).rejects.toThrow('SSH_AUTH_SOCK is required')
+      setValidEnv()
+      await cliproxyLoginAction('claude', {}, spawnFn, off.access)
+      expect(defined(calls[0], 'call').cmd.some(arg => arg.startsWith('CertificateFile='))).toBe(false)
+      expect(defined(calls[0], 'call').cmd).not.toContain('StrictHostKeyChecking=yes')
+      expect(off.store.calls).toEqual([])
+    } finally {
+      off.dispose()
+    }
   })
 })

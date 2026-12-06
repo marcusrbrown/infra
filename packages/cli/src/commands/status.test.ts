@@ -1398,7 +1398,7 @@ describe('top-level status with the real default dependencies (production wiring
       detail: {reason: 'missing-config'},
     })
     expect(appOf(envelope, 'gateway').facts.workspace).toMatchObject({status: 'ok', limitBytes: LIMIT_BYTES})
-    expect(appOf(envelope, 'cliproxy').facts).toMatchObject({runningVersion: 'v7.2.139', managementAccess: 'no-key'})
+    expect(appOf(envelope, 'cliproxy').facts).toMatchObject({runningVersion: 'v7.2.139', managementAccess: 'unknown'})
     expect(appOf(envelope, 'keeweb').facts.lastDeploy).toBe('2026-10-30T09:00:00Z')
     expect(appOf(envelope, 'vpn').facts).toEqual({peerCount: 1, serverPublicKey: 'SERVERKEY=='})
   })

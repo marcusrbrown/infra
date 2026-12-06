@@ -6,6 +6,7 @@ import {closeSync, constants as fsConstants, openSync, renameSync, unlinkSync, w
 
 import {z} from 'zod'
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
+import {openSshAccess, type SshAccessDeps} from '../../lib/ssh-identity'
 import {validateGatewayHost} from './host'
 import {checkVolumeProbeResult, MITMPROXY_CERTS_VOLUME, volumeProbeCommand} from './volume'
 
@@ -56,6 +57,7 @@ export async function backupGatewayCa(
   opts: BackupOpts,
   spawn: BackupSpawnFn = defaultSpawn,
   printErr?: (msg: string) => void,
+  access?: SshAccessDeps,
 ): Promise<BackupResult> {
   if (!opts.includeCa) {
     return {ok: false, error: 'Only CA backup is currently supported; --no-include-ca is not accepted'}
@@ -64,56 +66,73 @@ export async function backupGatewayCa(
   // Validate host before any SSH invocation
   validateGatewayHost(opts.host)
 
+  // The operator tier: with the host's certificate flag on, this is where Touch ID is asked. One key and one
+  // certificate serve both calls below.
+  // The host pins come first: with none, nothing is signed and no key is made.
+  const knownHostsArgs = buildKnownHostsArgs()
+  const opened = await openSshAccess(
+    {app: 'gateway', tier: 'operator', command: 'gateway backup', target: 'gateway'},
+    access,
+  )
+  if (!opened.ok) {
+    if (printErr) printErr(opened.message)
+    return {ok: false, error: opened.message}
+  }
+  const ssh = opened.access
+
   const sshCommand = (remote: string): string[] => [
     'ssh',
     '-o',
     'BatchMode=yes',
     '-o',
     'StrictHostKeyChecking=yes',
-    ...buildKnownHostsArgs(),
-    `root@${opts.host}`,
+    ...knownHostsArgs,
+    ...ssh.args,
+    `${ssh.user}@${opts.host}`,
     remote,
   ]
 
-  const env: Record<string, string> = {
-    PATH: process.env.PATH ?? '/usr/bin:/bin',
-    HOME: process.env.HOME ?? '/tmp',
-    ...(process.env.SSH_AUTH_SOCK ? {SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK} : {}),
-  }
+  const env = ssh.env
 
-  // Fail closed: `docker run -v <missing>` would create an empty volume and yield an empty tarball.
-  const probe = spawn(sshCommand(volumeProbeCommand(MITMPROXY_CERTS_VOLUME)), {env, stdout: 'pipe', stderr: 'pipe'})
-  const [probeStdout, probeStderr, probeExit] = await Promise.all([
-    new Response(probe.stdout).text(),
-    new Response(probe.stderr).text(),
-    probe.exited,
-  ])
-  const probeError = checkVolumeProbeResult(MITMPROXY_CERTS_VOLUME, {
-    stdout: probeStdout,
-    stderr: probeStderr,
-    exitCode: probeExit,
-  })
-  if (probeError !== undefined) {
-    return {ok: false, error: probeError}
-  }
-
-  const sshCmd = sshCommand(
-    `docker run --rm -v ${MITMPROXY_CERTS_VOLUME}:/src:ro alpine tar -cf - -C /src ${CA_CERT_FILE} ${CA_KEY_FILE}`,
-  )
-
-  const child = spawn(sshCmd, {env, stdout: 'pipe', stderr: 'pipe'})
-
-  const [tarBytes, stderrText, exitCode] = await Promise.all([
-    new Response(child.stdout).arrayBuffer(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ])
-
-  if (exitCode !== 0) {
-    return {
-      ok: false,
-      error: `SSH/docker command failed (exit ${exitCode}): ${stderrText.trim() || 'unknown error'}`,
+  let tarBytes: ArrayBuffer
+  try {
+    // Fail closed: `docker run -v <missing>` would create an empty volume and yield an empty tarball.
+    const probe = spawn(sshCommand(volumeProbeCommand(MITMPROXY_CERTS_VOLUME)), {env, stdout: 'pipe', stderr: 'pipe'})
+    const [probeStdout, probeStderr, probeExit] = await Promise.all([
+      new Response(probe.stdout).text(),
+      new Response(probe.stderr).text(),
+      probe.exited,
+    ])
+    const probeError = checkVolumeProbeResult(MITMPROXY_CERTS_VOLUME, {
+      stdout: probeStdout,
+      stderr: probeStderr,
+      exitCode: probeExit,
+    })
+    if (probeError !== undefined) {
+      return {ok: false, error: probeError}
     }
+
+    const sshCmd = sshCommand(
+      `docker run --rm -v ${MITMPROXY_CERTS_VOLUME}:/src:ro alpine tar -cf - -C /src ${CA_CERT_FILE} ${CA_KEY_FILE}`,
+    )
+
+    const child = spawn(sshCmd, {env, stdout: 'pipe', stderr: 'pipe'})
+
+    const [bytes, stderrText, exitCode] = await Promise.all([
+      new Response(child.stdout).arrayBuffer(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ])
+
+    if (exitCode !== 0) {
+      return {
+        ok: false,
+        error: `SSH/docker command failed (exit ${exitCode}): ${stderrText.trim() || 'unknown error'}`,
+      }
+    }
+    tarBytes = bytes
+  } finally {
+    ssh.cleanup()
   }
 
   // Atomic write: open with O_CREAT|O_EXCL|0o600 (file born with correct mode, no chmod race),

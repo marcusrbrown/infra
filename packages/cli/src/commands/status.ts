@@ -1,6 +1,8 @@
 import type {goke} from 'goke'
 
 import type {ActionCtx} from '../lib/action-ctx'
+import type {SshAccessDeps} from '../lib/ssh-identity'
+import type {HostResolution} from '../lib/status-ssh'
 import type {AppCollection} from '../status/collect'
 import type {CollectorOutcome, ProbeOutcome} from '../status/declared'
 import type {FetchLike} from '../status/github-api'
@@ -8,7 +10,10 @@ import type {GithubReaders, GithubReads} from '../status/github-reads'
 import type {AppId, AppStatus, ObservationKind, ObservationResult, StatusEnvelope} from '../status/observation'
 import type {ProbeOptions, PublicProbeResult} from '../status/public-probes'
 
+import {homedir} from 'node:os'
 import {z} from 'zod'
+import {HOSTS_LOOKUP_DEADLINE_MS, needsHostLookup, resolveStatusHosts} from '../lib/status-ssh'
+import {DEFAULT_CONSUMER, expiryWarning, readStatusToken, statusTokenPath} from '../lib/vault/status-token-file'
 import {assembleAppStatus, toProbeOutcome, worstResult} from '../status/declared'
 import {NEWER_AT_GATE_REASON, readDeployStates} from '../status/deploy-state'
 import {resolveGithubToken} from '../status/github-api'
@@ -38,13 +43,30 @@ export type PublicProbeMap = Partial<Record<AppId, (options?: ProbeOptions) => P
  */
 export interface StatusDependencies extends GithubReaders {
   getKeewebStatusSummary: (signal?: AbortSignal) => Promise<AppCollection>
-  getCliproxyStatusSummary: (baseUrl: string, key: string, signal?: AbortSignal) => Promise<AppCollection>
-  getGatewayStatusSummary: (host: string, signal?: AbortSignal) => Promise<AppCollection>
-  getUmamiStatusSummary: (host: string, signal?: AbortSignal) => Promise<AppCollection>
-  getDashboardStatusSummary: (host: string, signal?: AbortSignal) => Promise<AppCollection>
-  getVpnStatusSummary: (host: string, signal?: AbortSignal) => Promise<AppCollection>
-  getTracesStatusSummary: (host: string, signal?: AbortSignal) => Promise<AppCollection>
+  getCliproxyStatusSummary: (
+    baseUrl: string,
+    key: string,
+    signal?: AbortSignal,
+    access?: SshAccessDeps,
+  ) => Promise<AppCollection>
+  getGatewayStatusSummary: (host: string, signal?: AbortSignal, access?: SshAccessDeps) => Promise<AppCollection>
+  getUmamiStatusSummary: (host: string, signal?: AbortSignal, access?: SshAccessDeps) => Promise<AppCollection>
+  getDashboardStatusSummary: (host: string, signal?: AbortSignal, access?: SshAccessDeps) => Promise<AppCollection>
+  getVpnStatusSummary: (host: string, signal?: AbortSignal, access?: SshAccessDeps) => Promise<AppCollection>
+  getTracesStatusSummary: (host: string, signal?: AbortSignal, access?: SshAccessDeps) => Promise<AppCollection>
   publicProbes: PublicProbeMap
+  /**
+   * The certificate settings the host lookup uses: which hosts are on certificates, the environment and the store
+   * client. Default: the real ones. A host on a certificate whose env value is unset takes its address from the store's
+   * `config/hosts`, in one read for all of them, run beside the public probes.
+   */
+  hostAccess?: SshAccessDeps
+  /** The most that read may take. Default `HOSTS_LOOKUP_DEADLINE_MS`. */
+  hostLookupDeadlineMs?: number
+  /** A line for a status token near the end of its life, or nothing. Defaults to reading the token file. */
+  statusTokenWarning?: (now: Date) => string | undefined
+  /** Where the status token files are read from. Default: the user's home directory. */
+  statusTokenHome?: string
   /** Transport for the GitHub readers; defaults to the global `fetch`. */
   fetch?: FetchLike
   now: () => Date
@@ -52,17 +74,32 @@ export interface StatusDependencies extends GithubReaders {
   collectorDeadlineMs: number
 }
 
+/**
+ * The expiry warning for the workstation status token, from its file alone: no store request. A missing, expired or
+ * unreadable file says nothing here (a host that still uses static keys needs no token); the commands that do need
+ * one name the problem themselves.
+ */
+export function readStatusTokenWarning(
+  home: string,
+  now: Date,
+  consumer: string = DEFAULT_CONSUMER,
+): string | undefined {
+  const file = readStatusToken(statusTokenPath(home, consumer), now)
+  return file.ok ? expiryWarning(file.record, now) : undefined
+}
+
 const DEFAULT_CLIPROXY_URL = 'https://cliproxy.fro.bot'
 export const COLLECTOR_DEADLINE_MS = 30_000
 
 const defaultDependencies: StatusDependencies = {
   getKeewebStatusSummary,
-  getCliproxyStatusSummary: (baseUrl, key, signal) => getCliproxyStatusSummary(baseUrl, key, undefined, signal),
-  getGatewayStatusSummary: (host, signal) => getGatewayStatusSummary(host, undefined, signal),
-  getUmamiStatusSummary: (host, signal) => getUmamiStatusSummary(host, undefined, signal),
-  getDashboardStatusSummary: (host, signal) => getDashboardStatusSummary(host, undefined, signal),
-  getVpnStatusSummary: (host, signal) => getVpnStatusSummary(host, undefined, signal),
-  getTracesStatusSummary: (host, signal) => getTracesStatusSummary(host, undefined, signal),
+  getCliproxyStatusSummary: (baseUrl, key, signal, access) =>
+    getCliproxyStatusSummary(baseUrl, key, undefined, signal, access),
+  getGatewayStatusSummary: (host, signal, access) => getGatewayStatusSummary(host, undefined, signal, access),
+  getUmamiStatusSummary: (host, signal, access) => getUmamiStatusSummary(host, undefined, signal, access),
+  getDashboardStatusSummary: (host, signal, access) => getDashboardStatusSummary(host, undefined, signal, access),
+  getVpnStatusSummary: (host, signal, access) => getVpnStatusSummary(host, undefined, signal, access),
+  getTracesStatusSummary: (host, signal, access) => getTracesStatusSummary(host, undefined, signal, access),
   publicProbes: PUBLIC_PROBES,
   readDeployStates,
   readMonitorState,
@@ -103,13 +140,32 @@ function describeReason(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
 }
 
+/** What a collector's run reports when it has nothing to run: the host's address is not configured anywhere. */
+const MISSING_CONFIG = Symbol('collector-missing-config')
+
 type Collector =
-  {kind: 'run'; run: (signal: AbortSignal) => Promise<AppCollection>} | {kind: 'missing-config'} | {kind: 'none'}
+  | {kind: 'run'; run: (signal: AbortSignal) => Promise<AppCollection | typeof MISSING_CONFIG>}
+  | {kind: 'missing-config'}
+  | {kind: 'none'}
+
+/** A collector that could not start, with the slug that goes in each of its observations. */
+class CollectorUnavailable extends Error {
+  constructor(
+    readonly reason: string,
+    message: string,
+  ) {
+    super(message)
+  }
+}
 
 const TIMED_OUT = Symbol('collector-timed-out')
 
-function hostCollector(host: string, run: (host: string, signal: AbortSignal) => Promise<AppCollection>): Collector {
-  return host === '' ? {kind: 'missing-config'} : {kind: 'run', run: signal => run(host, signal)}
+function hostCollector(
+  host: string,
+  run: (host: string, signal: AbortSignal, access?: SshAccessDeps) => Promise<AppCollection>,
+  access?: SshAccessDeps,
+): Collector {
+  return host === '' ? {kind: 'missing-config'} : {kind: 'run', run: signal => run(host, signal, access)}
 }
 
 /**
@@ -119,7 +175,7 @@ function hostCollector(host: string, run: (host: string, signal: AbortSignal) =>
 async function withDeadline(
   run: Collector & {kind: 'run'},
   deadlineMs: number,
-): Promise<AppCollection | typeof TIMED_OUT> {
+): Promise<AppCollection | typeof MISSING_CONFIG | typeof TIMED_OUT> {
   const controller = new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
   const deadline = new Promise<typeof TIMED_OUT>(resolve => {
@@ -168,7 +224,12 @@ async function collectApp(
   let collectorOutcome: CollectorOutcome = {kind: collector.kind === 'run' ? 'none' : collector.kind}
   if (collectorResult.status === 'rejected') {
     logFailure(`status check failed: ${describeReason(collectorResult.reason)}`)
-    collectorOutcome = {kind: 'failed'}
+    collectorOutcome =
+      collectorResult.reason instanceof CollectorUnavailable
+        ? {kind: 'unavailable', reason: collectorResult.reason.reason}
+        : {kind: 'failed'}
+  } else if (collectorResult.value === MISSING_CONFIG) {
+    collectorOutcome = {kind: 'missing-config'}
   } else if (collectorResult.value === TIMED_OUT) {
     logFailure(`status check timed out after ${deadlineMs}ms`)
     collectorOutcome = {kind: 'timeout'}
@@ -234,12 +295,53 @@ export async function unifiedStatusAction(
   dependencies: StatusDependencies = defaultDependencies,
 ): Promise<void> {
   const cliproxyBaseUrl = stripTrailingSlash(process.env.CLIPROXY_URL ?? DEFAULT_CLIPROXY_URL)
-  const cliproxyKey = process.env.CLIPROXY_MANAGEMENT_KEY ?? ''
-  const gatewayHost = process.env.GATEWAY_HOST ?? ''
-  const umamiHost = process.env.UMAMI_DOMAIN ?? ''
-  const dashboardHost = process.env.DASHBOARD_DOMAIN ?? ''
+  // The status tier holds no CLIProxyAPI management key: those checks report `unknown`, and run in full only through
+  // `infra cliproxy status` in the operator tier.
+  const cliproxyKey = ''
   const vpnHost = process.env.VPN_HOST ?? ''
-  const tracesHost = process.env.TRACES_HOST ?? ''
+
+  // The hosts of the apps on certificates whose env value is unset come from the store's config/hosts: ONE read for all of
+  // them, started now and awaited only by those apps' collectors, so it runs beside the public probes and every other
+  // collector, and a store that does not answer costs one lookup bound, not one per host. The VPN address is a secret
+  // and is not in config/hosts, so that one stays env only.
+  const hostRequests = (
+    [
+      ['gateway', 'GATEWAY_HOST'],
+      ['umami', 'UMAMI_DOMAIN'],
+      ['dashboard', 'DASHBOARD_DOMAIN'],
+      ['traces', 'TRACES_HOST'],
+    ] as const
+  ).map(([app, envKey]) => ({app, envKey, envValue: process.env[envKey]}))
+  const lookups = new Map(hostRequests.map(request => [request.app, request] as const))
+  const lookup = hostRequests.some(request => needsHostLookup(request, dependencies.hostAccess))
+    ? resolveStatusHosts(
+        hostRequests,
+        dependencies.hostAccess,
+        dependencies.hostLookupDeadlineMs ?? HOSTS_LOOKUP_DEADLINE_MS,
+      )
+    : undefined
+  const hostApp = (
+    app: 'gateway' | 'umami' | 'dashboard' | 'traces',
+    run: (host: string, signal: AbortSignal) => Promise<AppCollection>,
+  ): Collector => {
+    const request = lookups.get(app)
+    const envValue = request?.envValue ?? ''
+    if (envValue !== '') return hostCollector(envValue, run)
+    if (request === undefined || lookup === undefined || !needsHostLookup(request, dependencies.hostAccess)) {
+      return {kind: 'missing-config'}
+    }
+    return {
+      kind: 'run',
+      run: async signal => {
+        const resolution: HostResolution = (await lookup)[app] ?? {host: undefined}
+        if (resolution.host !== undefined) return run(resolution.host, signal)
+        if (resolution.reason !== undefined) {
+          throw new CollectorUnavailable(resolution.reason, resolution.message ?? resolution.reason)
+        }
+        return MISSING_CONFIG
+      },
+    }
+  }
 
   const collectors: Record<AppId, Collector> = {
     keeweb: {kind: 'run', run: signal => dependencies.getKeewebStatusSummary(signal)},
@@ -247,12 +349,12 @@ export async function unifiedStatusAction(
       kind: 'run',
       run: signal => dependencies.getCliproxyStatusSummary(cliproxyBaseUrl, cliproxyKey, signal),
     },
-    gateway: hostCollector(gatewayHost, dependencies.getGatewayStatusSummary),
-    umami: hostCollector(umamiHost, dependencies.getUmamiStatusSummary),
-    dashboard: hostCollector(dashboardHost, dependencies.getDashboardStatusSummary),
+    gateway: hostApp('gateway', (host, signal) => dependencies.getGatewayStatusSummary(host, signal)),
+    umami: hostApp('umami', (host, signal) => dependencies.getUmamiStatusSummary(host, signal)),
+    dashboard: hostApp('dashboard', (host, signal) => dependencies.getDashboardStatusSummary(host, signal)),
     vpn: hostCollector(vpnHost, dependencies.getVpnStatusSummary),
     broker: {kind: 'none'},
-    traces: hostCollector(tracesHost, dependencies.getTracesStatusSummary),
+    traces: hostApp('traces', (host, signal) => dependencies.getTracesStatusSummary(host, signal)),
     // Everything the store shows is public: no SSH collector, no token.
     vault: {kind: 'none'},
   }
@@ -290,6 +392,11 @@ export async function unifiedStatusAction(
     }),
   )
 
+  // A warning goes to stderr in both modes, so stdout stays the table or the one JSON document.
+  const warning = (
+    dependencies.statusTokenWarning ?? (now => readStatusTokenWarning(dependencies.statusTokenHome ?? homedir(), now))
+  )(dependencies.now())
+
   if (json) {
     const envelope: StatusEnvelope = {
       schemaVersion: STATUS_SCHEMA_VERSION,
@@ -297,6 +404,7 @@ export async function unifiedStatusAction(
       apps,
     }
     ctx.console.log(JSON.stringify(envelope))
+    if (warning !== undefined) ctx.console.error(warning)
     return
   }
 
@@ -304,6 +412,7 @@ export async function unifiedStatusAction(
   for (const app of apps) {
     ctx.console.log(formatRow(app))
   }
+  if (warning !== undefined) ctx.console.error(warning)
 }
 
 export function registerStatus(

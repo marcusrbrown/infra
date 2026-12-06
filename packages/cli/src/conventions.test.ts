@@ -886,10 +886,11 @@ describe('repo conventions', () => {
     expect(Array.isArray(infraCommand), 'mcp.infra.command must be an array').toBe(true)
 
     const cmd = infraCommand as string[]
+    // `--no-env-file`: the server must never load the repo-root `.env`.
     expect(
       cmd,
-      'mcp.infra.command must be ["bun", "run", "packages/cli/src/cli.ts", "mcp"] — use local source, not bunx',
-    ).toEqual(['bun', 'run', 'packages/cli/src/cli.ts', 'mcp'])
+      'mcp.infra.command must be ["bun", "--no-env-file", "run", "packages/cli/src/cli.ts", "mcp"] — local source, not bunx, and no .env',
+    ).toEqual(['bun', '--no-env-file', 'run', 'packages/cli/src/cli.ts', 'mcp'])
 
     // Explicit regression guard: bunx @marcusrbrown/infra resolves stale published
     // package cache and exits before the MCP handshake, causing connection closed.

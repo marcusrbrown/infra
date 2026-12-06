@@ -976,8 +976,10 @@ export async function tracesReaderAddAction(
 ): Promise<void> {
   const secrets: string[] = []
   // The exit comes after the session ends: `ctx.process.exit` would skip closing the connection.
-  const ok = await withRemoteSession(deps.spawn, session =>
-    guarded(ctx, secrets, out => addFlow(consumer, options, ctx, out, secrets, {...deps, session})),
+  const ok = await withRemoteSession(
+    deps.spawn,
+    session => guarded(ctx, secrets, out => addFlow(consumer, options, ctx, out, secrets, {...deps, session})),
+    {command: 'traces reader add', access: deps.access},
   )
   if (!ok) ctx.process.exit(1)
 }
@@ -995,8 +997,10 @@ export async function tracesReaderListAction(
   ctx: ActionCtx,
   deps: ReaderDeps = {},
 ): Promise<void> {
-  const ok = await withRemoteSession(deps.spawn, session =>
-    guarded(ctx, [], out => listFlow(options, out, {...deps, session})),
+  const ok = await withRemoteSession(
+    deps.spawn,
+    session => guarded(ctx, [], out => listFlow(options, out, {...deps, session})),
+    {command: 'traces reader list', access: deps.access},
   )
   if (!ok) ctx.process.exit(1)
 }
@@ -1227,18 +1231,21 @@ export async function tracesReaderRevokeAction(
   deps: ReaderDeps = {},
 ): Promise<void> {
   const secrets: string[] = []
-  const ok = await withRemoteSession(deps.spawn, session =>
-    guarded(ctx, secrets, async out => {
-      const withSession = {...deps, session}
-      if (options.all === true) {
-        if (consumer !== undefined || fingerprint !== undefined) {
-          out.error('--all takes no consumer and no fingerprint.')
-          return false
+  const ok = await withRemoteSession(
+    deps.spawn,
+    session =>
+      guarded(ctx, secrets, async out => {
+        const withSession = {...deps, session}
+        if (options.all === true) {
+          if (consumer !== undefined || fingerprint !== undefined) {
+            out.error('--all takes no consumer and no fingerprint.')
+            return false
+          }
+          return revokeAll(options, out, secrets, withSession)
         }
-        return revokeAll(options, out, secrets, withSession)
-      }
-      return revokeOne(consumer, fingerprint, options, out, secrets, withSession)
-    }),
+        return revokeOne(consumer, fingerprint, options, out, secrets, withSession)
+      }),
+    {command: 'traces reader revoke', access: deps.access},
   )
   if (!ok) ctx.process.exit(1)
 }

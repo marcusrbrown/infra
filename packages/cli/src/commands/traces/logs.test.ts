@@ -1,5 +1,6 @@
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
+import {certFixture} from '../../lib/__fixtures__/cert-access'
 import {recordingSpawn} from './__fixtures__/remote-fixture'
 import {streamTracesLogs, validateService, validateTail} from './logs'
 import {REMOTE_COMMANDS} from './remote'
@@ -92,5 +93,40 @@ describe('streamTracesLogs', () => {
   it('returns the remote exit code', async () => {
     const {spawn} = recordingSpawn(() => ({exitCode: 3}))
     expect((await streamTracesLogs(base, spawn, undefined, () => undefined)).exitCode).toBe(3)
+  })
+})
+
+describe('streamTracesLogs over a certificate (flag on)', () => {
+  it('streams as root with the operator certificate, naming the service in the prompt, and removes the key', async () => {
+    const fixture = certFixture('traces')
+    try {
+      const {spawn, calls} = recordingSpawn(() => ({}))
+      await streamTracesLogs(base, spawn, undefined, () => undefined, fixture.access)
+      expect(fixture.session.reasons).toEqual(['traces logs on collector'])
+      expect(calls[0]?.argv.at(-2)).toBe('root@traces.example.invalid')
+      expect(calls[0]?.argv.some(arg => arg.startsWith('CertificateFile='))).toBe(true)
+      expect(calls[0]?.options.env.SSH_AUTH_SOCK).toBeUndefined()
+      expect(fixture.leftovers()).toEqual([])
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('with no operator session, streams nothing and says to log in', async () => {
+    const fixture = certFixture('traces')
+    try {
+      fixture.session.store.release = async () => ({
+        ok: false,
+        failure: {kind: 'no-session', message: 'There is no operator session.'},
+      })
+      const {spawn, calls} = recordingSpawn(() => ({}))
+      const errors: string[] = []
+      const result = await streamTracesLogs(base, spawn, undefined, message => errors.push(message), fixture.access)
+      expect(result.refused).toBe(true)
+      expect(calls).toEqual([])
+      expect(errors.join('\n')).toContain('There is no operator session.')
+    } finally {
+      fixture.dispose()
+    }
   })
 })

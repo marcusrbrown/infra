@@ -19,7 +19,8 @@ import {z} from 'zod'
 
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {redactHost} from '../../lib/redact'
-import {buildIdentityArgs} from '../../lib/ssh-identity'
+import {buildIdentityArgs, type SshAccessDeps} from '../../lib/ssh-identity'
+import {fetchStatusSections} from '../../lib/status-ssh'
 import {observe} from '../../status/collect'
 import {declaredObservation} from '../../status/declared'
 import {httpGet} from '../../status/public-probes'
@@ -268,18 +269,38 @@ export async function checkVersion(baseUrl: string, key: string): Promise<CheckR
 }
 
 export type RunningContainer =
-  {kind: 'running'; version: string} | {kind: 'none'} | {kind: 'unavailable'; summary: string}
+  {kind: 'running'; version: string} | {kind: 'none'} | {kind: 'unavailable'; summary: string; reason?: string}
+
+/** The CLIProxyAPI image tag in `docker ps --format '{{.Image}}'` output. */
+function matchRunningImage(stdoutText: string): RunningContainer {
+  const imageMatch = /(?:^|\s)eceasy\/cli-proxy-api:([^\s@]+)/m.exec(stdoutText)
+  return imageMatch ? {kind: 'running', version: imageMatch[1] ?? 'unknown'} : {kind: 'none'}
+}
 
 /** Ask the host which CLIProxyAPI image is running. Never throws: SSH problems come back as `unavailable`. */
 export async function inspectRunningContainer(
   host: string,
   spawn: SpawnFn = defaultSpawn,
   signal?: AbortSignal,
+  access?: SshAccessDeps,
 ): Promise<RunningContainer> {
   let cleanup: () => void = () => undefined
 
   try {
     validateCliproxyHost(host)
+
+    // The host's certificate flag: on, the status script runs once as infra-status; off (or Actions), the static path below.
+    const fetched = await fetchStatusSections('cliproxy', host, {spawn, signal, access})
+    if (fetched.kind === 'unavailable') {
+      return {kind: 'unavailable', summary: fetched.remediation, reason: fetched.reason}
+    }
+    if (fetched.kind === 'sections') {
+      const section = fetched.sections.get('containers')
+      if (section === undefined || section.exitCode !== 0) {
+        return {kind: 'unavailable', summary: `SSH command failed (exit ${section?.exitCode ?? 1}): unknown error`}
+      }
+      return matchRunningImage(section.stdout)
+    }
 
     const knownHostsArgs = buildKnownHostsArgs()
     const identity = buildIdentityArgs(process.env.CLIPROXY_SSH_KEY)
@@ -319,8 +340,7 @@ export async function inspectRunningContainer(
       }
     }
 
-    const imageMatch = /(?:^|\s)eceasy\/cli-proxy-api:([^\s@]+)/m.exec(stdoutText)
-    return imageMatch ? {kind: 'running', version: imageMatch[1] ?? 'unknown'} : {kind: 'none'}
+    return matchRunningImage(stdoutText)
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     return {kind: 'unavailable', summary: `Unable to check running version via SSH: ${message}`}
@@ -329,8 +349,12 @@ export async function inspectRunningContainer(
   }
 }
 
-export async function checkRunningVersion(host: string, spawn: SpawnFn = defaultSpawn): Promise<CheckResult> {
-  const container = await inspectRunningContainer(host, spawn)
+export async function checkRunningVersion(
+  host: string,
+  spawn: SpawnFn = defaultSpawn,
+  access?: SshAccessDeps,
+): Promise<CheckResult> {
+  const container = await inspectRunningContainer(host, spawn, undefined, access)
 
   if (container.kind === 'running') {
     return {title: 'Running version', level: 'ok', summary: container.version}
@@ -1020,10 +1044,14 @@ export async function checkGoRoute(baseUrl: string, apiKey: string, options?: Go
   return {...probe.human, details: [...(probe.human.details ?? []), settingsLine(use)]}
 }
 
-export type ManagementAccess = 'ok' | 'no-key' | 'denied' | 'rate-limited' | 'unavailable'
+/** `unknown`: the status tier has no management key, so the checks did not run. They run in full in the operator tier. */
+export type ManagementAccess = 'ok' | 'unknown' | 'denied' | 'rate-limited' | 'unavailable'
+
+const MANAGEMENT_UNKNOWN_REMEDIATION =
+  'The management checks need the CLIProxyAPI management key, which only the operator tier holds. Run `infra cliproxy status` as the operator.'
 
 interface ManagementAuthFailure {
-  access: Exclude<ManagementAccess, 'ok' | 'no-key'>
+  access: Exclude<ManagementAccess, 'ok' | 'unknown'>
   result: CheckResult
 }
 
@@ -1183,12 +1211,13 @@ export async function getCliproxyStatusSummary(
   key: string,
   spawn: SpawnFn = defaultSpawn,
   signal?: AbortSignal,
+  access?: SshAccessDeps,
 ): Promise<AppCollection> {
   const normalizedBaseUrl = stripTrailingSlash(baseUrl)
   const host = new URL(normalizedBaseUrl).hostname
   const [mgmt, running] = await Promise.all([
     runManagementChecks(normalizedBaseUrl, key || undefined),
-    inspectRunningContainer(host, spawn, signal),
+    inspectRunningContainer(host, spawn, signal, access),
   ])
 
   const spec = declaredObservation('cliproxy', 'container-running')
@@ -1198,14 +1227,15 @@ export async function getCliproxyStatusSummary(
   } else if (running.kind === 'none') {
     container = observe(spec, 'fail', {detail: {reason: 'not-running'}})
   } else {
-    container = observe(spec, 'unknown', {detail: {reason: 'ssh-failed'}})
+    container = observe(spec, 'unknown', {detail: {reason: running.reason ?? 'ssh-failed'}})
   }
 
   let managementAccess: ManagementAccess = 'ok'
   let latestVersion: string | null = null
   let usage: JsonValue = null
   if (mgmt.kind === 'no-key') {
-    managementAccess = 'no-key'
+    // No key means no operator tier: only an operator session can read the management key. The checks are unknown.
+    managementAccess = 'unknown'
   } else if (mgmt.kind === 'auth-failure') {
     managementAccess = mgmt.access
   } else {
@@ -1220,6 +1250,10 @@ export async function getCliproxyStatusSummary(
       latestVersion,
       usage,
       managementAccess,
+      ...(managementAccess === 'unknown' ? {managementRemediation: MANAGEMENT_UNKNOWN_REMEDIATION} : {}),
+      ...(running.kind === 'unavailable' && running.reason !== undefined
+        ? {statusAccess: {reason: running.reason, remediation: running.summary}}
+        : {}),
     },
   }
 }
@@ -1238,6 +1272,7 @@ export async function cliproxyStatusAction(
   spawn: SpawnFn = defaultSpawn,
   goSettings?: OpenCodeGoSettings,
   goSnapshot?: ParsedSnapshot,
+  access?: SshAccessDeps,
 ): Promise<void> {
   let errorCount = 0
   try {
@@ -1264,7 +1299,7 @@ export async function cliproxyStatusAction(
     const host = new URL(baseUrl).hostname
     const runningCheck = urlIsExplicitlyOverridden
       ? Promise.resolve(getRunningVersionNotChecked(host))
-      : checkRunningVersion(host, spawn)
+      : checkRunningVersion(host, spawn, access)
     const [httpResult, runningResult] = await Promise.all([
       checkHttpReachability(`${baseUrl}/healthz`, verbose),
       runningCheck,

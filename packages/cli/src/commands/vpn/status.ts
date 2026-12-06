@@ -1,6 +1,6 @@
 import type {goke} from 'goke'
 import type {ActionCtx} from '../../lib/action-ctx'
-
+import type {SshAccessDeps} from '../../lib/ssh-identity'
 import {z} from 'zod'
 
 import {validateVpnHost} from './host'
@@ -19,6 +19,7 @@ export async function vpnStatusAction(
   options: {key?: string | undefined},
   ctx: ActionCtx,
   spawn?: SpawnFn,
+  access?: SshAccessDeps,
 ): Promise<void> {
   const hostEnvKey = options.key ?? 'VPN_HOST'
   const host = process.env[hostEnvKey]
@@ -40,7 +41,7 @@ export async function vpnStatusAction(
   ctx.console.log('VPN status')
   ctx.console.log('')
 
-  const result = await getVpnWgStatus(host, spawn)
+  const result = await getVpnWgStatus(host, spawn, undefined, access)
 
   if (!result.ok && !result.wgShow) {
     ctx.console.error(`Error: ${result.error ?? 'Unknown error'}`)

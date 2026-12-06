@@ -10,6 +10,12 @@ import {join} from 'node:path'
 export interface SshCommandOptions {
   /** Path to a private-key file. When set, the command pins it with `-i` + `IdentitiesOnly=yes`. */
   identityFile?: string
+  /**
+   * Path to an SSH certificate for `identityFile` (a key signed by the store's CA). With it the command also passes
+   * `CertificateFile` and `IdentityAgent=none`, so the agent's static keys are not offered. Ignored without
+   * `identityFile`: a certificate is never offered on its own.
+   */
+  certificateFile?: string
 }
 
 /** OpenSSH connection multiplexing: every call that carries the same `path` shares one TCP connection. */
@@ -34,17 +40,37 @@ export const SSH_CONTROL_PERSIST = '120s'
  */
 export const SSH_SCAN_PAUSE_MS = 35_000
 
-// Options that make a call share (or become) the master connection at `control.path`.
-function controlFlags(control: SshControlOptions | undefined): string[] {
-  return control
-    ? ['-o', 'ControlMaster=auto', '-o', `ControlPath=${control.path}`, '-o', `ControlPersist=${control.persist}`]
-    : []
+// Options that make a call share (or become) the master connection at `control.path`. A certificate call with no
+// `control` is one connection of its own: the operator's ssh config may say `ControlMaster auto`, and a certificate
+// call must not ride (or leave) a master that outlives the certificate or that another credential opened.
+function controlFlags(opts: SshExecOptions | undefined): string[] {
+  const control = opts?.control
+  if (control) {
+    return ['-o', 'ControlMaster=auto', '-o', `ControlPath=${control.path}`, '-o', `ControlPersist=${control.persist}`]
+  }
+  return opts?.identityFile && opts.certificateFile ? ['-o', 'ControlMaster=no', '-o', 'ControlPath=none'] : []
 }
 
 // When an identity file is provided, pin it and stop SSH from offering agent keys
 // (avoids MaxAuthTries lockout when many keys are loaded). Empty otherwise.
 function identityFlags(opts?: SshCommandOptions): string[] {
-  return opts?.identityFile ? ['-i', opts.identityFile, '-o', 'IdentitiesOnly=yes'] : []
+  if (!opts?.identityFile) return []
+  if (opts.certificateFile) {
+    // `-F /dev/null`: the user's ssh config is not read, so only the issued key and certificate can be offered.
+    return [
+      '-F',
+      '/dev/null',
+      '-i',
+      opts.identityFile,
+      '-o',
+      `CertificateFile=${opts.certificateFile}`,
+      '-o',
+      'IdentitiesOnly=yes',
+      '-o',
+      'IdentityAgent=none',
+    ]
+  }
+  return ['-i', opts.identityFile, '-o', 'IdentitiesOnly=yes']
 }
 
 /**
@@ -53,7 +79,6 @@ function identityFlags(opts?: SshCommandOptions): string[] {
  * When opts.control is set, adds `ControlMaster=auto`, `ControlPath` and `ControlPersist` after the other options.
  */
 export function ssh(host: string, command: string, user: string, opts?: SshExecOptions): string[] {
-  const control = opts?.control
   return [
     'ssh',
     ...identityFlags(opts),
@@ -63,7 +88,7 @@ export function ssh(host: string, command: string, user: string, opts?: SshExecO
     'StrictHostKeyChecking=accept-new',
     '-o',
     'ConnectTimeout=10',
-    ...controlFlags(control),
+    ...controlFlags(opts),
     `${user}@${host}`,
     command,
   ]
@@ -84,7 +109,7 @@ export function scp(host: string, source: string, target: string, user: string, 
     'StrictHostKeyChecking=accept-new',
     '-o',
     'ConnectTimeout=10',
-    ...controlFlags(opts?.control),
+    ...controlFlags(opts),
     source,
     `${user}@${host}:${target}`,
   ]
@@ -330,7 +355,7 @@ export interface WaitForSshOptions extends RetryOptions, SshCommandOptions {}
 export async function waitForSsh(host: string, user: string, opts?: WaitForSshOptions): Promise<void> {
   const maxAttempts = opts?.maxAttempts ?? 24
   const intervalMs = opts?.intervalMs ?? 5_000
-  const sshOpts: SshCommandOptions = {identityFile: opts?.identityFile}
+  const sshOpts: SshCommandOptions = {identityFile: opts?.identityFile, certificateFile: opts?.certificateFile}
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     const proc = Bun.spawn(ssh(host, 'echo ready', user, sshOpts), {stdout: 'pipe', stderr: 'pipe'})

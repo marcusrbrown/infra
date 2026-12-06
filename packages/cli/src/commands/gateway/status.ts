@@ -6,7 +6,8 @@ import {z} from 'zod'
 
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {redactHost} from '../../lib/redact'
-import {buildIdentityArgs} from '../../lib/ssh-identity'
+import {buildIdentityArgs, type SshAccessDeps} from '../../lib/ssh-identity'
+import {fetchStatusSections, resolveStatusHost, type StatusFetch} from '../../lib/status-ssh'
 import {composeObservation, observe, servicesFact} from '../../status/collect'
 import {declaredObservation} from '../../status/declared'
 // ─── Minimal ctx interface (subset of GokeExecutionContext used by this action) ─
@@ -111,13 +112,7 @@ function defaultSpawn(
   return Bun.spawn(cmd, opts) as ReturnType<SpawnFn>
 }
 
-export async function getGatewayComposeStatus(
-  host: string,
-  spawn: SpawnFn = defaultSpawn,
-  signal?: AbortSignal,
-): Promise<GatewayStatusResult> {
-  validateGatewayHost(host)
-
+async function staticComposeStatus(host: string, spawn: SpawnFn, signal?: AbortSignal): Promise<GatewayStatusResult> {
   const knownHostsArgs = buildKnownHostsArgs()
   const {args: identityArgs, cleanup} = buildIdentityArgs(process.env.GATEWAY_SSH_KEY)
 
@@ -185,14 +180,12 @@ export async function getGatewayComposeStatus(
  * Second SSH call: workspace memory, cgroup kill counters and supervisor state. Remote failures never throw;
  * a failure, timeout or unparsable section yields an `unknown` block so compose output is unaffected.
  */
-export async function getGatewayWorkspaceStatus(
+async function staticWorkspaceStatus(
   host: string,
-  spawn: SpawnFn = defaultSpawn,
-  timeoutMs: number = WORKSPACE_PROBE_TIMEOUT_MS,
+  spawn: SpawnFn,
+  timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<WorkspaceMemoryStatus> {
-  validateGatewayHost(host)
-
   const knownHostsArgs = buildKnownHostsArgs()
   const {args: identityArgs, cleanup} = buildIdentityArgs(process.env.GATEWAY_SSH_KEY)
 
@@ -243,6 +236,94 @@ export async function getGatewayWorkspaceStatus(
   }
 }
 
+// ─── The status tier: reads for one command ─────────────────────────────────────
+
+/**
+ * The two reads a gateway status command makes. With the host's certificate flag off they are today's two static-key
+ * SSH calls, made when asked, in the same order. With it on, the status script runs once, over one connection as
+ * `infra-status`, and both reads come from its sections. When the status tier cannot read the host, `unavailable` says
+ * why, and both reads answer with that.
+ */
+interface GatewayReads {
+  compose: () => Promise<GatewayStatusResult>
+  workspace: () => Promise<WorkspaceMemoryStatus>
+  unavailable?: {reason: string; remediation: string}
+}
+
+function composeFromSection(
+  host: string,
+  section: {exitCode: number; stdout: string} | undefined,
+): GatewayStatusResult {
+  if (section === undefined || section.exitCode !== 0) {
+    return {ok: false, services: [], error: `SSH command failed (exit ${section?.exitCode ?? 1}): unknown error`}
+  }
+  let entries: ComposePsEntry[]
+  try {
+    entries = parseComposePsOutput(section.stdout)
+  } catch {
+    return {
+      ok: false,
+      services: [],
+      error: `Failed to parse docker compose ps output: ${redactHost(section.stdout.slice(0, 200), host)}`,
+    }
+  }
+  const services = parseComposePs(entries)
+  return {ok: isAllRunning(services), services}
+}
+
+async function openGatewayReads(
+  host: string,
+  spawn: SpawnFn,
+  workspaceTimeoutMs: number,
+  signal: AbortSignal | undefined,
+  access: SshAccessDeps | undefined,
+): Promise<GatewayReads> {
+  validateGatewayHost(host)
+  const fetched: StatusFetch = await fetchStatusSections('gateway', host, {spawn, signal, access})
+
+  if (fetched.kind === 'static') {
+    return {
+      compose: () => staticComposeStatus(host, spawn, signal),
+      workspace: () => staticWorkspaceStatus(host, spawn, workspaceTimeoutMs, signal),
+    }
+  }
+  if (fetched.kind === 'unavailable') {
+    return {
+      compose: async () => ({ok: false, services: [], error: fetched.remediation}),
+      workspace: async () => unknownWorkspace(fetched.reason),
+      unavailable: {reason: fetched.reason, remediation: fetched.remediation},
+    }
+  }
+  const {sections} = fetched
+  return {
+    compose: async () => composeFromSection(host, sections.get('compose')),
+    workspace: async () => {
+      const section = sections.get('workspace')
+      if (section === undefined || section.exitCode !== 0) return unknownWorkspace('status script section failed')
+      return parseWorkspaceProbeOutput(section.stdout)
+    },
+  }
+}
+
+export async function getGatewayComposeStatus(
+  host: string,
+  spawn: SpawnFn = defaultSpawn,
+  signal?: AbortSignal,
+  access?: SshAccessDeps,
+): Promise<GatewayStatusResult> {
+  return (await openGatewayReads(host, spawn, WORKSPACE_PROBE_TIMEOUT_MS, signal, access)).compose()
+}
+
+export async function getGatewayWorkspaceStatus(
+  host: string,
+  spawn: SpawnFn = defaultSpawn,
+  timeoutMs: number = WORKSPACE_PROBE_TIMEOUT_MS,
+  signal?: AbortSignal,
+  access?: SshAccessDeps,
+): Promise<WorkspaceMemoryStatus> {
+  return (await openGatewayReads(host, spawn, timeoutMs, signal, access)).workspace()
+}
+
 // ─── Unified status aggregator export ────────────────────────────────────────
 
 /**
@@ -273,11 +354,25 @@ function workspaceObservation(workspace: WorkspaceMemoryStatus): Observation {
 
 export async function getGatewayStatusSummary(
   host: string,
-  spawn?: SpawnFn,
+  spawn: SpawnFn = defaultSpawn,
   signal?: AbortSignal,
+  access?: SshAccessDeps,
 ): Promise<AppCollection> {
-  const result = await getGatewayComposeStatus(host, spawn, signal)
+  const reads = await openGatewayReads(host, spawn, WORKSPACE_PROBE_TIMEOUT_MS, signal, access)
+  const result = await reads.compose()
   const compose = composeObservation(declaredObservation('gateway', 'compose-services'), result)
+
+  // The status tier could not read the host: both observations are unknown, and the remediation is a fact.
+  if (reads.unavailable !== undefined) {
+    const {reason, remediation} = reads.unavailable
+    return {
+      observations: [
+        observe(declaredObservation('gateway', 'compose-services'), 'unknown', {detail: {reason}}),
+        observe(declaredObservation('gateway', 'workspace-memory'), 'unknown', {detail: {reason}}),
+      ],
+      facts: {services: [], statusAccess: {reason, remediation}},
+    }
+  }
 
   // No services means an SSH or compose failure: there is nothing to probe.
   if (result.services.length === 0) {
@@ -293,7 +388,7 @@ export async function getGatewayStatusSummary(
   }
 
   // Probe even when a service is down: the workspace itself may still be running.
-  const workspace = await getGatewayWorkspaceStatus(host, spawn, undefined, signal)
+  const workspace = await reads.workspace()
 
   return {
     observations: [compose, workspaceObservation(workspace)],
@@ -308,12 +403,17 @@ export async function gatewayStatusAction(
   ctx: ActionCtx,
   spawn?: SpawnFn,
   workspaceTimeoutMs?: number,
+  access?: SshAccessDeps,
 ): Promise<void> {
   const hostEnvKey = options.key ?? 'GATEWAY_HOST'
-  const host = process.env[hostEnvKey]
+  const resolved = await resolveStatusHost('gateway', hostEnvKey, process.env[hostEnvKey], access)
+  const host = resolved.host
 
   if (!host) {
-    ctx.console.error(`Gateway host not set. Export ${hostEnvKey} or pass --key <env-name> pointing to a set variable.`)
+    ctx.console.error(
+      resolved.message ??
+        `Gateway host not set. Export ${hostEnvKey} or pass --key <env-name> pointing to a set variable.`,
+    )
     ctx.process.exit(1)
     return
   }
@@ -325,7 +425,14 @@ export async function gatewayStatusAction(
     ctx.console.log('')
   }
 
-  const result = await getGatewayComposeStatus(host, spawn)
+  const reads = await openGatewayReads(
+    host,
+    spawn ?? defaultSpawn,
+    workspaceTimeoutMs ?? WORKSPACE_PROBE_TIMEOUT_MS,
+    undefined,
+    access,
+  )
+  const result = await reads.compose()
 
   if (!result.ok && result.services.length === 0) {
     ctx.console.error(`Error: ${result.error ?? 'Unknown error'}`)
@@ -335,7 +442,7 @@ export async function gatewayStatusAction(
 
   if (json) {
     // Display-only: the workspace block never influences the exit code.
-    const workspace = await getGatewayWorkspaceStatus(host, spawn, workspaceTimeoutMs)
+    const workspace = await reads.workspace()
     ctx.console.log(JSON.stringify({ok: result.ok, services: result.services, workspace}))
     if (!result.ok) ctx.process.exit(1)
     return
@@ -353,7 +460,7 @@ export async function gatewayStatusAction(
   ctx.console.log('')
 
   // Display-only: the workspace block never influences the status line or the exit code below.
-  const workspace = await getGatewayWorkspaceStatus(host, spawn, workspaceTimeoutMs)
+  const workspace = await reads.workspace()
   for (const line of formatWorkspaceMemory(workspace)) {
     ctx.console.log(line)
   }

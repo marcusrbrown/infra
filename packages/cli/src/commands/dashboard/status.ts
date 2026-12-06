@@ -2,11 +2,11 @@ import type {goke} from 'goke'
 import type {ActionCtx} from '../../lib/action-ctx'
 import type {AppCollection} from '../../status/collect'
 import {z} from 'zod'
-
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {redactHost} from '../../lib/redact'
-import {buildIdentityArgs} from '../../lib/ssh-identity'
-import {composeObservation, servicesFact} from '../../status/collect'
+import {buildIdentityArgs, type SshAccessDeps} from '../../lib/ssh-identity'
+import {fetchStatusSections, resolveStatusHost} from '../../lib/status-ssh'
+import {composeObservation, observe, servicesFact} from '../../status/collect'
 import {declaredObservation} from '../../status/declared'
 import {validateDashboardHost} from './host'
 
@@ -37,6 +37,8 @@ export interface DashboardStatusResult {
   ok: boolean
   services: ServiceRow[]
   error?: string
+  /** The status tier could not read the host: why, and what to do. The static path never sets it. */
+  unavailable?: {reason: string; remediation: string}
 }
 
 export type SpawnFn = (
@@ -101,8 +103,38 @@ export async function getDashboardComposeStatus(
   host: string,
   spawn: SpawnFn = defaultSpawn,
   signal?: AbortSignal,
+  access?: SshAccessDeps,
 ): Promise<DashboardStatusResult> {
   validateDashboardHost(host)
+
+  // The host's certificate flag: on, the status script runs once as infra-status; off (or Actions), the static path below.
+  const fetched = await fetchStatusSections('dashboard', host, {spawn, signal, access})
+  if (fetched.kind === 'unavailable') {
+    return {
+      ok: false,
+      services: [],
+      error: fetched.remediation,
+      unavailable: {reason: fetched.reason, remediation: fetched.remediation},
+    }
+  }
+  if (fetched.kind === 'sections') {
+    const section = fetched.sections.get('compose')
+    if (section === undefined || section.exitCode !== 0) {
+      return {ok: false, services: [], error: `SSH command failed (exit ${section?.exitCode ?? 1}): unknown error`}
+    }
+    let sectionEntries: ComposePsEntry[]
+    try {
+      sectionEntries = parseComposePsOutput(section.stdout)
+    } catch {
+      return {
+        ok: false,
+        services: [],
+        error: `Failed to parse docker compose ps output: ${redactHost(section.stdout.slice(0, 200), host)}`,
+      }
+    }
+    const sectionServices = parseComposePs(sectionEntries)
+    return {ok: isAllRunning(sectionServices), services: sectionServices}
+  }
 
   const knownHostsArgs = buildKnownHostsArgs()
   const {args: identityArgs, cleanup} = buildIdentityArgs(process.env.DASHBOARD_SSH_KEY)
@@ -174,8 +206,17 @@ export async function getDashboardStatusSummary(
   host: string,
   spawn?: SpawnFn,
   signal?: AbortSignal,
+  access?: SshAccessDeps,
 ): Promise<AppCollection> {
-  const result = await getDashboardComposeStatus(host, spawn, signal)
+  const result = await getDashboardComposeStatus(host, spawn, signal, access)
+
+  if (result.unavailable !== undefined) {
+    const {reason, remediation} = result.unavailable
+    return {
+      observations: [observe(declaredObservation('dashboard', 'compose-services'), 'unknown', {detail: {reason}})],
+      facts: {services: [], statusAccess: {reason, remediation}},
+    }
+  }
 
   return {
     observations: [composeObservation(declaredObservation('dashboard', 'compose-services'), result)],
@@ -189,13 +230,16 @@ export async function dashboardStatusAction(
   options: {key?: string | undefined},
   ctx: ActionCtx,
   spawn?: SpawnFn,
+  access?: SshAccessDeps,
 ): Promise<void> {
   const hostEnvKey = options.key ?? 'DASHBOARD_DOMAIN'
-  const host = process.env[hostEnvKey]
+  const resolved = await resolveStatusHost('dashboard', hostEnvKey, process.env[hostEnvKey], access)
+  const host = resolved.host
 
   if (!host) {
     ctx.console.error(
-      'Dashboard host not set. Export DASHBOARD_DOMAIN or pass --key <env-name> pointing to a set variable.',
+      resolved.message ??
+        'Dashboard host not set. Export DASHBOARD_DOMAIN or pass --key <env-name> pointing to a set variable.',
     )
     ctx.process.exit(1)
     return
@@ -207,7 +251,7 @@ export async function dashboardStatusAction(
   let result: DashboardStatusResult
 
   try {
-    result = await getDashboardComposeStatus(host, spawn)
+    result = await getDashboardComposeStatus(host, spawn, undefined, access)
   } catch (error) {
     ctx.console.error(`Error: ${error instanceof Error ? error.message : String(error)}`)
     ctx.process.exit(1)

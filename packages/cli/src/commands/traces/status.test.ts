@@ -2,6 +2,7 @@ import {existsSync} from 'node:fs'
 import {dirname} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
+import {certFixture, recordingSpawn as certSpawn, statusScriptOutput} from '../../lib/__fixtures__/cert-access'
 import {createCapturedCtx, MockProcessExit} from '../../lib/mcp-ctx-fixture'
 import {
   controlPaths,
@@ -546,5 +547,111 @@ describe('status reaches the host over one multiplexed ssh connection', () => {
     await getTracesComposeStatus('traces.example.invalid', {spawn: world.spawn})
     expect(controlPaths(world.calls)).toEqual([undefined])
     expect(world.closes).toHaveLength(0)
+  })
+})
+
+// ─── Certificate path: the host's flag is on ─────────────────────────────────
+
+describe('traces status over a certificate (flag on)', () => {
+  let fixture: ReturnType<typeof certFixture>
+  beforeEach(() => {
+    fixture = certFixture('traces')
+    process.env.TRACES_SSH_KEY = '-----BEGIN OPENSSH PRIVATE KEY-----\nstatic\n-----END OPENSSH PRIVATE KEY-----\n'
+  })
+  afterEach(() => {
+    fixture.dispose()
+  })
+
+  const scriptOutput = (overrides: Parameters<typeof statusScriptOutput>[1] = {}) =>
+    statusScriptOutput('traces', {
+      compose: RUNNING_SERVICES,
+      detail: detailOutput(detailBody({checks: passingChecks})),
+      ...overrides,
+    })
+
+  it('reads the compose state and the verdict over one connection as infra-status, with the status token only', async () => {
+    const run = certSpawn(scriptOutput())
+    const collection = await getTracesStatusSummary(
+      'traces.example.invalid',
+      run.spawn as unknown as SpawnFn,
+      undefined,
+      fixture.access,
+    )
+
+    expect(run.calls).toHaveLength(1)
+    expect(run.calls[0]?.argv).toContain('infra-status@traces.example.invalid')
+    expect(run.calls[0]?.argv.filter(arg => arg.startsWith('ControlPath='))).toEqual(['ControlPath=none'])
+    expect(fixture.store.calls.map(call => call.path)).toEqual(['ssh/sign/status'])
+    expect(fixture.session.calls).toEqual([])
+    expect(collection.facts.health).toMatchObject({ok: true})
+    expect(collection.facts.services).toEqual([
+      {service: 'caddy', state: 'running', health: 'healthy'},
+      {service: 'collector', state: 'running', health: 'n-a'},
+      {service: 'health-reporter', state: 'running', health: 'healthy'},
+    ])
+    expect(fixture.leftovers()).toEqual([])
+  })
+
+  it('reports an unreadable verdict, not a pass, when the detail section failed', async () => {
+    const run = certSpawn(scriptOutput({detail: {body: '', exitCode: 1}}))
+    const collection = await getTracesStatusSummary(
+      'traces.example.invalid',
+      run.spawn as unknown as SpawnFn,
+      undefined,
+      fixture.access,
+    )
+    expect(collection.facts.health).toEqual({ok: false, unreadable: true})
+  })
+
+  it('reports the status tier unavailable, with remediation, when the host refuses the certificate', async () => {
+    const run = certSpawn('', 255, 'root@traces.example.invalid: Permission denied (publickey).')
+    const collection = await getTracesStatusSummary(
+      'traces.example.invalid',
+      run.spawn as unknown as SpawnFn,
+      undefined,
+      fixture.access,
+    )
+    expect(collection.facts.services).toEqual([])
+    expect(collection.facts.health).toEqual({ok: false, unreadable: true})
+    expect(collection.facts.statusAccess).toMatchObject({reason: 'status-cert-refused'})
+    expect(JSON.stringify(collection)).not.toContain('traces.example.invalid')
+  })
+
+  it('prints the table and the verdict from the one connection', async () => {
+    const run = certSpawn(scriptOutput())
+    const {ctx, captured} = createCapturedCtx()
+    await tracesStatusAction({}, ctx, run.spawn as unknown as SpawnFn, fixture.access)
+    expect(run.calls).toHaveLength(1)
+    expect(captured.stdout.join('\n')).toContain('Status: OK')
+    expect(captured.stdout.join('\n')).toContain('Health verdict: PASSING')
+  })
+
+  it('exits 1 with the remediation when there is no status token', async () => {
+    const noToken = certFixture('traces', {noToken: true})
+    try {
+      const run = certSpawn(scriptOutput())
+      const {ctx, captured} = createCapturedCtx()
+      await expect(tracesStatusAction({}, ctx, run.spawn as unknown as SpawnFn, noToken.access)).rejects.toThrow(
+        MockProcessExit,
+      )
+      expect(run.calls).toEqual([])
+      expect(captured.stderr.join('\n')).toContain('infra auth status-token issue')
+    } finally {
+      noToken.dispose()
+    }
+  })
+
+  it('leaves the multiplexed static path alone when the flag is off', async () => {
+    const off = certFixture('traces', {flagOff: true})
+    try {
+      const {spawn, calls} = route()
+      await getTracesStatusSummary('traces.example.invalid', spawn, undefined, off.access)
+      expect(calls).toHaveLength(2)
+      expect(calls.every(call => call.argv.some(arg => arg.startsWith('ControlPath=')))).toBe(true)
+      expect(calls[0]?.argv.at(-2)).toBe('root@traces.example.invalid')
+      expect(off.store.calls).toEqual([])
+    } finally {
+      off.dispose()
+    }
   })
 })

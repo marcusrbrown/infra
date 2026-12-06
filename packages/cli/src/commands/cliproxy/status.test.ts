@@ -2,6 +2,7 @@ import type {ParsedSnapshot} from '@marcusrbrown/infra-shared/opencode-go/eligib
 
 import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test'
 
+import {certFixture, recordingSpawn, statusScriptOutput} from '../../lib/__fixtures__/cert-access'
 import {createCapturedCtx, expectCapturedToInclude, MockProcessExit} from '../../lib/mcp-ctx-fixture'
 import {
   GO_SETTINGS_URL,
@@ -774,7 +775,7 @@ describe('getCliproxyStatusSummary (typed collection)', () => {
     })
   })
 
-  it('reports a missing management key as managementAccess no-key without calling the management API', async () => {
+  it('reports a missing management key as unknown with remediation, without calling the management API', async () => {
     const urls: string[] = []
     globalThis.fetch = createFetchImplementation(async url => {
       urls.push(url)
@@ -784,8 +785,18 @@ describe('getCliproxyStatusSummary (typed collection)', () => {
     const collection = await getCliproxyStatusSummary(BASE, '', runningSpawn())
 
     expect(urls).toEqual([])
-    expect(collection.facts).toMatchObject({managementAccess: 'no-key', latestVersion: null, usage: null})
+    // The status tier holds no management key: only the operator tier does. The checks are unknown, not failed.
+    expect(collection.facts).toMatchObject({managementAccess: 'unknown', latestVersion: null, usage: null})
+    expect(collection.facts.managementRemediation).toContain('operator')
+    expect(collection.facts.managementRemediation).toContain('infra cliproxy status')
     expect(collection.observations[0]?.result).toBe('pass')
+  })
+
+  it('runs the management checks in full when the operator tier supplies the key', async () => {
+    globalThis.fetch = managementFetch()
+    const collection = await getCliproxyStatusSummary(BASE, 'operator-key', runningSpawn())
+    expect(collection.facts).toMatchObject({managementAccess: 'ok'})
+    expect(collection.facts).not.toHaveProperty('managementRemediation')
   })
 
   it('fails the container observation when no CLIProxyAPI container runs', async () => {
@@ -3061,5 +3072,70 @@ describe('cliproxyStatusAction — Go settings source', () => {
     )
 
     expect(seen.some(request => request.url === GO_SETTINGS_URL)).toBe(false)
+  })
+})
+
+// ─── Certificate path: the host's flag is on ─────────────────────────────────
+
+describe('cliproxy status over a certificate (flag on)', () => {
+  const BASE = 'https://cliproxy.example.com'
+  let fixture: ReturnType<typeof certFixture>
+  beforeEach(() => {
+    fixture = certFixture('cliproxy')
+  })
+  afterEach(() => {
+    globalThis.fetch = originalFetch
+    fixture.dispose()
+  })
+
+  it('reads the running image with one connection as infra-status, with no operator material', async () => {
+    const run = recordingSpawn(statusScriptOutput('cliproxy', {containers: 'eceasy/cli-proxy-api:v7.2.139\ncaddy:2\n'}))
+    const collection = await getCliproxyStatusSummary(BASE, '', run.spawn, undefined, fixture.access)
+
+    expect(run.calls).toHaveLength(1)
+    expect(run.calls[0]?.argv).toContain('infra-status@cliproxy.example.com')
+    expect(fixture.store.calls.map(call => call.path)).toEqual(['ssh/sign/status'])
+    expect(fixture.session.calls).toEqual([])
+    expect(collection.observations[0]?.result).toBe('pass')
+    expect(collection.facts).toMatchObject({runningVersion: 'v7.2.139', managementAccess: 'unknown'})
+    expect(fixture.leftovers()).toEqual([])
+  })
+
+  it('reports the container observation unknown with remediation when the host refuses the certificate', async () => {
+    const run = recordingSpawn('', 255, 'root@cliproxy.example.com: Permission denied (publickey).')
+    const collection = await getCliproxyStatusSummary(BASE, '', run.spawn, undefined, fixture.access)
+    expect(collection.observations[0]).toMatchObject({result: 'unknown', detail: {reason: 'status-cert-refused'}})
+    expect(collection.facts).toMatchObject({runningVersion: null, statusAccess: {reason: 'status-cert-refused'}})
+    expect(JSON.stringify(collection)).not.toContain('cliproxy.example.com')
+  })
+
+  it('fails the container observation when the status script shows no CLIProxyAPI container', async () => {
+    const run = recordingSpawn(statusScriptOutput('cliproxy', {containers: 'nginx:latest\n'}))
+    const collection = await getCliproxyStatusSummary(BASE, '', run.spawn, undefined, fixture.access)
+    expect(collection.observations[0]).toMatchObject({result: 'fail', detail: {reason: 'not-running'}})
+  })
+
+  it('checkRunningVersion reports the remediation as a warning when the status tier cannot read the host', async () => {
+    const noToken = certFixture('cliproxy', {noToken: true})
+    try {
+      const result = await checkRunningVersion('cliproxy.example.com', recordingSpawn('').spawn, noToken.access)
+      expect(result.level).toBe('warning')
+      expect(result.summary).toContain('infra auth status-token issue')
+    } finally {
+      noToken.dispose()
+    }
+  })
+
+  it('leaves the static path alone when the flag is off', async () => {
+    const off = certFixture('cliproxy', {flagOff: true})
+    try {
+      const run = recordingSpawn('eceasy/cli-proxy-api:v7.2.139\n')
+      const collection = await getCliproxyStatusSummary(BASE, '', run.spawn, undefined, off.access)
+      expect(collection.facts).toMatchObject({runningVersion: 'v7.2.139'})
+      expect(run.calls[0]?.argv).toContain('root@cliproxy.example.com')
+      expect(off.store.calls).toEqual([])
+    } finally {
+      off.dispose()
+    }
   })
 })

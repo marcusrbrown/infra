@@ -6,6 +6,7 @@ import {join} from 'node:path'
 import {z} from 'zod'
 
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
+import {openSshAccess, type SshAccessDeps} from '../../lib/ssh-identity'
 import {validateGatewayHost} from './host'
 import {checkVolumeProbeResult, MITMPROXY_CERTS_VOLUME, volumeProbeCommand} from './volume'
 
@@ -75,14 +76,21 @@ function controlArgs(controlPath: string): string[] {
   return ['-o', 'ControlMaster=auto', '-o', `ControlPath=${controlPath}`, '-o', `ControlPersist=${CONTROL_PERSIST}`]
 }
 
+/** How the restore reaches the host: the socket, who it logs in as, and the identity arguments (none on a static host). */
+interface Control {
+  path: string
+  user: string
+  identity: string[]
+}
+
 /** Returns the argv array for an SSH command to the given host, over the shared master. */
-function sshCommand(host: string, remote: string, controlPath: string): string[] {
-  return ['ssh', ...hostKeyArgs(), ...controlArgs(controlPath), `root@${host}`, remote]
+function sshCommand(host: string, remote: string, control: Control): string[] {
+  return ['ssh', ...hostKeyArgs(), ...controlArgs(control.path), ...control.identity, `${control.user}@${host}`, remote]
 }
 
 /** `ssh -O exit` on the socket: asks the master to leave. It makes no connection of its own. */
-function closeCommand(host: string, controlPath: string): string[] {
-  return ['ssh', ...hostKeyArgs(), '-o', `ControlPath=${controlPath}`, '-O', 'exit', `root@${host}`]
+function closeCommand(host: string, control: Control): string[] {
+  return ['ssh', ...hostKeyArgs(), '-o', `ControlPath=${control.path}`, '-O', 'exit', `${control.user}@${host}`]
 }
 
 async function spawnText(
@@ -146,6 +154,7 @@ export async function restoreGatewayCa(
   opts: RestoreOpts,
   spawn: RestoreSpawnFn = defaultSpawn,
   runtime: RestoreRuntimeOptions = {},
+  access?: SshAccessDeps,
 ): Promise<RestoreResult> {
   if (!opts.includeCa) {
     return {ok: false, error: 'Only CA restore is currently supported; --no-include-ca is not accepted'}
@@ -162,6 +171,9 @@ export async function restoreGatewayCa(
   // Validate host before any SSH invocation
   validateGatewayHost(opts.host)
 
+  // The host pins come first: with none, nothing is signed and no directory is made.
+  hostKeyArgs()
+
   const env: Record<string, string> = {
     PATH: process.env.PATH ?? '/usr/bin:/bin',
     HOME: process.env.HOME ?? '/tmp',
@@ -177,11 +189,30 @@ export async function restoreGatewayCa(
   // One connection for the whole restore: the socket lives in a private (0700) directory, and the master is
   // closed and the directory removed when the restore ends, by returning or by throwing.
   const directory = mkdtempSync(join(CONTROL_ROOT, 'gw-'))
-  const controlPath = join(directory, 'cm')
   try {
-    return await restoreOverControl(opts, spawn, env, controlPath)
+    // The operator tier: with the host's certificate flag on, this is where Touch ID is asked, once. The key and the
+    // certificate go in the directory that holds the control socket, so one removal takes all three.
+    const opened = await openSshAccess(
+      {app: 'gateway', tier: 'operator', command: 'gateway restore', target: 'gateway'},
+      {...access, directory},
+    )
+    if (!opened.ok) return {ok: false, error: opened.message}
+    const ssh = opened.access
+    const certificate = ssh.mode === 'certificate'
+    const control: Control = {
+      path: join(directory, 'cm'),
+      user: certificate ? ssh.user : 'root',
+      identity: certificate ? ssh.identityArgs : [],
+    }
+    // A certificate connection never carries the agent: its environment is the access's own.
+    const sshEnv = certificate ? ssh.env : env
+    try {
+      return await restoreOverControl(opts, spawn, sshEnv, control)
+    } finally {
+      await closeMaster(spawn, opts.host, control, sshEnv, runtime.closeTimeoutMs ?? CLOSE_TIMEOUT_MS)
+      ssh.cleanup()
+    }
   } finally {
-    await closeMaster(spawn, opts.host, controlPath, env, runtime.closeTimeoutMs ?? CLOSE_TIMEOUT_MS)
     rmSync(directory, {recursive: true, force: true})
   }
 }
@@ -195,7 +226,7 @@ export async function restoreGatewayCa(
 async function closeMaster(
   spawn: RestoreSpawnFn,
   host: string,
-  controlPath: string,
+  controlPath: Control,
   env: Record<string, string>,
   timeoutMs: number,
 ): Promise<void> {
@@ -220,7 +251,7 @@ async function restoreOverControl(
   opts: RestoreOpts,
   spawn: RestoreSpawnFn,
   env: Record<string, string>,
-  controlPath: string,
+  controlPath: Control,
 ): Promise<RestoreResult> {
   // Fail closed: `docker run -v <missing>` would create a stray empty volume and the real CA
   // would never be restored. Probe before anything is copied to the host.
@@ -249,7 +280,14 @@ async function restoreOverControl(
   const tmpRemote = mktempResult.stdout.trim()
 
   // SCP the tarball to the unguessable remote path
-  const scpCmd = ['scp', ...hostKeyArgs(), ...controlArgs(controlPath), opts.input, `root@${opts.host}:${tmpRemote}`]
+  const scpCmd = [
+    'scp',
+    ...hostKeyArgs(),
+    ...controlArgs(controlPath.path),
+    ...controlPath.identity,
+    opts.input,
+    `${controlPath.user}@${opts.host}:${tmpRemote}`,
+  ]
 
   let primaryError: RestoreResult | undefined
 

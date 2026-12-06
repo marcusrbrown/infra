@@ -73,6 +73,8 @@ export async function streamBrokerLogs(
   validateBrokerHost(opts.host)
 
   // The operator tier: with the host's certificate flag on, this is where Touch ID is asked.
+  // The host pins come first: with none, nothing is signed and no key is made.
+  const knownHostsArgs = buildKnownHostsArgs()
   const opened = await openSshAccess(
     {app: 'broker', tier: 'operator', command: 'broker logs', target: opts.service},
     access,
@@ -94,7 +96,7 @@ export async function streamBrokerLogs(
     'BatchMode=yes',
     '-o',
     'StrictHostKeyChecking=yes',
-    ...buildKnownHostsArgs(),
+    ...knownHostsArgs,
     ...ssh.args,
     `${ssh.user}@${opts.host}`,
     `docker compose -f /opt/broker/docker-compose.yaml logs ${opts.service} --no-log-prefix --tail ${opts.tail}`,

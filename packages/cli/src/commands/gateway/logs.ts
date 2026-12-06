@@ -86,6 +86,8 @@ export async function streamGatewayLogs(
   validateGatewayHost(opts.host)
 
   // The operator tier: with the host's certificate flag on, this is where Touch ID is asked.
+  // The host pins come first: with none, nothing is signed and no key is made.
+  const knownHostsArgs = buildKnownHostsArgs()
   const opened = await openSshAccess(
     {app: 'gateway', tier: 'operator', command: 'gateway logs', target: opts.service},
     access,
@@ -107,7 +109,7 @@ export async function streamGatewayLogs(
     'BatchMode=yes',
     '-o',
     'StrictHostKeyChecking=yes',
-    ...buildKnownHostsArgs(),
+    ...knownHostsArgs,
     ...ssh.args,
     `${ssh.user}@${opts.host}`,
     `docker compose --project-directory ${COMPOSE_PROJECT_DIR} logs --no-color --tail=${opts.tail} ${opts.service}`,

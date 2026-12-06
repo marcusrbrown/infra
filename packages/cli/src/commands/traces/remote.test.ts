@@ -926,7 +926,7 @@ describe('traces remote calls over a certificate (flag on)', () => {
     expect(fixture.leftovers()).toEqual([])
   })
 
-  it('a missing host pin is a failed result, and the key and certificate are removed', async () => {
+  it('a missing host pin fails every certificate call before anything is signed, and leaves no key', async () => {
     const pins = spyOn(knownHosts, 'buildKnownHostsArgs').mockImplementation(() => {
       throw new Error('Pinned SSH known_hosts file not found')
     })
@@ -937,9 +937,15 @@ describe('traces remote calls over a certificate (flag on)', () => {
         {access: fixture.access, command: 'traces open'},
       )
       expect(tunnel).toMatchObject({ok: false, message: expect.stringContaining('known_hosts')})
-      expect(fixture.leftovers()).toEqual([])
       const logs = await prepareRemoteArgv(HOST, 'true', {access: fixture.access, command: 'traces logs'})
       expect(logs).toMatchObject({ok: false, message: expect.stringContaining('known_hosts')})
+      const {spawn, calls} = recordingSpawn(() => ({}))
+      const remote = await runRemote(HOST, 'true', {spawn, access: fixture.access, command: 'traces sender list'})
+      expect(remote).toMatchObject({exitCode: 255, stderr: expect.stringContaining('known_hosts')})
+      expect(calls).toEqual([])
+      // Nothing was signed or prompted for, and no key was made.
+      expect(fixture.store.calls).toEqual([])
+      expect(fixture.session.calls).toEqual([])
       expect(fixture.leftovers()).toEqual([])
     } finally {
       pins.mockRestore()

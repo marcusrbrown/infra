@@ -171,6 +171,9 @@ export async function restoreGatewayCa(
   // Validate host before any SSH invocation
   validateGatewayHost(opts.host)
 
+  // The host pins come first: with none, nothing is signed and no directory is made.
+  hostKeyArgs()
+
   const env: Record<string, string> = {
     PATH: process.env.PATH ?? '/usr/bin:/bin',
     HOME: process.env.HOME ?? '/tmp',

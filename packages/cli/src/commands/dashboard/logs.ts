@@ -91,6 +91,8 @@ export async function streamDashboardLogs(
   validateDashboardHost(opts.host)
 
   // The operator tier: with the host's certificate flag on, this is where Touch ID is asked.
+  // The host pins come first: with none, nothing is signed and no key is made.
+  const knownHostsArgs = buildKnownHostsArgs()
   const opened = await openSshAccess(
     {
       app: 'dashboard',
@@ -120,7 +122,7 @@ export async function streamDashboardLogs(
     'ConnectTimeout=10',
     '-o',
     'StrictHostKeyChecking=yes',
-    ...buildKnownHostsArgs(),
+    ...knownHostsArgs,
     ...ssh.args,
     `${ssh.user}@${opts.host}`,
     `docker compose --project-directory ${COMPOSE_PROJECT_DIR} logs --no-color --tail=${opts.tail} ${opts.service}`,

@@ -68,6 +68,8 @@ export async function backupGatewayCa(
 
   // The operator tier: with the host's certificate flag on, this is where Touch ID is asked. One key and one
   // certificate serve both calls below.
+  // The host pins come first: with none, nothing is signed and no key is made.
+  const knownHostsArgs = buildKnownHostsArgs()
   const opened = await openSshAccess(
     {app: 'gateway', tier: 'operator', command: 'gateway backup', target: 'gateway'},
     access,
@@ -84,7 +86,7 @@ export async function backupGatewayCa(
     'BatchMode=yes',
     '-o',
     'StrictHostKeyChecking=yes',
-    ...buildKnownHostsArgs(),
+    ...knownHostsArgs,
     ...ssh.args,
     `${ssh.user}@${opts.host}`,
     remote,

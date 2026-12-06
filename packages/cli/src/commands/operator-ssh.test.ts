@@ -2,10 +2,10 @@ import {Buffer} from 'node:buffer'
 import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-
-import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
+import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test'
 
 import {certFixture, recordingSpawn} from '../lib/__fixtures__/cert-access'
+import * as knownHosts from '../lib/known-hosts'
 import {refusal} from '../lib/vault/__fixtures__/fakes'
 import {streamBrokerLogs} from './broker/logs'
 import {streamDashboardLogs} from './dashboard/logs'
@@ -41,6 +41,12 @@ afterEach(() => {
 })
 
 const quiet = (): void => undefined
+
+/** The pinned known_hosts file is not installed. */
+const missingPins = () =>
+  spyOn(knownHosts, 'buildKnownHostsArgs').mockImplementation(() => {
+    throw new Error('Pinned SSH known_hosts file not found')
+  })
 
 interface LogsCase {
   name: string
@@ -115,6 +121,22 @@ describe.each(logsCases)('$name', ({app, command, run, staticKey}) => {
       expect(calls[0]?.env.SSH_AUTH_SOCK).toBeUndefined()
       expect(fixture.leftovers()).toEqual([])
     } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('flag on, missing host pin: it stops before any prompt or signing request, and leaves no key', async () => {
+    const fixture = certFixture(app)
+    const pins = missingPins()
+    try {
+      const {spawn, calls} = recordingSpawn('')
+      await expect(run(fixture.access, spawn)).rejects.toThrow('known_hosts')
+      expect(fixture.session.reasons).toEqual([])
+      expect(fixture.store.calls).toEqual([])
+      expect(calls).toEqual([])
+      expect(fixture.leftovers()).toEqual([])
+    } finally {
+      pins.mockRestore()
       fixture.dispose()
     }
   })
@@ -345,6 +367,29 @@ describe('gateway restore', () => {
       expect(remote.some(call => call.argv.some(arg => arg.startsWith('root@')))).toBe(true)
       expect(fixture.leftovers()).toEqual([])
     } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('flag on, missing host pin: nothing is signed, no remote call is made and no directory is left', async () => {
+    const fixture = certFixture('gateway')
+    const pins = missingPins()
+    try {
+      const {spawn, calls} = restoreSpawn()
+      await expect(
+        restoreGatewayCa(
+          {host: HOST, input: makeTarball(), includeCa: true},
+          spawn as never,
+          {closeTimeoutMs: 50},
+          fixture.access,
+        ),
+      ).rejects.toThrow('known_hosts')
+      expect(fixture.session.reasons).toEqual([])
+      expect(fixture.store.calls).toEqual([])
+      expect(calls.filter(call => call.argv[0] === 'ssh' || call.argv[0] === 'scp')).toEqual([])
+      expect(fixture.leftovers()).toEqual([])
+    } finally {
+      pins.mockRestore()
       fixture.dispose()
     }
   })

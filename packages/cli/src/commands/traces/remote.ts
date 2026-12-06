@@ -214,6 +214,12 @@ export type AccessResolution = {ok: true; access: SshAccess | undefined} | {ok: 
  */
 async function resolveAccess(options: RemoteAccessOptions, directory?: string): Promise<AccessResolution> {
   if (!certHostEnabled('traces', options.access?.flags ?? CERT_HOSTS)) return {ok: true, access: undefined}
+  // The host pins come first: with none, nothing is signed and no key is made.
+  try {
+    buildKnownHostsArgs()
+  } catch (error) {
+    return {ok: false, message: error instanceof Error ? error.message : String(error)}
+  }
   const opened = await openSshAccess(
     {
       app: 'traces',
@@ -240,7 +246,8 @@ export async function prepareRemoteArgv(
   validateTracesHost(host)
   const resolved = await resolveAccess(options)
   if (!resolved.ok) return resolved
-  return buildOrRelease(() => buildRemoteArgv(host, remoteCommand, undefined, resolved.access), resolved.access)
+  const built = buildRemoteArgv(host, remoteCommand, undefined, resolved.access)
+  return {ok: true, argv: withAccessCleanup(built, resolved.access)}
 }
 
 /** `buildTunnelArgv` for `traces open`. */
@@ -252,20 +259,8 @@ export async function prepareTunnelArgv(
   validateTracesHost(host)
   const resolved = await resolveAccess(options)
   if (!resolved.ok) return resolved
-  return buildOrRelease(() => buildTunnelArgv(host, ports, resolved.access), resolved.access)
-}
-
-/** Builds the argv for an access that is already open. If building throws (a missing host pin), the access is removed. */
-function buildOrRelease(
-  build: () => SshArgv,
-  access: SshAccess | undefined,
-): {ok: true; argv: SshArgv} | {ok: false; message: string} {
-  try {
-    return {ok: true, argv: withAccessCleanup(build(), access)}
-  } catch (error) {
-    access?.cleanup()
-    return {ok: false, message: error instanceof Error ? error.message : String(error)}
-  }
+  const built = buildTunnelArgv(host, ports, resolved.access)
+  return {ok: true, argv: withAccessCleanup(built, resolved.access)}
 }
 
 function withAccessCleanup(built: SshArgv, access: SshAccess | undefined): SshArgv {

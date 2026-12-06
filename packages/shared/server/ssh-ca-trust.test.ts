@@ -154,10 +154,25 @@ case "$1" in
 esac
 exit 0
 `,
+  // \`term-in-reload\` delivers TERM to the script while the reload runs, as a dropped connection would.
   systemctl: `#!/bin/sh
 echo "systemctl $*" >> "$SANDBOX_LOG"
 if [ -e "$SANDBOX_CTL/fail-reload" ]; then exit 1; fi
+if [ -e "$SANDBOX_CTL/term-in-reload" ]; then kill -TERM "$PPID"; sleep 0.2; fi
 exit 0
+`,
+  // \`fail-rm\`: removing a .previous copy fails. \`term-in-rm\`: TERM reaches the script as the first one is removed.
+  rm: `#!/bin/sh
+case "$*" in
+  *.previous*)
+    echo "rm $*" >> "$SANDBOX_LOG"
+    if [ -e "$SANDBOX_CTL/term-in-rm" ]; then kill -TERM "$PPID"; sleep 0.2; fi
+    if [ -e "$SANDBOX_CTL/fail-rm" ]; then exit 1; fi ;;
+  *.infra-ca-trust.pending*)
+    echo "rm $*" >> "$SANDBOX_LOG"
+    if [ -e "$SANDBOX_CTL/fail-rm-pending" ]; then exit 1; fi ;;
+esac
+exec /bin/rm "$@"
 `,
   visudo: `#!/bin/sh
 echo "visudo $*" >> "$SANDBOX_LOG"
@@ -536,6 +551,79 @@ describe('renderCaTrustScript: any failure puts every file back', () => {
     writeFileSync(ctl('fail-t'), 'DisableForwarding yes')
     await apply()
     expect(existsSync(at(PENDING_PATH))).toBe(false)
+  })
+})
+
+/** An earlier install, so the next change has .previous copies to remove. */
+async function installThenChange(): Promise<Record<string, string | null>> {
+  await apply({caPublicKey: OLD_CA_KEY})
+  return snapshotManaged()
+}
+
+describe('renderCaTrustScript: nothing after a successful reload can roll back', () => {
+  const liveAfterChange = (): void => {
+    expect(read(CA_PUBLIC_KEY_PATH)).toBe(`${CA_KEY}\n`)
+    expect(read(CA_TRUST_DROPIN_PATH)).toBe(renderSshdDropIn())
+    expect(existsSync(at(`${CA_PUBLIC_KEY_PATH}.rejected`))).toBe(false)
+    expect(existsSync(at(`${CA_TRUST_DROPIN_PATH}.rejected`))).toBe(false)
+  }
+
+  it('a .previous removal that fails after the reload keeps every live file and reports success', async () => {
+    await installThenChange()
+    writeFileSync(ctl('fail-rm'), '')
+    const result = await apply({caPublicKey: CA_KEY})
+    expect(result.exitCode).toBe(0)
+    expect(result.stdout).toContain('INFRA_CA_TRUST_APPLIED')
+    expect(result.stdout).not.toContain('INFRA_INSTALL_FAILED')
+    liveAfterChange()
+    // Reloaded once, and the run did not restore anything.
+    expect(calls().filter(line => line.startsWith('systemctl reload'))).toHaveLength(2)
+    expect(existsSync(at(PENDING_PATH))).toBe(false)
+  })
+
+  it('a pending-marker removal that fails after the reload is not a failure either', async () => {
+    await installThenChange()
+    writeFileSync(ctl('fail-rm-pending'), '')
+    const result = await apply({caPublicKey: CA_KEY})
+    expect(result.exitCode).toBe(0)
+    expect(result.stdout).toContain('INFRA_CA_TRUST_APPLIED')
+    liveAfterChange()
+    // The marker stays, so the next run reloads again. That is harmless.
+    expect(existsSync(at(PENDING_PATH))).toBe(true)
+    rmSync(ctl('fail-rm-pending'))
+    const next = await apply({caPublicKey: CA_KEY})
+    expect(next.stdout).toContain('INFRA_CA_TRUST_APPLIED')
+    expect(existsSync(at(PENDING_PATH))).toBe(false)
+  })
+
+  it('TERM that arrives while the reload runs does not roll back the config sshd just loaded', async () => {
+    await installThenChange()
+    writeFileSync(ctl('term-in-reload'), '')
+    const result = await apply({caPublicKey: CA_KEY})
+    liveAfterChange()
+    expect(result.stdout).not.toContain('INFRA_INSTALL_FAILED')
+    expect(existsSync(at(`${PRINCIPALS_DIR}/root.rejected`))).toBe(false)
+    expect(existsSync(at(`${SUDOERS_PATH}.rejected`))).toBe(false)
+  })
+
+  it('TERM that arrives after the reload, during cleanup, leaves the live config intact', async () => {
+    await installThenChange()
+    writeFileSync(ctl('term-in-rm'), '')
+    const result = await apply({caPublicKey: CA_KEY})
+    liveAfterChange()
+    expect(result.stdout).not.toContain('INFRA_INSTALL_FAILED')
+    expect(readdirSync(sandbox.tmp)).toEqual([])
+  })
+
+  it('the pre-commit failures still roll back (sshd -t, then a reload failure)', async () => {
+    const earlier = await installThenChange()
+    writeFileSync(ctl('fail-t'), 'DisableForwarding yes')
+    await apply({caPublicKey: CA_KEY, loginUser: 'ubuntu'})
+    expect(snapshotManaged()).toEqual(earlier)
+    rmSync(ctl('fail-t'))
+    writeFileSync(ctl('fail-reload'), '')
+    await apply({caPublicKey: CA_KEY})
+    expect(snapshotManaged()).toEqual(earlier)
   })
 })
 

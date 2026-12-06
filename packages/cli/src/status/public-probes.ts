@@ -69,6 +69,8 @@ export interface HttpGetOptions {
   /** Extra attempts after a network error. HTTP responses are never retried. Default 0. */
   retries?: number
   readBody?: boolean
+  /** Set to `manual` to get a redirect back as the response instead of following it. Default: follow. */
+  redirect?: 'manual'
 }
 
 function isTimeoutError(error: unknown): boolean {
@@ -141,7 +143,7 @@ export async function httpGet(url: string, options: HttpGetOptions): Promise<Htt
 
     let response: Response
     try {
-      response = await fetch(url, {signal})
+      response = await fetch(url, options.redirect === undefined ? {signal} : {signal, redirect: options.redirect})
     } catch (error) {
       lastError = {
         kind: 'network-error',
@@ -361,7 +363,7 @@ function vaultObservation(
   spec: typeof VAULT_REACHABILITY | typeof VAULT_SNAPSHOT_FRESHNESS,
   attempt: HttpAttempt,
   options: ProbeOptions,
-  judge: (body: string) => {result: 'pass' | 'fail'; detail?: ObservationDetail},
+  judge: (body: string, status: number) => {result: 'pass' | 'fail'; detail?: ObservationDetail},
   onNotOk: (status: number) => ObservationDetail,
 ): Observation {
   const observedAt = (options.now?.() ?? new Date()).toISOString()
@@ -379,11 +381,11 @@ function vaultObservation(
   const base: ObservationDetail = {statusCode: attempt.status, durationMs}
   if (!attempt.ok) return make('fail', {...base, ...onNotOk(attempt.status)})
 
-  const verdict = judge(attempt.body ?? '')
+  const verdict = judge(attempt.body ?? '', attempt.status)
   return make(verdict.result, {...base, ...verdict.detail})
 }
 
-function judgeSeal(body: string): {result: 'pass' | 'fail'; detail?: ObservationDetail} {
+function judgeSeal(body: string, status: number): {result: 'pass' | 'fail'; detail?: ObservationDetail} {
   let parsed: unknown
   try {
     parsed = JSON.parse(body)
@@ -391,7 +393,7 @@ function judgeSeal(body: string): {result: 'pass' | 'fail'; detail?: Observation
     parsed = undefined
   }
 
-  switch (classifySealResponse(200, parsed)) {
+  switch (classifySealResponse(status, parsed)) {
     case 'unsealed':
       return {result: 'pass'}
     case 'sealed':
@@ -405,7 +407,7 @@ function judgeSeal(body: string): {result: 'pass' | 'fail'; detail?: Observation
 
 /**
  * Vault, over public HTTPS with no credential:
- * - `public-reachability`: `sys/seal-status` answers 200 and says unsealed. A sealed or uninitialised store is
+ * - `public-reachability`: `sys/seal-status` answers exactly 200 and says unsealed. Redirects are not followed, so a 3xx is a `fail`. A sealed or uninitialised store is
  *   reachable but unusable, so it is a `fail` with the reason; the body is never copied.
  * - `snapshot-freshness`, only while the shared switch is on: the marker the snapshot timer writes. A missing, unreadable
  *   or older-than-threshold marker is a `fail`, so a stopped timer alerts even when volume snapshots succeed. The
@@ -418,9 +420,19 @@ export async function probeVault(options: ProbeOptions = {}): Promise<Observatio
   const markerOn = options.snapshotMarker ?? VAULT_SNAPSHOT_MARKER_ENABLED
 
   const [seal, marker] = await Promise.all([
-    httpGet(`${origin}/v1/sys/seal-status`, {timeoutMs, retries: PUBLIC_PROBE_RETRIES, readBody: true}),
+    httpGet(`${origin}/v1/sys/seal-status`, {
+      timeoutMs,
+      retries: PUBLIC_PROBE_RETRIES,
+      readBody: true,
+      redirect: 'manual',
+    }),
     markerOn
-      ? httpGet(`${origin}${VAULT_SNAPSHOT_MARKER_PATH}`, {timeoutMs, retries: PUBLIC_PROBE_RETRIES, readBody: true})
+      ? httpGet(`${origin}${VAULT_SNAPSHOT_MARKER_PATH}`, {
+          timeoutMs,
+          retries: PUBLIC_PROBE_RETRIES,
+          readBody: true,
+          redirect: 'manual',
+        })
       : undefined,
   ])
 

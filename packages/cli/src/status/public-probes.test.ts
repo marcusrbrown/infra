@@ -661,6 +661,46 @@ describe('vault probe', () => {
     }
   })
 
+  it('passes only a 200: any other 2xx fails, even with a valid unsealed body', async () => {
+    installFetch(async () => new Response(sealBody(true, false), {status: 201}))
+    expect(await reachability()).toMatchObject({
+      result: 'fail',
+      detail: {statusCode: 201, reason: 'unexpected-response'},
+    })
+
+    installFetch(async () => new Response(null, {status: 204}))
+    expect(await reachability()).toMatchObject({
+      result: 'fail',
+      detail: {statusCode: 204, reason: 'unexpected-response'},
+    })
+  })
+
+  it('does not follow a redirect, and never classifies the body of one', async () => {
+    const seen: (RequestRedirect | undefined)[] = []
+    const recorder = installFetch(async (_url, init) => {
+      seen.push(init?.redirect)
+      return new Response(sealBody(true, false), {status: 302, headers: {location: 'https://elsewhere.example.test/'}})
+    })
+
+    const observation = await reachability()
+
+    expect(seen).toEqual(['manual'])
+    expect(recorder.urls).toEqual([SEAL_URL])
+    expect(observation).toMatchObject({result: 'fail', detail: {statusCode: 302}})
+    expect(observation.detail?.reason).toBeUndefined()
+    expect(JSON.stringify(observation)).not.toContain('elsewhere')
+  })
+
+  it('leaves the other apps probes following redirects', async () => {
+    const seen: (RequestRedirect | undefined)[] = []
+    installFetch(async (_url, init) => {
+      seen.push(init?.redirect)
+      return new Response('ok', {status: 200})
+    })
+    await probeCliproxy(baseOptions)
+    expect(seen).toEqual([undefined])
+  })
+
   it('fails a proxy or server error without retrying it', async () => {
     for (const status of [404, 500, 502, 503]) {
       const recorder = installFetch(async () => new Response('SECRET-UPSTREAM-BODY', {status}))
@@ -744,6 +784,18 @@ describe('vault probe', () => {
         expect(observation, body).toMatchObject({result: 'fail', detail: {reason: 'marker-invalid'}})
         expect(JSON.stringify(observation)).not.toContain('SECRET-MARKER-TEXT')
       }
+    })
+
+    it('does not follow a redirect for the marker either', async () => {
+      const seen: (RequestRedirect | undefined)[] = []
+      installFetch(async (url, init) => {
+        seen.push(init?.redirect)
+        return url === SEAL_URL
+          ? new Response(sealBody(true, false))
+          : new Response(hoursAgo(1), {status: 302, headers: {location: 'https://elsewhere.example.test/'}})
+      })
+      expect(await freshness()).toMatchObject({result: 'fail', detail: {statusCode: 302}})
+      expect(seen).toEqual(['manual', 'manual'])
     })
 
     it('alerts on any other failure to serve the marker, and is unknown when the host cannot be reached', async () => {

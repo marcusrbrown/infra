@@ -515,19 +515,22 @@ env:
          bump or a reboot, but it still needs the operator. Unsealing
          needs the operator's offline share, so never attempt it.
        - Snapshot marker: the snapshot timer's freshness marker is served
-         at https://vault.fro.bot/snapshot-marker (read it with `curl -s
-         --connect-timeout 10 --max-time 20
-         https://vault.fro.bot/snapshot-marker`) and holds one UTC
+         at https://vault.fro.bot/snapshot-marker and holds one UTC
          timestamp, the time of the last successful Raft snapshot. The
          check is switched by `VAULT_SNAPSHOT_MARKER_ENABLED` in
          `packages/shared/status/vault-snapshot-marker.ts`. While it is
          `false`, report the Snapshot marker row as `— Not enabled` and
-         open no issue: the route does not exist yet. When it is `true`, a
-         non-zero curl exit, a marker older than 36 hours, a missing
-         marker (404), or a body that is not one timestamp is a finding:
-         open an issue. A stopped timer shows here even when the
-         DigitalOcean volume snapshot still succeeds, which is the point
-         of this check.
+         open no issue: the route does not exist yet. When it is `true`,
+         read it with `curl -s --connect-timeout 10 --max-time 20 -w
+         "\n%{http_code}" https://vault.fro.bot/snapshot-marker`, which
+         puts the HTTP status on the last line, apart from the body. A
+         non-zero curl exit is a finding. Check the status first: a 404
+         is a missing marker, and any other non-2xx status is a finding
+         too (open an issue); only then parse the body as one UTC
+         timestamp. A body that is not exactly one timestamp, or one
+         older than 36 hours, is a finding. A stopped timer shows here
+         even when the DigitalOcean volume snapshot still succeeds, which
+         is the point of this check.
        - Verify the vault environment exists with VAULT_SSH_KEY,
          VAULT_HOST, VAULT_DEX_GITHUB_CLIENT_ID,
          VAULT_DEX_GITHUB_CLIENT_SECRET, and VAULT_OIDC_CLIENT_SECRET

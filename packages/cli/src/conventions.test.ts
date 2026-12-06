@@ -4375,6 +4375,19 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
       expect(section).toMatch(/non-zero curl exit.*timeout.*down-app finding.*regardless of the HTTP code/i)
     })
 
+    it('reads the marker status separately and checks it before the timestamp is parsed', async () => {
+      const {sections} = await loadHealthCategory()
+      const section = sections.vault ?? ''
+      const markerCurl = (section.match(/`curl [^`]*`/g) ?? []).find(curl => curl.includes('/snapshot-marker')) ?? ''
+      expect(markerCurl).toContain(String.raw`-w "\n%{http_code}"`)
+      const status = section.search(/any other non-2xx status is a finding/i)
+      const missing = section.search(/a 404 is a missing marker/i)
+      const parse = section.search(/only then parse the body as one UTC timestamp/i)
+      expect(status, 'non-2xx rule').toBeGreaterThan(-1)
+      expect(missing, '404 rule').toBeGreaterThan(-1)
+      expect(parse, 'parse rule').toBeGreaterThan(Math.max(status, missing))
+    })
+
     it('calls only HTTP 200 with boolean initialized and sealed healthy, and every other answer inconclusive', async () => {
       const {sections} = await loadHealthCategory()
       const section = sections.vault ?? ''

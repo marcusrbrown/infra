@@ -9,6 +9,7 @@ import {ALERT_LABEL} from '../scripts/go-privacy-alert'
 import {MANAGED_MARKER, REQUIRED_HEADINGS, runMarker} from '../scripts/reconcile-autoheal-reports'
 import {ALERT_LABEL as TRACES_BACKUP_LABEL} from '../scripts/traces-backup'
 import {PROBE_JOB_NAME, ALERT_LABEL as TRACES_MONITOR_LABEL, WORKFLOW_FILE} from '../scripts/traces-monitor'
+import {ALERT_LABEL as VAULT_BACKUP_LABEL} from '../scripts/vault-backup'
 import {registerAgentCommands} from './commands/agent'
 import {MCP_ALLOWLIST} from './commands/mcp'
 
@@ -7413,7 +7414,16 @@ describe('traces monitor and backup workflows: alert contract', () => {
     }
   }
 
-  for (const target of [MONITOR, BACKUP]) {
+  const VAULT_BACKUP: TracesWorkflow = {
+    ...BACKUP,
+    name: 'vault-backup',
+    file: '.github/workflows/vault-backup.yaml',
+    script: 'packages/cli/scripts/vault-backup.ts',
+    workStepName: 'Create snapshot and prune',
+    cron: '47 4 * * *',
+  }
+
+  for (const target of [MONITOR, BACKUP, VAULT_BACKUP]) {
     describe(target.name, () => {
       it('has the .yaml extension, triggers on a schedule and on dispatch only, and runs one at a time', async () => {
         const {workflow} = await load(target)
@@ -7565,6 +7575,7 @@ describe('traces monitor and backup workflows: alert contract', () => {
       it('runs scripts whose imports are Bun built-ins and sibling scripts only', async () => {
         for (const script of [
           target.script,
+          'packages/cli/scripts/volume-backup.ts',
           'packages/cli/scripts/alert-issue.ts',
           'packages/cli/scripts/deploy-gate-notify.ts',
         ]) {
@@ -7693,22 +7704,100 @@ describe('traces monitor and backup workflows: alert contract', () => {
     })
   })
 
-  it('declares both alert labels in settings.yml, so the settings sync does not strip them from an open alert issue', async () => {
+  describe('vault-backup: backup job', () => {
+    const VAULT_DO_TOKEN = 'VAULT_SNAPSHOT_DO_TOKEN'
+
+    it('declares no Environment on any job', async () => {
+      const {workflow, text} = await load(VAULT_BACKUP)
+      const declaring = Object.entries(isRecord(workflow.jobs) ? workflow.jobs : {}).filter(
+        ([, job]) => isRecord(job) && job.environment !== undefined,
+      )
+
+      expect(declaring).toEqual([])
+      expect(text).not.toMatch(/^\s*environment\s*:/m)
+    })
+
+    it('holds the snapshot token, a repository secret, in one step of the backup job and nowhere else', async () => {
+      const {work, alert, text} = await load(VAULT_BACKUP)
+      const backupStep = stepNamed(stepsOf(work), VAULT_BACKUP.workStepName)
+      const env = isRecord(backupStep?.env) ? backupStep.env : {}
+
+      expect(env).toEqual({
+        [VAULT_DO_TOKEN]: ghaExpression(`secrets.${VAULT_DO_TOKEN}`),
+        VAULT_DEPLOY_ENABLED: ghaExpression('vars.VAULT_DEPLOY_ENABLED'),
+      })
+      expect(backupStep?.run).toBe(`bun run ${VAULT_BACKUP.script} backup`)
+      expect(backupStep?.id).toBe('backup')
+      expect(isRecord(work.outputs) ? work.outputs.deployed : undefined).toBe(
+        ghaExpression('steps.backup.outputs.deployed'),
+      )
+      expect(JSON.stringify(alert)).not.toContain(VAULT_DO_TOKEN)
+      expect(JSON.stringify(work)).not.toContain(WEBHOOK_SECRET)
+      expect(JSON.stringify(work)).not.toContain('github.token')
+      expect(text.match(new RegExp(String.raw`secrets\.${VAULT_DO_TOKEN}`, 'g'))).toHaveLength(1)
+    })
+
+    it('reads exactly one secret in the backup job, and in the whole workflow only that one and the alert webhook', async () => {
+      const {work, text} = await load(VAULT_BACKUP)
+      const readIn = (value: unknown): string[] =>
+        [...JSON.stringify(value).matchAll(/secrets\.(\w+)/g)].map(match => match[1] ?? '')
+
+      expect(readIn(work)).toEqual([VAULT_DO_TOKEN])
+      expect([...new Set(readIn(text))].toSorted()).toEqual([WEBHOOK_SECRET, VAULT_DO_TOKEN].toSorted())
+    })
+
+    it('names no OpenBao, deploy or account-wide credential', async () => {
+      const {text} = await load(VAULT_BACKUP)
+
+      for (const forbidden of [
+        'VAULT_ROOT_TOKEN',
+        'VAULT_UNSEAL',
+        'VAULT_SSH_KEY',
+        'VAULT_HOST',
+        'VAULT_DEX_',
+        'VAULT_OIDC_',
+        'VAULT_ADDR',
+        'VAULT_TOKEN',
+        'BAO_',
+        'DIGITALOCEAN_ACCESS_TOKEN',
+      ]) {
+        expect(text, `vault-backup.yaml must not name ${forbidden}`).not.toContain(forbidden)
+      }
+    })
+
+    it('runs after the snapshot timer window on the host', async () => {
+      const timer = await Bun.file(resolve(REPO_ROOT, 'apps/vault/config/vault-raft-snapshot.timer')).text()
+      const timerAt = /^OnCalendar=\*-\*-\* (\d{2}):(\d{2}):\d{2} UTC$/m.exec(timer)
+      const spread = /^RandomizedDelaySec=(\d+)min$/m.exec(timer)
+      const cron = /^(\d+) (\d+) \* \* \*$/.exec(VAULT_BACKUP.cron)
+
+      expect(timerAt).not.toBeNull()
+      expect(spread).not.toBeNull()
+      expect(cron).not.toBeNull()
+      const windowEnd = Number(timerAt?.[1]) * 60 + Number(timerAt?.[2]) + Number(spread?.[1])
+      const workflowAt = Number(cron?.[2]) * 60 + Number(cron?.[1])
+      expect(workflowAt).toBeGreaterThan(windowEnd)
+    })
+  })
+
+  it('declares every alert label in settings.yml, so the settings sync does not strip them from an open alert issue', async () => {
     const settings: unknown = parseYaml(await Bun.file(resolve(REPO_ROOT, '.github/settings.yml')).text())
     const labels = isRecord(settings) && Array.isArray(settings.labels) ? settings.labels : []
     const names = labels.map(label => (isRecord(label) ? label.name : undefined))
 
     expect(TRACES_MONITOR_LABEL).toBe('traces-unhealthy')
     expect(TRACES_BACKUP_LABEL).toBe('traces-backup-failure')
+    expect(VAULT_BACKUP_LABEL).toBe('vault-backup-failure')
     expect(names).toContain(TRACES_MONITOR_LABEL)
     expect(names).toContain(TRACES_BACKUP_LABEL)
+    expect(names).toContain(VAULT_BACKUP_LABEL)
   })
 
   it('uses the webhook secret the cliproxy monitor and the privacy alert use', async () => {
     for (const file of ['.github/workflows/cliproxy-auth-monitor.yaml', '.github/workflows/opencode-go-privacy.yaml']) {
       expect(await Bun.file(resolve(REPO_ROOT, file)).text()).toContain(`secrets.${WEBHOOK_SECRET}`)
     }
-    for (const target of [MONITOR, BACKUP]) {
+    for (const target of [MONITOR, BACKUP, VAULT_BACKUP]) {
       expect(await Bun.file(resolve(REPO_ROOT, target.file)).text()).toContain(`secrets.${WEBHOOK_SECRET}`)
     }
   })

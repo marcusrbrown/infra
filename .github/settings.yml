@@ -26,6 +26,9 @@ labels:
   - name: traces-backup-failure
     color: '#b60205'
     description: Trace data snapshot backup failures
+  - name: vault-backup-failure
+    color: '#b60205'
+    description: Secret store snapshot backup failures
 
 branches:
   - name: main

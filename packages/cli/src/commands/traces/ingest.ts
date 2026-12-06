@@ -182,7 +182,10 @@ export async function tracesIngestHoldAction(
   const targets = resolveTargets(options, ctx)
   if (targets === undefined) return
 
-  const ok = await withRemoteSession(deps.spawn, session => holdFlow(targets, ctx, {...deps, session}))
+  const ok = await withRemoteSession(deps.spawn, session => holdFlow(targets, ctx, {...deps, session}), {
+    command: 'traces ingest hold',
+    access: deps.access,
+  })
   if (!ok) ctx.process.exit(1)
 }
 
@@ -228,7 +231,10 @@ export async function tracesIngestOpenAction(
   const targets = resolveTargets(options, ctx)
   if (targets === undefined) return
 
-  const ok = await withRemoteSession(deps.spawn, session => openFlow(targets, ctx, {...deps, session}))
+  const ok = await withRemoteSession(deps.spawn, session => openFlow(targets, ctx, {...deps, session}), {
+    command: 'traces ingest open',
+    access: deps.access,
+  })
   if (!ok) ctx.process.exit(1)
 }
 
@@ -283,7 +289,10 @@ export async function tracesIngestStatusAction(
   const targets = resolveTargets(options, ctx)
   if (targets === undefined) return
 
-  const ok = await withRemoteSession(deps.spawn, session => statusFlow(targets, ctx, {...deps, session}))
+  const ok = await withRemoteSession(deps.spawn, session => statusFlow(targets, ctx, {...deps, session}), {
+    command: 'traces ingest status',
+    access: deps.access,
+  })
   if (!ok) ctx.process.exit(1)
 }
 

@@ -651,23 +651,26 @@ export async function tracesReaderBackendLangfuseAction(
     if (pair !== undefined) secrets.push(pair)
   }
 
-  const ok = await withRemoteSession(deps.spawn, session =>
-    guarded(ctx, secrets, async out => {
-      if (promptFailure !== undefined) {
-        out.error(promptFailure)
-        return false
-      }
-      const targets = resolveTargets(options.key, false)
-      if (!targets.ok) {
-        out.error(targets.error)
-        return false
-      }
-      const {host} = targets
-      const withSession = {...deps, session}
-      return options.confirmOldRevoked === true
-        ? langfuseConfirm(host, out, withSession)
-        : langfuseInstall(host, pair ?? '', out, withSession)
-    }),
+  const ok = await withRemoteSession(
+    deps.spawn,
+    session =>
+      guarded(ctx, secrets, async out => {
+        if (promptFailure !== undefined) {
+          out.error(promptFailure)
+          return false
+        }
+        const targets = resolveTargets(options.key, false)
+        if (!targets.ok) {
+          out.error(targets.error)
+          return false
+        }
+        const {host} = targets
+        const withSession = {...deps, session}
+        return options.confirmOldRevoked === true
+          ? langfuseConfirm(host, out, withSession)
+          : langfuseInstall(host, pair ?? '', out, withSession)
+      }),
+    {command: 'traces reader backend langfuse', access: deps.access},
   )
   if (!ok) ctx.process.exit(1)
 }
@@ -1020,17 +1023,20 @@ export async function tracesReaderBackendGrafanaAction(
   ctx: ActionCtx,
   deps: BackendDeps = {},
 ): Promise<void> {
-  const ok = await withRemoteSession(deps.spawn, session =>
-    guarded(ctx, [], async out => {
-      const targets = resolveTargets(options.key, false)
-      if (!targets.ok) {
-        out.error(targets.error)
-        return false
-      }
-      const {host} = targets
-      const withSession = {...deps, session, deadlineMs: deps.deadlineMs ?? GRAFANA_REMOTE_DEADLINE_MS}
-      return grafanaInstall(host, out, withSession)
-    }),
+  const ok = await withRemoteSession(
+    deps.spawn,
+    session =>
+      guarded(ctx, [], async out => {
+        const targets = resolveTargets(options.key, false)
+        if (!targets.ok) {
+          out.error(targets.error)
+          return false
+        }
+        const {host} = targets
+        const withSession = {...deps, session, deadlineMs: deps.deadlineMs ?? GRAFANA_REMOTE_DEADLINE_MS}
+        return grafanaInstall(host, out, withSession)
+      }),
+    {command: 'traces reader backend grafana', access: deps.access},
   )
   if (!ok) ctx.process.exit(1)
 }
@@ -1061,35 +1067,38 @@ export async function tracesReaderBackendStatusAction(
   ctx: ActionCtx,
   deps: BackendDeps = {},
 ): Promise<void> {
-  const ok = await withRemoteSession(deps.spawn, session =>
-    guarded(ctx, [], async out => {
-      const targets = resolveTargets(options.key, false)
-      if (!targets.ok) {
-        out.error(targets.error)
-        return false
-      }
-      const result = await runOn(targets.host, READER_BACKEND_REMOTE.status, {...deps, session})
-      if (!confirmed(result, sentinels.status)) {
-        out.error(`Could not read the credential state (${describeFailure(result)}).`)
-        return false
-      }
-      const seen = new Set<string>()
-      // The state of each credential; the left-over staged file is a second line for the same one, in text only.
-      const states: Partial<Record<Credential, string>> = {}
-      for (const match of result.stdout.matchAll(/^TRACES_READER_CREDENTIAL (langfuse|grafana) ([a-z-]+)$/gm)) {
-        const [, name, state] = match
-        if (name === undefined || state === undefined) continue
-        seen.add(name)
-        if (!NOTE_STATES.has(state) && (name === 'langfuse' || name === 'grafana')) states[name] = state
-        if (options.json !== true) out.log(`${name}: ${STATE_TEXT[state] ?? 'unknown state'}`)
-      }
-      if (seen.size !== 2 || states.langfuse === undefined || states.grafana === undefined) {
-        out.error('The host did not report both credentials.')
-        return false
-      }
-      if (options.json === true) out.log(JSON.stringify({langfuse: states.langfuse, grafana: states.grafana}))
-      return true
-    }),
+  const ok = await withRemoteSession(
+    deps.spawn,
+    session =>
+      guarded(ctx, [], async out => {
+        const targets = resolveTargets(options.key, false)
+        if (!targets.ok) {
+          out.error(targets.error)
+          return false
+        }
+        const result = await runOn(targets.host, READER_BACKEND_REMOTE.status, {...deps, session})
+        if (!confirmed(result, sentinels.status)) {
+          out.error(`Could not read the credential state (${describeFailure(result)}).`)
+          return false
+        }
+        const seen = new Set<string>()
+        // The state of each credential; the left-over staged file is a second line for the same one, in text only.
+        const states: Partial<Record<Credential, string>> = {}
+        for (const match of result.stdout.matchAll(/^TRACES_READER_CREDENTIAL (langfuse|grafana) ([a-z-]+)$/gm)) {
+          const [, name, state] = match
+          if (name === undefined || state === undefined) continue
+          seen.add(name)
+          if (!NOTE_STATES.has(state) && (name === 'langfuse' || name === 'grafana')) states[name] = state
+          if (options.json !== true) out.log(`${name}: ${STATE_TEXT[state] ?? 'unknown state'}`)
+        }
+        if (seen.size !== 2 || states.langfuse === undefined || states.grafana === undefined) {
+          out.error('The host did not report both credentials.')
+          return false
+        }
+        if (options.json === true) out.log(JSON.stringify({langfuse: states.langfuse, grafana: states.grafana}))
+        return true
+      }),
+    {command: 'traces reader backend status', access: deps.access},
   )
   if (!ok) ctx.process.exit(1)
 }

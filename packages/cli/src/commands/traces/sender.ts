@@ -649,8 +649,10 @@ export async function tracesSenderAddAction(
 ): Promise<void> {
   const secrets: string[] = []
   // The exit comes after the session ends: `ctx.process.exit` would skip closing the connection.
-  const ok = await withRemoteSession(deps.spawn, session =>
-    guarded(ctx, secrets, out => addFlow(group, options, ctx, out, secrets, {...deps, session})),
+  const ok = await withRemoteSession(
+    deps.spawn,
+    session => guarded(ctx, secrets, out => addFlow(group, options, ctx, out, secrets, {...deps, session})),
+    {command: 'traces sender add', access: deps.access},
   )
   if (!ok) ctx.process.exit(1)
 }
@@ -662,8 +664,10 @@ export async function tracesSenderListAction(
   ctx: ActionCtx,
   deps: SenderDeps = {},
 ): Promise<void> {
-  const ok = await withRemoteSession(deps.spawn, session =>
-    guarded(ctx, [], out => listFlow(options, out, {...deps, session})),
+  const ok = await withRemoteSession(
+    deps.spawn,
+    session => guarded(ctx, [], out => listFlow(options, out, {...deps, session})),
+    {command: 'traces sender list', access: deps.access},
   )
   if (!ok) ctx.process.exit(1)
 }
@@ -894,18 +898,21 @@ export async function tracesSenderRevokeAction(
   deps: SenderDeps = {},
 ): Promise<void> {
   const secrets: string[] = []
-  const ok = await withRemoteSession(deps.spawn, session =>
-    guarded(ctx, secrets, async out => {
-      const withSession = {...deps, session}
-      if (options.all === true) {
-        if (group !== undefined || fingerprint !== undefined) {
-          out.error('--all takes no group and no fingerprint.')
-          return false
+  const ok = await withRemoteSession(
+    deps.spawn,
+    session =>
+      guarded(ctx, secrets, async out => {
+        const withSession = {...deps, session}
+        if (options.all === true) {
+          if (group !== undefined || fingerprint !== undefined) {
+            out.error('--all takes no group and no fingerprint.')
+            return false
+          }
+          return revokeAll(options, out, secrets, withSession)
         }
-        return revokeAll(options, out, secrets, withSession)
-      }
-      return revokeOne(group, fingerprint, options, out, secrets, withSession)
-    }),
+        return revokeOne(group, fingerprint, options, out, secrets, withSession)
+      }),
+    {command: 'traces sender revoke', access: deps.access},
   )
   if (!ok) ctx.process.exit(1)
 }

@@ -547,6 +547,16 @@ describe('history on disk', () => {
       expect(loaded).toEqual({...history, apps: {...history.apps, traces: []}})
     })
 
+    it('reads a missing vault file as no samples too: the artifact predates the vault', async () => {
+      const history = await seed()
+      await rm(join(dir, 'apps', 'vault.json'))
+
+      const loaded = await loadHistory(dir, 'existing')
+
+      expect(loaded?.apps.vault).toEqual([])
+      expect(loaded).toEqual({...history, apps: {...history.apps, vault: []}})
+    })
+
     it('is created by the next merge and write without discarding other apps', async () => {
       const history = await seed()
       await rm(join(dir, 'apps', 'traces.json'))

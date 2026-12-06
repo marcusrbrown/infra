@@ -1,6 +1,12 @@
 import type {AppId, Observation, ObservationDetail} from './observation'
 import type {TcpConnect} from './tcp-probe'
 
+import {
+  classifySnapshotMarker,
+  VAULT_SNAPSHOT_MARKER_ENABLED,
+  VAULT_SNAPSHOT_MARKER_PATH,
+} from '@marcusrbrown/infra-shared/status/vault-snapshot-marker'
+import {classifySealResponse} from '../commands/vault/status'
 import {notMeasured} from './collect'
 import {netConnect, parseProbeHost, tcpReach} from './tcp-probe'
 
@@ -31,6 +37,7 @@ export const BROKER_ORIGIN = 'https://broker.fro.bot'
 export const UMAMI_ORIGIN = 'https://metrics.fro.bot'
 export const DASHBOARD_ORIGIN = 'https://dashboard.fro.bot'
 export const TRACES_ORIGIN = 'https://traces.fro.bot'
+export const VAULT_ORIGIN = 'https://vault.fro.bot'
 
 /** Observation id used by every public probe. */
 export const PUBLIC_REACHABILITY_ID = 'public-reachability'
@@ -180,7 +187,12 @@ export interface ProbeOptions {
   host?: string
   /** Replaces the TCP connector, so tests never open a socket. `probeVpn` only. */
   connect?: TcpConnect
+  /** Turns the snapshot freshness marker probe on or off; the default is the shared switch. `probeVault` only. */
+  snapshotMarker?: boolean
 }
+
+/** What a public probe hands back: one observation, or several when the app's probe proves more than one thing. */
+export type PublicProbeResult = Observation | readonly Observation[]
 
 type BodyVerdict = {ok: true; detail?: Pick<ObservationDetail, 'contractVersion'>} | {ok: false}
 
@@ -339,6 +351,101 @@ export function probeGateway(options?: ProbeOptions): Promise<Observation> {
   )
 }
 
+// ─── Vault: the seal state and the snapshot freshness marker ──────────────────
+
+const VAULT_REACHABILITY = {id: PUBLIC_REACHABILITY_ID, kind: 'reachability', source: 'http'} as const
+export const VAULT_SNAPSHOT_FRESHNESS_ID = 'snapshot-freshness'
+const VAULT_SNAPSHOT_FRESHNESS = {id: VAULT_SNAPSHOT_FRESHNESS_ID, kind: 'reachability', source: 'http'} as const
+
+function vaultObservation(
+  spec: typeof VAULT_REACHABILITY | typeof VAULT_SNAPSHOT_FRESHNESS,
+  attempt: HttpAttempt,
+  options: ProbeOptions,
+  judge: (body: string) => {result: 'pass' | 'fail'; detail?: ObservationDetail},
+  onNotOk: (status: number) => ObservationDetail,
+): Observation {
+  const observedAt = (options.now?.() ?? new Date()).toISOString()
+  const durationMs = Math.round(attempt.durationMs)
+  const make = (result: 'pass' | 'fail' | 'unknown', detail: ObservationDetail): Observation => ({
+    ...spec,
+    result,
+    observedAt,
+    detail,
+  })
+
+  if (attempt.kind === 'network-error')
+    return make('unknown', {durationMs, reason: attempt.timedOut ? 'timeout' : 'network-error'})
+
+  const base: ObservationDetail = {statusCode: attempt.status, durationMs}
+  if (!attempt.ok) return make('fail', {...base, ...onNotOk(attempt.status)})
+
+  const verdict = judge(attempt.body ?? '')
+  return make(verdict.result, {...base, ...verdict.detail})
+}
+
+function judgeSeal(body: string): {result: 'pass' | 'fail'; detail?: ObservationDetail} {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body)
+  } catch {
+    parsed = undefined
+  }
+
+  switch (classifySealResponse(200, parsed)) {
+    case 'unsealed':
+      return {result: 'pass'}
+    case 'sealed':
+      return {result: 'fail', detail: {reason: 'sealed'}}
+    case 'uninitialized':
+      return {result: 'fail', detail: {reason: 'uninitialized'}}
+    default:
+      return {result: 'fail', detail: {reason: 'unexpected-response'}}
+  }
+}
+
+/**
+ * Vault, over public HTTPS with no credential:
+ * - `public-reachability`: `sys/seal-status` answers 200 and says unsealed. A sealed or uninitialised store is
+ *   reachable but unusable, so it is a `fail` with the reason; the body is never copied.
+ * - `snapshot-freshness`, only while the shared switch is on: the marker the snapshot timer writes. A missing, unreadable
+ *   or older-than-threshold marker is a `fail`, so a stopped timer alerts even when volume snapshots succeed. The
+ *   marker is served by Caddy, so it reads the same while the store is sealed. While the switch is off the probe
+ *   neither requests the marker nor reports it.
+ */
+export async function probeVault(options: ProbeOptions = {}): Promise<Observation[]> {
+  const origin = stripTrailingSlash(options.baseUrl ?? VAULT_ORIGIN)
+  const timeoutMs = options.timeoutMs ?? PUBLIC_PROBE_TIMEOUT_MS
+  const markerOn = options.snapshotMarker ?? VAULT_SNAPSHOT_MARKER_ENABLED
+
+  const [seal, marker] = await Promise.all([
+    httpGet(`${origin}/v1/sys/seal-status`, {timeoutMs, retries: PUBLIC_PROBE_RETRIES, readBody: true}),
+    markerOn
+      ? httpGet(`${origin}${VAULT_SNAPSHOT_MARKER_PATH}`, {timeoutMs, retries: PUBLIC_PROBE_RETRIES, readBody: true})
+      : undefined,
+  ])
+
+  const observations = [vaultObservation(VAULT_REACHABILITY, seal, options, judgeSeal, () => ({}))]
+  if (marker !== undefined) {
+    const now = options.now?.() ?? new Date()
+    observations.push(
+      vaultObservation(
+        VAULT_SNAPSHOT_FRESHNESS,
+        marker,
+        options,
+        body => {
+          const verdict = classifySnapshotMarker(body, now)
+          if (verdict.status === 'fresh') return {result: 'pass', detail: {since: verdict.at}}
+          if (verdict.status === 'stale') return {result: 'fail', detail: {since: verdict.at, reason: 'marker-stale'}}
+          return {result: 'fail', detail: {reason: 'marker-invalid'}}
+        },
+        status => (status === 404 ? {reason: 'marker-missing'} : {}),
+      ),
+    )
+  }
+
+  return observations
+}
+
 // ─── VPN: a TCP connect to the SSH port ───────────────────────────────────────
 
 /** The box serves nothing over HTTPS, so its probe is a TCP connect to the SSH port. */
@@ -408,5 +515,6 @@ export const PUBLIC_PROBES = {
   dashboard: probeDashboard,
   broker: probeBroker,
   traces: probeTraces,
+  vault: probeVault,
   vpn: probeVpn,
-} as const satisfies Partial<Record<AppId, (options?: ProbeOptions) => Promise<Observation>>>
+} as const satisfies Partial<Record<AppId, (options?: ProbeOptions) => Promise<PublicProbeResult>>>

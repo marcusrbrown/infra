@@ -8,6 +8,7 @@
     "./cliproxy/management": "./cliproxy/management.ts",
     "./docs/frontmatter": "./docs/frontmatter.ts",
     "./status/history-schema": "./status/history-schema.ts",
+    "./status/vault-snapshot-marker": "./status/vault-snapshot-marker.ts",
     "./opencode-go/build-snapshot": "./opencode-go/build-snapshot.ts",
     "./opencode-go/eligibility": "./opencode-go/eligibility.ts",
     "./opencode-go/live-models": "./opencode-go/live-models.ts",

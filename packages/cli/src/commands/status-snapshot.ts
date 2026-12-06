@@ -4,12 +4,12 @@ import type {ActionCtx} from '../lib/action-ctx'
 import type {ProbeOutcome} from '../status/declared'
 import type {HistorySample, RunIdentity} from '../status/history'
 import type {AppId, Observation} from '../status/observation'
-import type {ProbeOptions} from '../status/public-probes'
+import type {ProbeOptions, PublicProbeResult} from '../status/public-probes'
 import type {StatusDependencies} from './status'
 
 import {APPS_NOT_YET_DEPLOYED} from '@marcusrbrown/infra-shared/status/history-schema'
 import {z} from 'zod'
-import {assembleAppStatus, DECLARED_OBSERVATIONS} from '../status/declared'
+import {assembleAppStatus, DECLARED_OBSERVATIONS, toProbeOutcome} from '../status/declared'
 import {resolveGithubToken} from '../status/github-api'
 import {githubObservationsFor, runGithubReads} from '../status/github-reads'
 import {
@@ -82,13 +82,13 @@ function probeOptionsFor(app: AppId, env: Env): ProbeOptions | undefined {
 
 /** A probe that throws is `failed` with no message kept: an error could echo what the probe was given. */
 async function runProbe(
-  probe: ((options?: ProbeOptions) => Promise<Observation>) | undefined,
+  probe: ((options?: ProbeOptions) => Promise<PublicProbeResult>) | undefined,
   options: ProbeOptions | undefined,
 ): Promise<ProbeOutcome> {
   if (probe === undefined) return {kind: 'none'}
 
   try {
-    return {kind: 'ok', observation: await probe(options)}
+    return toProbeOutcome(await probe(options))
   } catch {
     return {kind: 'failed'}
   }

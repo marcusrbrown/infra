@@ -1,6 +1,7 @@
 import type {AppCollection} from './collect'
 import type {AppId, AppStatus, Observation, ObservationKind, ObservationResult, ObservationSource} from './observation'
 
+import {VAULT_SNAPSHOT_MARKER_ENABLED} from '@marcusrbrown/infra-shared/status/vault-snapshot-marker'
 import {notMeasured, observe} from './collect'
 import {PUBLIC_REACHABILITY_ID} from './public-probes'
 
@@ -45,6 +46,20 @@ const composeServices: DeclaredObservation = {
   owner: 'collector',
 }
 
+/**
+ * The vault proves its seal state over public HTTPS and its deploy state from GitHub; nothing needs SSH or a token. The
+ * snapshot freshness marker is a second probe-owned observation, declared only while the marker probe is on.
+ */
+export function declaredVaultObservations(markerEnabled: boolean): DeclaredObservation[] {
+  return [
+    publicReachability,
+    ...(markerEnabled
+      ? [{id: 'snapshot-freshness', kind: 'reachability', source: 'http', owner: 'probe'} as const]
+      : []),
+    deployState,
+  ]
+}
+
 /** Every app always lists the observations it owns, so a failure stays inside the observation that failed. */
 export const DECLARED_OBSERVATIONS: Record<AppId, readonly DeclaredObservation[]> = {
   keeweb: [publicReachability, deployState],
@@ -73,6 +88,7 @@ export const DECLARED_OBSERVATIONS: Record<AppId, readonly DeclaredObservation[]
   // The public page shows the health path's result and the deploy state only. What SSH sees (compose services,
   // the reporter's checks) is `facts`, never an observation, so it never reaches the public history.
   traces: [publicReachability, deployState],
+  vault: declaredVaultObservations(VAULT_SNAPSHOT_MARKER_ENABLED),
 }
 
 /** The declaration for one of an app's observations; collectors build their observations from it. */
@@ -85,7 +101,20 @@ export function declaredObservation(app: AppId, id: string): DeclaredObservation
   return declared
 }
 
-export type ProbeOutcome = {kind: 'ok'; observation: Observation} | {kind: 'failed'} | {kind: 'none'}
+/**
+ * `also` is set only by a probe that returns a list (see `toProbeOutcome`). Then every probe-owned declaration takes the
+ * observation with its own id; without it, the one observation answers the one probe-owned declaration, as before.
+ */
+export type ProbeOutcome =
+  {kind: 'ok'; observation: Observation; also?: readonly Observation[]} | {kind: 'failed'} | {kind: 'none'}
+
+/** What a probe returned, as an outcome: a list's first observation leads, the rest ride in `also`. */
+export function toProbeOutcome(result: Observation | readonly Observation[]): ProbeOutcome {
+  if (!Array.isArray(result)) return {kind: 'ok', observation: result as Observation}
+
+  const [first, ...rest] = result as readonly Observation[]
+  return first === undefined ? {kind: 'none'} : {kind: 'ok', observation: first, also: rest}
+}
 
 export type CollectorOutcome =
   | {kind: 'ok'; collection: AppCollection}
@@ -98,7 +127,7 @@ function unknown(declared: DeclaredObservation, reason: string, now: Date): Obse
   return observe(declared, 'unknown', {detail: {reason}, now})
 }
 
-function resolveObservation(
+export function resolveObservation(
   declared: DeclaredObservation,
   probe: ProbeOutcome,
   collector: CollectorOutcome,
@@ -111,7 +140,13 @@ function resolveObservation(
     case 'github':
       return github.find(observation => observation.id === declared.id) ?? unknown(declared, 'missing-result', now)
     case 'probe':
-      if (probe.kind === 'ok') return probe.observation
+      if (probe.kind === 'ok') {
+        if (probe.also === undefined) return probe.observation
+        return (
+          [probe.observation, ...probe.also].find(observation => observation.id === declared.id) ??
+          unknown(declared, 'missing-result', now)
+        )
+      }
       return unknown(declared, probe.kind === 'failed' ? 'check-failed' : 'missing-result', now)
     case 'collector':
       if (collector.kind === 'missing-config') return notMeasured(declared, 'missing-config')

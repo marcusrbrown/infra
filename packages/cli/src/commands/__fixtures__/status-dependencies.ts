@@ -4,7 +4,7 @@ import type {WorkspaceMemoryStatus} from '../gateway/workspace-memory'
 import type {StatusDependencies} from '../status'
 
 import {observe} from '../../status/collect'
-import {declaredObservation} from '../../status/declared'
+import {DECLARED_OBSERVATIONS, declaredObservation} from '../../status/declared'
 import {APP_IDS} from '../../status/observation'
 import {LIMIT_BYTES, MIB, STARTED_AT} from '../gateway/__fixtures__/workspace-probe'
 
@@ -123,6 +123,11 @@ export function makeStatusDependencies(overrides: Partial<StatusDependencies> = 
     dashboard: probe,
     broker: probe,
     traces: probe,
+    // One passing observation for each the vault's probe owns, so the fixture follows the marker switch.
+    vault: async () =>
+      DECLARED_OBSERVATIONS.vault
+        .filter(entry => entry.owner === 'probe')
+        .map(entry => ({...probeObservation(), id: entry.id})),
     vpn: async () => vpnProbeObservation(),
   }
 
@@ -189,4 +194,5 @@ export const EXPECTED_OBSERVATION_IDS: Record<AppId, string[]> = {
   vpn: ['public-reachability', 'wireguard-interface', 'deploy-state', 'egress-route'],
   broker: ['public-reachability', 'deploy-state'],
   traces: ['public-reachability', 'deploy-state'],
+  vault: DECLARED_OBSERVATIONS.vault.map(entry => entry.id),
 }

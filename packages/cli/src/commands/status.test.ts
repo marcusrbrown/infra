@@ -4,6 +4,8 @@ import type {SpawnFn} from './gateway/status'
 import {afterEach, describe, expect, it, spyOn} from 'bun:test'
 import {goke} from 'goke'
 import {createCapturedCtx} from '../lib/mcp-ctx-fixture'
+import {observe} from '../status/collect'
+import {DECLARED_OBSERVATIONS} from '../status/declared'
 import {readDeployStates} from '../status/deploy-state'
 import {readMonitorState} from '../status/monitor-state'
 import {STATUS_SCHEMA_VERSION, statusEnvelopeSchema} from '../status/observation'
@@ -29,7 +31,7 @@ import {registerStatus, unifiedStatusAction} from './status'
 
 // NOTE: dashboard is included in the unified status table alongside the other apps.
 
-const APPS = ['keeweb', 'cliproxy', 'gateway', 'umami', 'dashboard', 'vpn', 'broker', 'traces'] as const
+const APPS = ['keeweb', 'cliproxy', 'gateway', 'umami', 'dashboard', 'vpn', 'broker', 'traces', 'vault'] as const
 
 function proc(stdout: string, exitCode = 0): ReturnType<SpawnFn> {
   const encoder = new TextEncoder()
@@ -99,7 +101,7 @@ function result(gateway: ReturnType<typeof appOf>, id: string) {
 }
 
 describe('top-level status --json (typed contract)', () => {
-  it('emits the versioned envelope with all 8 apps and their declared observation ids', async () => {
+  it('emits the versioned envelope with all 9 apps and their declared observation ids', async () => {
     const {envelope, captured} = await runJson()
 
     expect(envelope.schemaVersion).toBe(STATUS_SCHEMA_VERSION)
@@ -761,6 +763,51 @@ describe('top-level status --json (typed contract)', () => {
   })
 })
 
+describe('top-level status for the vault', () => {
+  it('declares the seal probe and the deploy state, and runs no collector: the store needs no token or SSH to read', async () => {
+    const {envelope} = await runJson()
+    expect(appOf(envelope, 'vault').observations.map(entry => entry.id)).toEqual(
+      DECLARED_OBSERVATIONS.vault.map(entry => entry.id),
+    )
+    expect(appOf(envelope, 'vault').facts).toEqual({})
+  })
+
+  it('reports a sealed store as a failing reachability observation with its reason', async () => {
+    const {envelope} = await runJson({
+      publicProbes: {
+        ...makeStatusDependencies().publicProbes,
+        vault: async () => [
+          observe({id: 'public-reachability', kind: 'reachability', source: 'http'}, 'fail', {
+            now: FIXED_NOW,
+            detail: {statusCode: 200, reason: 'sealed'},
+          }),
+        ],
+      },
+    })
+    expect(appOf(envelope, 'vault').observations[0]).toMatchObject({
+      id: 'public-reachability',
+      result: 'fail',
+      detail: {reason: 'sealed'},
+    })
+  })
+
+  it('takes a probe that returns a list, and leaves a declared observation the list omits unknown', async () => {
+    const reachability = observe({id: 'public-reachability', kind: 'reachability', source: 'http'}, 'pass', {
+      now: FIXED_NOW,
+    })
+    const {envelope} = await runJson({
+      publicProbes: {...makeStatusDependencies().publicProbes, vault: async () => [reachability]},
+    })
+    expect(appOf(envelope, 'vault').observations[0]).toEqual(reachability)
+    expect(appOf(envelope, 'vault').observations.at(-1)).toMatchObject({id: 'deploy-state', result: 'pass'})
+  })
+
+  it('shows the store in the table with its reachability and deploy cells', async () => {
+    const captured = await runTable()
+    expect(captured.stdout.find(line => line.startsWith('| vault |'))).toBe('| vault | ✅ pass | — | ✅ pass | — | — |')
+  })
+})
+
 describe('top-level status for traces', () => {
   it('runs the SSH collector only when TRACES_HOST is set, and passes it the validated-by-the-collector host', async () => {
     const hosts: string[] = []
@@ -952,6 +999,7 @@ describe('top-level status table (rendered from observations)', () => {
         '| vpn | ✅ pass | ✅ pass | ✅ pass | ⚪ not measured | — |',
         '| broker | ✅ pass | — | ✅ pass | — | — |',
         '| traces | ✅ pass | — | ✅ pass | — | — |',
+        '| vault | ✅ pass | — | ✅ pass | — | — |',
       ].join('\n'),
     )
     expect(captured.exit).toBeNull()
@@ -1066,7 +1114,7 @@ describe('top-level status table (rendered from observations)', () => {
   it('has the same number of cells in every row and never prints the structured workspace', async () => {
     const captured = await runTable()
 
-    expect(captured.stdout).toHaveLength(9)
+    expect(captured.stdout).toHaveLength(10)
     expect(captured.stdout.every(line => line.startsWith('| ') && line.endsWith(' |'))).toBe(true)
     expect(captured.stdout.every(line => line.split(' | ').length === 6)).toBe(true)
     expect(captured.stdout.join('\n')).not.toContain('limitBytes')

@@ -1,9 +1,8 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
-    // The MCP server runs in the status tier: `--no-env-file` stops Bun loading the repo-root .env, so it
-    // holds no secret. It reads the status token file and nothing else. Hosts that still use static keys
-    // report `unknown` with remediation here until their cutover. No values in this file.
+    // `--no-env-file` keeps the repo-root .env out of the MCP server. Otherwise it has the same credentials as the
+    // CLI: its inherited environment, gh login, SSH agent, keys and the status token file. No values in this file.
     "infra": {
       "type": "local",
       "command": ["bun", "--no-env-file", "run", "packages/cli/src/cli.ts", "mcp"],

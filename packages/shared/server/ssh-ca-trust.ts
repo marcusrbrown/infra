@@ -28,6 +28,12 @@ export const CA_PUBLIC_KEY_PATH = '/etc/ssh/infra-ca.pub'
 export const PRINCIPALS_DIR = '/etc/ssh/infra-principals'
 export const CA_TRUST_DROPIN_PATH = '/etc/ssh/sshd_config.d/00-infra-ca-trust.conf'
 export const SUDOERS_PATH = '/etc/sudoers.d/infra-status'
+/**
+ * The one principal the store's operator role signs (`allowed_users` and `default_user` in
+ * `apps/vault/config/roles/ssh-operator.json`; a test pins them). A host's login account lists it in its principals
+ * file, so the VPN box's `ubuntu` account accepts the same operator certificate `root` does elsewhere.
+ */
+export const OPERATOR_PRINCIPAL = 'root'
 
 const MANAGED = 'Managed by marcusrbrown/infra (packages/shared/server/ssh-ca-trust.ts). Do not edit by hand.'
 
@@ -68,7 +74,7 @@ export interface CaTrustOptions {
   /** The CA public key: one OpenSSH public key line. */
   caPublicKey: string
   hostType: StatusHostType
-  /** The login user the operator certificate's principal names. `root`, or `ubuntu` on the VPN box. Default `root`. */
+  /** The account the operator logs in as: `root`, or `ubuntu` on the VPN box. Its principals file lists the operator principal. Default `root`. */
   loginUser?: string | undefined
   /** Needed for the gateway host type (see `StatusScriptOptions`). */
   workspaceProbe?: StatusScriptOptions['workspaceProbe']
@@ -126,7 +132,7 @@ export function renderCaTrustScript(options: CaTrustOptions): string {
     '',
     '# --- Stage every file and check what can be checked before anything changes ---',
     heredoc('ca', 'INFRA_EOF_CA', `${caKey}\n`),
-    heredoc('principal-login', 'INFRA_EOF_LOGIN', `${loginUser}\n`),
+    heredoc('principal-login', 'INFRA_EOF_LOGIN', `${OPERATOR_PRINCIPAL}\n`),
     heredoc('principal-status', 'INFRA_EOF_STATUS_PRINCIPAL', `${STATUS_USER}\n`),
     heredoc('dropin', 'INFRA_EOF_DROPIN', renderSshdDropIn()),
     heredoc('status-script', 'INFRA_EOF_STATUS_SCRIPT', statusScript),

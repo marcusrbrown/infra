@@ -4,7 +4,7 @@ These checks need a real sshd, so they run against a throwaway droplet. Never ru
 
 ## Before you start
 
-- A disposable DigitalOcean droplet (Ubuntu, the smallest size) that accepts a bootstrap SSH key you hold as `root`. For the `vpn` host type, log in as `ubuntu` and pass `--login-user ubuntu`.
+- A disposable DigitalOcean droplet (Ubuntu, the smallest size) that accepts a bootstrap SSH key you hold as `root`. For the `vpn` host type, log in as `ubuntu`, pass `--login-user ubuntu`, and note the store signs the operator certificate for principal `root` only: the host maps it to `ubuntu` through that account's principals file, so no store change is needed.
 - A `known_hosts` file that holds only that droplet's host key. Make it from the console's reported key. Do not use `.github/known_hosts`.
 - A signed-in session: `infra login` (operator tier) and a status token (`infra auth status-token issue`).
 - `export H=<droplet ip>` `T=umami` (any host type: `gateway umami dashboard cliproxy vpn traces broker vault`), `KH=<known_hosts file>`, `ID=<bootstrap private key>`. Docker is not needed: sections that need it report a non-zero exit, and the checks look for the script's markers.

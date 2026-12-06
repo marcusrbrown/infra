@@ -20,6 +20,7 @@ import {
   CA_PUBLIC_KEY_PATH,
   CA_TRUST_DROPIN_PATH,
   interpretCaTrustResult,
+  OPERATOR_PRINCIPAL,
   PRINCIPALS_DIR,
   renderCaTrustScript,
   renderSshdDropIn,
@@ -260,7 +261,7 @@ describe('renderCaTrustScript: a fresh host', () => {
     expect(result.exitCode).toBe(0)
 
     expect(read(CA_PUBLIC_KEY_PATH)).toBe(`${CA_KEY}\n`)
-    expect(read(`${PRINCIPALS_DIR}/root`)).toBe('root\n')
+    expect(read(`${PRINCIPALS_DIR}/root`)).toBe(`${OPERATOR_PRINCIPAL}\n`)
     expect(read(`${PRINCIPALS_DIR}/${STATUS_USER}`)).toBe(`${STATUS_USER}\n`)
     expect(read(CA_TRUST_DROPIN_PATH)).toBe(renderSshdDropIn())
     expect(read(STATUS_SCRIPT_PATH)).toContain('@@infra-status-begin 1 gateway@@')
@@ -289,11 +290,21 @@ describe('renderCaTrustScript: a fresh host', () => {
     expect(calls()).toContain(`usermod -p * ${STATUS_USER}`)
   })
 
-  it('uses the login user of the host for the operator principal (the VPN box logs in as ubuntu)', async () => {
+  it('lets the operator principal log in as the host login user (the VPN box logs in as ubuntu)', async () => {
     await apply({loginUser: 'ubuntu', hostType: 'vpn'})
-    expect(read(`${PRINCIPALS_DIR}/ubuntu`)).toBe('ubuntu\n')
+    // The store signs the operator role for one principal, `root`, whatever account the host logs in as. The account's
+    // principals file says that principal may log in as it.
+    expect(read(`${PRINCIPALS_DIR}/ubuntu`)).toBe(`${OPERATOR_PRINCIPAL}\n`)
     expect(existsSync(at(`${PRINCIPALS_DIR}/root`))).toBe(false)
     expect(read(STATUS_SCRIPT_PATH)).toContain('wg show wg0')
+  })
+
+  it('the operator principal is the one the store role signs', () => {
+    const role = JSON.parse(
+      readFileSync(join(import.meta.dir, '../../../apps/vault/config/roles/ssh-operator.json'), 'utf-8'),
+    ) as {allowed_users: string; default_user: string}
+    expect(role.allowed_users).toBe(OPERATOR_PRINCIPAL)
+    expect(role.default_user).toBe(OPERATOR_PRINCIPAL)
   })
 
   it('validates the sudoers rule before it is installed, and the config before it is reloaded', async () => {

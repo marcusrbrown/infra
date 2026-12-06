@@ -1,6 +1,10 @@
 import type {goke} from 'goke'
 import type {ActionCtx} from '../../lib/action-ctx'
 
+import {
+  classifySnapshotMarker,
+  VAULT_SNAPSHOT_MARKER_PATH,
+} from '@marcusrbrown/infra-shared/status/vault-snapshot-marker'
 import {z} from 'zod'
 
 import {resolveVaultOrigin} from './host'
@@ -30,10 +34,21 @@ export interface VaultStatus {
   audit: AuditState
 }
 
+/**
+ * The last successful Raft snapshot, from the public freshness marker. The marker is served by Caddy whatever the store's
+ * seal state, so the age is known while the store is sealed.
+ * - `fresh` / `stale`: the marker holds one timestamp, within or beyond the shared threshold.
+ * - `missing`: the route answered 404, so no snapshot has ever succeeded or the file is gone.
+ * - `unreadable`: no answer, another status, or a body that is not exactly one plausible timestamp.
+ */
+export type SnapshotAge =
+  {state: 'fresh' | 'stale'; at: string; ageHours: number} | {state: 'missing'} | {state: 'unreadable'}
+
 export interface StatusDeps {
   env?: Record<string, string | undefined>
   fetch?: FetchFn
   timeoutMs?: number
+  now?: () => Date
 }
 
 const PROBE_TIMEOUT_MS = 10_000
@@ -95,6 +110,35 @@ export async function readVaultStatus(origin: string, deps: StatusDeps = {}): Pr
   return {state: 'unsealed', audit: 'unknown'}
 }
 
+/** Reads the marker with one unauthenticated GET. */
+export async function readSnapshotAge(origin: string, deps: StatusDeps = {}): Promise<SnapshotAge> {
+  const fetchFn = deps.fetch ?? ((url, init) => globalThis.fetch(url, init))
+  const response = await get(fetchFn, `${origin}${VAULT_SNAPSHOT_MARKER_PATH}`, deps.timeoutMs ?? PROBE_TIMEOUT_MS)
+  if (response === undefined) return {state: 'unreadable'}
+  if (response.status === 404) return {state: 'missing'}
+  if (response.status !== 200) return {state: 'unreadable'}
+
+  let body: string
+  try {
+    body = await response.text()
+  } catch {
+    return {state: 'unreadable'}
+  }
+  const now = (deps.now ?? (() => new Date()))()
+  const verdict = classifySnapshotMarker(body, now)
+  if (verdict.status === 'invalid') return {state: 'unreadable'}
+  const ageHours = Math.max(0, Math.floor((now.getTime() - Date.parse(verdict.at)) / 3_600_000))
+  return {state: verdict.status, at: verdict.at, ageHours}
+}
+
+const SNAPSHOT_REMEDIATION: Partial<Record<SnapshotAge['state'], string>> = {
+  stale:
+    'The last Raft snapshot is older than the threshold. On the host, check `systemctl status vault-raft-snapshot.timer` and `journalctl -u vault-raft-snapshot`; if the token is the cause, run `infra vault snapshot-token`.',
+  missing:
+    'The marker is missing: no snapshot has succeeded, or the route is down. Check the timer on the host, and run `infra vault snapshot-token` if no token is installed.',
+  unreadable: 'The snapshot marker did not answer as one timestamp. Check Caddy and the marker file on the host.',
+}
+
 const REMEDIATION: Record<VaultState, string> = {
   unsealed: '',
   sealed: 'The store is sealed. Unseal it with `infra vault unseal` (the share is in the offline kit).',
@@ -115,6 +159,17 @@ export function isVaultUsable(status: VaultStatus): boolean {
   return status.state === 'unsealed' && status.audit === 'writable'
 }
 
+function describeSnapshot(snapshot: SnapshotAge): string {
+  switch (snapshot.state) {
+    case 'fresh':
+      return `fresh, ${snapshot.ageHours} h old (${snapshot.at})`
+    case 'stale':
+      return `STALE, ${snapshot.ageHours} h old (${snapshot.at})`
+    default:
+      return snapshot.state
+  }
+}
+
 export async function vaultStatusAction(
   options: {json?: boolean | undefined},
   ctx: ActionCtx,
@@ -129,11 +184,11 @@ export async function vaultStatusAction(
     return
   }
 
-  const status = await readVaultStatus(origin, deps)
-  const usable = isVaultUsable(status)
+  const [status, snapshot] = await Promise.all([readVaultStatus(origin, deps), readSnapshotAge(origin, deps)])
+  const usable = isVaultUsable(status) && snapshot.state === 'fresh'
 
   if (options.json === true) {
-    ctx.console.log(JSON.stringify({ok: usable, state: status.state, audit: status.audit}))
+    ctx.console.log(JSON.stringify({ok: usable, state: status.state, audit: status.audit, snapshot}))
     if (!usable) ctx.process.exit(1)
     return
   }
@@ -142,6 +197,7 @@ export async function vaultStatusAction(
   ctx.console.log('')
   ctx.console.log(`Store: ${status.state}`)
   ctx.console.log(`Audit: ${status.audit}`)
+  ctx.console.log(`Snapshot: ${describeSnapshot(snapshot)}`)
   ctx.console.log('')
 
   if (usable) {
@@ -149,7 +205,11 @@ export async function vaultStatusAction(
     return
   }
 
-  for (const line of [REMEDIATION[status.state], AUDIT_REMEDIATION[status.audit]]) {
+  for (const line of [
+    REMEDIATION[status.state],
+    AUDIT_REMEDIATION[status.audit],
+    SNAPSHOT_REMEDIATION[snapshot.state],
+  ]) {
     if (line) ctx.console.error(line)
   }
   ctx.console.log('Status: DEGRADED')
@@ -160,9 +220,9 @@ export function registerVaultStatus(cli: ReturnType<typeof goke>): void {
   cli
     .command(
       'vault status',
-      'Show whether the secret store is reachable, sealed or unsealed, and whether its audit device writes. Reads over public HTTPS and needs no token.',
+      'Show whether the secret store is reachable, sealed or unsealed, whether its audit device writes, and how old its last Raft snapshot is (from the public freshness marker, also while sealed). Reads over public HTTPS and needs no token.',
     )
-    .option('--json', z.boolean().describe('Output one JSON object with ok, state and audit.'))
+    .option('--json', z.boolean().describe('Output one JSON object with ok, state, audit and snapshot.'))
     .example('# Check the store')
     .example('infra vault status')
     .action((options, ctx) => vaultStatusAction(options, ctx))

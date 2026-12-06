@@ -281,8 +281,8 @@ Commands:
     --json                                       Output one JSON object, {langfuse, grafana}: each is placeholder, installed, pending-old-revocation or missing.
     --key [key]                                  Environment variable name holding the SSH host. Falls back to TRACES_HOST, then traces.fro.bot.
 
-  vault status                                   Show whether the secret store is reachable, sealed or unsealed, and whether its audit device writes. Reads over public HTTPS and needs no token.
-    --json                                       Output one JSON object with ok, state and audit.
+  vault status                                   Show whether the secret store is reachable, sealed or unsealed, whether its audit device writes, and how old its last Raft snapshot is (from the public freshness marker, also while sealed). Reads over public HTTPS and needs no token.
+    --json                                       Output one JSON object with ok, state, audit and snapshot.
 
   vault deploy                                   Deploy the secret store stack. Default mode triggers the GitHub Deploy Vault workflow, while --local runs apps/vault/src/deploy.ts directly with Bun.
     --local                                      Run local deployment with Bun using apps/vault/src/deploy.ts instead of triggering GitHub Actions. (default: false)

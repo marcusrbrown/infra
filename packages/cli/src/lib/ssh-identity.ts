@@ -11,10 +11,6 @@ import {CERT_HOSTS, certHostEnabled, loginUserFor} from './cert-hosts'
 import {openSession} from './vault/client'
 import {signCertificate} from './vault/ssh-cert'
 
-declare const process: {
-  env: Record<string, string | undefined>
-}
-
 /**
  * A materialized private-key file plus a best-effort cleanup callback.
  * The cleanup removes the temp directory containing the key file.
@@ -161,6 +157,33 @@ const DEFAULT_ROOT = '/tmp'
 const KEY_FILE = 'id'
 const CERT_FILE = 'id-cert.pub'
 
+// Cleanups of the certificate identities that are live now. A SIGINT or SIGTERM would end the process before the caller's
+// `finally` ran, so while any identity is live a handler removes them synchronously and then ends the process the way the
+// signal would have. An attached ssh child gets the terminal's SIGINT itself, so nothing is forwarded.
+const liveCleanups = new Set<() => void>()
+
+function onTerminationSignal(signal: 'SIGINT' | 'SIGTERM'): void {
+  for (const cleanup of [...liveCleanups]) cleanup()
+  // The last cleanup removed this handler. Another listener, if there is one, owns the exit.
+  if (process.listenerCount(signal) === 0) process.kill(process.pid, signal)
+}
+const onSigint = (): void => onTerminationSignal('SIGINT')
+const onSigterm = (): void => onTerminationSignal('SIGTERM')
+
+function trackLiveCleanup(cleanup: () => void): void {
+  liveCleanups.add(cleanup)
+  if (liveCleanups.size === 1) {
+    process.on('SIGINT', onSigint)
+    process.on('SIGTERM', onSigterm)
+  }
+}
+
+function untrackLiveCleanup(cleanup: () => void): void {
+  if (!liveCleanups.delete(cleanup) || liveCleanups.size > 0) return
+  process.off('SIGINT', onSigint)
+  process.off('SIGTERM', onSigterm)
+}
+
 async function defaultKeygen(keyPath: string, comment: string): Promise<{ok: boolean}> {
   try {
     const child = Bun.spawn(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', comment, '-f', keyPath], {
@@ -234,6 +257,7 @@ export async function openSshAccess(request: SshAccessRequest, deps: SshAccessDe
   const keyPath = join(directory, KEY_FILE)
   const certPath = join(directory, CERT_FILE)
   const cleanup = (): void => {
+    untrackLiveCleanup(cleanup)
     try {
       if (owned) {
         rmSync(directory, {recursive: true, force: true})
@@ -244,6 +268,7 @@ export async function openSshAccess(request: SshAccessRequest, deps: SshAccessDe
       // Best effort: the directory is private and short-lived.
     }
   }
+  trackLiveCleanup(cleanup)
   const fail = (reason: SshAccessFailure, message: string): SshAccessOutcome => {
     cleanup()
     return {ok: false, reason, message}

@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {dirname, join} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
 import {CERT_HOSTS} from './cert-hosts'
@@ -428,6 +428,66 @@ describe('openSshAccess: the temporary directory', () => {
     expect(existsSync(join(owned, 'id'))).toBe(false)
     expect(existsSync(join(owned, 'id-cert.pub'))).toBe(false)
     expect(readFileSync(join(owned, 'other'), 'utf-8')).toBe('keep')
+  })
+})
+
+describe('openSshAccess: termination signals', () => {
+  const FIXTURE = join(import.meta.dir, '__fixtures__', 'signal-access.ts')
+  const listeners = (): number[] => [process.listenerCount('SIGINT'), process.listenerCount('SIGTERM')]
+  const open = async (overrides: Record<string, unknown> = {}) => {
+    const outcome = await openSshAccess(
+      {app: 'gateway', tier: 'status', command: 'gateway status'},
+      deps(overrides).deps,
+    )
+    if (!outcome.ok) throw new Error(outcome.message)
+    return outcome.access
+  }
+
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    it(`removes the key directory when the process gets ${signal}, and still ends by that signal`, async () => {
+      const child = Bun.spawn([process.execPath, FIXTURE, signal], {
+        cwd: base,
+        env: {PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: base},
+        stdout: 'pipe',
+        stderr: 'pipe',
+      })
+      const [stdout] = await Promise.all([new Response(child.stdout).text(), child.exited])
+      const directory = stdout.trim()
+      try {
+        expect(directory).not.toBe('')
+        expect(existsSync(directory)).toBe(false)
+        expect(child.signalCode).toBe(signal)
+      } finally {
+        if (directory !== '') rmSync(dirname(directory), {recursive: true, force: true})
+      }
+    })
+  }
+
+  it('holds a handler only while a key directory is live', async () => {
+    writeToken()
+    const [sigint, sigterm] = listeners()
+    const first = await open()
+    const second = await open()
+    expect(listeners()).toEqual([(sigint ?? 0) + 1, (sigterm ?? 0) + 1])
+    first.cleanup()
+    expect(listeners()).toEqual([(sigint ?? 0) + 1, (sigterm ?? 0) + 1])
+    second.cleanup()
+    second.cleanup()
+    expect(listeners()).toEqual([sigint ?? 0, sigterm ?? 0])
+  })
+
+  it('holds none for static access, or for an open that failed', async () => {
+    writeToken()
+    const before = listeners()
+    const staticAccess = await open({flags: CERT_HOSTS})
+    expect(listeners()).toEqual(before)
+    staticAccess.cleanup()
+    const failed = await openSshAccess(
+      {app: 'gateway', tier: 'status', command: 'gateway status'},
+      deps({keygen: async () => ({ok: false})}).deps,
+    )
+    expect(failed.ok).toBe(false)
+    expect(listeners()).toEqual(before)
   })
 })
 

@@ -3,15 +3,16 @@ import type {ConfigureDeps, SpawnedConfigure, TokenSources} from './configure'
 import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
-
-import {describe, expect, it} from 'bun:test'
+import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test'
 
 import {RELEASE_INPUT_NAME, runStubDeploy, SENTINEL_NAME} from '../../lib/local-deploy-fixture'
+import {fakeSessionStore, fakeStore, refusal, SESSION_TOKEN_TEXT} from '../../lib/vault/__fixtures__/fakes'
 import {
   CHECKOUT_ONLY_MESSAGE,
   defaultConfigureDeps,
   getConfigureCommand,
   getConfigureEnv,
+  operatorTokenSource,
   resolveConfigureScriptPath,
   VAULT_CONFIGURE_ENV,
   vaultConfigureAction,
@@ -256,6 +257,58 @@ describe('vaultConfigureAction --root: the first run', () => {
     expect(output).toContain('VAULT_OIDC_CLIENT_SECRET')
     expect(output).not.toContain(OIDC_SECRET)
     expect(output).toContain('--token-kind root')
+  })
+})
+
+describe('vaultConfigureAction: when VAULT_OIDC_CLIENT_SECRET is needed', () => {
+  const withoutSecret = {PATH: '/usr/bin', HOME: '/home/op', VAULT_HOST: 'vault.example.test'}
+
+  it('is not needed for an operator run: it spawns the child with no secret, and asks for nothing more', async () => {
+    const {deps, spawned} = makeDeps({
+      env: withoutSecret,
+      tokenSources: {operator: async () => ({ok: true, token: 'hvs.operator-token-for-tests-0001'})},
+    })
+    await vaultConfigureAction(options(), deps)
+    expect(spawned).toHaveLength(1)
+    expect(spawned[0]?.env).toEqual({PATH: '/usr/bin', HOME: '/home/op', VAULT_HOST: 'vault.example.test'})
+    expect(spawned[0]?.command).toContain('operator')
+  })
+
+  it.each([
+    ['--root', {root: true}],
+    ['--rotate-oidc-secret', {rotateOidcSecret: true}],
+  ] as const)('is needed for %s: it stops before any prompt or spawn, and names the variable', async (_flag, flags) => {
+    for (const env of [withoutSecret, {...withoutSecret, VAULT_OIDC_CLIENT_SECRET: '   '}]) {
+      const {deps, spawned, prompts} = makeDeps({
+        env,
+        tokenSources: {operator: async () => ({ok: true, token: 'hvs.operator-token-for-tests-0001'})},
+      })
+      const error = await vaultConfigureAction(options(flags), deps).catch((error_: unknown) => error_)
+      expect((error as Error).message).toContain('VAULT_OIDC_CLIENT_SECRET')
+      expect((error as Error).message).toContain('Nothing was sent')
+      expect(spawned).toEqual([])
+      expect(prompts).toEqual([])
+    }
+  })
+
+  it('is not needed for --revoke-root, which applies nothing', async () => {
+    const {deps, spawned} = makeDeps({env: withoutSecret})
+    await vaultConfigureAction(options({revokeRoot: true}), deps)
+    expect(spawned).toHaveLength(1)
+  })
+
+  it('is not needed for --root --dry-run, which only prints the plan', async () => {
+    const {deps, lines} = makeDeps({env: withoutSecret})
+    await vaultConfigureAction(options({root: true, dryRun: true}), deps)
+    expect(lines.join('\n')).toContain('--token-kind root')
+  })
+
+  it('--reenrol with --root still needs it, as the first run does', async () => {
+    const {deps, spawned} = makeDeps({env: withoutSecret})
+    await expect(vaultConfigureAction(options({root: true, reenrol: true}), deps)).rejects.toThrow(
+      'VAULT_OIDC_CLIENT_SECRET',
+    )
+    expect(spawned).toEqual([])
   })
 })
 
@@ -583,7 +636,7 @@ describe('the source CLI from a checkout (smoke)', () => {
   })
 
   it('--root with stdin closed fails cleanly at the token prompt, before any network call', async () => {
-    const {stdout, stderr, exitCode} = await run(['--root'])
+    const {stdout, stderr, exitCode} = await run(['--root'], {VAULT_OIDC_CLIENT_SECRET: OIDC_SECRET})
     expect(exitCode).toBe(1)
     expect(`${stdout}${stderr}`).toMatch(/terminal/)
     // vault.invalid cannot resolve: had a request been sent, the error would say so.
@@ -591,9 +644,17 @@ describe('the source CLI from a checkout (smoke)', () => {
   })
 
   it('without --root fails with the operator-session message and sends nothing', async () => {
-    const {stdout, stderr, exitCode} = await run([])
+    // GITHUB_ACTIONS keeps the real Touch ID helper out of this subprocess: no build, no prompt, no Keychain.
+    const {stdout, stderr, exitCode} = await run([], {GITHUB_ACTIONS: 'true'})
     expect(exitCode).toBe(1)
     expect(`${stdout}${stderr}`).toMatch(/operator session/)
+  })
+
+  it('--root without VAULT_OIDC_CLIENT_SECRET names it before the token prompt', async () => {
+    const {stdout, stderr, exitCode} = await run(['--root'])
+    expect(exitCode).toBe(1)
+    expect(`${stdout}${stderr}`).toContain('VAULT_OIDC_CLIENT_SECRET')
+    expect(`${stdout}${stderr}`).not.toMatch(/Root token|terminal/)
   })
 
   it('--help says it runs from a checkout only, and describes the separate revoke and re-enrol steps', async () => {
@@ -650,5 +711,64 @@ describe('vaultConfigureAction without --root: a later run', () => {
     await vaultConfigureAction(options({root: true}), deps)
     expect(operatorAsked).toBe(false)
     expect(spawned[0]?.command).toContain('root')
+  })
+})
+
+describe('operatorTokenSource: the operator session behind `vault configure`', () => {
+  // Releasing the session renews it (`auth/token/renew-self`). Every call here gets a fake store, and the real fetch is
+  // watched: no test in this block may reach a network.
+  let realFetch: ReturnType<typeof spyOn<typeof globalThis, 'fetch'>>
+  beforeEach(() => {
+    realFetch = spyOn(globalThis, 'fetch').mockImplementation((async () => {
+      throw new Error('a test reached the network')
+    }) as unknown as typeof fetch)
+  })
+  afterEach(() => {
+    expect(realFetch).not.toHaveBeenCalled()
+    realFetch.mockRestore()
+  })
+  const store = fakeStore({})
+
+  it('releases the session after Touch ID, with a reason naming the command, and hands over its token', async () => {
+    const session = fakeSessionStore()
+    const result = await operatorTokenSource({
+      env: {VAULT_HOST: 'vault.example.test'},
+      session: session.store,
+      fetch: store.fetch,
+    })()
+    expect(result).toEqual({ok: true, token: SESSION_TOKEN_TEXT})
+    expect(session.reasons).toEqual(['vault configure'])
+    // The one request the release makes is the renewal, and it went to the fake store.
+    expect(store.renewals.map(call => call.path)).toEqual(['auth/token/renew-self'])
+  })
+
+  it('reports why a refused session gave no token, with `infra login` guidance for a missing one', async () => {
+    const session = fakeSessionStore({
+      release: refusal('no-session', 'No operator session is stored. Run `infra login`.'),
+    })
+    const result = await operatorTokenSource({
+      env: {VAULT_HOST: 'vault.example.test'},
+      session: session.store,
+      fetch: store.fetch,
+    })()
+    expect(result.ok).toBe(false)
+    expect(!result.ok && result.message).toContain('infra login')
+  })
+
+  it('has no session in GitHub Actions and never calls the helper', async () => {
+    const session = fakeSessionStore()
+    const result = await operatorTokenSource({
+      env: {GITHUB_ACTIONS: 'true'},
+      session: session.store,
+      fetch: store.fetch,
+    })()
+    expect(result.ok).toBe(false)
+    expect(!result.ok && result.message).toContain('operator session')
+    expect(session.calls).toEqual([])
+  })
+
+  it('is the default operator source, so a later run needs only `infra login`', () => {
+    expect(defaultConfigureDeps().tokenSources?.operator).toBeFunction()
+    expect(defaultConfigureDeps().tokenSources?.root).toBeUndefined()
   })
 })

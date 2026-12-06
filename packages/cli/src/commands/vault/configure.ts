@@ -6,6 +6,7 @@ import {z} from 'zod'
 import {getScriptLocalDeployArgv} from '../../lib/local-deploy'
 import {promptHidden} from '../../lib/prompt-hidden'
 import {findRepoRoot} from '../../lib/repo-root'
+import {openSession, type ClientDeps} from '../../lib/vault/client'
 import {resolveVaultHost} from './host'
 
 declare const process: {
@@ -31,7 +32,7 @@ export type TokenResult = {ok: true; token: string} | {ok: false; message: strin
 
 /**
  * Where a token comes from. `root` is the init (or a recovered) root token, read at a hidden prompt. `operator` is the
- * operator session: `infra login` and the Keychain helper provide it, and until that command exists nothing does.
+ * operator session: `infra login` stores it and the Keychain helper releases it after Touch ID (`operatorTokenSource`).
  * The two are separate on purpose: `--root` never falls back to a session, and a run without it never asks for a root token.
  */
 export interface TokenSources {
@@ -102,6 +103,21 @@ export class ConfigureExitError extends Error {
 
 const REVOKE_RERUN = `Run \`${CONFIGURE_COMMAND} --revoke-root\` again: a rerun either completes the revoke, or reports that the supplied token was rejected (HTTP 403).`
 
+/**
+ * The operator session as a token source: Touch ID, then the Keychain's token for this one run. It goes to the child on
+ * stdin like the root token does. In GitHub Actions there is no operator session, and the helper is never called.
+ */
+export function operatorTokenSource(deps: ClientDeps = {}): () => Promise<TokenResult> {
+  return async () => {
+    const opened = await openSession({tier: 'operator', command: 'vault configure'}, deps)
+    if (!opened.ok) return {ok: false, message: opened.message}
+    if (opened.session.kind !== 'store') {
+      return {ok: false, message: 'vault configure needs the operator session, which does not exist in GitHub Actions.'}
+    }
+    return {ok: true, token: opened.session.token}
+  }
+}
+
 /** `start` is for tests: where the walk up to the workspace root begins. */
 export function defaultConfigureDeps(start?: string): ConfigureDeps {
   return {
@@ -120,6 +136,7 @@ export function defaultConfigureDeps(start?: string): ConfigureDeps {
     log: line => {
       console.log(line)
     },
+    tokenSources: {operator: operatorTokenSource()},
   }
 }
 
@@ -156,7 +173,7 @@ export function getConfigureEnv(source: Record<string, string | undefined>): Rec
   return {PATH: path, HOME: home, ...forwarded}
 }
 
-const NO_OPERATOR_SESSION = `A later run needs the operator session (\`infra login\`), which does not exist yet: only the first run is available. Run \`${CONFIGURE_COMMAND} --root\` with the init root token, or with a root token recovered from the unseal share.`
+const NO_OPERATOR_SESSION = `A later run needs the operator session: run \`infra login\` first. For the first run, or after a restore, run \`${CONFIGURE_COMMAND} --root\` with the init root token, or with a root token recovered from the unseal share.`
 
 async function readRootToken(deps: ConfigureDeps, revoking: boolean): Promise<TokenResult> {
   if (!deps.isTty) {
@@ -228,6 +245,18 @@ export async function vaultConfigureAction(options: ConfigureOptions, deps: Conf
     )
     if (options.revokeRoot) deps.log('- does: revoke the root token (revoke-self) and confirm a 403. Nothing else.')
     return
+  }
+
+  // The secret is written into the OIDC client config, which OpenBao never returns. A first run and a rotation write it,
+  // so they need it before any token is asked for. A later run needs it only when the script finds the config drifted,
+  // and then says so itself, with nothing written.
+  if (
+    ((options.root && !options.revokeRoot) || options.rotateOidcSecret) &&
+    (env.VAULT_OIDC_CLIENT_SECRET ?? '').trim() === ''
+  ) {
+    throw new Error(
+      `${options.rotateOidcSecret ? '--rotate-oidc-secret' : '--root'} needs VAULT_OIDC_CLIENT_SECRET: it is the secret being written to the OIDC client config, and the store cannot return it. Nothing was sent.`,
+    )
   }
 
   const result = await resolveToken(options, deps)
@@ -312,7 +341,7 @@ export function registerVaultConfigure(
         .boolean()
         .default(false)
         .describe(
-          'Write the OIDC client secret (VAULT_OIDC_CLIENT_SECRET) again even if nothing else changed. OpenBao cannot read it back, so a rotated secret needs this.',
+          'Write the OIDC client secret (VAULT_OIDC_CLIENT_SECRET, required with this flag) again even if nothing else changed. OpenBao cannot read it back, so a rotated secret needs this.',
         ),
     )
     .option(

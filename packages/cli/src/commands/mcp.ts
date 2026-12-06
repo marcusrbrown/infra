@@ -55,6 +55,13 @@ import {createMcpAction} from '@goke/mcp'
  * - `vault deploy`           — mutating: deploys the secret store stack to a live droplet; CLI-only
  * - `vault unseal`           — secret-bearing: takes the store's unseal share at a hidden prompt; CLI-only
  * - `vault configure`        — secret-bearing: takes the init root token at a hidden prompt, shows the operator's TOTP seed once, writes the store's auth and policies, and (with `--revoke-root`) revokes the root token; CLI-only
+ * - `login`                  — secret-bearing: Touch ID, GitHub sign-in and the phone TOTP code, then stores the operator session; an agent must never start it; CLI-only
+ * - `logout`                 — mutating: revokes the operator session token and clears the Keychain item; CLI-only
+ * - `auth revoke-all`        — mutating: revokes every token in the store, the operator's own last; CLI-only
+ * - `auth status-token issue`  — mutating, secret-bearing: mints a 90-day read-only token and writes it to a 0600 file; CLI-only
+ * - `auth status-token list`   — sensitive: lists status token accessors, consumers and expiries; CLI-only
+ * - `auth status-token revoke` — mutating: revokes a status token by accessor; CLI-only
+ * - `auth reads`             — sensitive: reports which paths a token read, from the audit log; CLI-only
  * - `agent plugin systematic` — mutating: writes FRO_BOT_SYSTEMATIC_CONFIG repository variables across repositories from operator-local config; CLI-only
  *
  * A defense-in-depth backstop also denies these in opencode.jsonc `permission`

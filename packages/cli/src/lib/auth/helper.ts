@@ -28,6 +28,7 @@ export type HelperFailureKind =
   | 'screen-locked'
   | 'no-session'
   | 'not-trusted'
+  | 'session-unusable'
   | 'keychain-error'
   | 'usage'
   | 'helper-error'
@@ -49,9 +50,12 @@ export function isPresenceRefusal(failure: HelperFailure): failure is HelperFail
   return (PRESENCE_REFUSALS as readonly string[]).includes(failure.kind)
 }
 
-/** The stored session is absent or belongs to another helper build: only a fresh `infra login` helps. */
+/**
+ * The stored session is absent, belongs to another helper build, or is not in the format this CLI reads (an item from
+ * before origins were recorded, or a damaged one): only a fresh `infra login` helps.
+ */
 export function needsLogin(failure: HelperFailure): boolean {
-  return failure.kind === 'no-session' || failure.kind === 'not-trusted'
+  return failure.kind === 'no-session' || failure.kind === 'not-trusted' || failure.kind === 'session-unusable'
 }
 
 export type ConfirmOutcome = {ok: true} | {ok: false; failure: HelperFailure}
@@ -95,6 +99,8 @@ const KIND_MESSAGE: Readonly<Record<HelperFailureKind, string>> = {
   'screen-locked': 'The screen is locked. Unlock it and try again.',
   'no-session': 'No operator session is stored for this build of infra. Run `infra login`.',
   'not-trusted': 'The stored session belongs to another build of the Touch ID helper. Run `infra login`.',
+  'session-unusable':
+    'The stored session is not in the format this CLI reads (it predates recorded origins, or it is damaged), so it was not used. Run `infra login`.',
   'keychain-error': 'The Keychain refused the request.',
   usage: 'The Touch ID helper rejected its arguments.',
   'helper-error': 'The Touch ID helper failed.',

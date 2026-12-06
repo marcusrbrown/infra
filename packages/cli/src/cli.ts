@@ -3,6 +3,7 @@
 import {goke} from 'goke'
 import pkg from '../package.json' with {type: 'json'}
 import {registerAgentCommands} from './commands/agent'
+import {registerAuthCommands} from './commands/auth'
 import {registerBrokerCommands} from './commands/broker'
 import {registerCliproxyCommands} from './commands/cliproxy'
 import {registerDashboardCommands} from './commands/dashboard'
@@ -26,6 +27,7 @@ cli.option('--verbose', 'Enable verbose output for all commands')
 
 registerKeewebCommands(cli)
 registerAgentCommands(cli)
+registerAuthCommands(cli)
 registerCliproxyCommands(cli)
 registerBrokerCommands(cli)
 registerGatewayCommands(cli)

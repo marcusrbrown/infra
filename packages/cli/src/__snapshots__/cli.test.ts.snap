@@ -49,6 +49,22 @@ Commands:
     --dry-run                                    Alias for --plan.
     --json                                       Print one JSON object ({"version": 1, "mode", "repos": [{repo, profile, outcome, wiring, versionCheck}]}) on stdout instead of the text report. Errors go to stderr; exit codes are unchanged.
 
+  login                                          Sign in to the secret store: Touch ID, GitHub (with Dex's approval screen), then the authenticator code. The session goes to the Keychain with the vault that issued it, and is released only after Touch ID; later commands refuse it when VAULT_HOST resolves to another vault. Needs a terminal on the Mac's desktop. Never run it for a sign-in you did not start.
+  logout                                         Revoke the operator session token and clear it from the Keychain. Takes a Touch ID prompt to read the token for the revoke; the Keychain item is cleared even if that is refused or the store is unreachable, and the output says when the remote revocation did not happen (exit 1). A session issued by another vault than VAULT_HOST resolves to is not sent anywhere and is kept: unset VAULT_HOST and run it again.
+  auth revoke-all                                End every token in the store: all other accessors (status tokens, the host snapshot token, any other token), then the auth/oidc prefix, which ends this session last. Takes a Touch ID prompt. Stops with the session intact if any other token cannot be revoked. It covers the tokens that exist while it runs: do not issue a status token (or sign in) while it runs, because a token issued after its last check can survive it. Use after a suspected compromise or a restore.
+  auth status-token issue                        Issue a read-only status token for a consumer and write it to ~/.config/infra/status-token-<consumer>.json (0600). It lives 90 days, is not renewable, and survives the end of your session. It records the vault that issued it, and is refused when VAULT_HOST resolves to another one. It is never printed. Needs the operator session (Touch ID). With --replace: issue, prove, write, then revoke the old token. A file from another vault (or with no recorded vault) is refused, with nothing sent.
+    --consumer [name]                            Who reads the token: workstation (default) or mcp. Lower-case.
+    --replace                                    Rotate an existing token file: the old token is revoked only after the new one is proven.
+
+  auth status-token list                         List status tokens in the store: accessor, consumer, age and expiry. Never a token. Needs the operator session (Touch ID).
+    --json                                       Output one JSON object: tokens (accessor, consumer, issuedAt, expiresAt, ageDays, daysLeft).
+
+  auth status-token revoke [accessor]            Revoke one status token by accessor, or by --consumer using the accessor in its local file. Refuses an accessor that is not a status token. Removes a local file only when it records this accessor and was issued by the vault that revoked it; a file from another vault, or with no recorded vault, is left alone (by --consumer it is refused, with nothing sent).
+    --consumer [name]                            Revoke the token recorded in this consumer's local file.
+
+  auth reads <accessor>                          List what a token read, from the store's audit log: the accessor is hashed with sys/audit-hash and the audit files on the vault host are searched over an operator-certificate SSH session. Needs the operator session (Touch ID). Exit 0: search complete; 2: PARTIAL (rotated files or post-restore records may be missing, so rotate everything the token's policies could read); 1: failure.
+    --policy [name]                              A policy the token held, for a token the store no longer knows (repeatable).
+
   cliproxy status                                Show operational health of CLIProxyAPI and its management endpoints.
     --url [url]                                  Base URL for CLIProxyAPI health checks. Falls back to CLIPROXY_URL or https://cliproxy.fro.bot.
     --key [key]                                  Management API key. Falls back to CLIPROXY_MANAGEMENT_KEY when omitted.
@@ -277,7 +293,7 @@ Commands:
     --root                                       First run: read the init root token at a hidden prompt, apply, and show the TOTP seed once on the terminal. The root token is NOT revoked: do that with --revoke-root once \`infra login\` works with the TOTP code. Also for a root token recovered from the unseal share. (default: false)
     --revoke-root                                Read the root token at a hidden prompt, revoke it (revoke-self) and confirm a 403. Does nothing else, and needs no --root beside it. It is safe to run again: a rerun completes the revoke, or reports that the supplied token was rejected (HTTP 403) and exits 4, which proves nothing about the real root token (it may be a mistyped token). (default: false)
     --reenrol                                    With --root: destroy the operator's TOTP secret, then generate a new one and show the seed once. For a first run whose seed never arrived. (default: false)
-    --rotate-oidc-secret                         Write the OIDC client secret (VAULT_OIDC_CLIENT_SECRET) again even if nothing else changed. OpenBao cannot read it back, so a rotated secret needs this. (default: false)
+    --rotate-oidc-secret                         Write the OIDC client secret (VAULT_OIDC_CLIENT_SECRET, required with this flag) again even if nothing else changed. OpenBao cannot read it back, so a rotated secret needs this. (default: false)
     --dry-run                                    Print what would run, with input names and no values, and ask for nothing. (default: false)
 
   status                                         Show status of all deployments

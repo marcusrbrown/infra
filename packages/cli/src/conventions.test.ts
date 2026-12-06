@@ -98,6 +98,14 @@ const SENSITIVE_MCP_COMMANDS: readonly string[] = [
   'vault configure',
   'cliproxy monitor',
   'cliproxy reset-quota',
+  // Auth: secret-bearing / mutating / sensitive — CLI-only. No auth command is in MCP_ALLOWLIST.
+  'login',
+  'logout',
+  'auth revoke-all',
+  'auth status-token issue',
+  'auth status-token list',
+  'auth status-token revoke',
+  'auth reads',
   // Agent: mutating — CLI-only. Writes a repository variable for each mapped repository.
   'agent plugin systematic',
 ]

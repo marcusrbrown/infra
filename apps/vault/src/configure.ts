@@ -375,6 +375,34 @@ function dataOf(reply: BaoReply): Rec | undefined {
 }
 
 /**
+ * Every non-secret field of the OIDC client config, declared so that none is left at whatever the store holds: an empty
+ * value means "must be empty" (a CA bundle or a JWKS URL added by hand changes who the store trusts for sign-in). The
+ * client secret is the only field left out, because the store never returns it.
+ */
+function desiredOidcConfig(host: string): Rec {
+  return {
+    oidc_discovery_url: `https://${validateVaultHost(host)}/dex`,
+    oidc_client_id: OIDC_CLIENT_ID,
+    default_role: OIDC_DEFAULT_ROLE,
+    oidc_discovery_ca_pem: '',
+    oidc_response_mode: '',
+    oidc_response_types: [],
+    jwks_url: '',
+    jwks_ca_pem: '',
+    jwt_validation_pubkeys: [],
+    jwt_supported_algs: [],
+    bound_issuer: '',
+    provider_config: {},
+    override_allowed_server_names: [],
+    namespace_in_state: true,
+  }
+}
+
+const oidcNeedsSecret = new Error(
+  'The OIDC client config in the store differs from the checked-in one (it is missing, or a field such as the issuer, client ID, role or a trust setting changed). Repairing it means writing it whole, secret included, and OpenBao cannot read the secret back. Rerun with VAULT_OIDC_CLIENT_SECRET set. Nothing was changed.',
+)
+
+/**
  * Applies `config` to the store behind `deps.api`. `kind` says what token the caller holds. A root run also enrols the
  * operator's TOTP and revokes the root token at the end. An operator run converges what it can and fails, naming the
  * step, where only the root token may act.
@@ -391,13 +419,21 @@ export async function applyConfiguration(
       '--reenrol needs the root token (--root): only the root token may destroy a TOTP secret. Nothing was changed.',
     )
   }
+  // A blank secret is no secret: the OIDC config is never written with an empty one.
+  const oidcClientSecret =
+    inputs.oidcClientSecret === undefined || inputs.oidcClientSecret === '' ? undefined : inputs.oidcClientSecret
+  if (inputs.rotateOidcSecret === true && oidcClientSecret === undefined) {
+    throw new Error(
+      'VAULT_OIDC_CLIENT_SECRET is required for --rotate-oidc-secret: it is the secret being written, and OpenBao cannot read it back. Nothing was changed.',
+    )
+  }
   if (kind === 'root') {
     if (!deps.enrolmentTerminal) {
       throw new Error(
         'A root run shows the TOTP seed once and needs a terminal for it. Run it in a terminal, with stderr not redirected. Nothing was changed.',
       )
     }
-    if (inputs.oidcClientSecret === undefined) {
+    if (oidcClientSecret === undefined) {
       throw new Error(
         'VAULT_OIDC_CLIENT_SECRET is required for a root run (it goes into the OIDC client config). Nothing was changed.',
       )
@@ -523,6 +559,11 @@ export async function applyConfiguration(
     }
   }
 
+  // The OIDC client config is written whole, secret included, and OpenBao never returns the secret. So a run without it
+  // can only check the config, and a drifted one is a stop here, before any write below: no partial apply.
+  const desiredOidc = desiredOidcConfig(inputs.host)
+  if (oidcClientSecret === undefined && !matches(desiredOidc, await read('auth/oidc/config'))) throw oidcNeedsSecret
+
   // Policies.
   step('policies')
   for (const name of POLICY_NAMES) {
@@ -573,23 +614,14 @@ export async function applyConfiguration(
 
   // OIDC client and role. After MFA is verified: no operator login exists before the enforcement does.
   step('OIDC sign-in against Dex')
-  const desiredOidc = {
-    oidc_discovery_url: `https://${validateVaultHost(inputs.host)}/dex`,
-    oidc_client_id: OIDC_CLIENT_ID,
-    default_role: OIDC_DEFAULT_ROLE,
-  }
   const currentOidc = await read('auth/oidc/config')
   if (inputs.rotateOidcSecret === true || !matches(desiredOidc, currentOidc)) {
-    if (inputs.oidcClientSecret === undefined) {
-      throw new Error(
-        'VAULT_OIDC_CLIENT_SECRET is required: the OIDC client config has to be written (it is new, it changed, or a rotation was asked for), and OpenBao cannot read the secret back.',
-      )
-    }
+    if (oidcClientSecret === undefined) throw oidcNeedsSecret
     await write(
       'oidc config',
       'POST',
       'auth/oidc/config',
-      {...desiredOidc, oidc_client_secret: inputs.oidcClientSecret},
+      {...desiredOidc, oidc_client_secret: oidcClientSecret},
       `OpenBao rejected the OIDC client config. The usual cause is that it cannot reach Dex at ${desiredOidc.oidc_discovery_url}: check that Dex and Caddy run and that the name resolves from the OpenBao container. The server's own text is not shown.`,
     )
   }

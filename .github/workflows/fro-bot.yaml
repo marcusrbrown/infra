@@ -497,26 +497,37 @@ env:
          from the logs of the run its status links and open an issue. If
          the deploy job never ran a step (at gate), report a table row
          only — no issue.
-       - Verify the store is unsealed: `curl -s -w "\n%{http_code}"
-         https://vault.fro.bot/v1/sys/seal-status` returns 200 with
-         `initialized` true and `sealed` false. Read those two fields and
-         nothing else. `sealed` true (the store is up but refuses every
-         sign-in), `initialized` false, a 5xx, a connection error, or a
-         timeout is a down-app finding: open an issue. A sealed store is
-         expected after an image bump or a reboot, but it still needs the
-         operator. Unsealing needs the operator's offline share, so never
-         attempt it.
+       - Verify the store is unsealed: `curl -s --connect-timeout 10
+         --max-time 20 -w "\n%{http_code}"
+         https://vault.fro.bot/v1/sys/seal-status`. A non-zero curl exit
+         (a connect failure or a timeout) is a down-app finding: open an
+         issue, regardless of the HTTP code. Otherwise the store is
+         healthy only for HTTP 200 whose JSON has both `initialized` and
+         `sealed` as booleans, and unsealed only when `initialized` is
+         true and `sealed` is false. Read those two fields and nothing
+         else. `sealed` true (the store is up but refuses every sign-in)
+         or `initialized` false is a down-app finding: open an issue. Any
+         other status, malformed JSON, or a missing or non-boolean field
+         is an inconclusive failure: report the seal-state row as
+         `❌ Inconclusive` and open an issue, because the answer proves
+         nothing about the store. An inconclusive failure is a down-app
+         finding, never a pass. A sealed store is expected after an image
+         bump or a reboot, but it still needs the operator. Unsealing
+         needs the operator's offline share, so never attempt it.
        - Snapshot marker: the snapshot timer's freshness marker is served
-         at https://vault.fro.bot/snapshot-marker and holds one UTC
+         at https://vault.fro.bot/snapshot-marker (read it with `curl -s
+         --connect-timeout 10 --max-time 20
+         https://vault.fro.bot/snapshot-marker`) and holds one UTC
          timestamp, the time of the last successful Raft snapshot. The
          check is switched by `VAULT_SNAPSHOT_MARKER_ENABLED` in
          `packages/shared/status/vault-snapshot-marker.ts`. While it is
          `false`, report the Snapshot marker row as `— Not enabled` and
          open no issue: the route does not exist yet. When it is `true`, a
-         marker older than 36 hours, a missing marker (404), or a body that
-         is not one timestamp is a finding: open an issue. A stopped timer
-         shows here even when the DigitalOcean volume snapshot still
-         succeeds, which is the point of this check.
+         non-zero curl exit, a marker older than 36 hours, a missing
+         marker (404), or a body that is not one timestamp is a finding:
+         open an issue. A stopped timer shows here even when the
+         DigitalOcean volume snapshot still succeeds, which is the point
+         of this check.
        - Verify the vault environment exists with VAULT_SSH_KEY,
          VAULT_HOST, VAULT_DEX_GITHUB_CLIENT_ID,
          VAULT_DEX_GITHUB_CLIENT_SECRET, and VAULT_OIDC_CLIENT_SECRET
@@ -526,7 +537,6 @@ env:
          (ed25519, ecdsa, rsa entries).
        - Never request a token and never SSH to the host; every check
          above is unauthenticated or a GitHub API read.
-
 
        Traces:
        - Check the last traces deploy with the deployment-record rule in
@@ -1024,7 +1034,7 @@ env:
     | broker | Env secrets/variable | ✅ Set / ⚠️ Missing | [details] |
     | broker | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | vault | Last deploy-vault run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
-    | vault | vault.fro.bot seal state | ✅ Unsealed / ❌ Sealed / ❌ Uninitialized / ❌ 5xx/timeout | [HTTP status] |
+    | vault | vault.fro.bot seal state | ✅ Unsealed / ❌ Sealed / ❌ Uninitialized / ❌ Inconclusive / ❌ 5xx/timeout | [HTTP status] |
     | vault | Snapshot marker | ✅ Fresh / ❌ Stale (> 36 h) / ❌ Missing / — Not enabled | [marker time] |
     | vault | Env secrets | ✅ Set / ⚠️ Missing | [details] |
     | vault | Host keys | ✅ Current / ⚠️ Stale | [details] |

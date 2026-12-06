@@ -4364,6 +4364,27 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
       expect(section).toMatch(/never request a token and never SSH to the host/i)
     })
 
+    it('bounds every vault curl with a connect and a total deadline, and reads a non-zero curl exit as a down app', async () => {
+      const {sections} = await loadHealthCategory()
+      const section = sections.vault ?? ''
+      const curls = section.match(/`curl [^`]*`/g) ?? []
+      expect(curls.length).toBeGreaterThanOrEqual(2)
+      for (const curl of curls) expect(curl, curl).toContain('--connect-timeout 10 --max-time 20')
+      expect(curls.some(curl => curl.includes('/v1/sys/seal-status'))).toBe(true)
+      expect(curls.some(curl => curl.includes('/snapshot-marker'))).toBe(true)
+      expect(section).toMatch(/non-zero curl exit.*timeout.*down-app finding.*regardless of the HTTP code/i)
+    })
+
+    it('calls only HTTP 200 with boolean initialized and sealed healthy, and every other answer inconclusive', async () => {
+      const {sections} = await loadHealthCategory()
+      const section = sections.vault ?? ''
+      expect(section).toMatch(/healthy only for HTTP 200 whose JSON has both `initialized` and `sealed` as booleans/i)
+      expect(section).toMatch(
+        /any other status, malformed JSON, or a missing or non-boolean field is an inconclusive failure/i,
+      )
+      expect(section).toMatch(/inconclusive failure is a down-app finding/i)
+    })
+
     it('gates the marker row on the shared switch, so it reads Not enabled until the timer ships', async () => {
       const {sections} = await loadHealthCategory()
       const section = sections.vault ?? ''
@@ -4395,7 +4416,9 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
       const lines = (parsed.env?.SCHEDULE_PROMPT ?? '').split('\n').map(line => line.trim())
       const seal = lines.find(line => line.startsWith(SEAL_ROW)) ?? ''
       const marker = lines.find(line => line.startsWith(MARKER_ROW)) ?? ''
-      for (const state of ['✅ Unsealed', '❌ Sealed', '❌ Uninitialized']) expect(seal, state).toContain(state)
+      for (const state of ['✅ Unsealed', '❌ Sealed', '❌ Uninitialized', '❌ Inconclusive']) {
+        expect(seal, state).toContain(state)
+      }
       for (const state of ['✅ Fresh', '❌ Stale', '❌ Missing', '— Not enabled'])
         expect(marker, state).toContain(state)
     })

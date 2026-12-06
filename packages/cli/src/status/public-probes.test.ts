@@ -676,7 +676,7 @@ describe('vault probe', () => {
   })
 
   it('does not follow a redirect, and never classifies the body of one', async () => {
-    const seen: (RequestRedirect | undefined)[] = []
+    const seen: RequestInit['redirect'][] = []
     const recorder = installFetch(async (_url, init) => {
       seen.push(init?.redirect)
       return new Response(sealBody(true, false), {status: 302, headers: {location: 'https://elsewhere.example.test/'}})
@@ -692,7 +692,7 @@ describe('vault probe', () => {
   })
 
   it('leaves the other apps probes following redirects', async () => {
-    const seen: (RequestRedirect | undefined)[] = []
+    const seen: RequestInit['redirect'][] = []
     installFetch(async (_url, init) => {
       seen.push(init?.redirect)
       return new Response('ok', {status: 200})
@@ -787,7 +787,7 @@ describe('vault probe', () => {
     })
 
     it('does not follow a redirect for the marker either', async () => {
-      const seen: (RequestRedirect | undefined)[] = []
+      const seen: RequestInit['redirect'][] = []
       installFetch(async (url, init) => {
         seen.push(init?.redirect)
         return url === SEAL_URL

@@ -125,6 +125,12 @@ function sshBase(target: Target): string[] {
     `UserKnownHostsFile=${target.knownHostsFile}`,
     '-o',
     'ConnectTimeout=10',
+    // Each step is its own connection. The operator's ssh config may say `ControlMaster auto`, and a step that rode an
+    // existing master (a bootstrap login's, or an earlier step's) would never present the key under test.
+    '-o',
+    'ControlMaster=no',
+    '-o',
+    'ControlPath=none',
   ]
 }
 

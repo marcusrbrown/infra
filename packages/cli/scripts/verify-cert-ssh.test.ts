@@ -71,6 +71,38 @@ describe('every step: the host, the keys and the remote text', () => {
     }
   })
 
+  it('every step is its own connection: ControlMaster=no and ControlPath=none, so no existing master is used or left', () => {
+    // The operator's ssh config can say `ControlMaster auto`. Without these a check can ride a master that an earlier
+    // login opened with another key, and then the certificate under test is never presented.
+    const steps = [
+      ...all(),
+      ...planApply({...target, bootstrapUser: 'ubuntu'}, {identityFile: '/work/id', caPublicKey: CA_KEY}),
+    ]
+    expect(steps.length).toBeGreaterThan(10)
+    for (const step of steps) {
+      const pairs = step.argv.flatMap((arg, index) => (step.argv[index - 1] === '-o' ? [arg] : []))
+      expect(pairs.filter(arg => arg === 'ControlMaster=no')).toHaveLength(1)
+      expect(pairs.filter(arg => arg === 'ControlPath=none')).toHaveLength(1)
+      expect(step.argv.some(arg => arg.startsWith('ControlPersist'))).toBe(false)
+    }
+  })
+
+  it('--plan shows the options on every step, the bootstrap apply included', async () => {
+    const lines: string[] = []
+    await runSteps(
+      all(),
+      async () => ({exitCode: 0, stdout: '', stderr: ''}),
+      line => lines.push(line),
+      {plan: true},
+    )
+    const locals = lines.filter(line => line.trim().startsWith('local:'))
+    expect(locals.length).toBe(all().length)
+    for (const line of locals) {
+      expect(line).toContain('-o ControlMaster=no')
+      expect(line).toContain('-o ControlPath=none')
+    }
+  })
+
   it('has no redirect to a device file, whatever the step, in anything sent to the host', () => {
     expect(everything(all())).not.toMatch(/\/dev\//)
   })

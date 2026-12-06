@@ -11,6 +11,8 @@ These checks need a real sshd, so they run against a throwaway droplet. Never ru
 - A signed-in session: `infra login` (operator tier) and a status token (`infra auth status-token issue`).
 - `export H=<droplet ip>` `T=umami` (any host type: `gateway umami dashboard cliproxy vpn traces broker vault`), `KH=<known_hosts file>`, `ID=<bootstrap private key>`. Docker is not needed: sections that need it report a non-zero exit, and the checks look for the script's markers.
 
+Every ssh call the driver makes passes `-o ControlMaster=no -o ControlPath=none`, the bootstrap `apply` included. Your own `~/.ssh/config` may say `ControlMaster auto`; without these options a check could ride a master that an earlier login opened with another key, and then the certificate under test would never be presented. If you see an `ssh/sign/...` request in the store's audit log but no certificate login in the host's sshd log, that is what happened. The driver also leaves no master behind. A stray master from a manual login is not touched: close it with `ssh -O exit` if you want it gone.
+
 Every command below accepts `--plan`. It prints each local command and the text sent to the host, and runs nothing. Read it first.
 
 ```sh

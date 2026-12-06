@@ -5,6 +5,7 @@ import {dirname, join} from 'node:path'
 
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
+import {planOperatorForward, planStatus} from '../../scripts/verify-cert-ssh'
 import {certFixture, recordingSpawn, statusScriptOutput} from '../lib/__fixtures__/cert-access'
 import {fetchStatusSections} from '../lib/status-ssh'
 import {streamBrokerLogs} from './broker/logs'
@@ -351,6 +352,120 @@ describe('the seam hands out both argument sets', () => {
       }
     } finally {
       fixture.dispose()
+    }
+  })
+})
+
+// ─── Against the real ssh, with the operator's config ────────────────────────────────────────────────────────────
+
+/**
+ * `ssh -G` prints the configuration ssh would use and connects to nothing. With `-F` pointing at a config like the
+ * operator's, it shows whether the options on the command line really beat it.
+ */
+const HAS_SSH = Bun.which('ssh') !== null
+
+function effective(argv: readonly string[], config: string): Record<string, string> {
+  // `ssh <options> user@host <remote command>`: keep the options and the destination, drop the remote command.
+  const destination = argv.findIndex(arg => /^[\w-]+@[\w.-]+$/.test(arg))
+  const kept = argv.slice(1, destination + 1)
+  const run = Bun.spawnSync(['ssh', '-F', config, '-G', ...kept], {env: {PATH: process.env.PATH ?? '/usr/bin:/bin'}})
+  expect(run.exitCode).toBe(0)
+  const out: Record<string, string> = {}
+  for (const line of run.stdout.toString().split('\n')) {
+    const [key, ...rest] = line.split(' ')
+    if (key !== undefined && key !== '' && !(key in out)) out[key] = rest.join(' ')
+  }
+  return out
+}
+
+describe.skipIf(!HAS_SSH)('against the operator ssh config (Host * / ControlMaster auto / ControlPersist yes)', () => {
+  let work: string
+  let config: string
+  beforeEach(() => {
+    work = mkdtempSync(join(tmpdir(), 'nomux-config-'))
+    config = join(work, 'ssh_config')
+    writeFileSync(
+      config,
+      `Host *\n  ControlMaster auto\n  ControlPath ${work}/sockets/%r@%h-%p\n  ControlPersist yes\n`,
+    )
+  })
+  afterEach(() => {
+    rmSync(work, {recursive: true, force: true})
+  })
+
+  it('sanity: without the options the config does multiplex', () => {
+    const resolved = effective(['ssh', 'root@host.example.test', 'true'], config)
+    expect(resolved.controlmaster).toBe('auto')
+    expect(resolved.controlpath).toContain('sockets/root@host.example.test-22')
+  })
+
+  it('a status-tier connection resolves to no master and no socket', async () => {
+    const fixture = certFixture('umami')
+    try {
+      const spawn = recordingSpawn(statusScriptOutput('umami', {compose: '{"Name":"x","State":"running"}'}))
+      await fetchStatusSections('umami', HOST, {spawn: spawn.spawn, access: fixture.access})
+      const resolved = effective(spawn.calls[0]?.argv ?? [], config)
+      expect(resolved.controlmaster).toBe('false')
+      expect(resolved.controlpath).toBeUndefined()
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('an operator-tier connection (logs) resolves to no master and no socket', async () => {
+    const fixture = certFixture('gateway')
+    try {
+      const spawn = recordingSpawn('')
+      await streamGatewayLogs(
+        {host: HOST, service: 'gateway', tail: 5, allowCi: false},
+        spawn.spawn as never,
+        quiet,
+        quiet,
+        fixture.access,
+      )
+      const resolved = effective(spawn.calls[0]?.argv ?? [], config)
+      expect(resolved.controlmaster).toBe('false')
+      expect(resolved.controlpath).toBeUndefined()
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('a traces session keeps its own master and its own socket, not the one in the config', async () => {
+    const fixture = certFixture('traces')
+    try {
+      const {spawn, calls} = tracesSpawn(() => ({}))
+      let socket = ''
+      await withRemoteSession(
+        spawn,
+        async session => {
+          socket = session.controlPath
+          await runRemote(HOST, 'one', {spawn, session})
+        },
+        {access: fixture.access, command: 'traces sender list'},
+      )
+      const resolved = effective(calls[0]?.argv ?? [], config)
+      expect(resolved.controlmaster).toBe('auto')
+      expect(resolved.controlpath).toBe(socket)
+      expect(resolved.controlpersist).toBe('30')
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('every step of the disposable-host driver resolves to no master and no socket', () => {
+    const target = {
+      host: '203.0.113.7',
+      hostType: 'umami',
+      loginUser: 'root',
+      bootstrapUser: 'root',
+      knownHostsFile: '/work/kh',
+    } as const
+    const files = {keyFile: '/work/k/id', certFile: '/work/k/id-cert.pub'}
+    for (const step of [...planStatus(target, files), ...planOperatorForward(target, files)]) {
+      const resolved = effective(step.argv, config)
+      expect(resolved.controlmaster).toBe('false')
+      expect(resolved.controlpath).toBeUndefined()
     }
   })
 })

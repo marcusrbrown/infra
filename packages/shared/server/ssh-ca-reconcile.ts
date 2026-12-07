@@ -1,7 +1,14 @@
 import type {StatusHostType} from './status-script'
 
 import {buildWorkspaceProbeScript} from './gateway-workspace-probe'
-import {CA_PUBLIC_KEY_PATH, interpretCaTrustResult, isCaKeyLine, renderCaTrustScript} from './ssh-ca-trust'
+import {
+  CA_PUBLIC_KEY_PATH,
+  CA_TRUST_DROPIN_PATH,
+  interpretCaTrustResult,
+  isCaKeyLine,
+  PENDING_PATH,
+  renderCaTrustScript,
+} from './ssh-ca-trust'
 
 /**
  * Puts a host on certificate trust, and keeps it there. Provisioning, every app's deploy and the cutover tool call
@@ -12,9 +19,11 @@ import {CA_PUBLIC_KEY_PATH, interpretCaTrustResult, isCaKeyLine, renderCaTrustSc
  *   endpoint does not give (store down, not yet configured, an answer that is not one key line) means the run is
  *   `skipped` before any SSH: a deploy never stops because the store is away, and a host is never given a key nobody
  *   read.
- * - `mode: 'install'` runs the script. `mode: 'reconcile'` (a deploy) first asks whether the host already trusts the CA
- *   and skips a host that does not: the first install is an explicit operator step, and a deploy only keeps an
- *   installed drop-in current.
+ * - `mode: 'install'` runs the script. `mode: 'reconcile'` (a deploy) first reads three facts from the host: the CA key
+ *   file, the sshd drop-in and the pending marker. A host with none of them is not installed, and a deploy leaves it
+ *   alone: the first install is an explicit operator step. Any one of them means an install began, so the deploy runs
+ *   the script, which finishes a half install (a key without its drop-in, or the reverse) and recovers a failed one
+ *   (the pending marker makes it validate and reload even when every file already matches).
  * - The script only adds trust. It never touches `authorized_keys`, so the CI deploy key and the vault kit key keep
  *   working through every run.
  * - Every remote answer needs exit 0 and a recognised sentinel. Anything else is a failure, never a pass.
@@ -68,9 +77,37 @@ export interface EnsureCaTrustOptions {
 export type CaTrustResult =
   {status: 'applied' | 'unchanged'} | {status: 'skipped'; reason: 'not-installed' | 'ca-unavailable'}
 
-const PRESENT = 'INFRA_CA_PRESENT'
-const ABSENT = 'INFRA_CA_ABSENT'
-const PROBE_SCRIPT = `if [ -e ${CA_PUBLIC_KEY_PATH} ]; then echo ${PRESENT}; else echo ${ABSENT}; fi\n`
+const PROBE_DONE = 'INFRA_CA_PROBE_DONE'
+const PROBE_FACTS = ['KEY', 'DROPIN', 'PENDING'] as const
+type ProbeFact = (typeof PROBE_FACTS)[number]
+const PROBE_PATHS: Record<ProbeFact, string> = {
+  KEY: CA_PUBLIC_KEY_PATH,
+  DROPIN: CA_TRUST_DROPIN_PATH,
+  PENDING: PENDING_PATH,
+}
+/** Reads three paths and writes nothing. */
+const PROBE_SCRIPT = `${PROBE_FACTS.map(
+  fact => `if [ -e ${PROBE_PATHS[fact]} ]; then echo INFRA_CA_${fact}_PRESENT; else echo INFRA_CA_${fact}_ABSENT; fi`,
+).join('\n')}\necho ${PROBE_DONE}\n`
+
+type ProbeResult = Record<ProbeFact, boolean>
+
+/** Exit 0, the end sentinel and exactly one answer for each path, or `undefined`: a partial answer is never an answer. */
+function parseProbe(answer: {exitCode: number; stdout: string}): ProbeResult | undefined {
+  const lines = answer.stdout
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean)
+  if (answer.exitCode !== 0 || lines.at(-1) !== PROBE_DONE) return undefined
+  const result: Partial<ProbeResult> = {}
+  for (const fact of PROBE_FACTS) {
+    const present = lines.includes(`INFRA_CA_${fact}_PRESENT`)
+    const absent = lines.includes(`INFRA_CA_${fact}_ABSENT`)
+    if (present === absent) return undefined
+    result[fact] = present
+  }
+  return result as ProbeResult
+}
 
 const REMEDIATION: Record<string, string> = {
   'sshd-invalid': 'sshd rejected the new config; the files were put back (see <file>.rejected on the host)',
@@ -101,15 +138,22 @@ export async function ensureCaTrust(options: EnsureCaTrustOptions): Promise<CaTr
 
   if (options.mode === 'reconcile') {
     const probe = await run('sh -s', PROBE_SCRIPT)
-    const lines = new Set(probe.stdout.split('\n').map(line => line.trim()))
-    if (probe.exitCode !== 0 || (!lines.has(PRESENT) && !lines.has(ABSENT))) {
+    const facts = parseProbe(probe)
+    if (facts === undefined) {
       throw new Error(
-        `${label}: the host did not say whether it trusts the CA (exit ${probe.exitCode}). Nothing was changed.`,
+        `${label}: the host did not say what it has installed (exit ${probe.exitCode}). Nothing was changed.`,
       )
     }
-    if (!lines.has(PRESENT)) {
+    if (!facts.KEY && !facts.DROPIN && !facts.PENDING) {
       log(`${label}: not installed on this host, so the deploy leaves it alone. Install it with the cutover tool.`)
       return {status: 'skipped', reason: 'not-installed'}
+    }
+    if (facts.PENDING) {
+      log(`${label}: an earlier install left its pending marker; running the script to recover it.`)
+    } else if (facts.KEY !== facts.DROPIN) {
+      log(
+        `${label}: half installed (${facts.KEY ? 'the CA key without the sshd drop-in' : 'the sshd drop-in without the CA key'}); running the script to repair it with the store's key.`,
+      )
     }
   }
 

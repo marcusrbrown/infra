@@ -2911,7 +2911,7 @@ describe('CA trust reconcile', () => {
   it('for a host that trusts the CA, runs the trust script last, as root, and prints UNCHANGED', async () => {
     const {spawnFn, calls} = makeFakeSpawn([
       ...makeHappyPathResponses(),
-      makeSpawnResult('INFRA_CA_PRESENT\n'),
+      makeSpawnResult('INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'),
       makeSpawnResult('INFRA_CA_TRUST_UNCHANGED\n'),
     ])
     const warnings: string[] = []
@@ -2933,7 +2933,10 @@ describe('CA trust reconcile', () => {
   })
 
   it('skips a host that does not trust the CA yet, after one probe', async () => {
-    const {spawnFn, calls} = makeFakeSpawn([...makeHappyPathResponses(), makeSpawnResult('INFRA_CA_ABSENT\n')])
+    const {spawnFn, calls} = makeFakeSpawn([
+      ...makeHappyPathResponses(),
+      makeSpawnResult('INFRA_CA_KEY_ABSENT\nINFRA_CA_DROPIN_ABSENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'),
+    ])
     await deploy({...baseOpts, spawn: spawnFn, caTrust: {fetch: caFetch}})
     expect(trustCalls(calls)).toHaveLength(1)
   })
@@ -2947,7 +2950,7 @@ describe('CA trust reconcile', () => {
   it('fails the deploy when the script reports a failure', async () => {
     const {spawnFn} = makeFakeSpawn([
       ...makeHappyPathResponses(),
-      makeSpawnResult('INFRA_CA_PRESENT\n'),
+      makeSpawnResult('INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'),
       makeSpawnResult('INFRA_SSHD_INVALID\n', '', 1),
     ])
     await expect(deploy({...baseOpts, spawn: spawnFn, caTrust: {fetch: caFetch}})).rejects.toThrow('sshd-invalid')
@@ -2962,7 +2965,9 @@ describe('a certificate run', () => {
     try {
       const {spawnFn, calls} = makeFakeSpawn([
         ...makeHappyPathResponses(),
-        makeSpawnResult('INFRA_CA_PRESENT\n'),
+        makeSpawnResult(
+          'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+        ),
         makeSpawnResult('INFRA_CA_TRUST_UNCHANGED\n'),
       ])
       await deploy({...baseOpts, spawn: spawnFn, caTrust: {fetch: caFetch}, sshCertDir: cert.dir})

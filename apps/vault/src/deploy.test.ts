@@ -729,7 +729,10 @@ describe('deploy: CA trust reconcile', () => {
 
   it('reads the key from the store being deployed, and for a host that trusts the CA runs the script last as root', async () => {
     const {trust, fetched, h, error} = await deployWithTrust(
-      ['INFRA_CA_PRESENT\n', 'INFRA_CA_TRUST_UNCHANGED\n'],
+      [
+        'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+        'INFRA_CA_TRUST_UNCHANGED\n',
+      ],
       async () => new Response(CA_KEY),
     )
     expect(error).toBeUndefined()
@@ -745,7 +748,10 @@ describe('deploy: CA trust reconcile', () => {
 
   it('reuses the deploy session and its control socket for the reconcile, after the public-route check', async () => {
     const {trust, h, all, timeline, error} = await deployWithTrust(
-      ['INFRA_CA_PRESENT\n', 'INFRA_CA_TRUST_UNCHANGED\n'],
+      [
+        'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+        'INFRA_CA_TRUST_UNCHANGED\n',
+      ],
       async () => new Response(CA_KEY),
     )
     expect(error).toBeUndefined()
@@ -760,7 +766,10 @@ describe('deploy: CA trust reconcile', () => {
   })
 
   it('skips a host that does not trust the CA yet', async () => {
-    const {trust, error} = await deployWithTrust(['INFRA_CA_ABSENT\n'], async () => new Response(CA_KEY))
+    const {trust, error} = await deployWithTrust(
+      ['INFRA_CA_KEY_ABSENT\nINFRA_CA_DROPIN_ABSENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'],
+      async () => new Response(CA_KEY),
+    )
     expect(error).toBeUndefined()
     expect(trust).toHaveLength(1)
   })
@@ -773,7 +782,10 @@ describe('deploy: CA trust reconcile', () => {
 
   it('fails the run when the script reports a failure', async () => {
     const {error} = await deployWithTrust(
-      ['INFRA_CA_PRESENT\n', 'INFRA_SSHD_INVALID\n'],
+      [
+        'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+        'INFRA_SSHD_INVALID\n',
+      ],
       async () => new Response(CA_KEY),
     )
     expect(error instanceof Error ? error.message : '').toContain('CA trust (vault) failed')

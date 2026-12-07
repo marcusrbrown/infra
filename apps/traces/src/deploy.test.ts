@@ -7102,9 +7102,15 @@ describe('CA trust reconcile', () => {
   })
 
   it('for a host that trusts the CA, runs the trust script after the route is final, as root, and prints UNCHANGED', async () => {
-    const {trust, logs, result} = await withTrust(['INFRA_CA_PRESENT\n', 'INFRA_CA_TRUST_UNCHANGED\n'], {
-      fetch: caFetch,
-    })
+    const {trust, logs, result} = await withTrust(
+      [
+        'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+        'INFRA_CA_TRUST_UNCHANGED\n',
+      ],
+      {
+        fetch: caFetch,
+      },
+    )
     expect(result?.ingest).toBe('open')
     expect(trust).toHaveLength(2)
     expect(trust[1]?.argv).toContain(`root@${baseEnv().TRACES_HOST}`)
@@ -7114,7 +7120,10 @@ describe('CA trust reconcile', () => {
   })
 
   it('skips a host that does not trust the CA yet', async () => {
-    const {trust, result} = await withTrust(['INFRA_CA_ABSENT\n'], {fetch: caFetch})
+    const {trust, result} = await withTrust(
+      ['INFRA_CA_KEY_ABSENT\nINFRA_CA_DROPIN_ABSENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'],
+      {fetch: caFetch},
+    )
     expect(result?.ingest).toBe('open')
     expect(trust).toHaveLength(1)
   })
@@ -7126,7 +7135,13 @@ describe('CA trust reconcile', () => {
   })
 
   it('fails the run when the script reports a failure, with the route already final', async () => {
-    const {error} = await withTrust(['INFRA_CA_PRESENT\n', 'INFRA_SSHD_INVALID\n'], {fetch: caFetch})
+    const {error} = await withTrust(
+      [
+        'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+        'INFRA_SSHD_INVALID\n',
+      ],
+      {fetch: caFetch},
+    )
     expect(error instanceof Error ? error.message : '').toContain('CA trust (traces) failed')
   })
 })

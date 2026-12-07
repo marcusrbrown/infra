@@ -1799,7 +1799,10 @@ describe('CA trust reconcile', () => {
   })
 
   it('for a host that trusts the CA, runs the trust script last, over the deploy connection, and prints UNCHANGED', async () => {
-    const {spawnFn, calls} = trustSpawn(['INFRA_CA_PRESENT\n', 'INFRA_CA_TRUST_UNCHANGED\n'])
+    const {spawnFn, calls} = trustSpawn([
+      'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+      'INFRA_CA_TRUST_UNCHANGED\n',
+    ])
     const warnings: string[] = []
     const original = console.warn
     console.warn = (...args: unknown[]) => warnings.push(args.join(' '))
@@ -1825,7 +1828,9 @@ describe('CA trust reconcile', () => {
   })
 
   it('skips a host that does not trust the CA yet, after one probe', async () => {
-    const {spawnFn, calls} = trustSpawn(['INFRA_CA_ABSENT\n'])
+    const {spawnFn, calls} = trustSpawn([
+      'INFRA_CA_KEY_ABSENT\nINFRA_CA_DROPIN_ABSENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+    ])
     await deploy({
       env: VALID_ENV,
       spawn: spawnFn,
@@ -1849,7 +1854,10 @@ describe('CA trust reconcile', () => {
   })
 
   it('fails the deploy, after the app is up, when the script reports a failure', async () => {
-    const {spawnFn} = trustSpawn(['INFRA_CA_PRESENT\n', 'INFRA_SSHD_INVALID\n'])
+    const {spawnFn} = trustSpawn([
+      'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+      'INFRA_SSHD_INVALID\n',
+    ])
     await expect(
       deploy({env: VALID_ENV, spawn: spawnFn, resolve: resolvesOk, fetch: fetchHeartbeatOk, caTrust: {fetch: caFetch}}),
     ).rejects.toThrow('CA trust (umami) failed')

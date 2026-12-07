@@ -13181,7 +13181,13 @@ describe('main: CA trust reconcile', () => {
   })
 
   test('for a host that trusts the CA, runs the trust script last as root, with the workspace probe, and never touches authorized_keys', async () => {
-    const {calls, trust} = await run(['INFRA_CA_PRESENT\n', 'INFRA_CA_TRUST_UNCHANGED\n'], {fetch: caFetch})
+    const {calls, trust} = await run(
+      [
+        'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+        'INFRA_CA_TRUST_UNCHANGED\n',
+      ],
+      {fetch: caFetch},
+    )
     expect(trust).toHaveLength(2)
     expect(trust[1]?.cmd.some(arg => arg.startsWith('root@'))).toBe(true)
     const script = (trust[1]?.result as {stdinData?: string}).stdinData ?? ''
@@ -13192,7 +13198,13 @@ describe('main: CA trust reconcile', () => {
   })
 
   test('skips a host that does not trust the CA yet', async () => {
-    expect((await run(['INFRA_CA_ABSENT\n'], {fetch: caFetch})).trust).toHaveLength(1)
+    expect(
+      (
+        await run(['INFRA_CA_KEY_ABSENT\nINFRA_CA_DROPIN_ABSENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'], {
+          fetch: caFetch,
+        })
+      ).trust,
+    ).toHaveLength(1)
   })
 
   test('never stops a deploy because the store gave no key', async () => {
@@ -13201,9 +13213,15 @@ describe('main: CA trust reconcile', () => {
   })
 
   test('fails the deploy when the script reports a failure', async () => {
-    await expect(run(['INFRA_CA_PRESENT\n', 'INFRA_SSHD_INVALID\n'], {fetch: caFetch})).rejects.toThrow(
-      'CA trust (gateway) failed',
-    )
+    await expect(
+      run(
+        [
+          'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+          'INFRA_SSHD_INVALID\n',
+        ],
+        {fetch: caFetch},
+      ),
+    ).rejects.toThrow('CA trust (gateway) failed')
   })
 })
 

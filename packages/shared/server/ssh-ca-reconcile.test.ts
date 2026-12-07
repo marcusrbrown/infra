@@ -2,8 +2,6 @@ import {describe, expect, it} from 'bun:test'
 
 import {buildWorkspaceProbeScript} from './gateway-workspace-probe'
 import {
-  caTrustHandoff,
-  collectRun,
   ensureCaTrust,
   fetchCaPublicKey,
   SSH_CA_PUBLIC_KEY_URL,
@@ -151,23 +149,93 @@ describe('ensureCaTrust: install', () => {
   })
 })
 
+const probe = (key: boolean, dropin: boolean, pending: boolean, done = true): string =>
+  `${[
+    `INFRA_CA_KEY_${key ? 'PRESENT' : 'ABSENT'}`,
+    `INFRA_CA_DROPIN_${dropin ? 'PRESENT' : 'ABSENT'}`,
+    `INFRA_CA_PENDING_${pending ? 'PRESENT' : 'ABSENT'}`,
+    ...(done ? ['INFRA_CA_PROBE_DONE'] : []),
+  ].join('\n')}\n`
+
 describe('ensureCaTrust: reconcile (a deploy)', () => {
-  it('leaves a host that does not trust the CA alone', async () => {
-    const h = harness([{stdout: 'INFRA_CA_ABSENT\n'}], {mode: 'reconcile'})
+  it('probes the CA key, the sshd drop-in and the pending marker, and changes nothing while probing', async () => {
+    const h = harness([{stdout: probe(false, false, false)}], {mode: 'reconcile'})
+    await ensureCaTrust(h.options)
+    const script = h.calls[0]?.stdin ?? ''
+    expect(script).toContain('/etc/ssh/infra-ca.pub')
+    expect(script).toContain('/etc/ssh/sshd_config.d/00-infra-ca-trust.conf')
+    expect(script).toContain('/etc/ssh/.infra-ca-trust.pending')
+    expect(script).not.toMatch(/\b(rm|mv|cp|tee|chmod|systemctl|sed -i)\b|>>?\s*\//)
+  })
+
+  it('neither file and no pending marker: not installed, so the deploy leaves the host alone', async () => {
+    const h = harness([{stdout: probe(false, false, false)}], {mode: 'reconcile'})
     expect(await ensureCaTrust(h.options)).toEqual({status: 'skipped', reason: 'not-installed'})
     expect(h.calls).toHaveLength(1)
-    expect(h.calls[0]?.stdin).not.toContain('TrustedUserCAKeys')
+    expect(h.logs.join('\n')).toContain('not installed')
   })
 
-  it('updates a host that already trusts the CA', async () => {
-    const h = harness([{stdout: 'INFRA_CA_PRESENT\n'}, {stdout: 'INFRA_CA_TRUST_UNCHANGED\n'}], {mode: 'reconcile'})
+  it('key and drop-in both present: reconciles', async () => {
+    const h = harness([{stdout: probe(true, true, false)}, {stdout: 'INFRA_CA_TRUST_UNCHANGED\n'}], {mode: 'reconcile'})
     expect(await ensureCaTrust(h.options)).toEqual({status: 'unchanged'})
     expect(h.calls.map(call => call.command)).toEqual(['sh -s', 'sh -s'])
+    expect(h.calls[1]?.stdin).toContain('TrustedUserCAKeys')
   })
 
-  it('asks the probe before the store key matters to the host, and fetches the key first', async () => {
+  it('the drop-in without the key is a half install: repairs it by applying with the store key, and says so', async () => {
+    const h = harness([{stdout: probe(false, true, false)}, {stdout: 'INFRA_CA_TRUST_APPLIED\n'}], {mode: 'reconcile'})
+    expect(await ensureCaTrust(h.options)).toEqual({status: 'applied'})
+    expect(h.calls).toHaveLength(2)
+    expect(h.calls[1]?.stdin).toContain(CA_KEY)
+    expect(h.logs.join('\n')).toContain('repair')
+  })
+
+  it('the key without the drop-in is also a half install: repaired the same way', async () => {
+    const h = harness([{stdout: probe(true, false, false)}, {stdout: 'INFRA_CA_TRUST_APPLIED\n'}], {mode: 'reconcile'})
+    expect(await ensureCaTrust(h.options)).toEqual({status: 'applied'})
+    expect(h.logs.join('\n')).toContain('repair')
+  })
+
+  it('a pending marker with nothing else: a failed install left it, so the trust script recovers it', async () => {
+    const h = harness([{stdout: probe(false, false, true)}, {stdout: 'INFRA_CA_TRUST_APPLIED\n'}], {mode: 'reconcile'})
+    expect(await ensureCaTrust(h.options)).toEqual({status: 'applied'})
+    expect(h.calls).toHaveLength(2)
+    expect(h.logs.join('\n')).toContain('pending')
+  })
+
+  it('a pending marker on an installed host: the script recovers it, and a failed recovery fails the run', async () => {
+    const ok = harness([{stdout: probe(true, true, true)}, {stdout: 'INFRA_CA_TRUST_APPLIED\n'}], {mode: 'reconcile'})
+    expect(await ensureCaTrust(ok.options)).toEqual({status: 'applied'})
+    const bad = harness([{stdout: probe(true, true, true)}, {exitCode: 1, stdout: 'INFRA_SSHD_RELOAD_FAILED\n'}], {
+      mode: 'reconcile',
+    })
+    await expect(ensureCaTrust(bad.options)).rejects.toThrow('reload-failed')
+  })
+
+  it.each([
+    ['ssh failing', {exitCode: 255, stdout: ''}],
+    ['no answer', {exitCode: 0, stdout: ''}],
+    ['the old one-word answer', {exitCode: 0, stdout: 'INFRA_CA_PRESENT\n'}],
+    ['a good answer with the wrong exit', {exitCode: 1, stdout: probe(true, true, false)}],
+    ['an answer cut off before its end sentinel', {exitCode: 0, stdout: probe(true, true, false, false)}],
+    ['no pending line', {exitCode: 0, stdout: 'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PROBE_DONE\n'}],
+    [
+      'a contradictory line',
+      {
+        exitCode: 0,
+        stdout:
+          'INFRA_CA_KEY_PRESENT\nINFRA_CA_KEY_ABSENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+      },
+    ],
+  ])('fails closed when the probe gives %s, before anything changes', async (_name, answer) => {
+    const h = harness([answer], {mode: 'reconcile'})
+    await expect(ensureCaTrust(h.options)).rejects.toThrow('did not say')
+    expect(h.calls).toHaveLength(1)
+  })
+
+  it('fetches the key before it asks the host anything', async () => {
     const order: string[] = []
-    const h = harness([{stdout: 'INFRA_CA_PRESENT\n'}, {stdout: 'INFRA_CA_TRUST_APPLIED\n'}], {
+    const h = harness([{stdout: probe(true, true, false)}, {stdout: 'INFRA_CA_TRUST_APPLIED\n'}], {
       mode: 'reconcile',
       fetch: async () => {
         order.push('fetch')
@@ -183,65 +251,9 @@ describe('ensureCaTrust: reconcile (a deploy)', () => {
     expect(order).toEqual(['fetch', 'run', 'run'])
   })
 
-  it.each([
-    ['ssh failing', {exitCode: 255, stdout: ''}],
-    ['no answer', {exitCode: 0, stdout: ''}],
-    ['an unknown answer', {exitCode: 0, stdout: 'INFRA_CA_MAYBE\n'}],
-    ['a good answer with the wrong exit', {exitCode: 1, stdout: 'INFRA_CA_PRESENT\n'}],
-  ])('fails closed when the probe gives %s, before anything changes', async (_name, answer) => {
-    const h = harness([answer], {mode: 'reconcile'})
-    await expect(ensureCaTrust(h.options)).rejects.toThrow('did not say whether')
-    expect(h.calls).toHaveLength(1)
-  })
-
   it('makes no SSH call when the store gives no key', async () => {
     const h = harness([], {mode: 'reconcile', fetch: keyFetch('', 500)})
     expect(await ensureCaTrust(h.options)).toEqual({status: 'skipped', reason: 'ca-unavailable'})
     expect(h.calls).toHaveLength(0)
-  })
-})
-
-describe('collectRun', () => {
-  const stream = (text: string): ReadableStream<Uint8Array> =>
-    new ReadableStream({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode(text))
-        controller.close()
-      },
-    })
-
-  it('writes stdin, closes it, and returns the exit code and stdout', async () => {
-    const written: Uint8Array[] = []
-    let ended = false
-    const result = await collectRun(
-      {
-        stdout: stream('INFRA_CA_TRUST_UNCHANGED\n'),
-        stderr: stream('noise'),
-        stdin: {
-          write: data => written.push(data),
-          end: () => {
-            ended = true
-          },
-        },
-        exited: Promise.resolve(0),
-      },
-      'the script',
-    )
-    expect(result).toEqual({exitCode: 0, stdout: 'INFRA_CA_TRUST_UNCHANGED\n'})
-    expect(new TextDecoder().decode(written[0])).toBe('the script')
-    expect(ended).toBe(true)
-  })
-
-  it('refuses a child with no stdin pipe', async () => {
-    await expect(collectRun({stdout: stream(''), exited: Promise.resolve(0)}, 'x')).rejects.toThrow('no stdin pipe')
-  })
-})
-
-describe('caTrustHandoff', () => {
-  it('names the app and the runbook step, and runs nothing', () => {
-    const line = caTrustHandoff('umami')
-    expect(line).toContain('--app umami')
-    expect(line).toContain('--plan')
-    expect(line).toContain('docs/runbooks/cert-ssh-cutover.md')
   })
 })

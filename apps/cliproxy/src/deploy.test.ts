@@ -2201,7 +2201,13 @@ describe('deploy: CA trust reconcile', () => {
   })
 
   test('for a host that trusts the CA, runs the trust script last over the shared control socket, and never touches authorized_keys', async () => {
-    const calls = await run(['INFRA_CA_PRESENT\n', 'INFRA_CA_TRUST_UNCHANGED\n'], {fetch: caFetch})
+    const calls = await run(
+      [
+        'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+        'INFRA_CA_TRUST_UNCHANGED\n',
+      ],
+      {fetch: caFetch},
+    )
     const trust = trustCalls(calls)
     expect(trust).toHaveLength(2)
     expect(trust[1]?.stdin).toContain('TrustedUserCAKeys')
@@ -2212,7 +2218,13 @@ describe('deploy: CA trust reconcile', () => {
   })
 
   test('skips a host that does not trust the CA yet', async () => {
-    expect(trustCalls(await run(['INFRA_CA_ABSENT\n'], {fetch: caFetch}))).toHaveLength(1)
+    expect(
+      trustCalls(
+        await run(['INFRA_CA_KEY_ABSENT\nINFRA_CA_DROPIN_ABSENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'], {
+          fetch: caFetch,
+        }),
+      ),
+    ).toHaveLength(1)
   })
 
   test('never stops a deploy because the store gave no key', async () => {
@@ -2220,9 +2232,15 @@ describe('deploy: CA trust reconcile', () => {
   })
 
   test('fails the deploy when the script reports a failure', async () => {
-    await expect(run(['INFRA_CA_PRESENT\n', 'INFRA_SSHD_INVALID\n'], {fetch: caFetch})).rejects.toThrow(
-      'CA trust (cliproxy) failed',
-    )
+    await expect(
+      run(
+        [
+          'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+          'INFRA_SSHD_INVALID\n',
+        ],
+        {fetch: caFetch},
+      ),
+    ).rejects.toThrow('CA trust (cliproxy) failed')
   })
 })
 

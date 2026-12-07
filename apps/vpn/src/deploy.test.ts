@@ -1910,9 +1910,15 @@ describe('deploy: CA trust reconcile', () => {
   })
 
   it('for a box that trusts the CA, runs the trust script last as ubuntu through sudo, with ubuntu in the principals', async () => {
-    const calls = await deployWithTrust([{stdout: 'INFRA_CA_PRESENT\n'}, {stdout: 'INFRA_CA_TRUST_UNCHANGED\n'}], {
-      fetch: caFetch,
-    })
+    const calls = await deployWithTrust(
+      [
+        {stdout: 'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'},
+        {stdout: 'INFRA_CA_TRUST_UNCHANGED\n'},
+      ],
+      {
+        fetch: caFetch,
+      },
+    )
     const trust = trustCalls(calls)
     expect(trust).toHaveLength(2)
     expect(trust[0]?.cmd.at(-1)).toBe('sh -s')
@@ -1924,7 +1930,14 @@ describe('deploy: CA trust reconcile', () => {
   })
 
   it('skips a box that does not trust the CA yet', async () => {
-    expect(trustCalls(await deployWithTrust([{stdout: 'INFRA_CA_ABSENT\n'}], {fetch: caFetch}))).toHaveLength(1)
+    expect(
+      trustCalls(
+        await deployWithTrust(
+          [{stdout: 'INFRA_CA_KEY_ABSENT\nINFRA_CA_DROPIN_ABSENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'}],
+          {fetch: caFetch},
+        ),
+      ),
+    ).toHaveLength(1)
   })
 
   it('never stops a deploy because the store gave no key', async () => {
@@ -1934,9 +1947,15 @@ describe('deploy: CA trust reconcile', () => {
 
   it('fails the deploy when the script reports a failure', async () => {
     await expect(
-      deployWithTrust([{stdout: 'INFRA_CA_PRESENT\n'}, {stdout: 'INFRA_SSHD_INVALID\n', exitCode: 1}], {
-        fetch: caFetch,
-      }),
+      deployWithTrust(
+        [
+          {stdout: 'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'},
+          {stdout: 'INFRA_SSHD_INVALID\n', exitCode: 1},
+        ],
+        {
+          fetch: caFetch,
+        },
+      ),
     ).rejects.toThrow('sshd-invalid')
   })
 })

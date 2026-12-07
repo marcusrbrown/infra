@@ -1143,45 +1143,80 @@ describe('the logins script and parser', () => {
 })
 
 describe('logins: proof that a deploy authenticated with a certificate', () => {
-  const other = CERT_LOGIN.replace(TEST_FINGERPRINT, `SHA256:${'D'.repeat(43)}`)
+  const SERIAL = '424242'
+  const login = (serial: string, fingerprint: string, id = 'infra-operator-op') =>
+    `Accepted publickey for root from 203.0.113.5 port 50022 ssh2: ED25519-CERT ${fingerprint} ID ${id} (serial ${serial}) CA ED25519 SHA256:${'C'.repeat(43)}`
+  const deploy = login(SERIAL, `SHA256:${'D'.repeat(43)}`)
+  const own = CERT_LOGIN
+  const otherCert = login('777', `SHA256:${'E'.repeat(43)}`)
+  const sameIdOtherSerial = login('424243', `SHA256:${'F'.repeat(43)}`)
   const staticLogin = `Accepted publickey for root from 198.51.100.4 port 5 ssh2: ED25519 SHA256:${'S'.repeat(43)}`
   const answer =
     (...lines: string[]) =>
-    () => ({exitCode: 0, stdout: `${lines.map(line => `INFRA_LOGIN ${line}`).join('\n')}\nINFRA_LOGINS_DONE\n`})
+    () => ({
+      exitCode: 0,
+      stdout: `${lines.map(line => `INFRA_LOGIN ${line}`).join('\n')}\nINFRA_LOGINS_DONE\n`,
+    })
+  const run = (h: ReturnType<typeof harness>, serial = SERIAL) =>
+    checkLogins('umami', 'h.example.test', 10, serial, h.deps, h.print)
 
-  it('passes when another certificate logged in and no static key did, leaving out its own login', async () => {
-    const h = harness({answers: answer(CERT_LOGIN, other)})
-    expect(await checkLogins('umami', 'h.example.test', 10, h.deps, h.print)).toBe(true)
+  it('passes when the host saw a login of exactly that certificate, and prints what it matched', async () => {
+    const h = harness({answers: answer(own, deploy, otherCert)})
+    expect(await run(h)).toBe(true)
     const text = h.printed.join('\n')
-    expect(text).toContain('ED25519-CERT')
-    expect(text).toContain('infra-operator')
+    expect(text).toContain(`serial ${SERIAL}`)
+    expect(text).toContain('infra-operator-op')
     expect(h.opens[0]?.forceCertificate).toBe(true)
     expect(cleanups.count).toBe(1)
   })
 
-  it('fails when a static key logged in during the window', async () => {
-    const h = harness({answers: answer(CERT_LOGIN, other, staticLogin)})
-    expect(await checkLogins('umami', 'h.example.test', 10, h.deps, h.print)).toBe(false)
-    expect(h.printed.join('\n')).toContain('static key')
+  it('fails when only other certificates logged in, and lists the serials it did see', async () => {
+    const h = harness({answers: answer(own, otherCert, sameIdOtherSerial)})
+    expect(await run(h)).toBe(false)
+    const text = h.printed.join('\n')
+    expect(text).toContain('FAIL')
+    expect(text).toContain(`serial ${SERIAL}`)
+    expect(text).toContain('777')
+    expect(text).toContain('424243')
   })
 
-  it('fails when no certificate other than its own logged in: there is no proof the deploy used one', async () => {
-    const h = harness({answers: answer(CERT_LOGIN)})
-    expect(await checkLogins('umami', 'h.example.test', 10, h.deps, h.print)).toBe(false)
+  it('fails when a login of a different certificate carries the same key ID but another serial', async () => {
+    const h = harness({answers: answer(sameIdOtherSerial)})
+    expect(await run(h)).toBe(false)
+  })
+
+  it("fails when the serial is this command's own certificate, which proves nothing about the deploy", async () => {
+    const h = harness({answers: answer(own)})
+    expect(await run(h, '7')).toBe(false)
+    expect(h.printed.join('\n')).toContain('this command')
+  })
+
+  it('fails when a static key logged in during the window, even with a match', async () => {
+    const h = harness({answers: answer(deploy, staticLogin)})
+    expect(await run(h)).toBe(false)
+    expect(h.printed.join('\n')).toContain('static key')
   })
 
   it('fails closed on an answer it cannot read', async () => {
     const h = harness({answers: () => ({exitCode: 255})})
-    expect(await checkLogins('umami', 'h.example.test', 10, h.deps, h.print)).toBe(false)
+    expect(await run(h)).toBe(false)
   })
 
-  it('is reached as `logins --minutes N`, and --plan runs nothing', async () => {
+  it('is reached as `logins --serial N`: --serial is required and must be digits, and --plan runs nothing', async () => {
     const h = harness()
-    expect(await main(['logins', '--app', 'umami', '--host', 'h.example.test', '--plan'], h.deps, h.print)).toBe(true)
+    const base = ['logins', '--app', 'umami', '--host', 'h.example.test']
+    expect(await main([...base, '--serial', SERIAL, '--plan'], h.deps, h.print)).toBe(true)
     expect(h.calls).toHaveLength(0)
-    await expect(
-      main(['logins', '--app', 'umami', '--host', 'h.example.test', '--minutes', 'x'], h.deps, h.print),
-    ).rejects.toThrow('--minutes')
+    await expect(main([...base, '--minutes', '10'], h.deps, h.print)).rejects.toThrow('--serial')
+    await expect(main([...base, '--serial', 'abc'], h.deps, h.print)).rejects.toThrow('--serial')
+    await expect(main([...base, '--serial', SERIAL, '--minutes', 'x'], h.deps, h.print)).rejects.toThrow('--minutes')
+  })
+
+  it('works through the real argument path', async () => {
+    const h = harness({answers: answer(deploy)})
+    expect(
+      await main(['logins', '--app', 'umami', '--host', 'h.example.test', '--serial', SERIAL], h.deps, h.print),
+    ).toBe(true)
   })
 })
 

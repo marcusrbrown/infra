@@ -892,12 +892,15 @@ async function defaultFingerprint(exec: Exec, publicKeyFile: string): Promise<st
 
 /**
  * Step 4's second proof: after a `--local` deploy, the host's journal names how every login in the window
- * authenticated. Passes when at least one certificate other than this command's own logged in and no plain key did.
+ * authenticated. The deploy printed the serial of the certificate it used; this passes only when a login of exactly that
+ * serial is in the journal and no plain key logged in. A login of any other certificate (this command's own included)
+ * proves nothing about the deploy.
  */
 export async function checkLogins(
   app: CertApp,
   host: string,
   minutes: number,
+  serial: string,
   deps: CutoverDeps,
   print: (line: string) => void,
 ): Promise<boolean> {
@@ -917,21 +920,31 @@ export async function checkLogins(
     const mine = parsed.logins.filter(login => login.user === user)
     const staticLogins = mine.filter(login => !login.certificate)
     const certificates = mine.filter(login => login.certificate && login.fingerprint !== own)
+    const matched = certificates.filter(login => login.serial === serial)
     print(`Accepted public-key logins for ${user} in the last ${minutes} minute(s), this command's own left out:`)
     for (const login of [...staticLogins, ...certificates]) {
       print(
         `  ${login.certificate ? 'certificate' : 'STATIC KEY '}  ${login.type} ${login.fingerprint}${login.id === undefined ? '' : ` ID ${login.id} serial ${login.serial ?? '?'}`}  from ${login.from}`,
       )
     }
+    if (mine.some(login => login.certificate && login.fingerprint === own && login.serial === serial)) {
+      print(`FAIL serial ${serial} is this command's own certificate, which proves nothing about the deploy.`)
+      return false
+    }
     if (staticLogins.length > 0) {
       print('FAIL a static key logged in during the window. A deploy that used a certificate leaves none.')
       return false
     }
-    if (certificates.length === 0) {
-      print("FAIL no certificate login other than this command's own: nothing shows the deploy authenticated with one.")
+    if (matched.length === 0) {
+      const seen = certificates.map(login => login.serial ?? '?')
+      print(
+        `FAIL no login of the certificate with serial ${serial} in the window. Certificate serials seen: ${seen.length === 0 ? 'none' : seen.join(', ')}.`,
+      )
       return false
     }
-    print(`PASS ${certificates.length} certificate login(s) and no static key.`)
+    print(
+      `PASS ${matched.length} login(s) of the certificate with serial ${serial} (key ID ${matched[0]?.id ?? '?'}) and no static key.`,
+    )
     return true
   })
 }
@@ -1105,7 +1118,12 @@ export async function main(
     throw new Error(`Commands: ${COMMANDS.join(', ')}. See the header of this file.`)
 
   const minutes = options.minutes === undefined ? 10 : Number(options.minutes)
-  if (first === 'logins') renderLoginsScript(minutes)
+  if (first === 'logins') {
+    renderLoginsScript(minutes)
+    if (options.serial === undefined || !/^\d{1,20}$/.test(options.serial)) {
+      throw new Error('--serial is required: the serial the local deploy printed (digits only)')
+    }
+  }
 
   if (plan && ['install-trust', 'rotate-deploy-key', 'keys', 'logins'].includes(first)) {
     print(`PLAN ${first}${keysSub === '' ? '' : ` ${keysSub}`} on ${app} (${host}): runs nothing.`)
@@ -1148,7 +1166,7 @@ export async function main(
       return checkStaticRefused(app, host, deps, print, {plan})
     }
     case 'logins': {
-      return checkLogins(app, host, minutes, deps, print)
+      return checkLogins(app, host, minutes, options.serial ?? '', deps, print)
     }
     default: {
       return checkExpired(app, host, deps, print, {plan})

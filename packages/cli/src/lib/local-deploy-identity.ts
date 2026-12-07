@@ -1,3 +1,5 @@
+import {join} from 'node:path'
+
 import {SSH_CERT_DIR_ENV} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 
 import {certHostEnabled, type CertApp, type CertHostFlags} from './cert-hosts'
@@ -22,6 +24,8 @@ import {openSshAccess, type SshAccessDeps, type SshAccessOutcome} from './ssh-id
 export interface LocalDeployIdentity {
   /** Which kind of identity the run uses. */
   mode: 'static' | 'certificate'
+  /** The serial of the certificate a certificate run uses (non-secret), for matching it in the host's sshd journal. */
+  serial?: string | undefined
   /** The environment to run the deploy with: unchanged for a static identity; the issued directory for a certificate. */
   apply: (env: Record<string, string>) => Record<string, string>
   /** Removes the key and certificate. Safe to call twice. */
@@ -32,6 +36,29 @@ export interface LocalDeployIdentityDeps {
   flags?: CertHostFlags | undefined
   open?: ((app: CertApp, command: string) => Promise<SshAccessOutcome>) | undefined
   ssh?: SshAccessDeps | undefined
+  /** Reads the serial and key ID of the issued certificate. Default: `ssh-keygen -L`. */
+  describe?: ((certificateFile: string) => Promise<CertificateSummary>) | undefined
+  /** Where the one line naming the certificate goes. Default: stdout. */
+  log?: ((line: string) => void) | undefined
+}
+
+export interface CertificateSummary {
+  serial: string
+  keyId: string
+}
+
+/** The serial and key ID from `ssh-keygen -L`. Neither is secret. @throws {Error} when the output has no serial. */
+export async function describeCertificate(certificateFile: string): Promise<CertificateSummary> {
+  const child = Bun.spawn(['ssh-keygen', '-L', '-f', certificateFile], {
+    stdout: 'pipe',
+    stderr: 'ignore',
+    env: {PATH: process.env.PATH ?? '/usr/bin:/bin'},
+  })
+  const [text, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited])
+  const serial = /^\s*Serial:\s*(\d+)\s*$/m.exec(text)?.[1]
+  const keyId = /^\s*Key ID:\s*"([^"]*)"\s*$/m.exec(text)?.[1] ?? ''
+  if (exitCode !== 0 || serial === undefined) throw new Error('Could not read the serial of the issued certificate.')
+  return {serial, keyId}
 }
 
 /** Whether this host's local deploy runs on a certificate. Read before any input is validated; it opens nothing. */
@@ -69,10 +96,21 @@ export async function openLocalDeployIdentity(
   }
 
   const {directory} = access
+  let summary: CertificateSummary
+  try {
+    summary = await (deps.describe ?? describeCertificate)(join(directory, 'id-cert.pub'))
+  } catch (error) {
+    access.cleanup()
+    throw error
+  }
+  ;(deps.log ?? console.log)(
+    `Operator certificate for this run: serial ${summary.serial}, key ID ${summary.keyId}. Prove the deploy used it: bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts logins --app ${request.app} --serial ${summary.serial}`,
+  )
   const keyName = `${request.app.toUpperCase()}_SSH_KEY`
   let cleaned = false
   return {
     mode: 'certificate',
+    serial: summary.serial,
     apply: env => {
       const kept = Object.entries(env).filter(([name]) => name !== keyName && name !== 'SSH_AUTH_SOCK')
       return {...Object.fromEntries(kept), [SSH_CERT_DIR_ENV]: directory}

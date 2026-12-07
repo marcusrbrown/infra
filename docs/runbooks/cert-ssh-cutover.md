@@ -25,7 +25,7 @@ Every command takes `--app $A`, takes `--host H` (default: the app's host variab
 | `rotate-deploy-key` | 3 | New ed25519 key in a 0700 temp directory, its public half appended to `authorized_keys` beside the old key, a login with the new key alone, then `gh secret set <APP>_SSH_KEY --env <app>` with the private key on stdin. |
 | `keys list` | 5 | The login user's `authorized_keys` fingerprints. |
 | `keys retire --keep FP[,FP]` | 5 | Keeps exactly the named fingerprints and removes the rest. `--keep` may repeat and mix with commas; the full keep set prints before the host is touched. |
-| `logins [--minutes N]` | 4 | Reads the host's sshd journal for the last N minutes (default 10) and passes only if a certificate other than its own logged in and no static key did. |
+| `logins --serial N [--minutes M]` | 4 | Reads the host's sshd journal for the last M minutes (default 10). Passes only if a login of the certificate with serial N is in it and no static key logged in. N is the serial the `--local` deploy printed; a login of any other certificate, this command's own included, does not count. |
 | `static-refused` | 5 | With the workstation's own ssh-agent, ssh config and default identity files, a login is refused (`Permission denied (publickey)`). It prints what it offered. |
 | `expired` | 5 | A certificate works, then, after its 5 minutes are up, is refused. |
 
@@ -35,6 +35,7 @@ What the scripts send to the host, all of it: the `ssh-ca-trust` script on stdin
 
 - `ssh-ca-trust` only adds trust: a CA file, principals files, a sudoers rule, the `infra-status` account and an sshd drop-in. It never touches `authorized_keys`. If `sshd -t` fails or the reload fails, it puts every file back (the rejected copy is `<file>.rejected`).
 - Every deploy ends with the same script in reconcile mode, but only on a host that already trusts the CA. A host that does not is left alone, and a store that is away or sealed skips the step before any SSH. CI deploys keep using the injected deploy key throughout.
+- `rotate-deploy-key` holds the same lock on a session of its own from before the append until after `gh secret set`, so a retire started in between is refused and cannot remove the new key. There is no marker to go stale: the lock is freed when the rotation ends, or when the workstation crashes or the connection drops. A retire that finds it busy says so and changes nothing; run it again once the rotation has finished.
 - `keys retire` refuses unless the connection is a certificate, every `--keep` fingerprint is in the file, every line is readable and the keep set is not empty. It takes the host's `authorized_keys` lock (`flock -n` on `.infra-authorized-keys.lock` beside the file, shared with the deploy-key rotation, so no `sudo` and a busy lock stops the run with a message), works on a snapshot, and refuses if the file's hash changed before the move. It writes nothing before those checks pass, and it keeps the old file as `authorized_keys.retired-<time>`.
 - Before step 5, flipping the host's flag back restores the static path. After step 5, the way back in is the provider console (DigitalOcean, Lightsail), or on the vault host the kit key.
 
@@ -98,7 +99,8 @@ Pass: the host confirmed the new public key, a login with the new key alone work
 ### Step 4: prove both deploy paths
 
 - Local first: `$I $A deploy --local` (Touch ID). Pass: its log ends with `CA trust (<app>): UNCHANGED`, with the flag on.
-- Proof it authenticated with the certificate, from the host's own journal, right after it and inside 10 minutes: `$C logins --app $A --minutes 10`. Pass: it lists at least one `certificate` login besides its own and no `STATIC KEY` login. A CI deploy in the window would log in with a static key and fail the check, so run this before the next bullet.
+- The deploy prints one line first: `Operator certificate for this run: serial N, key ID ...`, with the exact `logins` command to run. Write N down. The serial is not secret.
+- Proof it authenticated with that certificate, from the host's own journal, right after it and inside 10 minutes: `$C logins --app $A --serial N`. Pass: a `certificate` login with that serial is listed and no `STATIC KEY` login. A CI deploy in the window would log in with a static key and fail the check, so run this before the next bullet.
 - Then CI: `$I $A deploy`, then approve the Environment in GitHub. Pass: the run is green and its log ends with `CA trust (<app>): UNCHANGED`.
 
 Do not go on until all three pass. They are the proof that the new key and the certificate path each work before the old key goes.

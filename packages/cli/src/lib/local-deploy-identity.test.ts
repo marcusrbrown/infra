@@ -45,12 +45,12 @@ async function run(argv: string[]): Promise<{exitCode: number; stdout: string; s
 }
 
 /** A throwaway CA signs a throwaway user key for principal `root`; the files land the way the CLI leaves them. */
-async function signedIdentity(): Promise<{directory: string; ca: string}> {
-  const authority = join(sandbox, 'ca')
+async function signedIdentity(serial = 4242, name = 'identity'): Promise<{directory: string; ca: string}> {
+  const authority = join(sandbox, `ca-${name}`)
   expect((await run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'test-ca', '-f', authority])).exitCode).toBe(
     0,
   )
-  const directory = join(sandbox, 'identity')
+  const directory = join(sandbox, name)
   mkdirSync(directory, {mode: 0o700})
   const key = join(directory, 'id')
   expect((await run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'infra-test', '-f', key])).exitCode).toBe(0)
@@ -61,6 +61,8 @@ async function signedIdentity(): Promise<{directory: string; ca: string}> {
     authority,
     '-I',
     'infra-test',
+    '-z',
+    String(serial),
     '-n',
     'root',
     '-V',
@@ -93,6 +95,8 @@ function deps(
 ): LocalDeployIdentityDeps {
   return {
     flags: on('umami'),
+    describe: async () => ({serial: '999', keyId: 'infra-operator-test'}),
+    log: line => events.push(`log:${line}`),
     open: async (app, command) => {
       events.push(`open:${app}:${command}`)
       return {ok: true, access: access(directory, events)} satisfies SshAccessOutcome
@@ -146,6 +150,62 @@ describe('a certificate identity, with the real ssh tools', () => {
     }
     expect(existsSync(join(directory, 'id'))).toBe(false)
     expect(existsSync(join(directory, 'id-cert.pub'))).toBe(false)
+  })
+})
+
+describe('the certificate serial a local deploy prints', () => {
+  it('reads the serial and key ID from the signed certificate, prints them, and keeps them on the identity', async () => {
+    const {directory} = await signedIdentity(4242)
+    const events: string[] = []
+    const identity = await openLocalDeployIdentity(
+      {app: 'umami', command: 'umami deploy'},
+      deps(events, directory, {describe: undefined}),
+    )
+    expect(identity.serial).toBe('4242')
+    const line = events.find(event => event.startsWith('log:'))
+    expect(line).toContain('serial 4242')
+    expect(line).toContain('infra-test')
+    expect(line).toContain('cert-cutover.ts logins --app umami --serial 4242')
+    // Non-secret: nothing of the key or the certificate body is printed.
+    expect(line).not.toContain('AAAA')
+    identity.cleanup()
+  })
+
+  it('two signings of the same CA are told apart by serial', async () => {
+    const [first, second] = [await signedIdentity(11, 'one'), await signedIdentity(12, 'two')]
+    const read = async (directory: string) =>
+      (
+        await openLocalDeployIdentity(
+          {app: 'umami', command: 'umami deploy'},
+          deps([], directory, {describe: undefined}),
+        )
+      ).serial
+    expect([await read(first.directory), await read(second.directory)]).toEqual(['11', '12'])
+  })
+
+  it('stops the run and removes the key when the serial cannot be read: the proof would have nothing to match', async () => {
+    const events: string[] = []
+    await expect(
+      openLocalDeployIdentity(
+        {app: 'umami', command: 'umami deploy'},
+        deps(events, '/tmp/infra-x', {
+          describe: async () => {
+            throw new Error('no serial')
+          },
+        }),
+      ),
+    ).rejects.toThrow('no serial')
+    expect(events).toContain('access-cleanup')
+  })
+
+  it('prints nothing for a static run', async () => {
+    const events: string[] = []
+    const identity = await openLocalDeployIdentity(
+      {app: 'umami', command: 'umami deploy'},
+      deps(events, undefined, {flags: CERT_HOSTS}),
+    )
+    expect(identity.serial).toBeUndefined()
+    expect(events.filter(event => event.startsWith('log:'))).toEqual([])
   })
 })
 

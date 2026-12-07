@@ -65,6 +65,7 @@ import {join, resolve} from 'node:path'
 import {materializeIdentityFile} from '@marcusrbrown/infra-shared/server/droplet-helpers'
 import {ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
 import {
+  certControlPersist,
   certModeActive,
   SSH_CERT_DIR_ENV,
   sshIdentityArgs,
@@ -2470,7 +2471,7 @@ function baseSshArgs(target: SshTarget): string[] {
     '-o',
     `ControlPath=${target.controlPath}`,
     '-o',
-    'ControlPersist=120s',
+    `ControlPersist=${certControlPersist('120s')}`,
   ]
 }
 

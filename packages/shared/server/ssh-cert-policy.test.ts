@@ -6,6 +6,7 @@ import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 import {
   CERT_FILE,
   CERT_KEY_FILE,
+  certControlPersist,
   certIdentityArgs,
   certModeActive,
   repoKnownHostsFile,
@@ -108,6 +109,23 @@ describe('useCertPolicy', () => {
     } finally {
       restore()
     }
+  })
+})
+
+describe('certControlPersist', () => {
+  it('is the value the app already used with no certificate policy', () => {
+    expect(certControlPersist('60s')).toBe('60s')
+    expect(certControlPersist('300')).toBe('300')
+  })
+
+  it('is 15 minutes while a certificate policy is active: longer than the idle gaps of a deploy, and no new login is possible after 5', () => {
+    const restore = useCertPolicy(certDir, {knownHostsFile: knownHosts})
+    try {
+      expect(certControlPersist('60s')).toBe('15m')
+    } finally {
+      restore()
+    }
+    expect(certControlPersist('60s')).toBe('60s')
   })
 })
 

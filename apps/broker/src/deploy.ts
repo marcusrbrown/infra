@@ -26,6 +26,7 @@ import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
 import {
+  certControlPersist,
   certModeActive,
   SSH_CERT_DIR_ENV,
   sshIdentityArgs,
@@ -162,7 +163,7 @@ export function sshCommand(host: string, command: string, controlPath: string): 
     '-o',
     'ControlMaster=auto',
     '-o',
-    'ControlPersist=60',
+    `ControlPersist=${certControlPersist('60')}`,
     `${DEFAULT_REMOTE_USER}@${host}`,
     command,
   ]

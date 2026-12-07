@@ -21,6 +21,7 @@ import snapshotJson from '@marcusrbrown/infra-shared/opencode-go/privacy-snapsho
 import settingsJson from '@marcusrbrown/infra-shared/opencode-go/settings.json'
 import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
 import {
+  certControlPersist,
   certModeActive,
   SSH_CERT_DIR_ENV,
   sshIdentityArgs,
@@ -185,7 +186,14 @@ async function runCommand(
 
 // Every ssh/scp call shares one control socket: the droplet's UFW rate-limits new SSH connections (6 per 30 s).
 function controlOptions(controlPath: string): string[] {
-  return ['-o', 'ControlMaster=auto', '-o', `ControlPath=${controlPath}`, '-o', 'ControlPersist=60s']
+  return [
+    '-o',
+    'ControlMaster=auto',
+    '-o',
+    `ControlPath=${controlPath}`,
+    '-o',
+    `ControlPersist=${certControlPersist('60s')}`,
+  ]
 }
 
 function sshCommand(host: string, command: string, controlPath: string): string[] {

@@ -1,4 +1,4 @@
-import {certModeActive, sshIdentityArgs} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
+import {certControlPersist, certModeActive, sshIdentityArgs} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 
 const textEncoder = new TextEncoder()
 
@@ -772,8 +772,85 @@ const validateTimeoutConfiguration = (
   return {remoteTimeoutSeconds, remoteKillAfterSeconds, watchdogMs, killGraceMs, reapGraceMs}
 }
 
-/** A certificate run is one connection per command: no master, whatever else is configured. */
-const certTransportArgs = (): string[] => (certModeActive() ? ['-o', 'ControlMaster=no', '-o', 'ControlPath=none'] : [])
+let certControlPath: string | undefined
+
+/**
+ * Routes every ssh of a certificate run through one master socket (a private path the caller made), and returns what
+ * undoes it. An operator certificate lives 5 minutes and a transaction can run 16, so a command that had to log in again
+ * after the first 5 minutes would fail; the master is opened first with `buildCertMasterCommand` and every later command
+ * reuses it.
+ */
+export function useCertControlPath(path: string | undefined): () => void {
+  const previous = certControlPath
+  certControlPath = path
+  return () => {
+    certControlPath = previous
+  }
+}
+
+/** A certificate run shares the one master when there is one, and otherwise is one connection per command: no master, whatever else is configured. */
+const certTransportArgs = (): string[] => {
+  if (!certModeActive()) return []
+  return certControlPath === undefined
+    ? ['-o', 'ControlMaster=no', '-o', 'ControlPath=none']
+    : [
+        '-o',
+        'ControlMaster=auto',
+        '-o',
+        `ControlPath=${certControlPath}`,
+        // Only matters if the master has gone and this command has to start one: it then outlives the idle gaps too.
+        '-o',
+        `ControlPersist=${certControlPersist('15m')}`,
+      ]
+}
+
+/** Opens the authenticated master and returns once it is up (`-N -f`): the one login of a certificate run. */
+export function buildCertMasterCommand(options: {host: string; keyPath?: string; controlPath: string}): string[] {
+  if (!HOST_RE.test(options.host)) {
+    throw new Error('Invalid dashboard deploy host')
+  }
+  return [
+    'ssh',
+    ...sshIdentityArgs(options.keyPath),
+    '-o',
+    'ControlMaster=yes',
+    '-o',
+    `ControlPath=${options.controlPath}`,
+    '-o',
+    `ControlPersist=${certControlPersist('15m')}`,
+    '-o',
+    'BatchMode=yes',
+    '-o',
+    `ConnectTimeout=${REMOTE_SSH_CONNECT_TIMEOUT_SECONDS}`,
+    '-o',
+    'ServerAliveInterval=15',
+    '-o',
+    'ServerAliveCountMax=3',
+    '-o',
+    'StrictHostKeyChecking=yes',
+    '-N',
+    '-f',
+    `root@${options.host}`,
+  ]
+}
+
+/** `ssh -O exit` through the master's socket: it opens no connection of its own. */
+export function buildCertMasterExitCommand(options: {host: string; keyPath?: string; controlPath: string}): string[] {
+  if (!HOST_RE.test(options.host)) {
+    throw new Error('Invalid dashboard deploy host')
+  }
+  return [
+    'ssh',
+    ...sshIdentityArgs(options.keyPath),
+    '-o',
+    `ControlPath=${options.controlPath}`,
+    '-o',
+    'StrictHostKeyChecking=yes',
+    '-O',
+    'exit',
+    `root@${options.host}`,
+  ]
+}
 
 export function buildRemoteSshCommand(options: RemoteSshCommandOptions): string[] {
   if (!HOST_RE.test(options.host)) {

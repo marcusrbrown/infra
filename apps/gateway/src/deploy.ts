@@ -8,6 +8,7 @@ import {join, resolve} from 'node:path'
 import {DeleteObjectCommand, PutObjectCommand, S3Client, type S3ClientConfig} from '@aws-sdk/client-s3'
 import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
 import {
+  certControlPersist,
   certModeActive,
   SSH_CERT_DIR_ENV,
   sshIdentityArgs,
@@ -2102,7 +2103,14 @@ function sshCommand(host: string, command: string, keyPath?: string, controlPath
     '-o',
     'StrictHostKeyChecking=yes',
     ...(controlPath
-      ? ['-o', `ControlMaster=auto`, '-o', `ControlPath=${controlPath}`, '-o', `ControlPersist=300`]
+      ? [
+          '-o',
+          `ControlMaster=auto`,
+          '-o',
+          `ControlPath=${controlPath}`,
+          '-o',
+          `ControlPersist=${certControlPersist('300')}`,
+        ]
       : []),
     `${DEFAULT_REMOTE_USER}@${host}`,
     command,

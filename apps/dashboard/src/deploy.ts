@@ -8,7 +8,14 @@ import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown
 import {certModeActive, SSH_CERT_DIR_ENV, useCertPolicy} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 
 import {validateDashboardHost} from './host'
-import {buildPlainSshCommand, runRemoteTransaction, type RemoteDeployPayload} from './remote-deploy'
+import {
+  buildCertMasterCommand,
+  buildCertMasterExitCommand,
+  buildPlainSshCommand,
+  runRemoteTransaction,
+  useCertControlPath,
+  type RemoteDeployPayload,
+} from './remote-deploy'
 
 const HEALTH_PATH = '/api/healthz'
 
@@ -705,6 +712,8 @@ async function runDeploy(opts: DeployOpts): Promise<void> {
   // Local mode: keyPath stays undefined; SSH_AUTH_SOCK is forwarded via deployEnv.
   let keyPath: string | undefined
   let keyTmpDir: string | undefined
+  let certMaster: {dir: string; controlPath: string; open: boolean} | undefined
+  let restoreControlPath: (() => void) | undefined
 
   try {
     if (env.DASHBOARD_SSH_KEY) {
@@ -714,6 +723,31 @@ async function runDeploy(opts: DeployOpts): Promise<void> {
       writeFileSync(keyPath, keyContent, {mode: 0o600})
       // Defensive chmod in case umask narrowed the initial mode
       chmodSync(keyPath, 0o600)
+    }
+
+    // A certificate lasts 5 minutes and the transaction can run 16: log in once, here, and let every later command (the
+    // transaction, the trust reconcile) share that connection. It is closed in the `finally` below.
+    if (certModeActive()) {
+      // Short and /tmp-rooted: a unix socket path is limited to about 104 bytes, and $TMPDIR on macOS is long.
+      const dir = mkdtempSync(join('/tmp', 'dash-ctl-'))
+      chmodSync(dir, 0o700)
+      certMaster = {dir, controlPath: join(dir, 'c'), open: false}
+      restoreControlPath = useCertControlPath(certMaster.controlPath)
+      const opened = spawnFn(buildCertMasterCommand({host, keyPath, controlPath: certMaster.controlPath}), {
+        env: deployEnv,
+        stdout: 'pipe',
+        stderr: 'pipe',
+      })
+      const exitCode = await opened.exited
+      // The master keeps running in the background; only its launcher's streams are done with.
+      const detail = exitCode === 0 ? '' : (await new Response(opened.stderr).text()).trim().slice(0, 200)
+      await Promise.allSettled([opened.stdout.cancel(), opened.stderr.cancel()])
+      certMaster.open = exitCode === 0
+      if (exitCode !== 0) {
+        throw new Error(
+          `Could not open the authenticated connection with the operator certificate (ssh exit ${exitCode})${detail === '' ? '' : `: ${detail}`}. Nothing was changed.`,
+        )
+      }
     }
 
     // Phase 3: Determine image digest and compose content locally.
@@ -947,6 +981,24 @@ async function runDeploy(opts: DeployOpts): Promise<void> {
 
     console.warn('\u001B[1;32m✓\u001B[0m Deploy complete.')
   } finally {
+    if (certMaster !== undefined) {
+      // Close the master through its own socket, whatever happened, then remove the directory that held it.
+      if (certMaster.open) {
+        try {
+          const closing = spawnFn(buildCertMasterExitCommand({host, keyPath, controlPath: certMaster.controlPath}), {
+            env: deployEnv,
+            stdout: 'pipe',
+            stderr: 'pipe',
+          })
+          await closing.exited
+          await Promise.allSettled([closing.stdout.cancel(), closing.stderr.cancel()])
+        } catch {
+          // The master also exits on its own after its ControlPersist idle time.
+        }
+      }
+      rmSync(certMaster.dir, {recursive: true, force: true})
+    }
+    restoreControlPath?.()
     // Clean up CI key material regardless of success or failure.
     if (keyTmpDir) {
       rmSync(keyTmpDir, {recursive: true, force: true})

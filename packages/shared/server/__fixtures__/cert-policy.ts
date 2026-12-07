@@ -44,4 +44,20 @@ export function expectCertArgv(argv: readonly string[], dir: string, controlRoot
   if (control !== undefined && controlRoot !== undefined) {
     expect(control.startsWith(`ControlPath=${controlRoot}/`) || control === 'ControlPath=none').toBe(true)
   }
+  // A certificate lives 5 minutes, so a master that goes idle and exits cannot be replaced: its idle time must cover the
+  // gaps of a whole deploy.
+  const master = argv.some(arg => arg === 'ControlMaster=auto' || arg === 'ControlMaster=yes')
+  if (master) {
+    const persist = argv.find(arg => arg.startsWith('ControlPersist='))?.slice('ControlPersist='.length)
+    expect(persist).toBeDefined()
+    expect(persistSeconds(persist ?? '0')).toBeGreaterThanOrEqual(600)
+  }
+}
+
+/** ssh's time format for ControlPersist: seconds, or a number with s, m, h or d. */
+export function persistSeconds(value: string): number {
+  const match = /^(\d+)([smhd]?)$/.exec(value)
+  if (match === null) return 0
+  const unit = {'': 1, s: 1, m: 60, h: 3600, d: 86_400}[match[2] ?? ''] ?? 1
+  return Number(match[1]) * unit
 }

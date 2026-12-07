@@ -17,7 +17,7 @@ import type {MaterializedIdentity} from '@marcusrbrown/infra-shared/server/dropl
 import {chmodSync, mkdtempSync, rmSync} from 'node:fs'
 import {join} from 'node:path'
 import {SSH_CONTROL_PERSIST} from '@marcusrbrown/infra-shared/server/droplet-helpers'
-import {sshIdentityArgs} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
+import {certControlPersist, sshIdentityArgs} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 
 export interface RunResult {
   exitCode: number
@@ -90,7 +90,7 @@ function baseSshArgs(target: SshTarget): string[] {
     '-o',
     `ControlPath=${target.controlPath}`,
     '-o',
-    `ControlPersist=${SSH_CONTROL_PERSIST}`,
+    `ControlPersist=${certControlPersist(SSH_CONTROL_PERSIST)}`,
   ]
 }
 

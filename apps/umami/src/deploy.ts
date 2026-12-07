@@ -6,6 +6,7 @@ import {join} from 'node:path'
 
 import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
 import {
+  certControlPersist,
   certModeActive,
   SSH_CERT_DIR_ENV,
   sshIdentityArgs,
@@ -260,7 +261,14 @@ function sshCommand(host: string, command: string, keyPath?: string, controlPath
     '-o',
     'StrictHostKeyChecking=yes',
     ...(controlPath
-      ? ['-o', 'ControlMaster=auto', '-o', `ControlPath=${controlPath}`, '-o', 'ControlPersist=60s']
+      ? [
+          '-o',
+          'ControlMaster=auto',
+          '-o',
+          `ControlPath=${controlPath}`,
+          '-o',
+          `ControlPersist=${certControlPersist('60s')}`,
+        ]
       : []),
     `${DEFAULT_REMOTE_USER}@${host}`,
     command,
@@ -282,7 +290,14 @@ function scpCommand(
     '-o',
     'StrictHostKeyChecking=yes',
     ...(controlPath
-      ? ['-o', 'ControlMaster=auto', '-o', `ControlPath=${controlPath}`, '-o', 'ControlPersist=60s']
+      ? [
+          '-o',
+          'ControlMaster=auto',
+          '-o',
+          `ControlPath=${controlPath}`,
+          '-o',
+          `ControlPersist=${certControlPersist('60s')}`,
+        ]
       : []),
     localPath,
     `${DEFAULT_REMOTE_USER}@${host}:${remotePath}`,

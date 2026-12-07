@@ -1,6 +1,6 @@
-import {mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {dirname, join} from 'node:path'
 
 import {describe, expect, it} from 'bun:test'
 
@@ -3075,7 +3075,7 @@ describe('a certificate run', () => {
   it('needs neither a static key nor an agent: the issued certificate is the SSH context', async () => {
     const cert = makeCertDir()
     try {
-      const {spawnFn, calls} = makeFakeSpawn(makeHappyPathResponses())
+      const {spawnFn, calls} = makeFakeSpawn([makeSpawnResult(), ...makeHappyPathResponses()])
       await deploy({...baseOpts, env: {...VALID_ENV, SSH_AUTH_SOCK: ''}, spawn: spawnFn, sshCertDir: cert.dir})
       expect(calls.map(call => call.cmd).filter(isSshChild).length).toBeGreaterThan(0)
     } finally {
@@ -3084,24 +3084,86 @@ describe('a certificate run', () => {
     expect(() => validateEnv({...VALID_ENV, SSH_AUTH_SOCK: ''})).toThrow(/SSH_AUTH_SOCK|DASHBOARD_SSH_KEY/)
   })
 
-  it('gives the transaction and the trust reconcile the issued identity, no user config, agent or static key', async () => {
+  const trustResponses = () => [
+    makeSpawnResult('INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'),
+    makeSpawnResult('INFRA_CA_TRUST_UNCHANGED\n'),
+  ]
+
+  it('opens one private authenticated master first, and runs the transaction and the reconcile through it', async () => {
     const cert = makeCertDir()
     try {
-      const {spawnFn, calls} = makeFakeSpawn([
-        ...makeHappyPathResponses(),
-        makeSpawnResult(
-          'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
-        ),
-        makeSpawnResult('INFRA_CA_TRUST_UNCHANGED\n'),
-      ])
+      // The master's own ssh answers first, then the deploy's commands.
+      const {spawnFn, calls} = makeFakeSpawn([makeSpawnResult(), ...makeHappyPathResponses(), ...trustResponses()])
       await deploy({...baseOpts, spawn: spawnFn, caTrust: {fetch: caFetch}, sshCertDir: cert.dir})
       const remote = calls.map(call => call.cmd).filter(isSshChild)
-      expect(remote).toHaveLength(3)
-      for (const argv of remote) {
-        expectCertArgv(argv, cert.dir, '/nonexistent-control-root')
-        // One connection per command and no master, whatever a user's config says.
-        expect(argv).toEqual(expect.arrayContaining(['ControlMaster=no', 'ControlPath=none']))
+      // The master, the transaction, the two reconcile calls, and the close.
+      expect(remote).toHaveLength(5)
+      const controlPaths = new Set(remote.map(argv => argv.find(arg => arg.startsWith('ControlPath='))))
+      expect(controlPaths.size).toBe(1)
+      const control = [...controlPaths][0]?.slice('ControlPath='.length) ?? ''
+      expect(control).not.toBe('')
+      expect(control).not.toBe('none')
+      for (const argv of remote) expectCertArgv(argv, cert.dir, dirname(dirname(control)))
+
+      const [open, ...rest] = remote
+      expect(open).toEqual(expect.arrayContaining(['ControlMaster=yes', 'ControlPersist=15m', '-N', '-f']))
+      expect(open?.at(-1)).toBe('root@dashboard.fro.bot')
+      for (const argv of rest.slice(0, -1)) {
+        expect(argv).toContain('ControlMaster=auto')
+        expect(argv).not.toContain('ControlMaster=yes')
       }
+      // The close names the same socket and opens no connection of its own.
+      expect(rest.at(-1)).toEqual(expect.arrayContaining(['-O', 'exit']))
+      expect(rest.at(-1)?.at(-1)).toBe('root@dashboard.fro.bot')
+    } finally {
+      cert.cleanup()
+    }
+  })
+
+  it('opens the master before the first command that needs the host, in a 0700 directory removed afterwards', async () => {
+    const cert = makeCertDir()
+    try {
+      let controlDirectory = ''
+      let mode = 0
+      const {spawnFn, calls} = makeFakeSpawn([makeSpawnResult(), ...makeHappyPathResponses()])
+      const watching: SpawnFn = (cmd, spawnOptions) => {
+        const control = cmd.find(arg => arg.startsWith('ControlPath='))?.slice('ControlPath='.length)
+        if (control !== undefined && control !== 'none' && controlDirectory === '') {
+          controlDirectory = dirname(control)
+          mode = statSync(controlDirectory).mode & 0o777
+        }
+        return spawnFn(cmd, spawnOptions)
+      }
+      await deploy({...baseOpts, spawn: watching, sshCertDir: cert.dir})
+      const sshCall = calls.find(call => isSshChild(call.cmd))
+      expect(sshCall?.cmd).toContain('ControlMaster=yes')
+      expect(mode).toBe(0o700)
+      expect(existsSync(controlDirectory)).toBe(false)
+    } finally {
+      cert.cleanup()
+    }
+  })
+
+  it('stops with a clear message, and runs nothing else, when the master cannot authenticate', async () => {
+    const cert = makeCertDir()
+    try {
+      const {spawnFn, calls} = makeFakeSpawn([makeSpawnResult('', 'Permission denied (publickey).', 255)])
+      await expect(deploy({...baseOpts, spawn: spawnFn, sshCertDir: cert.dir})).rejects.toThrow(
+        'authenticated connection',
+      )
+      expect(calls.map(call => call.cmd).filter(isSshChild)).toHaveLength(1)
+    } finally {
+      cert.cleanup()
+    }
+  })
+
+  it('closes the master and removes its directory when the deploy fails', async () => {
+    const cert = makeCertDir()
+    try {
+      const {spawnFn, calls} = makeFakeSpawn([makeSpawnResult(), makeRemoteFailureResponse('lock-contention')])
+      await expect(deploy({...baseOpts, spawn: spawnFn, sshCertDir: cert.dir})).rejects.toThrow()
+      const remote = calls.map(call => call.cmd).filter(isSshChild)
+      expect(remote.at(-1)).toEqual(expect.arrayContaining(['-O', 'exit']))
     } finally {
       cert.cleanup()
     }

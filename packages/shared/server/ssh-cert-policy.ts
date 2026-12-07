@@ -51,6 +51,18 @@ export function repoKnownHostsFile(): string {
 
 let active: readonly string[] | undefined
 
+/**
+ * How long a deploy's shared ssh master may sit idle before it exits. A certificate lives 5 minutes, and once the master is
+ * gone a new connection cannot authenticate, so a certificate run keeps it for 15 minutes of idle time, longer than any
+ * gap between two commands of a deploy (a command that is running keeps the master up whatever this says). Other runs keep
+ * the value the app chose.
+ */
+export const CERT_CONTROL_PERSIST = '15m'
+
+export function certControlPersist(fallback: string): string {
+  return active === undefined ? fallback : CERT_CONTROL_PERSIST
+}
+
 export function certModeActive(): boolean {
   return active !== undefined
 }

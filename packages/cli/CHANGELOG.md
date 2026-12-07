@@ -1,5 +1,16 @@
 # @marcusrbrown/infra
 
+## 0.33.0
+
+### Minor Changes
+
+- Status commands now run in the status tier. `infra status` no longer reads `CLIPROXY_MANAGEMENT_KEY`: the CLIProxyAPI management checks report `unknown` there and run in full through `infra cliproxy status`. `infra status` warns on stderr when the status token has 14 days or less left. The MCP server in `opencode.jsonc` launches with `bun --no-env-file`, so it never loads the repo-root `.env`; it runs the same code as the CLI, with the environment its launcher gives it, so a host whose certificate flag is off still uses its static key. ([#2249](https://github.com/marcusrbrown/infra/pull/2249))
+  
+  Every host also gets a certificate SSH path behind a per-host flag, which ships off for every host: status commands connect as the restricted `infra-status` account with a certificate signed by the status token and parse a fixed status script's output (one connection, `unknown` with remediation if the host refuses), and logs, backup, restore, `cliproxy open` and `login`, and the `traces` commands connect as the operator with a certificate signed after Touch ID, with no agent and a key that is removed when the command ends. Until a host's flag flips, it keeps its static-key path unchanged. `@marcusrbrown/infra-shared` gains `ssh-ca-trust` and `status-script` for Unit 9's per-host cutover.
+- The secret store is now backed up and monitored. `infra vault status` shows the age of the last Raft snapshot from the public freshness marker, also while the store is sealed, and exits 1 when it is stale (older than 36 hours), missing or unreadable; `--json` carries `snapshot`. The marker probe in `infra status` and the public status snapshot is on, so a `snapshot-freshness` observation joins the vault app. `infra vault snapshot-token` issues the snapshot-only token the host's Raft snapshot timer reads, installs it over SSH stdin as a root-owned 0600 file, proves it on the host, revokes the token it replaces once the install is confirmed, then runs one snapshot. It is CLI-only: it is not an MCP tool and `opencode.jsonc` denies it. The vault deploy installs the timer and its script, and the store deploy now stops the edge whenever its final state read fails or says uninitialised. ([#2256](https://github.com/marcusrbrown/infra/pull/2256))
+
+- The secret store now appears in `infra status`, `infra status --json` and the public status snapshot as a `vault` app. Its reachability observation reads `sys/seal-status` over public HTTPS with no token: a reachable, unsealed store passes, and a sealed or uninitialised store fails with the reason `sealed` or `uninitialized`. The status history gains an `apps/vault.json` file; an artifact written before it reads as no samples. A probe of the snapshot freshness marker is built but off, so nothing is requested or reported for it yet: it is switched on when the snapshot timer and its Caddy route ship. The vault status code now shares one seal-status classifier between `vault status` and the status probe. ([#2244](https://github.com/marcusrbrown/infra/pull/2244))
+
 ## 0.32.0
 
 ### Minor Changes

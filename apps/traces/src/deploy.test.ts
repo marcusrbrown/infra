@@ -18,6 +18,8 @@ import {tmpdir} from 'node:os'
 import {basename, join} from 'node:path'
 
 import {describe, expect, it} from 'bun:test'
+
+import {expectCertArgv, isSshChild, makeCertDir} from '../../../packages/shared/server/__fixtures__/cert-policy'
 import * as deployModule from './deploy'
 import {
   AGENT_ROUTES,
@@ -7126,5 +7128,38 @@ describe('CA trust reconcile', () => {
   it('fails the run when the script reports a failure, with the route already final', async () => {
     const {error} = await withTrust(['INFRA_CA_PRESENT\n', 'INFRA_SSHD_INVALID\n'], {fetch: caFetch})
     expect(error instanceof Error ? error.message : '').toContain('CA trust (traces) failed')
+  })
+})
+
+describe('a certificate run', () => {
+  it('gives every ssh, the close of the shared connection included, the issued identity and no user config, agent or static key', async () => {
+    const cert = makeCertDir()
+    try {
+      const host = new FakeHost()
+      const t = testDeps(host)
+      await deploy({env: baseEnv(), deps: t.deps, sshCertDir: cert.dir})
+      const argvs = host.calls.map(call => call.argv).filter(isSshChild)
+      expect(argvs.length).toBeGreaterThan(10)
+      for (const argv of argvs) expectCertArgv(argv, cert.dir, '/scratch/deploy')
+    } finally {
+      cert.cleanup()
+    }
+  })
+
+  it('leaves the argv of a run with no certificate directory as it was', async () => {
+    const host = new FakeHost()
+    await deploy({env: baseEnv(), deps: testDeps(host).deps})
+    for (const call of host.calls.filter(entry => isSshChild(entry.argv))) {
+      expect(call.argv).not.toContain('-F')
+      expect(call.argv.join(' ')).not.toContain('IdentityAgent')
+    }
+  })
+
+  it('stops before any ssh when the certificate directory is unusable', async () => {
+    const host = new FakeHost()
+    await expect(deploy({env: baseEnv(), deps: testDeps(host).deps, sshCertDir: '/nonexistent/x'})).rejects.toThrow(
+      'INFRA_SSH_CERT_DIR',
+    )
+    expect(host.calls).toHaveLength(0)
   })
 })

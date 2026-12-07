@@ -4,6 +4,7 @@ import {join} from 'node:path'
 
 import {describe, expect, it} from 'bun:test'
 
+import {expectCertArgv, isSshChild, makeCertDir} from '../../../packages/shared/server/__fixtures__/cert-policy'
 import {
   assertRunningImageDigest,
   buildEnvFileContents,
@@ -2950,5 +2951,48 @@ describe('CA trust reconcile', () => {
       makeSpawnResult('INFRA_SSHD_INVALID\n', '', 1),
     ])
     await expect(deploy({...baseOpts, spawn: spawnFn, caTrust: {fetch: caFetch}})).rejects.toThrow('sshd-invalid')
+  })
+})
+
+// ─── Certificate run ──────────────────────────────────────────────────────────
+
+describe('a certificate run', () => {
+  it('gives the transaction and the trust reconcile the issued identity, no user config, agent or static key', async () => {
+    const cert = makeCertDir()
+    try {
+      const {spawnFn, calls} = makeFakeSpawn([
+        ...makeHappyPathResponses(),
+        makeSpawnResult('INFRA_CA_PRESENT\n'),
+        makeSpawnResult('INFRA_CA_TRUST_UNCHANGED\n'),
+      ])
+      await deploy({...baseOpts, spawn: spawnFn, caTrust: {fetch: caFetch}, sshCertDir: cert.dir})
+      const remote = calls.map(call => call.cmd).filter(isSshChild)
+      expect(remote).toHaveLength(3)
+      for (const argv of remote) {
+        expectCertArgv(argv, cert.dir, '/nonexistent-control-root')
+        // One connection per command and no master, whatever a user's config says.
+        expect(argv).toEqual(expect.arrayContaining(['ControlMaster=no', 'ControlPath=none']))
+      }
+    } finally {
+      cert.cleanup()
+    }
+  })
+
+  it('leaves the argv of a run with no certificate directory as it was', async () => {
+    const {spawnFn, calls} = makeFakeSpawn(makeHappyPathResponses())
+    await deploy({...baseOpts, spawn: spawnFn})
+    for (const argv of calls.map(call => call.cmd).filter(isSshChild)) {
+      expect(argv).not.toContain('-F')
+      expect(argv.join(' ')).not.toContain('IdentityAgent')
+      expect(argv.join(' ')).not.toContain('ControlPath')
+    }
+  })
+
+  it('stops before any ssh when the certificate directory is unusable', async () => {
+    const {spawnFn, calls} = makeFakeSpawn(makeHappyPathResponses())
+    await expect(deploy({...baseOpts, spawn: spawnFn, sshCertDir: '/nonexistent/x'})).rejects.toThrow(
+      'INFRA_SSH_CERT_DIR',
+    )
+    expect(calls).toHaveLength(0)
   })
 })

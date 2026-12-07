@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
 import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
+import {SSH_CERT_DIR_ENV, useCertPolicy} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 
 import {validateDashboardHost} from './host'
 import {buildPlainSshCommand, runRemoteTransaction, type RemoteDeployPayload} from './remote-deploy'
@@ -54,6 +55,11 @@ export interface DeployOpts {
    * The entry point passes it; a test that calls `deploy()` does not touch the network.
    */
   caTrust?: CaTrustDeployOption
+  /**
+   * Directory with the issued key and certificate of a certificate run (`INFRA_SSH_CERT_DIR`). Absent: the static
+   * identity, as before.
+   */
+  sshCertDir?: string | undefined
   /** Injectable DNS resolver — throws if host doesn't resolve. */
   resolve?: (host: string) => Promise<void>
   fetch?: (url: string, init?: RequestInit) => Promise<Response>
@@ -630,6 +636,15 @@ async function resolveImageDigest(version: string, spawnFn: SpawnFn, deployEnv: 
  * 9. Run advisory operator/public probes and versioned local audit write-back after unlock.
  */
 export async function deploy(opts: DeployOpts = {}): Promise<void> {
+  const restoreCertPolicy = useCertPolicy(opts.sshCertDir ?? process.env[SSH_CERT_DIR_ENV])
+  try {
+    await runDeploy(opts)
+  } finally {
+    restoreCertPolicy()
+  }
+}
+
+async function runDeploy(opts: DeployOpts): Promise<void> {
   const env = opts.env ?? (process.env as Record<string, string>)
   const spawnFn = opts.spawn ?? defaultSpawn
   const resolveFn = opts.resolve ?? defaultResolve

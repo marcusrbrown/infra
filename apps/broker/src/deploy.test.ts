@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os'
 
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
+import {expectCertArgv, isSshChild, makeCertDir} from '../../../packages/shared/server/__fixtures__/cert-policy'
 import {
   buildBundle,
   deploy,
@@ -101,6 +102,27 @@ function makeRecordingSpawn(pruneExitCode = 0) {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+async function runCertDeploy(sshCertDir?: string): Promise<string[][]> {
+  setValidEnv()
+  const calls: string[][] = []
+  const mockSpawn = (cmd: string[], _opts: unknown) => {
+    calls.push(cmd)
+    return {
+      stdin: {write: () => {}, end: () => {}},
+      stdout: emptyStream(),
+      stderr: emptyStream(),
+      exited: Promise.resolve(0),
+    }
+  }
+  const mockFetch: FetchFn = async () => new Response(JSON.stringify([]), {status: 200})
+  await deploy({
+    fetch: mockFetch,
+    spawn: mockSpawn as unknown as typeof Bun.spawn,
+    ...(sshCertDir === undefined ? {} : {sshCertDir}),
+  })
+  return calls.filter(isSshChild)
+}
 
 describe('deploy (broker)', () => {
   beforeEach(() => {
@@ -687,6 +709,37 @@ describe('deploy (broker)', () => {
       await expect(run(['INFRA_CA_PRESENT\n', 'INFRA_SSHD_INVALID\n'], {fetch: caFetch})).rejects.toThrow(
         'CA trust (broker) failed',
       )
+    })
+  })
+
+  describe('deploy — a certificate run', () => {
+    it('gives every ssh and scp the issued identity, no user config, agent or static key, and a private control socket', async () => {
+      const cert = makeCertDir()
+      try {
+        const calls = await runCertDeploy(cert.dir)
+        expect(calls.length).toBeGreaterThan(5)
+        expect(calls.some(argv => argv[0] === 'scp')).toBe(true)
+        for (const argv of calls) {
+          expectCertArgv(argv, cert.dir)
+          const control = argv.find(arg => arg.startsWith('ControlPath='))
+          // Under a directory made for this run (`broker-deploy-XXXX/cm`), not a file in the shared temp directory.
+          expect(control).toMatch(/^ControlPath=.*\/broker-deploy-[^/]+\/cm$/)
+        }
+      } finally {
+        cert.cleanup()
+      }
+    })
+
+    it('leaves the argv of a run with no certificate directory as it was', async () => {
+      for (const argv of await runCertDeploy()) {
+        expect(argv).not.toContain('-F')
+        expect(argv.join(' ')).not.toContain('IdentityAgent')
+        expect(argv.find(arg => arg.startsWith('ControlPath='))).toMatch(/broker-deploy-[^/]+\.sock$/)
+      }
+    })
+
+    it('stops before any ssh when the certificate directory is unusable', async () => {
+      await expect(runCertDeploy('/nonexistent/x')).rejects.toThrow('INFRA_SSH_CERT_DIR')
     })
   })
 

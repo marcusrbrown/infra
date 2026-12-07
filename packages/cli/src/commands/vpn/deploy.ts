@@ -3,7 +3,7 @@ import type {goke} from 'goke'
 import {z} from 'zod'
 
 import {getAppLocalDeployCommand, type LocalDeployCommand} from '../../lib/local-deploy'
-import {openLocalDeployIdentity} from '../../lib/local-deploy-identity'
+import {localDeployUsesCertificate, openLocalDeployIdentity} from '../../lib/local-deploy-identity'
 
 declare const process: {
   env: Record<string, string | undefined>
@@ -18,7 +18,7 @@ type CliInstance = ReturnType<typeof goke>
 
 // ─── Env helpers ─────────────────────────────────────────────────────────────
 
-export function getVpnDeployEnv(): Record<string, string> {
+export function getVpnDeployEnv(options: {certificate?: boolean} = {}): Record<string, string> {
   const path = process.env.PATH
   const home = process.env.HOME
   const sshAuthSock = process.env.SSH_AUTH_SOCK
@@ -31,14 +31,15 @@ export function getVpnDeployEnv(): Record<string, string> {
     throw new Error('HOME is required for local deploy')
   }
 
-  if (!sshAuthSock) {
+  // A certificate run carries its own identity: it needs neither an agent nor a static key.
+  if (options.certificate !== true && !sshAuthSock) {
     throw new Error('SSH_AUTH_SOCK is required for local deploy. Start ssh-agent and load your deploy key first.')
   }
 
   return {
     PATH: path,
     HOME: home,
-    SSH_AUTH_SOCK: sshAuthSock,
+    ...(sshAuthSock ? {SSH_AUTH_SOCK: sshAuthSock} : {}),
     VPN_HOST: process.env.VPN_HOST ?? '',
   }
 }
@@ -104,13 +105,14 @@ export function registerVpnDeploy(cli: CliInstance): void {
           return
         }
 
-        const env = getVpnDeployEnv()
+        const certificate = localDeployUsesCertificate('vpn')
+        const env = getVpnDeployEnv({certificate})
 
-        const identity = await openLocalDeployIdentity({app: 'vpn', command: 'vpn deploy', env})
+        const identity = await openLocalDeployIdentity({app: 'vpn', command: 'vpn deploy'})
         try {
           const child = Bun.spawn(command, {
             cwd,
-            env: identity.env,
+            env: identity.apply(env),
             stdout: 'inherit',
             stderr: 'inherit',
           })

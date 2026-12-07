@@ -1,10 +1,11 @@
 import type {goke} from 'goke'
 
+import type {CertHostFlags} from '../../lib/cert-hosts'
 import {existsSync} from 'node:fs'
 import {join} from 'node:path'
 import {z} from 'zod'
 import {getScriptLocalDeployArgv} from '../../lib/local-deploy'
-import {openLocalDeployIdentity} from '../../lib/local-deploy-identity'
+import {localDeployUsesCertificate, openLocalDeployIdentity} from '../../lib/local-deploy-identity'
 import {findRepoRoot} from '../../lib/repo-root'
 
 declare const process: {
@@ -41,6 +42,10 @@ export interface DeployDeps {
   exists: (path: string) => boolean
   repoRoot: () => string
   log: (line: string) => void
+  /** The per-host certificate flags. Default: the repo's. Tests only. */
+  identityFlags?: CertHostFlags | undefined
+  /** Opens the run's SSH identity. Default: `openLocalDeployIdentity`. Tests only. */
+  openIdentity?: typeof openLocalDeployIdentity | undefined
 }
 
 export interface DeployOptions {
@@ -79,7 +84,10 @@ export function getLocalDeployCommand(deployScriptPath: string): string[] {
  * The environment a local deploy runs with: the process basics, an SSH context, and every deploy input that is set.
  * Nothing else crosses: no sender token, no snapshot token, no account-wide DigitalOcean token.
  */
-export function getLocalDeployEnv(source: Record<string, string | undefined>): Record<string, string> {
+export function getLocalDeployEnv(
+  source: Record<string, string | undefined>,
+  options: {certificate?: boolean} = {},
+): Record<string, string> {
   const path = source.PATH
   const home = source.HOME
   const sshAuthSock = source.SSH_AUTH_SOCK
@@ -93,7 +101,8 @@ export function getLocalDeployEnv(source: Record<string, string | undefined>): R
     throw new Error('HOME is required for local deploy')
   }
 
-  if (!sshAuthSock && !sshKey) {
+  // A certificate run carries its own identity: it needs neither an agent nor a static key.
+  if (options.certificate !== true && !sshAuthSock && !sshKey) {
     throw new Error('Local deploy needs an SSH context: set SSH_AUTH_SOCK (ssh-agent) or VAULT_SSH_KEY (key from env).')
   }
 
@@ -125,7 +134,8 @@ export async function vaultDeployAction(options: DeployOptions, deps: DeployDeps
       throw new Error(`Local deploy script not found at expected path: ${deployScriptPath}`)
     }
 
-    const env = getLocalDeployEnv(deps.env)
+    const certificate = localDeployUsesCertificate('vault', deps.identityFlags)
+    const env = getLocalDeployEnv(deps.env, {certificate})
     const command = getLocalDeployCommand(deployScriptPath)
 
     if (options.dryRun) {
@@ -137,9 +147,9 @@ export async function vaultDeployAction(options: DeployOptions, deps: DeployDeps
       return
     }
 
-    const identity = await openLocalDeployIdentity({app: 'vault', command: 'vault deploy', env})
+    const identity = await (deps.openIdentity ?? openLocalDeployIdentity)({app: 'vault', command: 'vault deploy'})
     try {
-      const exitCode = await deps.spawn(command, {env: identity.env}).exited
+      const exitCode = await deps.spawn(command, {env: identity.apply(env)}).exited
       if (exitCode !== 0) {
         throw new Error(`Local deploy failed with exit code ${exitCode}`)
       }

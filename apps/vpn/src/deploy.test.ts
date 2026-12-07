@@ -5,6 +5,8 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
 import {describe, expect, it} from 'bun:test'
+
+import {expectCertArgv, isSshChild, makeCertDir} from '../../../packages/shared/server/__fixtures__/cert-policy'
 import {deploy, validateEnv} from './deploy'
 
 // ─── Mock helpers ─────────────────────────────────────────────────────────────
@@ -1936,5 +1938,55 @@ describe('deploy: CA trust reconcile', () => {
         fetch: caFetch,
       }),
     ).rejects.toThrow('sshd-invalid')
+  })
+})
+
+// ─── Certificate run ──────────────────────────────────────────────────────────
+
+async function certDeploy(sshCertDir?: string): Promise<SpawnCall[]> {
+  const calls: SpawnCall[] = []
+  const {dir, peersJsonPath} = makeTempPeersDir([])
+  try {
+    await deploy({
+      env: BASE_ENV,
+      spawn: makeMockSpawn(calls, zeroPeerResults()),
+      peersJsonPath,
+      ...(sshCertDir === undefined ? {} : {sshCertDir}),
+    })
+  } finally {
+    rmSync(dir, {recursive: true, force: true})
+  }
+  return calls
+}
+
+describe('deploy: a certificate run', () => {
+  it('gives every ssh the issued identity and no user config, agent or static key', async () => {
+    const cert = makeCertDir()
+    try {
+      const calls = (await certDeploy(cert.dir)).map(call => call.cmd).filter(isSshChild)
+      expect(calls.length).toBeGreaterThan(5)
+      for (const argv of calls) expectCertArgv(argv, cert.dir, tmpdir())
+    } finally {
+      cert.cleanup()
+    }
+  })
+
+  it('leaves the argv of a run with no certificate directory as it was', async () => {
+    for (const argv of (await certDeploy()).map(call => call.cmd).filter(isSshChild)) {
+      expect(argv).not.toContain('-F')
+    }
+  })
+
+  it('stops before any ssh when the certificate directory is unusable', async () => {
+    const calls: SpawnCall[] = []
+    const {dir, peersJsonPath} = makeTempPeersDir([])
+    try {
+      await expect(
+        deploy({env: BASE_ENV, spawn: makeMockSpawn(calls, []), peersJsonPath, sshCertDir: '/nonexistent/x'}),
+      ).rejects.toThrow('INFRA_SSH_CERT_DIR')
+      expect(calls).toHaveLength(0)
+    } finally {
+      rmSync(dir, {recursive: true, force: true})
+    }
   })
 })

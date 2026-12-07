@@ -8,6 +8,7 @@ import {join} from 'node:path'
 import {DeleteObjectCommand, PutObjectCommand} from '@aws-sdk/client-s3'
 import {afterEach, beforeEach, describe, expect, mock, test} from 'bun:test'
 
+import {expectCertArgv, isSshChild, makeCertDir} from '../../../packages/shared/server/__fixtures__/cert-policy'
 import {WORKSPACE_MEMORY_LIMIT_BYTES} from './deploy'
 
 // ─── Test digest fixtures ─────────────────────────────────────────────────────
@@ -13203,5 +13204,70 @@ describe('main: CA trust reconcile', () => {
     await expect(run(['INFRA_CA_PRESENT\n', 'INFRA_SSHD_INVALID\n'], {fetch: caFetch})).rejects.toThrow(
       'CA trust (gateway) failed',
     )
+  })
+})
+
+// ─── Certificate run ──────────────────────────────────────────────────────────
+
+async function runCertMain(sshCertDir?: string): Promise<string[][]> {
+  const {main} = await import('./deploy')
+  const {spawnFn, calls} = makeSpawnMock()
+  await main({
+    env: makeEnv(),
+    args: [],
+    fetch: makeDiscordFetch([{name: 'ping'}]),
+    sleep: async () => {},
+    spawn: spawnFn,
+    ...(sshCertDir === undefined ? {} : {sshCertDir}),
+  })
+  return calls
+}
+
+describe('main: a certificate run', () => {
+  let upstreamPath: string
+  let originalUpstream: string | undefined
+
+  beforeEach(() => {
+    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
+    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
+    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
+  })
+
+  afterEach(() => {
+    if (originalUpstream !== undefined) writeFileSync(upstreamPath, originalUpstream)
+  })
+
+  test('gives every ssh the issued identity and no user config, agent or static key', async () => {
+    const cert = makeCertDir()
+    try {
+      const calls = (await runCertMain(cert.dir)).filter(isSshChild)
+      expect(calls.length).toBeGreaterThan(5)
+      for (const argv of calls) expectCertArgv(argv, cert.dir, '/tmp')
+    } finally {
+      cert.cleanup()
+    }
+  })
+
+  test('leaves the argv of a run with no certificate directory as it was', async () => {
+    for (const argv of (await runCertMain()).filter(isSshChild)) {
+      expect(argv).not.toContain('-F')
+      expect(argv.join(' ')).not.toContain('IdentityAgent')
+    }
+  })
+
+  test('stops before any ssh when the certificate directory is unusable', async () => {
+    const {main} = await import('./deploy')
+    const {spawnFn, calls} = makeSpawnMock()
+    await expect(
+      main({
+        env: makeEnv(),
+        args: [],
+        fetch: makeDiscordFetch([]),
+        sleep: async () => {},
+        spawn: spawnFn,
+        sshCertDir: '/nonexistent/x',
+      }),
+    ).rejects.toThrow('INFRA_SSH_CERT_DIR')
+    expect(calls).toHaveLength(0)
   })
 })

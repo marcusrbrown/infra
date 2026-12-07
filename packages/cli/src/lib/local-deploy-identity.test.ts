@@ -1,11 +1,16 @@
 import type {SshAccess, SshAccessOutcome} from './ssh-identity'
-
-import {readFileSync} from 'node:fs'
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {describe, expect, it} from 'bun:test'
+import {certIdentityArgs, SSH_CERT_DIR_ENV} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
+import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
-import {CERT_APPS, CERT_HOSTS, type CertHostFlags} from './cert-hosts'
-import {AGENT_LIFETIME_SECONDS, openLocalDeployIdentity, type LocalDeployIdentityDeps} from './local-deploy-identity'
+import {CERT_APPS, CERT_HOSTS, certHostEnabled, type CertHostFlags} from './cert-hosts'
+import {
+  localDeployUsesCertificate,
+  openLocalDeployIdentity,
+  type LocalDeployIdentityDeps,
+} from './local-deploy-identity'
 
 const ENV = {
   PATH: '/usr/bin:/bin',
@@ -17,98 +22,178 @@ const ENV = {
 
 const on = (app: (typeof CERT_APPS)[number]): CertHostFlags => ({...CERT_HOSTS, [app]: true})
 
-function access(mode: 'certificate' | 'static', events: string[]): SshAccess {
+let sandbox = ''
+beforeEach(() => {
+  sandbox = mkdtempSync(join(tmpdir(), 'local-identity-'))
+})
+afterEach(() => {
+  rmSync(sandbox, {recursive: true, force: true})
+})
+
+async function run(argv: string[]): Promise<{exitCode: number; stdout: string; stderr: string}> {
+  const child = Bun.spawn(argv, {
+    stdout: 'pipe',
+    stderr: 'pipe',
+    env: {PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: sandbox},
+  })
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ])
+  return {exitCode, stdout, stderr}
+}
+
+/** A throwaway CA signs a throwaway user key for principal `root`; the files land the way the CLI leaves them. */
+async function signedIdentity(): Promise<{directory: string; ca: string}> {
+  const authority = join(sandbox, 'ca')
+  expect((await run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'test-ca', '-f', authority])).exitCode).toBe(
+    0,
+  )
+  const directory = join(sandbox, 'identity')
+  mkdirSync(directory, {mode: 0o700})
+  const key = join(directory, 'id')
+  expect((await run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'infra-test', '-f', key])).exitCode).toBe(0)
+  const signed = await run([
+    'ssh-keygen',
+    '-q',
+    '-s',
+    authority,
+    '-I',
+    'infra-test',
+    '-n',
+    'root',
+    '-V',
+    '+5m',
+    `${key}.pub`,
+  ])
+  expect(signed.exitCode).toBe(0)
+  return {directory, ca: `${authority}.pub`}
+}
+
+function access(directory: string | undefined, events: string[]): SshAccess {
   return {
-    mode,
+    mode: directory === undefined ? 'static' : 'certificate',
     user: 'root',
     args: [],
     identityArgs: [],
     env: {},
-    ...(mode === 'certificate' ? {directory: '/tmp/infra-x'} : {}),
-    cleanup: () => events.push('access-cleanup'),
+    ...(directory === undefined ? {} : {directory}),
+    cleanup: () => {
+      events.push('access-cleanup')
+      if (directory !== undefined) rmSync(directory, {recursive: true, force: true})
+    },
   }
 }
 
 function deps(
   events: string[],
-  overrides: Partial<LocalDeployIdentityDeps> & {mode?: 'certificate' | 'static'} = {},
+  directory: string | undefined,
+  overrides: Partial<LocalDeployIdentityDeps> = {},
 ): LocalDeployIdentityDeps {
   return {
     flags: on('umami'),
     open: async (app, command) => {
       events.push(`open:${app}:${command}`)
-      return {ok: true, access: access(overrides.mode ?? 'certificate', events)} satisfies SshAccessOutcome
-    },
-    startAgent: async socket => {
-      events.push(`agent:${socket}`)
-      return {stop: () => events.push('agent-stop')}
-    },
-    addIdentity: async (keyFile, env) => {
-      events.push(`add:${keyFile}:${env.SSH_AUTH_SOCK}`)
-      return true
+      return {ok: true, access: access(directory, events)} satisfies SshAccessOutcome
     },
     ...overrides,
   }
 }
 
+describe('a certificate identity, with the real ssh tools', () => {
+  it('leaves a signed certificate that ssh reads as the only identity, with no agent', async () => {
+    const {directory} = await signedIdentity()
+    const events: string[] = []
+    const identity = await openLocalDeployIdentity({app: 'umami', command: 'umami deploy'}, deps(events, directory))
+    expect(identity.mode).toBe('certificate')
+
+    const env = identity.apply(ENV)
+    expect(env[SSH_CERT_DIR_ENV]).toBe(directory)
+    expect(env).not.toHaveProperty('SSH_AUTH_SOCK')
+    expect(env).not.toHaveProperty('UMAMI_SSH_KEY')
+
+    // The certificate is the one the CA signed, for the principal the host maps.
+    const listing = await run(['ssh-keygen', '-L', '-f', join(directory, 'id-cert.pub')])
+    expect(listing.exitCode).toBe(0)
+    expect(listing.stdout).toContain('user certificate')
+    expect(listing.stdout).toMatch(/Principals:\s+root/)
+
+    // What ssh would do with the arguments every deploy gets: this key, this certificate, nothing else, no agent.
+    const effective = await run(['ssh', '-G', ...certIdentityArgs(directory), 'root@host.invalid'])
+    expect(effective.exitCode).toBe(0)
+    const lines = effective.stdout.split('\n')
+    expect(lines).toContain(`identityfile ${join(directory, 'id')}`)
+    expect(lines).toContain(`certificatefile ${join(directory, 'id-cert.pub')}`)
+    expect(lines).toContain('identitiesonly yes')
+    expect(lines).toContain('identityagent none')
+    expect(lines.filter(line => line.startsWith('identityfile '))).toHaveLength(1)
+
+    identity.cleanup()
+    identity.cleanup()
+    expect(existsSync(directory)).toBe(false)
+    expect(events.filter(event => event === 'access-cleanup')).toHaveLength(1)
+  })
+
+  it('removes the key and certificate when the run ends in failure', async () => {
+    const {directory} = await signedIdentity()
+    const events: string[] = []
+    const identity = await openLocalDeployIdentity({app: 'umami', command: 'umami deploy'}, deps(events, directory))
+    try {
+      throw new Error('the deploy failed')
+    } catch {
+      identity.cleanup()
+    }
+    expect(existsSync(join(directory, 'id'))).toBe(false)
+    expect(existsSync(join(directory, 'id-cert.pub'))).toBe(false)
+  })
+})
+
 describe('openLocalDeployIdentity', () => {
   it('with the flag off, changes nothing and asks the store for nothing', async () => {
     const events: string[] = []
     const identity = await openLocalDeployIdentity(
-      {app: 'umami', command: 'umami deploy', env: ENV},
-      deps(events, {flags: CERT_HOSTS}),
+      {app: 'umami', command: 'umami deploy'},
+      deps(events, undefined, {flags: CERT_HOSTS}),
     )
     expect(identity.mode).toBe('static')
-    expect(identity.env).toBe(ENV)
+    expect(identity.apply(ENV)).toBe(ENV)
     expect(events).toEqual([])
     identity.cleanup()
   })
 
   it('ships with every host on the static identity', () => {
     expect(Object.values(CERT_HOSTS).every(flag => !flag)).toBe(true)
+    for (const app of CERT_APPS) expect(localDeployUsesCertificate(app)).toBe(certHostEnabled(app))
   })
 
-  it('with the flag on, signs a certificate, loads it into a throwaway agent, and hands the deploy that agent and no key', async () => {
-    const events: string[] = []
-    const identity = await openLocalDeployIdentity({app: 'umami', command: 'umami deploy', env: ENV}, deps(events))
-    expect(identity.mode).toBe('certificate')
-    expect(events).toEqual([
-      'open:umami:umami deploy',
-      'agent:/tmp/infra-x/agent',
-      'add:/tmp/infra-x/id:/tmp/infra-x/agent',
-    ])
-    expect(identity.env.SSH_AUTH_SOCK).toBe('/tmp/infra-x/agent')
-    expect(identity.env).not.toHaveProperty('UMAMI_SSH_KEY')
-    expect(identity.env.UMAMI_DOMAIN).toBe('h.example.test')
-    expect(identity.env.PATH).toBe('/usr/bin:/bin')
-    identity.cleanup()
-    identity.cleanup()
-    expect(events.filter(event => event === 'agent-stop')).toHaveLength(1)
-    expect(events.filter(event => event === 'access-cleanup')).toHaveLength(1)
+  it('reads the flag without opening anything, so a dry run can validate the right inputs', () => {
+    expect(localDeployUsesCertificate('umami', on('umami'))).toBe(true)
+    expect(localDeployUsesCertificate('gateway', on('umami'))).toBe(false)
   })
 
-  it('leaves the caller environment as it was', async () => {
+  it('hands the deploy the issued directory in place of a static key and an agent, and leaves the caller env alone', async () => {
     const events: string[] = []
-    const env = {...ENV}
-    await openLocalDeployIdentity({app: 'umami', command: 'umami deploy', env}, deps(events))
-    expect(env).toEqual(ENV)
-  })
-
-  it('removes only the named app key, the one that app deploy reads', async () => {
-    const events: string[] = []
+    const env = {...ENV, GATEWAY_SSH_KEY: 'other'}
     const identity = await openLocalDeployIdentity(
-      {app: 'umami', command: 'umami deploy', env: {...ENV, GATEWAY_SSH_KEY: 'other'}},
-      deps(events),
+      {app: 'umami', command: 'umami deploy'},
+      deps(events, '/tmp/infra-x'),
     )
-    expect(identity.env.GATEWAY_SSH_KEY).toBe('other')
+    const applied = identity.apply(env)
+    expect(applied[SSH_CERT_DIR_ENV]).toBe('/tmp/infra-x')
+    expect(applied).not.toHaveProperty('UMAMI_SSH_KEY')
+    expect(applied).not.toHaveProperty('SSH_AUTH_SOCK')
+    expect(applied.GATEWAY_SSH_KEY).toBe('other')
+    expect(applied.UMAMI_DOMAIN).toBe('h.example.test')
+    expect(env).toEqual({...ENV, GATEWAY_SSH_KEY: 'other'})
   })
 
   it('stops the run, never falling back to the static key, when no certificate can be signed', async () => {
     const events: string[] = []
     await expect(
       openLocalDeployIdentity(
-        {app: 'umami', command: 'umami deploy', env: ENV},
-        deps(events, {
+        {app: 'umami', command: 'umami deploy'},
+        deps(events, undefined, {
           open: async () => ({ok: false, reason: 'denied', message: 'The store refused to sign. Run `infra login`.'}),
         }),
       ),
@@ -116,65 +201,44 @@ describe('openLocalDeployIdentity', () => {
     expect(events).toEqual([])
   })
 
-  it('removes the key and certificate and stops the agent when the certificate cannot be loaded', async () => {
-    const events: string[] = []
-    await expect(
-      openLocalDeployIdentity(
-        {app: 'umami', command: 'umami deploy', env: ENV},
-        deps(events, {addIdentity: async () => false}),
-      ),
-    ).rejects.toThrow('could not be loaded')
-    expect(events).toContain('agent-stop')
-    expect(events).toContain('access-cleanup')
-  })
-
-  it('removes the key and certificate when the agent does not start', async () => {
-    const events: string[] = []
-    await expect(
-      openLocalDeployIdentity(
-        {app: 'umami', command: 'umami deploy', env: ENV},
-        deps(events, {
-          startAgent: async () => {
-            throw new Error('ssh-agent did not start')
-          },
-        }),
-      ),
-    ).rejects.toThrow('did not start')
-    expect(events).toEqual(['open:umami:umami deploy', 'access-cleanup'])
-  })
-
   it('keeps the static identity when the access is not a certificate (Actions), and cleans it up', async () => {
     const events: string[] = []
-    const identity = await openLocalDeployIdentity(
-      {app: 'umami', command: 'umami deploy', env: ENV},
-      deps(events, {mode: 'static'}),
-    )
+    const identity = await openLocalDeployIdentity({app: 'umami', command: 'umami deploy'}, deps(events, undefined))
     expect(identity.mode).toBe('static')
-    expect(identity.env).toBe(ENV)
+    expect(identity.apply(ENV)).toBe(ENV)
     expect(events).toContain('access-cleanup')
-  })
-
-  it('bounds the agent to the same minutes as a certificate, with room for a long deploy', () => {
-    expect(AGENT_LIFETIME_SECONDS).toBeGreaterThanOrEqual(300)
-    expect(AGENT_LIFETIME_SECONDS).toBeLessThanOrEqual(900)
   })
 
   it.each(CERT_APPS)('names the %s key variable the app deploy reads', async app => {
     const events: string[] = []
     const key = `${app.toUpperCase()}_SSH_KEY`
     const identity = await openLocalDeployIdentity(
-      {app, command: `${app} deploy`, env: {...ENV, [key]: 'bytes'}},
-      deps(events, {flags: on(app)}),
+      {app, command: `${app} deploy`},
+      deps(events, '/tmp/infra-x', {flags: on(app)}),
     )
-    expect(identity.env).not.toHaveProperty(key)
+    expect(identity.apply({...ENV, [key]: 'bytes'})).not.toHaveProperty(key)
   })
 })
 
 describe('every local deploy takes its identity from here', () => {
-  it.each(CERT_APPS)('the %s deploy command opens its identity here and cleans up after the run', app => {
-    const source = readFileSync(join(import.meta.dir, '..', 'commands', app, 'deploy.ts'), 'utf8')
-    expect(source).toContain(`openLocalDeployIdentity({app: '${app}', command: '${app} deploy', env})`)
-    expect(source).toContain('identity.cleanup()')
-    expect(source).toContain('env: identity.env')
+  it.each(CERT_APPS)(
+    'the %s deploy command validates inputs for the right mode, opens its identity, and cleans up',
+    app => {
+      const source = readFileSync(join(import.meta.dir, '..', 'commands', app, 'deploy.ts'), 'utf8')
+      expect(source).toMatch(
+        new RegExp(String.raw`openLocalDeployIdentity\)?\(\{app: '${app}', command: '${app} deploy'\}`),
+      )
+      expect(source).toContain('identity.cleanup()')
+      expect(source).toContain('identity.apply(')
+      expect(source).toContain(`localDeployUsesCertificate('${app}'`)
+    },
+  )
+
+  it('no deploy command starts an ssh-agent or loads a key into one', () => {
+    for (const app of CERT_APPS) {
+      const source = readFileSync(join(import.meta.dir, '..', 'commands', app, 'deploy.ts'), 'utf8')
+      expect(source).not.toMatch(/ssh-add|spawn\(\[?'ssh-agent'/)
+    }
+    expect(readFileSync(join(import.meta.dir, 'local-deploy-identity.ts'), 'utf8')).not.toMatch(/ssh-agent|ssh-add/)
   })
 })

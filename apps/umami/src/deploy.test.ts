@@ -1,7 +1,9 @@
 import {mkdirSync, mkdtempSync, rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {describe, expect, it} from 'bun:test'
 
+import {expectCertArgv, isSshChild, makeCertDir} from '../../../packages/shared/server/__fixtures__/cert-policy'
 import {
   buildEnvFileContents,
   computeDbPasswordFingerprint,
@@ -1851,6 +1853,60 @@ describe('CA trust reconcile', () => {
     await expect(
       deploy({env: VALID_ENV, spawn: spawnFn, resolve: resolvesOk, fetch: fetchHeartbeatOk, caTrust: {fetch: caFetch}}),
     ).rejects.toThrow('CA trust (umami) failed')
+  })
+})
+
+// ─── Certificate run ──────────────────────────────────────────────────────────
+
+async function certRun(): Promise<{calls: SpawnCall[]; dir: string; tempRoot: string}> {
+  const cert = makeCertDir()
+  const tempRoot = mkdtempSync(join(tmpdir(), 'umami-cert-test-'))
+  const {spawnFn, calls} = makeFakeSpawn([])
+  try {
+    await deploy({
+      env: {...VALID_ENV, SSH_AUTH_SOCK: '/tmp/ssh-agent.sock'},
+      spawn: spawnFn,
+      resolve: resolvesOk,
+      fetch: fetchHeartbeatOk,
+      tempRoot,
+      sshCertDir: cert.dir,
+    })
+    return {calls, dir: cert.dir, tempRoot}
+  } finally {
+    cert.cleanup()
+  }
+}
+
+describe('a certificate run', () => {
+  it('gives every ssh and scp the issued identity and no user config, agent or static key', async () => {
+    const {calls, dir, tempRoot} = await certRun()
+    const remote = calls.map(call => call.cmd).filter(isSshChild)
+    expect(remote.length).toBeGreaterThan(5)
+    expect(remote.some(argv => argv[0] === 'scp')).toBe(true)
+    for (const argv of remote) expectCertArgv(argv, dir, tempRoot)
+  })
+
+  it('leaves the argv of a run with no certificate directory exactly as it was', async () => {
+    const {spawnFn, calls} = makeFakeSpawn([])
+    await deploy({env: VALID_ENV, spawn: spawnFn, resolve: resolvesOk, fetch: fetchHeartbeatOk})
+    for (const argv of calls.map(call => call.cmd).filter(isSshChild)) {
+      expect(argv).not.toContain('-F')
+      expect(argv.join(' ')).not.toContain('IdentityAgent')
+    }
+  })
+
+  it('stops before any ssh when the certificate directory is unusable', async () => {
+    const {spawnFn, calls} = makeFakeSpawn([])
+    await expect(
+      deploy({
+        env: VALID_ENV,
+        spawn: spawnFn,
+        resolve: resolvesOk,
+        fetch: fetchHeartbeatOk,
+        sshCertDir: '/nonexistent/x',
+      }),
+    ).rejects.toThrow('INFRA_SSH_CERT_DIR')
+    expect(calls).toHaveLength(0)
   })
 })
 

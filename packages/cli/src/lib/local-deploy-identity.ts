@@ -1,4 +1,4 @@
-import {join} from 'node:path'
+import {SSH_CERT_DIR_ENV} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 
 import {certHostEnabled, type CertApp, type CertHostFlags} from './cert-hosts'
 import {openSshAccess, type SshAccessDeps, type SshAccessOutcome} from './ssh-identity'
@@ -6,74 +6,51 @@ import {openSshAccess, type SshAccessDeps, type SshAccessOutcome} from './ssh-id
 /**
  * The SSH identity of an `infra <app> deploy --local` run.
  *
- * Every app's deploy script already takes its identity from `SSH_AUTH_SOCK` (local) or `<APP>_SSH_KEY` (CI). While the
- * host's certificate flag is off, nothing changes. While it is on, the run signs an operator certificate through
- * `openSshAccess` (Touch ID, the session from `infra login`), loads it into a throwaway `ssh-agent` that holds nothing
- * else, and hands the deploy that agent's socket and no key. The deploy scripts need no certificate code, and the
- * agent, key and certificate are gone when the run ends, whatever its outcome.
+ * While the host's certificate flag is off, nothing changes: the deploy gets the operator's agent or `<APP>_SSH_KEY`.
+ * While it is on, the run signs an operator certificate through `openSshAccess` (Touch ID, the session from `infra
+ * login`) and hands the deploy the directory that holds the issued key and certificate, in `INFRA_SSH_CERT_DIR`, with
+ * the static key and the agent left out of its environment. The deploy's own ssh and scp then run with `-F /dev/null`,
+ * that key and certificate, `IdentitiesOnly=yes` and `IdentityAgent=none` (`packages/shared/server/ssh-cert-policy.ts`),
+ * so no agent, default identity, user config or static-key control master can carry the run. The key and certificate are
+ * removed when the run ends, whatever its outcome.
  *
- * An operator certificate lives 5 minutes. A deploy authenticates when it opens a connection, and the apps share one
- * connection, so a run that has to open a new one after that fails to authenticate and stops; it does not fall back to
- * a static key. `ssh-add -t` bounds the agent to the same minutes.
+ * An operator certificate lives 5 minutes. A deploy authenticates when it opens a connection, and each app's deploy
+ * shares one control socket, so a run that has to open a new connection after that fails to authenticate and stops; it
+ * does not fall back to a static key.
  */
 
 export interface LocalDeployIdentity {
-  /** The environment to run the deploy with: the given one, or one with the certificate agent in place of the static identity. */
-  env: Record<string, string>
   /** Which kind of identity the run uses. */
   mode: 'static' | 'certificate'
-  /** Stops the agent and removes the key and certificate. Safe to call twice. */
+  /** The environment to run the deploy with: unchanged for a static identity; the issued directory for a certificate. */
+  apply: (env: Record<string, string>) => Record<string, string>
+  /** Removes the key and certificate. Safe to call twice. */
   cleanup: () => void
-}
-
-export interface AgentHandle {
-  stop: () => void
 }
 
 export interface LocalDeployIdentityDeps {
   flags?: CertHostFlags | undefined
   open?: ((app: CertApp, command: string) => Promise<SshAccessOutcome>) | undefined
-  /** Starts `ssh-agent` on `socket`. Resolves once the socket exists. */
-  startAgent?: ((socket: string, env: Record<string, string>) => Promise<AgentHandle>) | undefined
-  /** `ssh-add -t SECONDS <key>`; the certificate beside the key is loaded with it. Resolves true on success. */
-  addIdentity?: ((keyFile: string, env: Record<string, string>) => Promise<boolean>) | undefined
   ssh?: SshAccessDeps | undefined
 }
 
-export const AGENT_LIFETIME_SECONDS = 600
-
-async function defaultStartAgent(socket: string, env: Record<string, string>): Promise<AgentHandle> {
-  const child = Bun.spawn(['ssh-agent', '-D', '-a', socket], {env, stdout: 'ignore', stderr: 'ignore'})
-  for (let attempt = 0; attempt < 50; attempt += 1) {
-    if (await Bun.file(socket).exists()) return {stop: () => child.kill()}
-    await Bun.sleep(100)
-  }
-  child.kill()
-  throw new Error('ssh-agent did not start')
-}
-
-async function defaultAddIdentity(keyFile: string, env: Record<string, string>): Promise<boolean> {
-  const child = Bun.spawn(['ssh-add', '-q', '-t', String(AGENT_LIFETIME_SECONDS), keyFile], {
-    env,
-    stdout: 'ignore',
-    stderr: 'ignore',
-  })
-  return (await child.exited) === 0
+/** Whether this host's local deploy runs on a certificate. Read before any input is validated; it opens nothing. */
+export function localDeployUsesCertificate(app: CertApp, flags?: CertHostFlags): boolean {
+  return certHostEnabled(app, flags)
 }
 
 /**
- * Opens the identity for a local deploy. `env` is the deploy's own environment (it may hold `<APP>_SSH_KEY` and the
- * operator's `SSH_AUTH_SOCK`); the returned one has neither when a certificate is used.
+ * Opens the identity for a local deploy.
  *
- * @throws {Error} when the flag is on and no certificate could be signed or loaded. The run never falls back to a static
- *   key: a host that has moved to certificates is not to be reached the old way by accident.
+ * @throws {Error} when the flag is on and no certificate could be signed. The run never falls back to a static key: a
+ *   host that has moved to certificates is not to be reached the old way by accident.
  */
 export async function openLocalDeployIdentity(
-  request: {app: CertApp; command: string; env: Record<string, string>},
+  request: {app: CertApp; command: string},
   deps: LocalDeployIdentityDeps = {},
 ): Promise<LocalDeployIdentity> {
-  const unchanged: LocalDeployIdentity = {env: request.env, mode: 'static', cleanup: () => undefined}
-  if (!certHostEnabled(request.app, deps.flags)) return unchanged
+  const unchanged: LocalDeployIdentity = {mode: 'static', apply: env => env, cleanup: () => undefined}
+  if (!localDeployUsesCertificate(request.app, deps.flags)) return unchanged
 
   const open =
     deps.open ??
@@ -91,29 +68,19 @@ export async function openLocalDeployIdentity(
     return unchanged
   }
 
-  const base = {PATH: request.env.PATH ?? '/usr/bin:/bin', HOME: request.env.HOME ?? '/tmp'}
-  const socket = join(access.directory, 'agent')
-  let agent: AgentHandle | undefined
+  const {directory} = access
+  const keyName = `${request.app.toUpperCase()}_SSH_KEY`
   let cleaned = false
-  const cleanup = (): void => {
-    if (cleaned) return
-    cleaned = true
-    agent?.stop()
-    access.cleanup()
+  return {
+    mode: 'certificate',
+    apply: env => {
+      const kept = Object.entries(env).filter(([name]) => name !== keyName && name !== 'SSH_AUTH_SOCK')
+      return {...Object.fromEntries(kept), [SSH_CERT_DIR_ENV]: directory}
+    },
+    cleanup: () => {
+      if (cleaned) return
+      cleaned = true
+      access.cleanup()
+    },
   }
-  try {
-    agent = await (deps.startAgent ?? defaultStartAgent)(socket, base)
-    const added = await (deps.addIdentity ?? defaultAddIdentity)(join(access.directory, 'id'), {
-      ...base,
-      SSH_AUTH_SOCK: socket,
-    })
-    if (!added) throw new Error('The operator certificate could not be loaded into a temporary ssh-agent.')
-  } catch (error) {
-    cleanup()
-    throw error
-  }
-
-  const sshKeyName = `${request.app.toUpperCase()}_SSH_KEY`
-  const env = Object.fromEntries(Object.entries(request.env).filter(([name]) => name !== sshKeyName))
-  return {env: {...env, SSH_AUTH_SOCK: socket}, mode: 'certificate', cleanup}
 }

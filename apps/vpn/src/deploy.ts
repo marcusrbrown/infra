@@ -4,6 +4,7 @@ import {chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
+import {SSH_CERT_DIR_ENV, sshIdentityArgs, useCertPolicy} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 import {parsePeersJson, readPeers, renderServerConfig, type Peer} from '@marcusrbrown/infra/vpn/peers'
 import {validateVpnHost} from './host'
 
@@ -43,6 +44,11 @@ export interface ValidatedEnv {
 }
 
 export interface DeployOpts {
+  /**
+   * Directory with the issued key and certificate of a certificate run (`INFRA_SSH_CERT_DIR`). Absent: the static
+   * identity, as before.
+   */
+  sshCertDir?: string | undefined
   env?: Record<string, string>
   spawn?: SpawnFn
   /** Override the path to peers.json (for testing). */
@@ -116,17 +122,10 @@ export function validateEnv(env: Record<string, string>): ValidatedEnv {
 
 // ─── SSH helpers ──────────────────────────────────────────────────────────────
 
-function sshIdentityOptions(keyPath: string | undefined): string[] {
-  if (keyPath) {
-    return ['-i', keyPath, '-o', 'IdentitiesOnly=yes']
-  }
-  return []
-}
-
 function sshCommand(host: string, command: string, keyPath?: string, controlPath?: string): string[] {
   return [
     'ssh',
-    ...sshIdentityOptions(keyPath),
+    ...sshIdentityArgs(keyPath),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -659,6 +658,15 @@ async function healthGate(
  *  10. Health gate: wg show wg0 (interface up + expected peer count)
  */
 export async function deploy(opts: DeployOpts = {}): Promise<void> {
+  const restoreCertPolicy = useCertPolicy(opts.sshCertDir ?? process.env[SSH_CERT_DIR_ENV])
+  try {
+    await runDeploy(opts)
+  } finally {
+    restoreCertPolicy()
+  }
+}
+
+async function runDeploy(opts: DeployOpts): Promise<void> {
   const env = opts.env ?? (process.env as Record<string, string>)
   const spawnFn = opts.spawn ?? defaultSpawn
   const forceServerKey = opts.forceServerKey ?? false

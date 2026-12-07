@@ -21,10 +21,16 @@
  * https://cliproxy.fro.bot directly.
  */
 
-import {existsSync} from 'node:fs'
+import {existsSync, mkdtempSync, rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
+import {
+  certModeActive,
+  SSH_CERT_DIR_ENV,
+  sshIdentityArgs,
+  useCertPolicy,
+} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 
 import {validateBrokerHost} from './host'
 
@@ -67,6 +73,11 @@ export interface DeployDeps {
    * The entry point passes it; a test that calls `deploy()` does not touch the network.
    */
   caTrust?: CaTrustDeployOption
+  /**
+   * Directory with the issued key and certificate of a certificate run (`INFRA_SSH_CERT_DIR`). Absent: the static
+   * identity, as before.
+   */
+  sshCertDir?: string | undefined
 }
 
 // ---------------------------------------------------------------------------
@@ -138,6 +149,7 @@ function validatePreconditions(): {compose: string; caddy: string; bundle: strin
 export function sshCommand(host: string, command: string, controlPath: string): string[] {
   return [
     'ssh',
+    ...sshIdentityArgs(undefined),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -156,6 +168,7 @@ export function sshCommand(host: string, command: string, controlPath: string): 
 export function scpCommand(host: string, source: string, destination: string, controlPath: string): string[] {
   return [
     'scp',
+    ...sshIdentityArgs(undefined),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -393,6 +406,18 @@ export async function buildBundle(appRoot: string, deps: DeployDeps = {}): Promi
 // ---------------------------------------------------------------------------
 
 export async function deploy(deps: DeployDeps = {}): Promise<void> {
+  const restoreCertPolicy = useCertPolicy(deps.sshCertDir ?? process.env[SSH_CERT_DIR_ENV])
+  // A certificate run keeps its control socket in a directory of its own (0700), never in the shared temp directory.
+  const controlDir = certModeActive() ? mkdtempSync(join(tmpdir(), 'broker-deploy-')) : undefined
+  try {
+    await runDeploy(deps, controlDir === undefined ? undefined : join(controlDir, 'cm'))
+  } finally {
+    if (controlDir !== undefined) rmSync(controlDir, {recursive: true, force: true})
+    restoreCertPolicy()
+  }
+}
+
+async function runDeploy(deps: DeployDeps, privateControlPath: string | undefined): Promise<void> {
   const files = validatePreconditions()
   const env = getDeployEnv()
   const host = env.BROKER_HOST
@@ -402,7 +427,7 @@ export async function deploy(deps: DeployDeps = {}): Promise<void> {
   validateBrokerHost(host)
 
   // Generate a single ControlPath for all SSH/SCP calls in this deploy.
-  const controlPath = makeControlPath(host)
+  const controlPath = privateControlPath ?? makeControlPath(host)
 
   // Preflight: verify management keys and cliproxy reachability BEFORE any compose change.
   await preflightChecks(env, deps)

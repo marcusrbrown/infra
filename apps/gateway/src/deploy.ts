@@ -7,6 +7,7 @@ import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 import {DeleteObjectCommand, PutObjectCommand, S3Client, type S3ClientConfig} from '@aws-sdk/client-s3'
 import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
+import {SSH_CERT_DIR_ENV, sshIdentityArgs, useCertPolicy} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 
 import {validateGatewayHost} from './host'
 
@@ -60,6 +61,11 @@ export interface SpawnOpts {
 export type SpawnFn = (cmd: string[], opts: SpawnOpts) => SpawnResult
 
 export interface MainOpts {
+  /**
+   * Directory with the issued key and certificate of a certificate run (`INFRA_SSH_CERT_DIR`). Absent: the static
+   * identity, as before.
+   */
+  sshCertDir?: string | undefined
   env?: Record<string, string>
   args?: string[]
   fetch?: typeof globalThis.fetch
@@ -2079,22 +2085,10 @@ export async function pollRegistration(opts: PollRegistrationOpts): Promise<{com
 
 // ─── SSH helpers ──────────────────────────────────────────────────────────────
 
-/**
- * Returns the SSH option flags for the given key path.
- * When keyPath is set (CI mode): uses -i <path> + IdentitiesOnly=yes exclusively.
- * When keyPath is undefined (local mode): no -i flags; relies on SSH_AUTH_SOCK.
- */
-function sshIdentityOptions(keyPath: string | undefined): string[] {
-  if (keyPath) {
-    return ['-i', keyPath, '-o', 'IdentitiesOnly=yes']
-  }
-  return []
-}
-
 function sshCommand(host: string, command: string, keyPath?: string, controlPath?: string): string[] {
   return [
     'ssh',
-    ...sshIdentityOptions(keyPath),
+    ...sshIdentityArgs(keyPath),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -2654,6 +2648,15 @@ function parseOperatorContractVersion(body: string): string | undefined {
 }
 
 export async function main(opts: MainOpts = {}): Promise<void> {
+  const restoreCertPolicy = useCertPolicy(opts.sshCertDir ?? process.env[SSH_CERT_DIR_ENV])
+  try {
+    await runMain(opts)
+  } finally {
+    restoreCertPolicy()
+  }
+}
+
+async function runMain(opts: MainOpts): Promise<void> {
   const env = opts.env ?? (process.env as Record<string, string>)
   const args = opts.args ?? process.argv.slice(2)
   const fetchFn = opts.fetch ?? globalThis.fetch

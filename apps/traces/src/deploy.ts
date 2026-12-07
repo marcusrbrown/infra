@@ -64,6 +64,7 @@ import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 import {materializeIdentityFile} from '@marcusrbrown/infra-shared/server/droplet-helpers'
 import {ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
+import {SSH_CERT_DIR_ENV, sshIdentityArgs, useCertPolicy} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 
 import {bashCommand, checkTracesStorage, shellQuote} from '../server/provision'
 import {
@@ -2448,7 +2449,7 @@ const REMOTE_USER = 'root'
 
 function baseSshArgs(target: SshTarget): string[] {
   return [
-    ...(target.identityFile === undefined ? [] : ['-i', target.identityFile, '-o', 'IdentitiesOnly=yes']),
+    ...sshIdentityArgs(target.identityFile),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -3584,6 +3585,11 @@ export interface DeployOptions {
    * route, so it runs after the route is final, and a failure here fails the run without moving the route.
    */
   caTrust?: CaTrustDeployOption
+  /**
+   * Directory with the issued key and certificate of a certificate run (`INFRA_SSH_CERT_DIR`). Absent: the static
+   * identity, as before.
+   */
+  sshCertDir?: string | undefined
 }
 
 /**
@@ -3591,6 +3597,15 @@ export interface DeployOptions {
  * storage check and the steps in the file header run in order.
  */
 export async function deploy(options: DeployOptions = {}): Promise<DeployResult> {
+  const restoreCertPolicy = useCertPolicy(options.sshCertDir ?? process.env[SSH_CERT_DIR_ENV])
+  try {
+    return await runTracesDeploy(options)
+  } finally {
+    restoreCertPolicy()
+  }
+}
+
+async function runTracesDeploy(options: DeployOptions): Promise<DeployResult> {
   const env = options.env ?? process.env
   const inputs = readInputs(env)
   const deps: DeployDeps = {...defaultDeps(env), ...options.deps}

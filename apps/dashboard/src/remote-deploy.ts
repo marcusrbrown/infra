@@ -1,3 +1,5 @@
+import {certModeActive, sshIdentityArgs} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
+
 const textEncoder = new TextEncoder()
 
 const PAYLOAD_HEADER = 'dashboard-deploy-payload v2\n'
@@ -770,6 +772,9 @@ const validateTimeoutConfiguration = (
   return {remoteTimeoutSeconds, remoteKillAfterSeconds, watchdogMs, killGraceMs, reapGraceMs}
 }
 
+/** A certificate run is one connection per command: no master, whatever else is configured. */
+const certTransportArgs = (): string[] => (certModeActive() ? ['-o', 'ControlMaster=no', '-o', 'ControlPath=none'] : [])
+
 export function buildRemoteSshCommand(options: RemoteSshCommandOptions): string[] {
   if (!HOST_RE.test(options.host)) {
     throw new Error('Invalid dashboard deploy host')
@@ -787,7 +792,8 @@ export function buildRemoteSshCommand(options: RemoteSshCommandOptions): string[
 
   return [
     'ssh',
-    ...(options.keyPath ? ['-i', options.keyPath, '-o', 'IdentitiesOnly=yes'] : []),
+    ...sshIdentityArgs(options.keyPath),
+    ...certTransportArgs(),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -809,7 +815,8 @@ export function buildPlainSshCommand(options: {host: string; keyPath?: string; c
   }
   return [
     'ssh',
-    ...(options.keyPath ? ['-i', options.keyPath, '-o', 'IdentitiesOnly=yes'] : []),
+    ...sshIdentityArgs(options.keyPath),
+    ...certTransportArgs(),
     '-o',
     'BatchMode=yes',
     '-o',

@@ -4,6 +4,8 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import snapshotJson from '@marcusrbrown/infra-shared/opencode-go/privacy-snapshot.json'
 import {afterEach, beforeEach, describe, expect, mock, spyOn, test} from 'bun:test'
+
+import {expectCertArgv, makeCertDir} from '../../../packages/shared/server/__fixtures__/cert-policy'
 import {
   applyOAuthModelAliasStep,
   applyOpenCodeGoStep,
@@ -2221,5 +2223,49 @@ describe('deploy: CA trust reconcile', () => {
     await expect(run(['INFRA_CA_PRESENT\n', 'INFRA_SSHD_INVALID\n'], {fetch: caFetch})).rejects.toThrow(
       'CA trust (cliproxy) failed',
     )
+  })
+})
+
+async function runCertDeploy(sshCertDir?: string) {
+  const configPath = join(tmpDir, 'config.yaml')
+  const composePath = join(tmpDir, 'docker-compose.yaml')
+  const caddyPath = join(tmpDir, 'Caddyfile')
+  writeFileSync(configPath, EMPTY_ALIAS_YAML)
+  writeFileSync(composePath, '')
+  writeFileSync(caddyPath, '')
+  const {spawnFn, calls} = makeConfigProbeSpawn({stdout: 'EXISTS\n', exitCode: 0})
+  await deploy({
+    files: {compose: composePath, config: configPath, caddy: caddyPath},
+    env: makeDeployEnv(),
+    fetch: makeSimpleFetch(),
+    spawn: spawnFn,
+    tempRoot: tmpDir,
+    ...(sshCertDir === undefined ? {} : {sshCertDir}),
+  })
+  return remoteCalls(calls)
+}
+
+describe('deploy: a certificate run', () => {
+  test('gives every ssh and scp the issued identity and no user config, agent or static key', async () => {
+    const cert = makeCertDir()
+    try {
+      const calls = await runCertDeploy(cert.dir)
+      expect(calls.length).toBeGreaterThan(3)
+      expect(calls.some(argv => argv[0] === 'scp')).toBe(true)
+      for (const argv of calls) expectCertArgv(argv, cert.dir, tmpDir)
+    } finally {
+      cert.cleanup()
+    }
+  })
+
+  test('leaves the argv of a run with no certificate directory as it was', async () => {
+    for (const argv of await runCertDeploy()) {
+      expect(argv).not.toContain('-F')
+      expect(argv.join(' ')).not.toContain('IdentityAgent')
+    }
+  })
+
+  test('stops before any ssh when the certificate directory is unusable', async () => {
+    await expect(runCertDeploy('/nonexistent/x')).rejects.toThrow('INFRA_SSH_CERT_DIR')
   })
 })

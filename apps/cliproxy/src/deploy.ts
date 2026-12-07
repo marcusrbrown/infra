@@ -20,6 +20,7 @@ import {computeEligibility, parseSettings, parseSnapshot} from '@marcusrbrown/in
 import snapshotJson from '@marcusrbrown/infra-shared/opencode-go/privacy-snapshot.json'
 import settingsJson from '@marcusrbrown/infra-shared/opencode-go/settings.json'
 import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
+import {SSH_CERT_DIR_ENV, sshIdentityArgs, useCertPolicy} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 
 const DEFAULT_REMOTE_USER = process.env.REMOTE_USER ?? 'root'
 const REMOTE_DIR = '/opt/cliproxy'
@@ -68,6 +69,11 @@ export interface DeployOptions {
    * The entry point passes it; a test that calls `deploy()` does not touch the network.
    */
   caTrust?: CaTrustDeployOption
+  /**
+   * Directory with the issued key and certificate of a certificate run (`INFRA_SSH_CERT_DIR`). Absent: the static
+   * identity, as before.
+   */
+  sshCertDir?: string | undefined
 }
 
 function resolveDeployFiles(): DeployFiles {
@@ -178,6 +184,7 @@ function controlOptions(controlPath: string): string[] {
 function sshCommand(host: string, command: string, controlPath: string): string[] {
   return [
     'ssh',
+    ...sshIdentityArgs(undefined),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -191,6 +198,7 @@ function sshCommand(host: string, command: string, controlPath: string): string[
 function scpCommand(host: string, source: string, destination: string, controlPath: string): string[] {
   return [
     'scp',
+    ...sshIdentityArgs(undefined),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -915,6 +923,15 @@ async function disableGoEntry(
 }
 
 export async function deploy(opts: DeployOptions = {}): Promise<void> {
+  const restoreCertPolicy = useCertPolicy(opts.sshCertDir ?? process.env[SSH_CERT_DIR_ENV])
+  try {
+    await runDeploy(opts)
+  } finally {
+    restoreCertPolicy()
+  }
+}
+
+async function runDeploy(opts: DeployOptions): Promise<void> {
   const env = opts.env ?? getDeployEnv()
   const files = validatePreconditions(opts.files, env)
   const host = env.CLIPROXY_DOMAIN

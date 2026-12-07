@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
 import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
+import {SSH_CERT_DIR_ENV, sshIdentityArgs, useCertPolicy} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 
 import {validateUmamiHost} from './host'
 
@@ -70,6 +71,11 @@ export interface DeployEnv {
 }
 
 export interface DeployOpts {
+  /**
+   * Directory with the issued key and certificate of a certificate run (`INFRA_SSH_CERT_DIR`). Absent: the static
+   * identity, as before.
+   */
+  sshCertDir?: string | undefined
   env?: Record<string, string>
   spawn?: SpawnFn
   /** Injectable parent root for the deploy workspace; defaults to os.tmpdir(). */
@@ -237,17 +243,10 @@ export function computeRetentionReleaseHash(artifacts: RetentionRuntimeArtifacts
 
 // ─── SSH helpers ──────────────────────────────────────────────────────────────
 
-function sshIdentityOptions(keyPath: string | undefined): string[] {
-  if (keyPath) {
-    return ['-i', keyPath, '-o', 'IdentitiesOnly=yes']
-  }
-  return []
-}
-
 function sshCommand(host: string, command: string, keyPath?: string, controlPath?: string): string[] {
   return [
     'ssh',
-    ...sshIdentityOptions(keyPath),
+    ...sshIdentityArgs(keyPath),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -271,7 +270,7 @@ function scpCommand(
 ): string[] {
   return [
     'scp',
-    ...sshIdentityOptions(keyPath),
+    ...sshIdentityArgs(keyPath),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -765,6 +764,15 @@ async function defaultResolve(host: string): Promise<void> {
  * 14. Public HTTPS probe (warning-only on failure — Caddy ACME cert may still be issuing)
  */
 export async function deploy(opts: DeployOpts = {}): Promise<void> {
+  const restoreCertPolicy = useCertPolicy(opts.sshCertDir ?? process.env[SSH_CERT_DIR_ENV])
+  try {
+    await runDeploy(opts)
+  } finally {
+    restoreCertPolicy()
+  }
+}
+
+async function runDeploy(opts: DeployOpts): Promise<void> {
   const env = opts.env ?? (process.env as Record<string, string>)
   const spawnFn = opts.spawn ?? defaultSpawn
   const resolveFn = opts.resolve ?? defaultResolve

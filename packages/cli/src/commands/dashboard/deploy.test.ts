@@ -221,12 +221,14 @@ describe('DASHBOARD_LOCAL_DEPLOY_ENV', () => {
   const workflowSource = readFileSync(resolve(repoRoot, '.github/workflows/deploy-dashboard.yaml'), 'utf8')
   const basics = ['PATH', 'HOME', 'SSH_AUTH_SOCK']
   const remoteOnly = ['DEPLOY_VERSION', 'DEPLOY_DIGEST']
+  // The entry point reads the runner's step-output file for the workflow. It is a workflow-runner variable, not an input.
+  const runnerOnly = ['GITHUB_OUTPUT']
 
   it('covers every variable apps/dashboard/src/deploy.ts reads, except the remote-only release inputs', () => {
     const read = new Set([...deploySource.matchAll(/\benv\.([A-Z][A-Z0-9_]*)\b/g)].map(match => match[1] as string))
 
     expect(read.size).toBeGreaterThan(10)
-    const covered = new Set<string>([...basics, ...remoteOnly, ...DASHBOARD_LOCAL_DEPLOY_ENV])
+    const covered = new Set<string>([...basics, ...remoteOnly, ...runnerOnly, ...DASHBOARD_LOCAL_DEPLOY_ENV])
     expect([...read].filter(name => !covered.has(name))).toEqual([])
   })
 

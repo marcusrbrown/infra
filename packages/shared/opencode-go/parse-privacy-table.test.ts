@@ -562,6 +562,30 @@ describe('parsePrivacyDocs on the SubQ Savant 1.4 Free footnote', () => {
     expect(() => parsePrivacyDocs(subq(NO_TRAINING))).not.toThrow()
   })
 
+  test.each([
+    ['0 days', true],
+    ['30 days', false],
+    ['Not ZDR', false],
+  ])('the no-training sentence on a %s row: contradiction is %p', (cell, contradicts) => {
+    const source = subq(NO_TRAINING).replace(ROW, () => `| SubQ Savant 1.4 Free       | ${cell.padEnd(14)} |`)
+    if (contradicts) {
+      expect(() => parsePrivacyDocs(source)).toThrow(
+        'footnote says requests are retained but the table says 0 days for "SubQ Savant 1.4 Free"',
+      )
+    } else {
+      expect(() => parsePrivacyDocs(source)).not.toThrow()
+    }
+  })
+
+  test('the limited-time sentence on a 0 days row still parses', () => {
+    const source = subq(LIMITED_TIME).replace(ROW, () => '| SubQ Savant 1.4 Free       | 0 days         |')
+    expect(rowsByName(source).get('SubQ Savant 1.4 Free')).toEqual({
+      name: 'SubQ Savant 1.4 Free',
+      retentionDays: 0,
+      ...plain,
+    })
+  })
+
   test('the Models-section line "Free for a limited time." changes no field', () => {
     const rows = rowsByName(subq(`${LIMITED_TIME} ${NO_TRAINING}`, `**SubQ Savant 1.4 Free:** ${LIMITED_TIME}`))
     expect(rows.get('SubQ Savant 1.4 Free')).toEqual({name: 'SubQ Savant 1.4 Free', retentionDays: null, ...plain})

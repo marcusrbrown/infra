@@ -111,10 +111,11 @@ export const VAULT_SNAPSHOT_KEEP = 7
 
 /**
  * The snapshot-only token the timer reads, as a curl header file (`X-Vault-Token: <token>`), root-owned, mode 0600, on
- * the root disk. It lives only on this host. The accessor is not secret: reissuing uses it to revoke the old token.
+ * the root disk. It lives only on this host. The same file names the token's accessor (`X-Infra-Accessor`) and the one it
+ * replaced (`X-Infra-Previous-Accessor`), so token and accessor change in one rename. An accessor is not secret:
+ * reissuing uses it to revoke the old token.
  */
 export const VAULT_SNAPSHOT_TOKEN_FILE = `${VAULT_APP_DIR}/snapshot-token`
-export const VAULT_SNAPSHOT_TOKEN_ACCESSOR_FILE = `${VAULT_APP_DIR}/snapshot-token.accessor`
 
 /** The script the snapshot service runs, rendered by `snapshot.ts` and installed by the deploy. */
 export const VAULT_SNAPSHOT_SCRIPT = `${VAULT_APP_DIR}/raft-snapshot`

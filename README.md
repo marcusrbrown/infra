@@ -241,7 +241,7 @@ See [`apps/broker/README.md`](apps/broker/README.md) and [`apps/broker/AGENTS.md
 | `CLIPROXY_API_KEY` | Downstream API key for the monitor probes and the deploy's Go checks |
 | `CLIPROXY_OPENCODE_GO_KEY` | OpenCode Go API key for the cliproxy `opencode-go` upstream |
 | `CLIPROXY_AUTH_MONITOR_DISCORD_WEBHOOK` | Dedicated outbound Discord webhook for monitor transitions |
-| `TRACES_SNAPSHOT_DO_TOKEN` | DigitalOcean token scoped to volume snapshots; read only by `Traces Backup` |
+| `TRACES_SNAPSHOT_DO_TOKEN` | DigitalOcean token with `droplet:read`, `block_storage:read`, `block_storage_snapshot:create`, `block_storage_snapshot:delete`, `snapshot:read`, `tag:create` and `tag:read`; read only by `Traces Backup` |
 
 **Repository variables:**
 

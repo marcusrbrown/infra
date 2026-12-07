@@ -65,6 +65,43 @@ describe('fetchCaPublicKey', () => {
     expect(SSH_CA_PUBLIC_KEY_URL).toBe(`https://${app.VAULT_DEFAULT_HOST}/v1/ssh/public_key`)
   })
 
+  it('asks for the key without following a redirect, and the fetch carries a timeout signal', async () => {
+    let init: RequestInit | undefined
+    await fetchCaPublicKey(async (_url, request) => {
+      init = request
+      return new Response(`${CA_KEY}\n`)
+    })
+    expect(init?.redirect).toBe('manual')
+    expect(init?.signal).toBeDefined()
+  })
+
+  it.each([301, 302, 303, 307, 308])(
+    'never takes a key from a %i redirect, even one whose body is a key line',
+    async status => {
+      const result = await fetchCaPublicKey(
+        async () => new Response(`${CA_KEY}\n`, {status, headers: {location: 'https://elsewhere.example.test/key'}}),
+      )
+      expect(result.ok).toBe(false)
+      expect(!result.ok && result.reason).toContain(String(status))
+    },
+  )
+
+  it('refuses a response that was redirected, whatever its status', async () => {
+    const redirected = new Response(`${CA_KEY}\n`, {status: 200})
+    Object.defineProperty(redirected, 'redirected', {value: true})
+    const result = await fetchCaPublicKey(async () => redirected)
+    expect(result.ok).toBe(false)
+    expect(!result.ok && result.reason).toContain('redirect')
+  })
+
+  it('a redirect makes a deploy skip the host with no SSH, like a store that is down', async () => {
+    const h = harness([], {
+      fetch: async () => new Response('', {status: 302, headers: {location: 'https://elsewhere.example.test/key'}}),
+    })
+    expect(await ensureCaTrust(h.options)).toEqual({status: 'skipped', reason: 'ca-unavailable'})
+    expect(h.calls).toHaveLength(0)
+  })
+
   it.each([
     ['an error status', keyFetch('nope', 503)],
     ['an empty answer', keyFetch('')],

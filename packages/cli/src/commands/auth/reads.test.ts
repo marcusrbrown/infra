@@ -113,6 +113,9 @@ function harness(options: {
   }
 }
 
+// The active log, which starts at the rotation that wrote COVERING_FILE.
+const ACTIVE_LOG = {name: 'audit.log', first: '2026-11-15T06:25:01Z'}
+
 // Rotated on 2026-11-15, so it holds the records from 2026-11-01 to then; the active log starts right after.
 const COVERING_FILE = {
   name: 'audit.log-20261115',
@@ -128,7 +131,7 @@ const COVERING_FILE = {
 
 describe('runReads: a complete search', () => {
   it('lists the audited paths for a known accessor and reports the search as complete', async () => {
-    const h = harness({remote: {files: [COVERING_FILE, {name: 'audit.log', first: '2026-11-15T06:25:01Z'}]}})
+    const h = harness({remote: {files: [COVERING_FILE, ACTIVE_LOG]}})
     const result = await runReads({accessor: ACCESSOR, policies: []}, h.deps)
     expect(result.ok).toBe(true)
     if (!result.ok) return
@@ -156,7 +159,7 @@ describe('runReads: a complete search', () => {
   })
 
   it('hashes the accessor in the store and sends only the hash, over stdin, to a fixed script', async () => {
-    const h = harness({remote: {files: [COVERING_FILE]}})
+    const h = harness({remote: {files: [COVERING_FILE, ACTIVE_LOG]}})
     await runReads({accessor: ACCESSOR, policies: []}, h.deps)
     expect(h.store.calls.find(call => call.path === 'sys/audit-hash/file')?.body).toEqual({input: ACCESSOR})
     expect(h.runs).toHaveLength(1)
@@ -167,7 +170,14 @@ describe('runReads: a complete search', () => {
   })
 
   it('reports no records as a complete "none" only when the log reaches back to the token', async () => {
-    const h = harness({remote: {files: [{name: 'audit.log-20261101', first: '2026-11-01T00:00:05Z'}]}})
+    const h = harness({
+      remote: {
+        files: [
+          {name: 'audit.log-20261101', first: '2026-11-01T00:00:05Z'},
+          {name: 'audit.log', first: '2026-11-01T06:25:01Z'},
+        ],
+      },
+    })
     const result = await runReads({accessor: ACCESSOR, policies: []}, h.deps)
     expect(result.ok && result.complete).toBe(true)
     expect(result.ok && result.entries).toEqual([])
@@ -306,6 +316,49 @@ describe('runReads: gaps in the rotation sequence', () => {
     expect(result.ok && result.complete).toBe(true)
   })
 
+  it('is partial when the archives reach back before the token but the active log is missing', async () => {
+    const h = harness({
+      remote: {
+        files: [
+          weekly('audit.log-20261101', '2026-10-25T06:25:00Z'),
+          weekly('audit.log-20261108', '2026-11-01T06:25:00Z'),
+        ],
+      },
+    })
+    // The earliest record is from before the token (created 2026-11-10), but anything after the newest archive is unread.
+    const result = await runReads({accessor: ACCESSOR, policies: []}, h.deps)
+    expect(result.ok && result.complete).toBe(false)
+    expect(result.ok && result.lines.join('\n')).toContain('active audit log')
+  })
+
+  it('is partial when the active log has no first record that can be read', async () => {
+    const h = harness({
+      remote: {
+        files: [
+          weekly('audit.log-20261101', '2026-10-25T06:25:00Z'),
+          weekly('audit.log-20261108', '2026-11-01T06:25:00Z'),
+          {name: 'audit.log', first: null},
+        ],
+      },
+    })
+    const result = await runReads({accessor: ACCESSOR, policies: []}, h.deps)
+    expect(result.ok && result.complete).toBe(false)
+    expect(result.ok && result.lines.join('\n')).toContain('active audit log')
+  })
+
+  it('is partial when the active log starts with a record whose time is not a time', async () => {
+    const h = harness({
+      remote: {
+        files: [
+          weekly('audit.log-20261108', '2026-11-01T06:25:00Z'),
+          {name: 'audit.log', first: 'not-a-time', lines: ['not json']},
+        ],
+      },
+    })
+    const result = await runReads({accessor: ACCESSOR, policies: []}, h.deps)
+    expect(result.ok && result.complete).toBe(false)
+  })
+
   it('ignores a gap that ended before the token was created', async () => {
     const h = harness({
       remote: {
@@ -435,7 +488,7 @@ describe('runReads: a partial search', () => {
   })
 
   it('does not count lines that parse, whatever their type, or lines for other tokens', async () => {
-    const h = harness({remote: {files: [COVERING_FILE]}})
+    const h = harness({remote: {files: [COVERING_FILE, ACTIVE_LOG]}})
     const result = await runReads({accessor: ACCESSOR, policies: []}, h.deps)
     expect(result.ok && result.complete).toBe(true)
     expect(result.ok && result.lines.join('\n')).not.toContain('could not be parsed')
@@ -449,7 +502,7 @@ describe('runReads: a partial search', () => {
   })
 
   it('is complete when the restore predates the token', async () => {
-    const h = harness({remote: {files: [COVERING_FILE], restored: '2026-11-01T00:00:00Z'}})
+    const h = harness({remote: {files: [COVERING_FILE, ACTIVE_LOG], restored: '2026-11-01T00:00:00Z'}})
     const result = await runReads({accessor: ACCESSOR, policies: []}, h.deps)
     expect(result.ok && result.complete).toBe(true)
   })
@@ -457,7 +510,7 @@ describe('runReads: a partial search', () => {
   it('is partial when the token is gone, and takes its policies from --policy', async () => {
     const h = harness({
       routes: {'POST auth/token/lookup-accessor': {status: 400, body: {errors: ['invalid accessor']}}},
-      remote: {files: [COVERING_FILE]},
+      remote: {files: [COVERING_FILE, ACTIVE_LOG]},
     })
     const result = await runReads({accessor: ACCESSOR, policies: ['operator']}, h.deps)
     expect(result.ok && result.complete).toBe(false)
@@ -469,7 +522,7 @@ describe('runReads: a partial search', () => {
   it('asks for --policy when the token is gone and none was given', async () => {
     const h = harness({
       routes: {'POST auth/token/lookup-accessor': {status: 400}},
-      remote: {files: [COVERING_FILE]},
+      remote: {files: [COVERING_FILE, ACTIVE_LOG]},
     })
     const result = await runReads({accessor: ACCESSOR, policies: []}, h.deps)
     expect(result.ok && result.lines.join('\n')).toContain('--policy')
@@ -650,7 +703,7 @@ describe('readablePaths', () => {
 
 describe('readsAction', () => {
   it('prints the report on success', async () => {
-    const h = harness({remote: {files: [COVERING_FILE]}})
+    const h = harness({remote: {files: [COVERING_FILE, ACTIVE_LOG]}})
     const {ctx, captured} = createCapturedCtx()
     await readsAction(ACCESSOR, {policy: []}, ctx, h.deps)
     expect(captured.stdout.join('\n')).toContain('COMPLETE')

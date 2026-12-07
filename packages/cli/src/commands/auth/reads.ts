@@ -178,6 +178,13 @@ function sequenceReasons(files: AuditFile[], created: number | undefined): strin
 
   // The active log against the newest rotated file: it starts at that rotation, not a week after it.
   const newest = rotated.at(-1)
+  // With rotated files, the active log holds everything after the newest one. When it is missing, or its first record
+  // cannot be read, that span is unknown, however far back the archives reach.
+  if (rotated.length > 0 && activeStart === undefined) {
+    reasons.push(
+      'the active audit log is missing or its first record has no readable time, so what was written after the newest rotated file cannot be checked',
+    )
+  }
   if (
     newest !== undefined &&
     activeStart !== undefined &&

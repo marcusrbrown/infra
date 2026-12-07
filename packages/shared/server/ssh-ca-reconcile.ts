@@ -45,9 +45,14 @@ const FETCH_TIMEOUT_MS = 10_000
 export async function fetchCaPublicKey(fetchFn: FetchLike, url: string = SSH_CA_PUBLIC_KEY_URL): Promise<CaKeyFetch> {
   let response: Response
   try {
-    response = await fetchFn(url, {signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)})
+    // A redirect is never followed: the key comes from the configured endpoint itself or not at all.
+    response = await fetchFn(url, {redirect: 'manual', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)})
   } catch {
     return {ok: false, reason: 'the store could not be reached'}
+  }
+  if (response.redirected) return {ok: false, reason: 'the store answer came through a redirect'}
+  if (response.status >= 300 && response.status < 400) {
+    return {ok: false, reason: `the store answered HTTP ${response.status}, a redirect`}
   }
   if (response.status !== 200) return {ok: false, reason: `the store answered HTTP ${response.status}`}
   let text: string

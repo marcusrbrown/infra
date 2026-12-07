@@ -431,6 +431,9 @@ export interface ParsedArgs {
 
 const FLAGS = new Set(['plan'])
 
+/** Options that may be given more than once. Their values join with commas, in order. */
+const REPEATABLE = new Set(['keep'])
+
 export function parseArgs(argv: string[]): ParsedArgs {
   const [command = '', ...rest] = argv
   const options: Record<string, string> = {}
@@ -445,7 +448,8 @@ export function parseArgs(argv: string[]): ParsedArgs {
     }
     const value = rest[index + 1]
     if (value === undefined || value.startsWith('--')) throw new Error(`--${name} needs a value`)
-    options[name] = value
+    const earlier = options[name]
+    options[name] = REPEATABLE.has(name) && earlier !== undefined ? `${earlier},${value}` : value
     index += 1
   }
   return {command, options, flags}

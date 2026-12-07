@@ -132,9 +132,21 @@ echo INFRA_KEYS_DONE`
 }
 
 /**
- * Keeps the keys whose fingerprints arrive on stdin, one per line, and drops the rest. Nothing is written until every
- * check has passed: a keep list with no fingerprint, a missing file, a line ssh-keygen cannot read, and a kept
- * fingerprint that is not in the file all stop the run with the file as it was. The old file is kept beside it.
+ * The lock both scripts that change authorized_keys take, in the same directory as the file, so the login user can make
+ * it and no sudo is needed (the VPN box's `ubuntu` included). `flock -n`: a second run says so and stops.
+ */
+export const AUTHORIZED_KEYS_LOCK = '.infra-authorized-keys.lock'
+
+const TAKE_LOCK = `command -v flock >/dev/null 2>&1 || { echo INFRA_KEYS_NO_FLOCK; exit 1; }
+exec 9>"$d/${AUTHORIZED_KEYS_LOCK}"
+flock -n 9 || { echo INFRA_KEYS_LOCK_BUSY; exit 75; }`
+
+/**
+ * Keeps the keys whose fingerprints arrive on stdin, one per line, and drops the rest. It takes the host's
+ * authorized_keys lock, works on a snapshot of the file, and writes nothing until every check has passed: a keep list
+ * with no fingerprint, a missing file, a line ssh-keygen cannot read, a kept fingerprint that is not in the file, and a
+ * file that changed between the snapshot and the move (compared by hash) all stop the run with the file as it was. The
+ * old file is kept beside it.
  */
 export function renderRetireScript(path: string = AUTHORIZED_KEYS): string {
   return `set -eu
@@ -151,6 +163,13 @@ while IFS= read -r k || [ -n "$k" ]; do
 done
 [ -s "$work/keep" ] || { echo INFRA_RETIRE_NO_KEEP; exit 1; }
 [ -f "$f" ] || { echo INFRA_RETIRE_NO_FILE; exit 1; }
+if command -v sha256sum >/dev/null 2>&1; then hashof() { sha256sum < "$1" | awk '{print $1}'; }
+elif command -v shasum >/dev/null 2>&1; then hashof() { shasum -a 256 < "$1" | awk '{print $1}'; }
+else echo INFRA_KEYS_NO_HASH; exit 1; fi
+${TAKE_LOCK}
+cp "$f" "$work/snap"
+before=$(hashof "$work/snap")
+[ -n "$before" ] || { echo INFRA_KEYS_NO_HASH; exit 1; }
 : > "$work/out"
 : > "$work/found"
 : > "$work/dropped"
@@ -166,10 +185,12 @@ while IFS= read -r line || [ -n "$line" ]; do
   else
     printf '%s\\n' "$fp" >> "$work/dropped"
   fi
-done < "$f"
+done < "$work/snap"
 while IFS= read -r k; do
   grep -qxF -- "$k" "$work/found" || { echo "INFRA_RETIRE_KEEP_MISSING $k"; exit 1; }
 done < "$work/keep"
+after=$(hashof "$f")
+[ "$before" = "$after" ] || { echo INFRA_RETIRE_CHANGED; exit 1; }
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 cp -p "$f" "$f.retired-$stamp"
 cp "$work/out" "$d/.authorized_keys.new"
@@ -180,7 +201,10 @@ echo "INFRA_RETIRE_BACKUP $f.retired-$stamp"
 echo INFRA_RETIRE_DONE`
 }
 
-/** Appends the public key on stdin unless it is already there. The file's other lines are not changed. */
+/**
+ * Appends the public key on stdin unless it is already there, under the same lock as `renderRetireScript`. The file's
+ * other lines are not changed.
+ */
 export function renderAppendKeyScript(path: string = AUTHORIZED_KEYS): string {
   return String.raw`set -eu
 umask 077
@@ -190,6 +214,7 @@ IFS= read -r key || true
 printf '%s' "$key" | grep -Eq '^ssh-ed25519 [A-Za-z0-9+/]{40,}={0,2}( [ -~]{1,128})?$' || { echo INFRA_DEPLOYKEY_BAD_KEY; exit 1; }
 mkdir -p "$d"
 chmod 700 "$d"
+${TAKE_LOCK}
 touch "$f"
 chmod 600 "$f"
 if grep -qxF -- "$key" "$f"; then echo INFRA_DEPLOYKEY_PRESENT; exit 0; fi
@@ -227,9 +252,15 @@ export function parseKeysList(result: {exitCode: number; stdout: string}): KeyLi
   }
 }
 
+const LOCK_BUSY_MESSAGE =
+  'another change to authorized_keys holds the host lock (a retire or a key rotation is running). Nothing was changed; run it again once that has finished.'
+
 export type RetireOutcome = {ok: true; dropped: string[]; backup: string} | {ok: false; reason: string}
 
 const RETIRE_REFUSALS: Record<string, string> = {
+  INFRA_RETIRE_CHANGED: 'authorized_keys changed while this ran (something else wrote it)',
+  INFRA_KEYS_NO_FLOCK: 'the host has no flock, so the file cannot be locked',
+  INFRA_KEYS_NO_HASH: 'the host has no sha256sum or shasum, so a change to the file cannot be detected',
   INFRA_RETIRE_BAD_KEEP: 'a --keep value is not a SHA256 fingerprint',
   INFRA_RETIRE_NO_KEEP: 'the keep set is empty',
   INFRA_RETIRE_NO_FILE: 'the login user has no authorized_keys file',
@@ -248,6 +279,9 @@ export function interpretRetire(result: {exitCode: number; stdout: string}): Ret
         .map(line => line.slice('INFRA_RETIRE_DROP '.length)),
       backup,
     }
+  }
+  if (result.exitCode === 75 && lines.includes('INFRA_KEYS_LOCK_BUSY')) {
+    return {ok: false, reason: LOCK_BUSY_MESSAGE}
   }
   if (result.exitCode === 1) {
     const missing = lines.find(line => line.startsWith('INFRA_RETIRE_KEEP_MISSING '))
@@ -284,6 +318,8 @@ export interface CutoverDeps {
   sleep?: (ms: number) => Promise<void>
   /** Where the temp directory for a new deploy key goes. Default `/tmp`. */
   tempRoot?: string
+  /** The SHA256 fingerprint of a public key file. Default: `ssh-keygen -lf`. */
+  fingerprint?: (publicKeyFile: string) => Promise<string>
   print?: (line: string) => void
 }
 
@@ -460,6 +496,8 @@ export async function retireKeys(
   deps: CutoverDeps,
   print: (line: string) => void,
 ): Promise<boolean> {
+  // The full set, before the host is touched: what is not named here is removed.
+  print(`Keep set (${keep.length}): ${keep.join(', ')}`)
   // A certificate session only: removing a static key over a connection that uses it would lock the operator out.
   return withSession(app, host, {command: 'cert-cutover keys retire', forceCertificate: true}, deps, async session => {
     const result = interpretRetire(await session.run(remoteScript(renderRetireScript()), `${keep.join('\n')}\n`))
@@ -523,6 +561,10 @@ export async function rotateDeployKey(
         const added = await session.run(remoteScript(renderAppendKeyScript()), `${publicKey}\n`)
         const lines = linesOf(added.stdout)
         const last = lines.at(-1)
+        if (added.exitCode === 75 && last === 'INFRA_KEYS_LOCK_BUSY') {
+          print(`FAIL ${LOCK_BUSY_MESSAGE} The secret was not changed.`)
+          return false
+        }
         if (added.exitCode !== 0 || (last !== 'INFRA_DEPLOYKEY_ADDED' && last !== 'INFRA_DEPLOYKEY_PRESENT')) {
           print(
             `FAIL the host did not confirm the new public key (exit ${added.exitCode}). The secret was not changed.`,
@@ -678,6 +720,131 @@ export function planExpired(target: Target, files: {keyFile: string; certFile: s
   }
 }
 
+// ─── logins: which identity the host saw ──────────────────────────────────────
+
+/**
+ * The host's own record of how each login authenticated: sshd's journal line for an accepted public-key login names the
+ * key type (`ED25519-CERT` for a certificate, `ED25519` for a plain key), its fingerprint and, for a certificate, its ID
+ * and serial. Nothing on the workstation can fake that line, which is why the cutover reads it as proof.
+ */
+export function renderLoginsScript(minutes: number): string {
+  if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
+    throw new Error('--minutes must be a whole number from 1 to 1440')
+  }
+  return String.raw`out=$(journalctl -u ssh -u sshd --since "-${minutes} min" --no-pager -o cat 2>/dev/null) || { echo INFRA_LOGINS_NO_JOURNAL; exit 1; }
+printf '%s\n' "$out" | grep -E '^Accepted publickey for ' | while IFS= read -r line; do echo "INFRA_LOGIN $line"; done
+echo INFRA_LOGINS_DONE`
+}
+
+export interface HostLogin {
+  user: string
+  from: string
+  type: string
+  fingerprint: string
+  certificate: boolean
+  id: string | undefined
+  serial: string | undefined
+}
+
+const LOGIN_LINE =
+  /^Accepted publickey for (\S+) from (\S+) port \d+ ssh2: (\S+) (SHA256:\S+)(?: ID (\S+) \(serial (\d+)\) CA \S+ SHA256:\S+)?$/
+
+/** Exit 0 and `INFRA_LOGINS_DONE` as the last line, or `undefined`: a partial journal is never evidence. */
+export function parseLogins(result: {exitCode: number; stdout: string}): {logins: HostLogin[]} | undefined {
+  const lines = linesOf(result.stdout)
+  if (result.exitCode !== 0 || lines.at(-1) !== 'INFRA_LOGINS_DONE') return undefined
+  const logins: HostLogin[] = []
+  for (const line of lines) {
+    if (!line.startsWith('INFRA_LOGIN ')) continue
+    const match = LOGIN_LINE.exec(line.slice('INFRA_LOGIN '.length))
+    if (match === null) continue
+    const [, user = '', from = '', type = '', fingerprint = '', id, serial] = match
+    logins.push({user, from, type, fingerprint, certificate: type.endsWith('-CERT'), id, serial})
+  }
+  return {logins}
+}
+
+function loginsCommand(app: CertApp, minutes: number): string {
+  const command = remoteScript(renderLoginsScript(minutes))
+  return needsSudo(app) ? `sudo -n ${command}` : command
+}
+
+/** The journal shows a certificate login of exactly this key, as the host login user. */
+export function planCertLoginProof(target: Target, loginArgs: string[], fingerprint: string): Step {
+  const remote = loginsCommand(target.hostType as CertApp, 5)
+  return {
+    name: `the sshd journal shows this certificate logging in (ED25519-CERT ${fingerprint})`,
+    argv: [...sshBase(target), ...loginArgs, `${target.bootstrapUser}@${target.host}`, remote],
+    remote,
+    check: result => {
+      const parsed = parseLogins(result)
+      if (parsed === undefined) {
+        return `no complete answer from the journal (exit ${result.exitCode}): ${result.stderr.trim().slice(0, 200) || result.stdout.trim().slice(0, 100)}`
+      }
+      const seen = parsed.logins.some(
+        login => login.user === target.loginUser && login.certificate && login.fingerprint === fingerprint,
+      )
+      return seen
+        ? undefined
+        : `no accepted certificate login of this key for ${target.loginUser} in the last 5 minutes`
+    },
+  }
+}
+
+async function defaultFingerprint(exec: Exec, publicKeyFile: string): Promise<string> {
+  const result = await exec(['ssh-keygen', '-lf', publicKeyFile], {env: {PATH: process.env.PATH ?? '/usr/bin:/bin'}})
+  const fingerprint = result.stdout.split(/\s+/)[1] ?? ''
+  if (result.exitCode !== 0 || !fingerprint.startsWith('SHA256:'))
+    throw new Error('Could not read the signed key fingerprint.')
+  return fingerprint
+}
+
+/**
+ * Step 4's second proof: after a `--local` deploy, the host's journal names how every login in the window
+ * authenticated. Passes when at least one certificate other than this command's own logged in and no plain key did.
+ */
+export async function checkLogins(
+  app: CertApp,
+  host: string,
+  minutes: number,
+  deps: CutoverDeps,
+  print: (line: string) => void,
+): Promise<boolean> {
+  const remote = loginsCommand(app, minutes)
+  return withSession(app, host, {command: 'cert-cutover logins', forceCertificate: true}, deps, async session => {
+    const directory = session.access.directory
+    if (directory === undefined) throw new Error('No certificate was signed.')
+    const own = await (deps.fingerprint ?? (file => defaultFingerprint(deps.exec ?? defaultExec, file)))(
+      join(directory, 'id.pub'),
+    )
+    const parsed = parseLogins(await session.run(remote))
+    if (parsed === undefined) {
+      print('FAIL the host gave no complete answer from its sshd journal. Nothing was concluded.')
+      return false
+    }
+    const user = session.access.user
+    const mine = parsed.logins.filter(login => login.user === user)
+    const staticLogins = mine.filter(login => !login.certificate)
+    const certificates = mine.filter(login => login.certificate && login.fingerprint !== own)
+    print(`Accepted public-key logins for ${user} in the last ${minutes} minute(s), this command's own left out:`)
+    for (const login of [...staticLogins, ...certificates]) {
+      print(
+        `  ${login.certificate ? 'certificate' : 'STATIC KEY '}  ${login.type} ${login.fingerprint}${login.id === undefined ? '' : ` ID ${login.id} serial ${login.serial ?? '?'}`}  from ${login.from}`,
+      )
+    }
+    if (staticLogins.length > 0) {
+      print('FAIL a static key logged in during the window. A deploy that used a certificate leaves none.')
+      return false
+    }
+    if (certificates.length === 0) {
+      print("FAIL no certificate login other than this command's own: nothing shows the deploy authenticated with one.")
+      return false
+    }
+    print(`PASS ${certificates.length} certificate login(s) and no static key.`)
+    return true
+  })
+}
+
 /** The operator certificate TTL is 5 minutes, signed from 30 seconds before now: past expiry after 5m30s, plus a margin. */
 export const EXPIRY_WAIT_SECONDS = 340
 export const DEFAULT_PACE_MS = 6500
@@ -711,13 +878,16 @@ export async function verifyHost(
   const stepsFor = (
     operator: {keyFile: string; certFile: string},
     status: {keyFile: string; certFile: string},
+    fingerprint: string,
   ): Step[] => [
     planOperatorLogin(target, operator),
+    planCertLoginProof(target, certIdentity(operator), fingerprint),
     ...planStatus(target, status),
     ...planStatusRestrictions(target, status),
     planEffectiveSettings(target, certIdentity(operator)),
   ]
-  if (options.plan === true) return runSteps(stepsFor(placeholder, placeholder), runner, print, pace)
+  if (options.plan === true)
+    return runSteps(stepsFor(placeholder, placeholder, '<fingerprint of the signed key>'), runner, print, pace)
 
   const operator = await (deps.open ?? defaultOpen)({
     app,
@@ -735,12 +905,11 @@ export async function verifyHost(
     })
     if (!status.ok) throw new Error(status.message)
     try {
-      return await runSteps(
-        stepsFor(certificateFiles(operator.access), certificateFiles(status.access)),
-        runner,
-        print,
-        pace,
+      const operatorFiles = certificateFiles(operator.access)
+      const fingerprint = await (deps.fingerprint ?? (file => defaultFingerprint(deps.exec ?? defaultExec, file)))(
+        `${operatorFiles.keyFile}.pub`,
       )
+      return await runSteps(stepsFor(operatorFiles, certificateFiles(status.access), fingerprint), runner, print, pace)
     } finally {
       status.access.cleanup()
     }
@@ -757,7 +926,26 @@ export async function checkStaticRefused(
   options: {plan?: boolean} = {},
 ): Promise<boolean> {
   const target = targetOf(app, host, (deps.knownHostsFile ?? resolveKnownHostsPath)())
-  return runSteps([planStaticRefused(target)], await stepRunner(deps), print, {plan: options.plan})
+  // This check proves the workstation's own static access is refused, so unlike every other step it offers what the
+  // workstation has: its ssh-agent, its ssh config and its default identity files.
+  const env = deps.env ?? process.env
+  const agent = env.SSH_AUTH_SOCK
+  const exec = deps.exec ?? defaultExec
+  const runner = (step: Step): Promise<RunResult> =>
+    exec(step.argv, {
+      stdin: step.stdin,
+      env: {
+        PATH: env.PATH ?? '/usr/bin:/bin',
+        HOME: env.HOME ?? '/tmp',
+        ...(agent === undefined || agent === '' ? {} : {SSH_AUTH_SOCK: agent}),
+      },
+    })
+  print(
+    agent === undefined || agent === ''
+      ? 'Offering: the user ssh config and default identity files. There is no ssh-agent in this shell, so no agent key is offered: load the workstation keys into an agent first for a full check.'
+      : `Offering: the ssh-agent at ${agent}, the user ssh config and the default identity files. A static key in any of them must be refused.`,
+  )
+  return runSteps([planStaticRefused(target)], runner, print, {plan: options.plan})
 }
 
 export async function checkExpired(
@@ -796,7 +984,15 @@ export async function checkExpired(
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
-const COMMANDS = ['install-trust', 'verify', 'rotate-deploy-key', 'keys', 'static-refused', 'expired'] as const
+const COMMANDS = [
+  'install-trust',
+  'verify',
+  'rotate-deploy-key',
+  'keys',
+  'static-refused',
+  'expired',
+  'logins',
+] as const
 
 export async function main(
   argv: string[],
@@ -817,7 +1013,10 @@ export async function main(
   if (!(COMMANDS as readonly string[]).includes(first))
     throw new Error(`Commands: ${COMMANDS.join(', ')}. See the header of this file.`)
 
-  if (plan && ['install-trust', 'rotate-deploy-key', 'keys'].includes(first)) {
+  const minutes = options.minutes === undefined ? 10 : Number(options.minutes)
+  if (first === 'logins') renderLoginsScript(minutes)
+
+  if (plan && ['install-trust', 'rotate-deploy-key', 'keys', 'logins'].includes(first)) {
     print(`PLAN ${first}${keysSub === '' ? '' : ` ${keysSub}`} on ${app} (${host}): runs nothing.`)
     if (first === 'install-trust') {
       print('  local:  GET https://vault.fro.bot/v1/ssh/public_key (public, no token)')
@@ -829,6 +1028,8 @@ export async function main(
       print(
         `  local:  gh secret set ${secretNameFor(app)} --env ${app} --repo ${options.repo ?? 'marcusrbrown/infra'}  (stdin: the private key)`,
       )
+    } else if (first === 'logins') {
+      print(`  remote: ${loginsCommand(app, minutes)}  (reads sshd's journal; writes nothing)`)
     } else {
       print(
         `  remote: ${remoteScript('<fixed script>')}  (stdin: ${keysSub === 'retire' ? 'the keep fingerprints' : 'nothing'}; see renderKeysListScript and renderRetireScript)`,
@@ -854,6 +1055,9 @@ export async function main(
     }
     case 'static-refused': {
       return checkStaticRefused(app, host, deps, print, {plan})
+    }
+    case 'logins': {
+      return checkLogins(app, host, minutes, deps, print)
     }
     default: {
       return checkExpired(app, host, deps, print, {plan})

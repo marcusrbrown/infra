@@ -7,6 +7,7 @@ import {afterEach, beforeEach, describe, expect, it, setDefaultTimeout} from 'bu
 
 import {
   checkExpired,
+  checkLogins,
   checkStaticRefused,
   installTrust,
   interpretRetire,
@@ -15,10 +16,13 @@ import {
   parseApp,
   parseKeep,
   parseKeysList,
+  parseLogins,
+  planCertLoginProof,
   planOperatorLogin,
   remoteScript,
   renderAppendKeyScript,
   renderKeysListScript,
+  renderLoginsScript,
   renderRetireScript,
   resolveHost,
   retireKeys,
@@ -29,9 +33,12 @@ import {
   type Exec,
   type OpenRequest,
 } from './cert-cutover'
+import {parseArgs} from './verify-cert-ssh'
 
 setDefaultTimeout(30_000)
 
+const LOCK_FILE = '.infra-authorized-keys.lock'
+const TEST_FINGERPRINT = `SHA256:${'T'.repeat(43)}`
 const CA_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl vault-ssh-ca'
 
 // ─── Real keys and a real shell ───────────────────────────────────────────────
@@ -73,9 +80,33 @@ async function makeKey(name: string, comment = name): Promise<TestKey> {
   return {line, fingerprint: printed.stdout.split(/\s+/)[1] ?? ''}
 }
 
+// `flock` is not on every dev machine (macOS has none), so a stub stands in, and a `ssh-keygen` wrapper lets a test change
+// authorized_keys while a script is reading it. `lock-busy` in the control directory makes `flock -n` fail; `append-once`
+// holds text the wrapper adds to authorized_keys on its first call.
+function stubBin(): {bin: string; ctl: string} {
+  const bin = join(sandbox, 'bin')
+  const ctl = join(sandbox, 'ctl')
+  mkdirSync(bin, {recursive: true})
+  mkdirSync(ctl, {recursive: true})
+  writeFileSync(
+    join(bin, 'flock'),
+    `#!/bin/sh\necho "flock $*" >> "${ctl}/log"\nif [ "$1" = -n ] && [ -e "${ctl}/lock-busy" ]; then exit 1; fi\nexit 0\n`,
+    {mode: 0o755},
+  )
+  writeFileSync(
+    join(bin, 'ssh-keygen'),
+    `#!/bin/sh\nif [ -e "${ctl}/append-once" ]; then cat "${ctl}/append-once" >> "$HOME/.ssh/authorized_keys"; rm "${ctl}/append-once"; fi\nexec "${Bun.which('ssh-keygen')}" "$@"\n`,
+    {mode: 0o755},
+  )
+  return {bin, ctl}
+}
+
 /** Runs a script the way the remote shell would: `sh -c '<script>'`, with HOME at the sandbox. */
-async function runRemote(script: string, stdin = '') {
-  return spawn(['sh', '-c', remoteScript(script)], stdin, {HOME: sandbox, TMPDIR: sandbox})
+async function runRemote(script: string, stdin = '', options: {realFlock?: boolean} = {}) {
+  const {bin} = stubBin()
+  const path =
+    options.realFlock === true ? (process.env.PATH ?? '/usr/bin:/bin') : `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`
+  return spawn(['sh', '-c', remoteScript(script)], stdin, {HOME: sandbox, TMPDIR: sandbox, PATH: path})
 }
 
 function authorizedKeys(content: string): string {
@@ -189,7 +220,7 @@ describe('the keys retire script', () => {
     expect(outcome.ok).toBe(false)
     expect(!outcome.ok && outcome.reason).toContain(other.fingerprint)
     expect(readFileSync(path(), 'utf8')).toBe(original)
-    expect(readdirSync(join(sandbox, '.ssh'))).toEqual(['authorized_keys'])
+    expect(readdirSync(join(sandbox, '.ssh')).filter(name => name !== LOCK_FILE)).toEqual(['authorized_keys'])
   })
 
   it('refuses an empty keep set, so it can never remove every key', async () => {
@@ -233,6 +264,87 @@ describe('the keys retire script', () => {
   it('never passes a fingerprint through the script text', () => {
     expect(renderRetireScript()).not.toMatch(/SHA256:[A-Za-z0-9+/]{43}/)
   })
+})
+
+describe('the authorized_keys lock', () => {
+  const path = (): string => join(sandbox, '.ssh', 'authorized_keys')
+  const log = (): string =>
+    existsSync(join(sandbox, 'ctl', 'log')) ? readFileSync(join(sandbox, 'ctl', 'log'), 'utf8') : ''
+
+  it('retire and the key append both take one flock -n on the same lock file, beside authorized_keys', async () => {
+    const [ci, fresh] = [await makeKey('ci'), await makeKey('fresh')]
+    authorizedKeys(`${ci.line}\n`)
+    await runRemote(renderAppendKeyScript(), `${fresh.line}\n`)
+    await runRemote(renderRetireScript(), `${ci.fingerprint}\n${fresh.fingerprint}\n`)
+    expect(log().match(/^flock -n 9$/gm)).toHaveLength(2)
+    expect(existsSync(join(sandbox, '.ssh', LOCK_FILE))).toBe(true)
+    expect(renderRetireScript()).toContain(`$d/${LOCK_FILE}`)
+    expect(renderAppendKeyScript()).toContain(`$d/${LOCK_FILE}`)
+  })
+
+  it('a busy lock stops retire with a sentinel and a message, and nothing changes', async () => {
+    const ci = await makeKey('ci')
+    const original = `${ci.line}\n${(await makeKey('old')).line}\n`
+    authorizedKeys(original)
+    stubBin()
+    writeFileSync(join(sandbox, 'ctl', 'lock-busy'), '')
+    const result = await runRemote(renderRetireScript(), `${ci.fingerprint}\n`)
+    expect(result.exitCode).toBe(75)
+    expect(result.stdout.trim()).toBe('INFRA_KEYS_LOCK_BUSY')
+    const outcome = interpretRetire(result)
+    expect(outcome.ok).toBe(false)
+    expect(!outcome.ok && outcome.reason).toContain('another change')
+    expect(readFileSync(path(), 'utf8')).toBe(original)
+    expect(readdirSync(join(sandbox, '.ssh')).filter(name => name.startsWith('authorized_keys.'))).toEqual([])
+  })
+
+  it('a busy lock stops the key append with a sentinel', async () => {
+    const [ci, fresh] = [await makeKey('ci'), await makeKey('fresh')]
+    authorizedKeys(`${ci.line}\n`)
+    stubBin()
+    writeFileSync(join(sandbox, 'ctl', 'lock-busy'), '')
+    const result = await runRemote(renderAppendKeyScript(), `${fresh.line}\n`)
+    expect(result.exitCode).toBe(75)
+    expect(result.stdout.trim()).toBe('INFRA_KEYS_LOCK_BUSY')
+    expect(readFileSync(path(), 'utf8')).toBe(`${ci.line}\n`)
+  })
+
+  it('retire refuses when authorized_keys changed between its snapshot and its move, and writes nothing', async () => {
+    const [ci, old, late] = [await makeKey('ci'), await makeKey('old'), await makeKey('late')]
+    authorizedKeys(`${ci.line}\n${old.line}\n`)
+    stubBin()
+    writeFileSync(join(sandbox, 'ctl', 'append-once'), `${late.line}\n`)
+    const outcome = interpretRetire(await runRemote(renderRetireScript(), `${ci.fingerprint}\n`))
+    expect(outcome.ok).toBe(false)
+    expect(!outcome.ok && outcome.reason).toContain('changed while')
+    // The late key is still there: retire did not overwrite it, and left no backup.
+    expect(readFileSync(path(), 'utf8')).toBe(`${ci.line}\n${old.line}\n${late.line}\n`)
+    expect(readdirSync(join(sandbox, '.ssh')).filter(name => name.startsWith('authorized_keys.'))).toEqual([])
+  })
+
+  it('fails closed when it cannot hash the file or lock it: no flock means no change', () => {
+    expect(renderRetireScript()).toContain('command -v flock')
+    expect(renderAppendKeyScript()).toContain('command -v flock')
+    expect(interpretRetire({exitCode: 1, stdout: 'INFRA_KEYS_NO_FLOCK\n'}).ok).toBe(false)
+  })
+
+  it.skipIf(Bun.which('flock') === null)(
+    'with the real flock, a second run while the first holds the lock gets the sentinel',
+    async () => {
+      const [ci, fresh] = [await makeKey('ci'), await makeKey('fresh')]
+      authorizedKeys(`${ci.line}\n`)
+      const lock = join(sandbox, '.ssh', LOCK_FILE)
+      const holder = Bun.spawn(['flock', '-n', lock, 'sleep', '5'], {stdout: 'ignore', stderr: 'ignore'})
+      await Bun.sleep(300)
+      try {
+        const result = await runRemote(renderAppendKeyScript(), `${fresh.line}\n`, {realFlock: true})
+        expect(result.stdout.trim()).toBe('INFRA_KEYS_LOCK_BUSY')
+        expect(readFileSync(path(), 'utf8')).toBe(`${ci.line}\n`)
+      } finally {
+        holder.kill()
+      }
+    },
+  )
 })
 
 describe('the append-key script', () => {
@@ -288,7 +400,10 @@ describe('the append-key script', () => {
 interface Recorded {
   argv: string[]
   stdin: string | undefined
+  env: Record<string, string>
 }
+
+const cleanups = {count: 0}
 
 function certificateAccess(directory: string, user = 'root'): SshAccess {
   return {
@@ -313,7 +428,9 @@ function certificateAccess(directory: string, user = 'root'): SshAccess {
     identityArgs: [],
     env: {PATH: '/usr/bin:/bin', HOME: '/tmp'},
     directory,
-    cleanup: () => undefined,
+    cleanup: () => {
+      cleanups.count += 1
+    },
   }
 }
 
@@ -340,8 +457,9 @@ function harness(
   const opens: OpenRequest[] = []
   const sleeps: number[] = []
   const printed: string[] = []
+  cleanups.count = 0
   const exec: Exec = async (argv, request) => {
-    calls.push({argv, stdin: request.stdin})
+    calls.push({argv, stdin: request.stdin, env: request.env})
     if (argv[0] === 'ssh-keygen') return spawn(argv, request.stdin ?? '')
     const answer = options.answers?.(argv, request.stdin) ?? {exitCode: 0, stdout: ''}
     return {exitCode: answer.exitCode, stdout: answer.stdout ?? '', stderr: answer.stderr ?? ''}
@@ -364,6 +482,7 @@ function harness(
       sleeps.push(ms)
     },
     tempRoot: sandbox,
+    fingerprint: async () => TEST_FINGERPRINT,
     print: line => printed.push(line),
   }
   return {calls, opens, sleeps, printed, deps, print: (line: string) => printed.push(line)}
@@ -411,6 +530,59 @@ describe('install-trust', () => {
   it('fails closed on a host that answers nothing recognisable', async () => {
     const h = harness({answers: () => ({exitCode: 255, stdout: ''})})
     await expect(installTrust('umami', 'h.example.test', h.deps, h.print)).rejects.toThrow('inconclusive')
+  })
+})
+
+describe('--keep', () => {
+  const [a, b, c] = ['A', 'B', 'C'].map(letter => `SHA256:${letter.repeat(43)}`) as [string, string, string]
+
+  it('accumulates repeated --keep options, merged with comma lists', () => {
+    expect(parseArgs(['keys-retire', '--keep', 'x', '--keep', 'y,z', '--app', 'umami']).options).toEqual({
+      keep: 'x,y,z',
+      app: 'umami',
+    })
+    // Any other option keeps its last value, as before.
+    expect(parseArgs(['x', '--host', 'one', '--host', 'two']).options).toEqual({host: 'two'})
+  })
+
+  it('keeps every fingerprint given as repeated or mixed options, and prints the full set before it changes anything', async () => {
+    const h = harness({
+      answers: () => ({
+        exitCode: 0,
+        stdout: `INFRA_RETIRE_DROP SHA256:${'D'.repeat(43)}\nINFRA_RETIRE_BACKUP /root/.ssh/authorized_keys.retired-x\nINFRA_RETIRE_DONE\n`,
+      }),
+    })
+    const argv = [
+      'keys',
+      'retire',
+      '--app',
+      'umami',
+      '--host',
+      'h.example.test',
+      '--keep',
+      a,
+      '--keep',
+      `${b},${c}`,
+      '--keep',
+      a,
+    ]
+    expect(await main(argv, h.deps, h.print)).toBe(true)
+    expect(h.calls[0]?.stdin).toBe(`${a}\n${b}\n${c}\n`)
+    const listed = h.printed.findIndex(line => line.includes('Keep set'))
+    expect(listed).toBeGreaterThanOrEqual(0)
+    for (const fingerprint of [a, b, c]) expect(h.printed.slice(0, listed + 3).join('\n')).toContain(fingerprint)
+    // Printed before the host is touched: the first remote call comes after the line.
+    expect(h.opens).toHaveLength(1)
+  })
+
+  it('prints the keep set before a refused retire too', async () => {
+    const h = harness({answers: () => ({exitCode: 1, stdout: `INFRA_RETIRE_KEEP_MISSING ${b}\n`})})
+    await main(
+      ['keys', 'retire', '--app', 'umami', '--host', 'h.example.test', '--keep', a, '--keep', b],
+      h.deps,
+      h.print,
+    )
+    expect(h.printed[0]).toContain('Keep set')
   })
 })
 
@@ -462,6 +634,14 @@ describe('keys list and keys retire', () => {
 
 describe('rotate-deploy-key', () => {
   const REPO = 'marcusrbrown/infra'
+
+  it('stops with a clear message when another change holds the authorized_keys lock, and leaves the secret alone', async () => {
+    const h = harness({mode: 'static', answers: () => ({exitCode: 75, stdout: 'INFRA_KEYS_LOCK_BUSY\n'})})
+    expect(await rotateDeployKey('umami', 'h.example.test', {repo: REPO}, h.deps, h.print)).toBe(false)
+    expect(h.calls.some(call => call.argv[0] === 'gh')).toBe(false)
+    expect(h.printed.join('\n')).toContain('another change to authorized_keys')
+    expect(h.printed.join('\n')).toContain('run it again')
+  })
 
   it('appends the new public key, proves the new key logs in, then sets the Environment secret from stdin', async () => {
     const h = harness({
@@ -604,6 +784,217 @@ describe('verify', () => {
   })
 })
 
+// ─── verify with every answer valid ───────────────────────────────────────────
+
+const STATUS_OUTPUT = '@@infra-status-begin 1 umami@@\n\n@@infra-status-end compose 0@@\n'
+const EFFECTIVE =
+  'disableforwarding yes\npermittty no\nauthenticationmethods publickey\nforcecommand sudo -n /usr/local/sbin/infra-status\n'
+const CERT_LOGIN = `Accepted publickey for root from 203.0.113.5 port 50022 ssh2: ED25519-CERT ${TEST_FINGERPRINT} ID infra-operator (serial 7) CA ED25519 SHA256:${'C'.repeat(43)}`
+
+/** What a correct host says to each step of `verify`. */
+function validHost(
+  override: (argv: string[]) => {exitCode: number; stdout?: string; stderr?: string} | undefined = () => undefined,
+) {
+  return (argv: string[]) => {
+    const overridden = override(argv)
+    if (overridden !== undefined) return overridden
+    const remote = argv.at(-1) ?? ''
+    if (argv.includes('-tt')) return {exitCode: 1, stderr: 'PTY allocation request failed on channel 0'}
+    if (argv.includes('-W')) return {exitCode: 255, stderr: 'channel 0: open failed: administratively prohibited'}
+    if (argv.includes('-R')) return {exitCode: 255, stderr: 'Error: remote port forwarding failed for listen port 0'}
+    if (remote.startsWith('echo INFRA_OPERATOR_LOGIN_OK'))
+      return {exitCode: 0, stdout: 'INFRA_OPERATOR_LOGIN_OK\nroot\n'}
+    if (remote.includes('sshd -T')) return {exitCode: 0, stdout: EFFECTIVE}
+    if (remote.includes('journalctl')) return {exitCode: 0, stdout: `INFRA_LOGIN ${CERT_LOGIN}\nINFRA_LOGINS_DONE\n`}
+    return {exitCode: 0, stdout: STATUS_OUTPUT}
+  }
+}
+
+describe('verify: every answer valid', () => {
+  it('passes, prints a PASS for every step, and removes both certificates', async () => {
+    const h = harness({answers: validHost()})
+    expect(await verifyHost('umami', 'h.example.test', h.deps, h.print, {pauseMs: 0})).toBe(true)
+    const results = h.printed.filter(line => /^(?:PASS|FAIL) /.test(line))
+    expect(results.length).toBe(h.calls.length)
+    expect(results.filter(line => line.startsWith('FAIL'))).toEqual([])
+    expect(h.opens.map(open => open.tier)).toEqual(['operator', 'status'])
+    expect(cleanups.count).toBe(2)
+  })
+
+  it('names the identity the host saw: this certificate logging in, from the sshd journal', async () => {
+    const h = harness({answers: validHost()})
+    await verifyHost('umami', 'h.example.test', h.deps, h.print, {pauseMs: 0})
+    const proof = h.printed.find(line => line.includes('sshd journal'))
+    expect(proof).toMatch(/^PASS /)
+    expect(proof).toContain(`ED25519-CERT ${TEST_FINGERPRINT}`)
+  })
+
+  it('one refused restriction that is accepted makes the whole run fail, and the rest still print', async () => {
+    const h = harness({
+      answers: validHost(argv => (argv.includes('-W') ? {exitCode: 0, stdout: 'SSH-2.0-OpenSSH_9.6'} : undefined)),
+    })
+    expect(await verifyHost('umami', 'h.example.test', h.deps, h.print, {pauseMs: 0})).toBe(false)
+    const failures = h.printed.filter(line => line.startsWith('FAIL '))
+    expect(failures).toHaveLength(1)
+    expect(failures[0]).toContain('no local tcp forwarding')
+    expect(h.printed.filter(line => line.startsWith('PASS ')).length).toBe(h.calls.length - 1)
+    expect(cleanups.count).toBe(2)
+  })
+
+  it('a journal with no certificate login for this key fails the proof', async () => {
+    const h = harness({
+      answers: validHost(argv =>
+        argv.at(-1)?.includes('journalctl')
+          ? {
+              exitCode: 0,
+              stdout: `INFRA_LOGIN Accepted publickey for root from 203.0.113.5 port 5 ssh2: ED25519 SHA256:${'S'.repeat(43)}\nINFRA_LOGINS_DONE\n`,
+            }
+          : undefined,
+      ),
+    })
+    expect(await verifyHost('umami', 'h.example.test', h.deps, h.print, {pauseMs: 0})).toBe(false)
+    expect(h.printed.find(line => line.startsWith('FAIL '))).toContain('sshd journal')
+  })
+})
+
+describe('the sshd journal proof', () => {
+  const target = {
+    host: 'h.example.test',
+    hostType: 'umami' as const,
+    loginUser: 'root',
+    bootstrapUser: 'root',
+    knownHostsFile: '/k',
+  }
+  const ok = (stdout: string) => ({exitCode: 0, stdout, stderr: ''})
+  const step = planCertLoginProof(target, [], TEST_FINGERPRINT)
+
+  it('passes on the certificate login line of this key', () => {
+    expect(step.check(ok(`INFRA_LOGIN ${CERT_LOGIN}\nINFRA_LOGINS_DONE\n`))).toBeUndefined()
+  })
+
+  it.each([
+    ['no login at all', ok('INFRA_LOGINS_DONE\n')],
+    [
+      'a plain key login of the same fingerprint',
+      ok(
+        `INFRA_LOGIN Accepted publickey for root from 1.2.3.4 port 5 ssh2: ED25519 ${TEST_FINGERPRINT}\nINFRA_LOGINS_DONE\n`,
+      ),
+    ],
+    [
+      'a certificate login of another key',
+      ok(
+        `INFRA_LOGIN Accepted publickey for root from 1.2.3.4 port 5 ssh2: ED25519-CERT SHA256:${'O'.repeat(43)} ID x (serial 1) CA ED25519 SHA256:${'C'.repeat(43)}\nINFRA_LOGINS_DONE\n`,
+      ),
+    ],
+    ['another account', ok(`INFRA_LOGIN ${CERT_LOGIN.replace('for root', 'for infra-status')}\nINFRA_LOGINS_DONE\n`)],
+    ['an answer with no end sentinel', ok(`INFRA_LOGIN ${CERT_LOGIN}\n`)],
+    ['a failed command', {exitCode: 1, stdout: `INFRA_LOGIN ${CERT_LOGIN}\nINFRA_LOGINS_DONE\n`, stderr: ''}],
+    ['an unreadable journal', ok('INFRA_LOGINS_NO_JOURNAL\n')],
+  ])('fails on %s', (_name, result) => {
+    expect(step.check(result)).toBeDefined()
+  })
+
+  it('runs as root through sudo for a login that is not root, and with the journal command fixed', () => {
+    const vpn = planCertLoginProof(
+      {...target, hostType: 'vpn', loginUser: 'ubuntu', bootstrapUser: 'ubuntu'},
+      [],
+      TEST_FINGERPRINT,
+    )
+    expect(vpn.remote).toStartWith('sudo -n ')
+    expect(step.remote).not.toStartWith('sudo')
+    expect(step.remote).not.toContain(TEST_FINGERPRINT)
+  })
+})
+
+describe('the logins script and parser', () => {
+  it('reads the sshd journal for a bounded window and writes nothing', () => {
+    const script = renderLoginsScript(10)
+    expect(script).toContain('journalctl')
+    expect(script).toContain('-10 min')
+    expect(script).not.toMatch(/\b(rm|mv|cp|tee|chmod|systemctl)\b/)
+    expect(script.replace('2>/dev/null', '')).not.toContain('>')
+    expect(() => renderLoginsScript(0)).toThrow('minutes')
+    expect(() => renderLoginsScript(10.5)).toThrow('minutes')
+    expect(() => renderLoginsScript(100_000)).toThrow('minutes')
+  })
+
+  it('parses accepted logins into key type, fingerprint, id and serial, and ignores everything else', () => {
+    const parsed = parseLogins({
+      exitCode: 0,
+      stdout: `noise\nINFRA_LOGIN ${CERT_LOGIN}\nINFRA_LOGIN Accepted publickey for root from 1.2.3.4 port 5 ssh2: RSA SHA256:${'R'.repeat(43)}\nINFRA_LOGINS_DONE\n`,
+    })
+    expect(parsed?.logins).toEqual([
+      {
+        user: 'root',
+        from: '203.0.113.5',
+        type: 'ED25519-CERT',
+        fingerprint: TEST_FINGERPRINT,
+        certificate: true,
+        id: 'infra-operator',
+        serial: '7',
+      },
+      {
+        user: 'root',
+        from: '1.2.3.4',
+        type: 'RSA',
+        fingerprint: `SHA256:${'R'.repeat(43)}`,
+        certificate: false,
+        id: undefined,
+        serial: undefined,
+      },
+    ])
+  })
+
+  it('is no answer without exit 0 and the end sentinel', () => {
+    expect(parseLogins({exitCode: 255, stdout: 'INFRA_LOGINS_DONE\n'})).toBeUndefined()
+    expect(parseLogins({exitCode: 0, stdout: `INFRA_LOGIN ${CERT_LOGIN}\n`})).toBeUndefined()
+    expect(parseLogins({exitCode: 0, stdout: 'INFRA_LOGINS_NO_JOURNAL\n'})).toBeUndefined()
+  })
+})
+
+describe('logins: proof that a deploy authenticated with a certificate', () => {
+  const other = CERT_LOGIN.replace(TEST_FINGERPRINT, `SHA256:${'D'.repeat(43)}`)
+  const staticLogin = `Accepted publickey for root from 198.51.100.4 port 5 ssh2: ED25519 SHA256:${'S'.repeat(43)}`
+  const answer =
+    (...lines: string[]) =>
+    () => ({exitCode: 0, stdout: `${lines.map(line => `INFRA_LOGIN ${line}`).join('\n')}\nINFRA_LOGINS_DONE\n`})
+
+  it('passes when another certificate logged in and no static key did, leaving out its own login', async () => {
+    const h = harness({answers: answer(CERT_LOGIN, other)})
+    expect(await checkLogins('umami', 'h.example.test', 10, h.deps, h.print)).toBe(true)
+    const text = h.printed.join('\n')
+    expect(text).toContain('ED25519-CERT')
+    expect(text).toContain('infra-operator')
+    expect(h.opens[0]?.forceCertificate).toBe(true)
+    expect(cleanups.count).toBe(1)
+  })
+
+  it('fails when a static key logged in during the window', async () => {
+    const h = harness({answers: answer(CERT_LOGIN, other, staticLogin)})
+    expect(await checkLogins('umami', 'h.example.test', 10, h.deps, h.print)).toBe(false)
+    expect(h.printed.join('\n')).toContain('static key')
+  })
+
+  it('fails when no certificate other than its own logged in: there is no proof the deploy used one', async () => {
+    const h = harness({answers: answer(CERT_LOGIN)})
+    expect(await checkLogins('umami', 'h.example.test', 10, h.deps, h.print)).toBe(false)
+  })
+
+  it('fails closed on an answer it cannot read', async () => {
+    const h = harness({answers: () => ({exitCode: 255})})
+    expect(await checkLogins('umami', 'h.example.test', 10, h.deps, h.print)).toBe(false)
+  })
+
+  it('is reached as `logins --minutes N`, and --plan runs nothing', async () => {
+    const h = harness()
+    expect(await main(['logins', '--app', 'umami', '--host', 'h.example.test', '--plan'], h.deps, h.print)).toBe(true)
+    expect(h.calls).toHaveLength(0)
+    await expect(
+      main(['logins', '--app', 'umami', '--host', 'h.example.test', '--minutes', 'x'], h.deps, h.print),
+    ).rejects.toThrow('--minutes')
+  })
+})
+
 describe('static-refused', () => {
   const run = async (answer: {exitCode: number; stderr?: string; stdout?: string}) => {
     const h = harness({answers: () => answer})
@@ -623,6 +1014,30 @@ describe('static-refused', () => {
     const {passed, h} = await run({exitCode: 255, stderr: 'ssh: connect to host h port 22: Operation timed out'})
     expect(passed).toBe(false)
     expect(h.printed.join('\n')).toContain('inconclusive')
+  })
+
+  it('hands the workstation agent to the runner, and says what is offered', async () => {
+    const h = harness({answers: () => ({exitCode: 255, stderr: 'Permission denied (publickey).'})})
+    h.deps.env = {
+      PATH: '/usr/bin:/bin',
+      HOME: '/home/op',
+      SSH_AUTH_SOCK: '/tmp/ws-agent.sock',
+      UMAMI_SSH_KEY: 'secret-bytes',
+    }
+    expect(await checkStaticRefused('umami', 'h.example.test', h.deps, h.print)).toBe(true)
+    expect(h.calls[0]?.env).toEqual({PATH: '/usr/bin:/bin', HOME: '/home/op', SSH_AUTH_SOCK: '/tmp/ws-agent.sock'})
+    const text = h.printed.join('\n')
+    expect(text).toContain('/tmp/ws-agent.sock')
+    expect(text).toContain('ssh config')
+    expect(text).toContain('default identity')
+  })
+
+  it('says so when the shell has no agent: the check then offers only the user ssh config and default identities', async () => {
+    const h = harness({answers: () => ({exitCode: 255, stderr: 'Permission denied (publickey).'})})
+    h.deps.env = {PATH: '/usr/bin:/bin', HOME: '/home/op'}
+    await checkStaticRefused('umami', 'h.example.test', h.deps, h.print)
+    expect(h.printed.join('\n')).toContain('no ssh-agent')
+    expect(h.calls[0]?.env).not.toHaveProperty('SSH_AUTH_SOCK')
   })
 
   it('offers the workstation its own way in: no -i, no -F /dev/null, no issued identity', async () => {

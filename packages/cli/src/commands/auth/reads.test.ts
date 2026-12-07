@@ -13,6 +13,7 @@ import {
   type RouteHandler,
 } from '../../lib/vault/__fixtures__/fakes'
 import {
+  ACTIVE_LOG_START_TOLERANCE_DAYS,
   AUDIT_LOG_DIR,
   AUDIT_SEARCH_SCRIPT,
   MAX_ROTATION_GAP_DAYS,
@@ -245,6 +246,66 @@ describe('runReads: gaps in the rotation sequence', () => {
     expect(result.ok && result.lines.join('\n')).toContain('missing')
   })
 
+  it('is partial when only the newest rotated file is lost: the active log starts a week after the last archive', async () => {
+    // The gap from the last retained archive to the first record of the active log is 7 days, which the 8-day limit
+    // between two rotated files lets through. The active log begins at the rotation that wrote the newest archive, so it
+    // must start within a day or two after that archive's date.
+    const h = harness({
+      remote: {
+        files: [
+          weekly('audit.log-20261101', '2026-10-25T06:25:00Z'),
+          weekly('audit.log-20261108', '2026-11-01T06:25:00Z'),
+          // audit.log-20261115 is gone; its records ran from 2026-11-08 to 2026-11-15
+          weekly('audit.log', '2026-11-15T06:25:00Z'),
+        ],
+      },
+    })
+    const result = await runReads({accessor: ACCESSOR, policies: []}, h.deps)
+    expect(result.ok && result.complete).toBe(false)
+    const text = result.ok ? result.lines.join('\n') : ''
+    expect(text).toContain('PARTIAL')
+    expect(text).toContain('2026-11-08')
+    expect(text).toContain('2026-11-15')
+    expect(text).toContain('rotate everything')
+  })
+
+  it('is complete when the active log starts on the day of the newest rotation, or a day later', async () => {
+    for (const first of ['2026-11-08T00:00:03Z', '2026-11-08T06:25:00Z', '2026-11-09T06:25:00Z']) {
+      const h = harness({
+        remote: {
+          files: [
+            weekly('audit.log-20261101', '2026-10-25T06:25:00Z'),
+            weekly('audit.log-20261108', '2026-11-01T06:25:00Z'),
+            weekly('audit.log', first),
+          ],
+        },
+      })
+      const result = await runReads({accessor: ACCESSOR, policies: []}, h.deps)
+      expect(result.ok && result.complete).toBe(true)
+    }
+  })
+
+  it('is partial when the active log starts three days after the newest rotation', async () => {
+    const h = harness({
+      remote: {
+        files: [weekly('audit.log-20261108', '2026-11-01T06:25:00Z'), weekly('audit.log', '2026-11-11T06:25:00Z')],
+      },
+    })
+    const result = await runReads({accessor: ACCESSOR, policies: []}, h.deps)
+    expect(result.ok && result.complete).toBe(false)
+  })
+
+  it('does not blame a lost archive for an active log that starts before the token existed', async () => {
+    const h = harness({
+      remote: {
+        files: [weekly('audit.log-20261101', '2026-10-25T06:25:00Z'), weekly('audit.log', '2026-11-08T06:25:00Z')],
+      },
+    })
+    // The token was created 2026-11-10: nothing it did can be in the span between the archive and the active log.
+    const result = await runReads({accessor: ACCESSOR, policies: []}, h.deps)
+    expect(result.ok && result.complete).toBe(true)
+  })
+
   it('ignores a gap that ended before the token was created', async () => {
     const h = harness({
       remote: {
@@ -296,6 +357,9 @@ describe('runReads: gaps in the rotation sequence', () => {
     expect(rotation?.content).not.toContain('compress')
     expect(MAX_ROTATION_GAP_DAYS).toBeGreaterThan(7)
     expect(MAX_ROTATION_GAP_DAYS).toBeLessThan(14)
+    // The active log starts at a rotation: a day of slack for a late first record, one more for the host's time zone.
+    expect(ACTIVE_LOG_START_TOLERANCE_DAYS).toBeLessThan(4)
+    expect(ACTIVE_LOG_START_TOLERANCE_DAYS).toBeGreaterThanOrEqual(1)
   })
 })
 

@@ -111,10 +111,18 @@ export function readablePaths(policy: string): {read: string[]; sign: string[]} 
 /**
  * The host rotates the audit log weekly with `dateext` (`hardeningFiles` in `apps/vault/server/provision.ts`; a test pins
  * both words), so rotated files are named `audit.log-YYYYMMDD` for the day they rotated and are about 7 days apart.
- * More than this many days between two neighbours (a rotated file and the next, or the newest one and the start of the
- * active log) means a rotated file between them is missing. One day of slack covers a rotation that ran late.
+ * More than this many days between two rotated files means one between them is missing. One day of slack covers a
+ * rotation that ran late.
  */
 export const MAX_ROTATION_GAP_DAYS = 8
+
+/**
+ * The active log begins at the rotation that wrote the newest rotated file, so its first record falls on that file's
+ * date. A rotated file that is lost leaves the active log starting about a week after the newest one that remains,
+ * which `MAX_ROTATION_GAP_DAYS` lets through, so this boundary is checked on its own. One day covers a first record
+ * that arrives after midnight, and one more the difference between the host's time zone and UTC.
+ */
+export const ACTIVE_LOG_START_TOLERANCE_DAYS = 2
 
 const DAY_MS = 86_400_000
 const ROTATED_NAME = /^audit\.log-(\d{4})(\d{2})(\d{2})$/
@@ -140,10 +148,11 @@ const isoDay = (time: number): string => new Date(time).toISOString().slice(0, 1
  */
 function sequenceReasons(files: AuditFile[], created: number | undefined): string[] {
   const reasons: string[] = []
-  const points: number[] = []
+  const rotated: number[] = []
+  let activeStart: number | undefined
   for (const file of files) {
     if (file.name === 'audit.log') {
-      if (file.first !== null) points.push(file.first)
+      if (file.first !== null) activeStart = file.first
       continue
     }
     const date = rotationDate(file.name)
@@ -152,16 +161,31 @@ function sequenceReasons(files: AuditFile[], created: number | undefined): strin
         `the audit file ${file.name} is not named like a weekly rotation, so its place in the sequence is unknown`,
       )
     } else {
-      points.push(date)
+      rotated.push(date)
     }
   }
-  points.sort((a, b) => a - b)
-  for (let index = 1; index < points.length; index += 1) {
-    const [before, after] = [points[index - 1] ?? 0, points[index] ?? 0]
-    if ((after - before) / DAY_MS <= MAX_ROTATION_GAP_DAYS) continue
-    if (created !== undefined && after <= created) continue
+  rotated.sort((a, b) => a - b)
+  const before = (time: number): boolean => created !== undefined && time <= created
+
+  // Between rotated files: a week apart, with a day of slack.
+  for (let index = 1; index < rotated.length; index += 1) {
+    const [earlier, later] = [rotated[index - 1] ?? 0, rotated[index] ?? 0]
+    if ((later - earlier) / DAY_MS <= MAX_ROTATION_GAP_DAYS || before(later)) continue
     reasons.push(
-      `a rotated audit file is missing between ${isoDay(before)} and ${isoDay(after)} (logrotate rotates weekly)`,
+      `a rotated audit file is missing between ${isoDay(earlier)} and ${isoDay(later)} (logrotate rotates weekly)`,
+    )
+  }
+
+  // The active log against the newest rotated file: it starts at that rotation, not a week after it.
+  const newest = rotated.at(-1)
+  if (
+    newest !== undefined &&
+    activeStart !== undefined &&
+    (activeStart - newest) / DAY_MS > ACTIVE_LOG_START_TOLERANCE_DAYS &&
+    !before(activeStart)
+  ) {
+    reasons.push(
+      `a rotated audit file is missing between ${isoDay(newest)} and ${isoDay(activeStart)} (the active log starts after the newest rotated file, not at its rotation)`,
     )
   }
   return reasons

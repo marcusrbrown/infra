@@ -19,15 +19,19 @@
  *   verify             Step 2. An operator certificate logs in; a status certificate runs only the status script and is
  *                      refused a pty and every forwarding; sshd reports the status account's settings. Needs the flag's
  *                      session (Touch ID once). Paced under the host's `ufw limit 22/tcp`.
- *   rotate-deploy-key  Step 3. Makes a new ed25519 key in a 0700 temp directory, appends its public half to the login
- *                      user's authorized_keys beside the old key, proves the new key logs in, then sets the GitHub
- *                      Environment secret <APP>_SSH_KEY with the private key on stdin of `gh secret set`. The private key is
- *                      in no argv and is never printed; the directory is removed on exit.
+ *   rotate-deploy-key  Step 3. Makes a new ed25519 key in a 0700 temp directory. One locked host step writes a rotation
+ *                      marker (the new fingerprint) and appends the public half to the login user's authorized_keys beside
+ *                      the old key; the new key's login is proven; the GitHub Environment secret <APP>_SSH_KEY is set with
+ *                      the private key on stdin of `gh secret set`; one more locked step clears the marker. While the marker
+ *                      exists `keys retire` refuses. A rotation that dies leaves the marker (see `keys rotation-clear`). The
+ *                      private key is in no argv and is never printed; the directory is removed on exit.
  *   keys list          Step 5, before. Lists the login user's authorized_keys fingerprints.
  *   keys retire        Step 5. Keeps exactly the fingerprints named by --keep (repeat the option or comma-separate) and
  *                      removes every other key. It refuses unless the connection is a certificate, every kept fingerprint
  *                      is in the file, and every line is readable; it writes nothing before those checks pass, and keeps
  *                      the old file as authorized_keys.retired-<time>.
+ *   keys rotation-clear  Removes the host's rotation marker under the lock and prints the fingerprint it held. For a rotation
+ *                      that died: check which key the GitHub Environment secret holds first. Needs a certificate session.
  *   static-refused     Step 5, after. With the workstation's own agent and keys, a login is refused (no silent fallback).
  *   expired            Step 5, after. A certificate works, then, once past its expiry, is refused.
  *
@@ -137,6 +141,16 @@ echo INFRA_KEYS_DONE`
  */
 export const AUTHORIZED_KEYS_LOCK = '.infra-authorized-keys.lock'
 
+/**
+ * The marker a rotation writes on the host, under the lock, before it appends the new key: one line, the new key's
+ * fingerprint. While it exists `keys retire` refuses, so a retire can never remove a key whose secret is not yet set,
+ * whatever happens to the workstation or its connection in between. It is removed only by the end of a rotation that
+ * finished (`renderRotationCompleteScript`) or by an operator (`renderRotationClearScript`); nothing expires it.
+ */
+export const ROTATION_MARKER = '.infra-rotation-pending'
+
+const FP_SHAPE = '^SHA256:[A-Za-z0-9+/]{43}$'
+
 const TAKE_LOCK = `command -v flock >/dev/null 2>&1 || { echo INFRA_KEYS_NO_FLOCK; exit 1; }
 exec 9>"$d/${AUTHORIZED_KEYS_LOCK}"
 flock -n 9 || { echo INFRA_KEYS_LOCK_BUSY; exit 75; }`
@@ -167,6 +181,8 @@ if command -v sha256sum >/dev/null 2>&1; then hashof() { sha256sum < "$1" | awk 
 elif command -v shasum >/dev/null 2>&1; then hashof() { shasum -a 256 < "$1" | awk '{print $1}'; }
 else echo INFRA_KEYS_NO_HASH; exit 1; fi
 ${TAKE_LOCK}
+m="$d/${ROTATION_MARKER}"
+if [ -e "$m" ]; then echo "INFRA_RETIRE_ROTATION_PENDING $(head -n 1 "$m" 2>/dev/null || true)"; exit 1; fi
 cp "$f" "$work/snap"
 before=$(hashof "$work/snap")
 [ -n "$before" ] || { echo INFRA_KEYS_NO_HASH; exit 1; }
@@ -202,43 +218,68 @@ echo INFRA_RETIRE_DONE`
 }
 
 /**
- * Appends the public key on stdin unless it is already there. The file's other lines are not changed. By default it takes
- * the same lock as `renderRetireScript`; a rotation holds that lock for its whole length with `renderHoldLockScript`
- * (a second flock from here would find it busy), so it passes `lockHeld` and the append takes none.
+ * One locked step that starts a rotation: it checks no other rotation is pending, writes the marker, then appends the
+ * public key on stdin unless it is already there. The file's other lines are not changed. Marker first: if the host stops
+ * between the two, the marker stays and retire stays refused; a key with no marker could not happen.
  */
-export function renderAppendKeyScript(path: string = AUTHORIZED_KEYS, options: {lockHeld?: boolean} = {}): string {
+export function renderRotationBeginScript(path: string = AUTHORIZED_KEYS): string {
   return String.raw`set -eu
 umask 077
 f="${keysPath(path)}"
 d=$(dirname "$f")
+m="$d/${ROTATION_MARKER}"
 IFS= read -r key || true
 printf '%s' "$key" | grep -Eq '^ssh-ed25519 [A-Za-z0-9+/]{40,}={0,2}( [ -~]{1,128})?$' || { echo INFRA_DEPLOYKEY_BAD_KEY; exit 1; }
+fp=$(printf '%s\n' "$key" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}') || fp=''
+printf '%s' "$fp" | grep -Eq '${FP_SHAPE}' || { echo INFRA_DEPLOYKEY_BAD_KEY; exit 1; }
 mkdir -p "$d"
 chmod 700 "$d"
-${options.lockHeld === true ? '' : TAKE_LOCK}
+${TAKE_LOCK}
+if [ -e "$m" ]; then
+  other=$(head -n 1 "$m" 2>/dev/null || true)
+  [ "$other" = "$fp" ] || { echo "INFRA_ROTATION_PENDING_OTHER $other"; exit 1; }
+fi
+printf '%s\n' "$fp" > "$m.new"
+chmod 600 "$m.new"
+mv -f "$m.new" "$m"
 touch "$f"
 chmod 600 "$f"
+echo "INFRA_ROTATION_PENDING $fp"
 if grep -qxF -- "$key" "$f"; then echo INFRA_DEPLOYKEY_PRESENT; exit 0; fi
 if [ -s "$f" ] && [ "$(tail -c 1 "$f" | wc -l)" -eq 0 ]; then printf '\n' >> "$f"; fi
 printf '%s\n' "$key" >> "$f"
 echo INFRA_DEPLOYKEY_ADDED`
 }
 
-/**
- * Takes the authorized_keys lock and holds it until its stdin closes. A rotation runs this on one SSH session for its
- * whole length (the append, the new key's login, the secret), so `keys retire` cannot run in between and remove the new
- * key. There is no marker to go stale: when the rotation ends, or the workstation crashes or loses the connection, sshd
- * closes the session, `cat` sees end of input, and the kernel frees the lock.
- */
-export function renderHoldLockScript(path: string = AUTHORIZED_KEYS): string {
+/** Ends a rotation that finished: under the lock, removes the marker if it holds the fingerprint on stdin. */
+export function renderRotationCompleteScript(path: string = AUTHORIZED_KEYS): string {
   return `set -eu
 f="${keysPath(path)}"
 d=$(dirname "$f")
+m="$d/${ROTATION_MARKER}"
+IFS= read -r fp || true
+printf '%s' "$fp" | grep -Eq '${FP_SHAPE}' || { echo INFRA_ROTATION_BAD_FP; exit 1; }
 mkdir -p "$d"
-chmod 700 "$d"
 ${TAKE_LOCK}
-echo INFRA_KEYS_LOCKED
-cat > /dev/null`
+if [ ! -e "$m" ]; then echo INFRA_ROTATION_NOT_PENDING; exit 0; fi
+cur=$(head -n 1 "$m" 2>/dev/null || true)
+[ "$cur" = "$fp" ] || { echo "INFRA_ROTATION_PENDING_OTHER $cur"; exit 1; }
+rm -f "$m"
+echo INFRA_ROTATION_COMPLETE`
+}
+
+/** The operator's way out of a rotation that died: under the lock, removes the marker and prints what it held. */
+export function renderRotationClearScript(path: string = AUTHORIZED_KEYS): string {
+  return `set -eu
+f="${keysPath(path)}"
+d=$(dirname "$f")
+m="$d/${ROTATION_MARKER}"
+mkdir -p "$d"
+${TAKE_LOCK}
+if [ ! -e "$m" ]; then echo INFRA_ROTATION_NONE; exit 0; fi
+cur=$(head -n 1 "$m" 2>/dev/null || true)
+rm -f "$m"
+echo "INFRA_ROTATION_CLEARED $cur"`
 }
 
 /** One remote command that runs `script`, so the script's own stdin is free for its input. */
@@ -302,6 +343,14 @@ export function interpretRetire(result: {exitCode: number; stdout: string}): Ret
     return {ok: false, reason: LOCK_BUSY_MESSAGE}
   }
   if (result.exitCode === 1) {
+    const pending = lines.find(line => line.startsWith('INFRA_RETIRE_ROTATION_PENDING '))
+    if (pending !== undefined) {
+      const fingerprint = pending.slice('INFRA_RETIRE_ROTATION_PENDING '.length).trim()
+      return {
+        ok: false,
+        reason: `a deploy-key rotation is pending on the host (new key ${fingerprint === '' ? 'with no readable fingerprint' : fingerprint}), so retiring now could remove a key the CI secret is about to use. Finish it by checking which key the GitHub Environment secret holds, then run \`keys rotation-clear\` and put that key in the --keep set. Nothing was changed.`,
+      }
+    }
     const missing = lines.find(line => line.startsWith('INFRA_RETIRE_KEEP_MISSING '))
     if (missing !== undefined) {
       return {
@@ -317,16 +366,6 @@ export function interpretRetire(result: {exitCode: number; stdout: string}): Ret
 }
 
 // ─── Connections ──────────────────────────────────────────────────────────────
-
-/** A remote command kept running on its own connection: its first line of output, and a way to end it. */
-export interface HeldLock {
-  /** The first line the command printed, or an empty string if it ended without printing one. */
-  acknowledged: Promise<string>
-  /** Closes the command's stdin (which ends it) and waits for it to finish. Safe to call twice. */
-  release: () => Promise<void>
-}
-
-export type HoldFn = (argv: string[], request: {env: Record<string, string>}) => HeldLock
 
 export type Exec = (
   argv: string[],
@@ -346,47 +385,9 @@ export interface CutoverDeps {
   sleep?: (ms: number) => Promise<void>
   /** Where the temp directory for a new deploy key goes. Default `/tmp`. */
   tempRoot?: string
-  /** Starts a long-lived remote command. Default: `Bun.spawn`. */
-  hold?: HoldFn
-  /** How long to wait for the held lock to be confirmed. Default 20 seconds. */
-  holdAckTimeoutMs?: number
   /** The SHA256 fingerprint of a public key file. Default: `ssh-keygen -lf`. */
   fingerprint?: (publicKeyFile: string) => Promise<string>
   print?: (line: string) => void
-}
-
-/** Runs `argv` with a stdin pipe and reads its first output line; `release` closes stdin and waits for it to exit. */
-export const defaultHold: HoldFn = (argv, request) => {
-  const child = Bun.spawn(argv, {stdin: 'pipe', stdout: 'pipe', stderr: 'ignore', env: request.env})
-  const acknowledged = (async () => {
-    const reader = child.stdout.getReader()
-    const decoder = new TextDecoder()
-    let text = ''
-    for (;;) {
-      const {done, value} = await reader.read()
-      if (value !== undefined) text += decoder.decode(value, {stream: true})
-      const newline = text.indexOf('\n')
-      if (newline !== -1) return text.slice(0, newline).trim()
-      if (done) return text.trim()
-    }
-  })()
-  let released: Promise<void> | undefined
-  return {
-    acknowledged,
-    release: () => {
-      released ??= (async () => {
-        try {
-          await child.stdin.end()
-        } catch {
-          // The connection may already be gone: then the lock is already free.
-        }
-        const killer = setTimeout(() => child.kill(), 5000)
-        await child.exited
-        clearTimeout(killer)
-      })()
-      return released
-    },
-  }
 }
 
 const defaultExec: Exec = async (argv, request) => {
@@ -543,6 +544,46 @@ export async function listKeys(
   })
 }
 
+/** The operator's way out of a rotation that died: clears the host's rotation marker, under the lock. */
+export async function clearRotation(
+  app: CertApp,
+  host: string,
+  deps: CutoverDeps,
+  print: (line: string) => void,
+): Promise<boolean> {
+  // A certificate session, like retire: clearing the marker is what lets a retire run.
+  return withSession(
+    app,
+    host,
+    {command: 'cert-cutover keys rotation-clear', forceCertificate: true},
+    deps,
+    async session => {
+      const result = await session.run(remoteScript(renderRotationClearScript()))
+      const lines = linesOf(result.stdout)
+      const last = lines.at(-1) ?? ''
+      if (result.exitCode === 75 && last === 'INFRA_KEYS_LOCK_BUSY') {
+        print(`FAIL ${LOCK_BUSY_MESSAGE}`)
+        return false
+      }
+      if (result.exitCode === 0 && last === 'INFRA_ROTATION_NONE') {
+        print('No rotation was pending on the host. Nothing was changed.')
+        return true
+      }
+      if (result.exitCode === 0 && last.startsWith('INFRA_ROTATION_CLEARED ')) {
+        const fingerprint = last.slice('INFRA_ROTATION_CLEARED '.length).trim()
+        print(`Removed the rotation marker for ${fingerprint}. The key itself is still authorized.`)
+        print(
+          `If the GitHub Environment secret holds that key, put ${fingerprint} in the --keep set of \`keys retire\`; if it still holds the old one, leave it out and the retire drops it.`,
+        )
+        print('PASS')
+        return true
+      }
+      print(`FAIL the host gave no recognised answer (exit ${result.exitCode}), so the marker may still be there.`)
+      return false
+    },
+  )
+}
+
 export function parseKeep(values: string | undefined): string[] {
   const keep = (values ?? '')
     .split(',')
@@ -618,95 +659,108 @@ export async function rotateDeployKey(
     const fingerprint = printed.stdout.split(/\s+/)[1] ?? '(unknown)'
     print(`New CI deploy key for ${app}: ${fingerprint}`)
 
-    // One session holds the authorized_keys lock for the whole rotation, so `keys retire` cannot run between the append
-    // and the secret and remove the new key. It ends when this block does, or when this process or its connection dies.
-    const rotated = await withSession(
+    // Step 1, one locked remote step: write the pending marker, then append the key. From here `keys retire` refuses until
+    // the marker is cleared, whatever becomes of this process or its connections.
+    const begun = await withSession(
       app,
       host,
       {command: 'cert-cutover rotate-deploy-key', forceCertificate: false},
       deps,
       async session => {
-        const held = (deps.hold ?? defaultHold)(session.argv(remoteScript(renderHoldLockScript())), {
-          env: session.access.env,
-        })
-        try {
-          let timer: ReturnType<typeof setTimeout> | undefined
-          const timeout = new Promise<string>(resolve => {
-            timer = setTimeout(() => resolve(''), deps.holdAckTimeoutMs ?? 20_000)
-          })
-          const ack = await Promise.race([held.acknowledged, timeout]).finally(() => clearTimeout(timer))
-          if (ack === 'INFRA_KEYS_LOCK_BUSY') {
-            print(`FAIL ${LOCK_BUSY_MESSAGE} The secret was not changed.`)
-            return false
-          }
-          if (ack !== 'INFRA_KEYS_LOCKED') {
-            print(
-              `FAIL the host did not confirm the lock on authorized_keys (${ack === '' ? 'no answer' : 'unexpected answer'}). Nothing was changed.`,
-            )
-            return false
-          }
-
-          const added = await session.run(
-            remoteScript(renderAppendKeyScript(undefined, {lockHeld: true})),
-            `${publicKey}\n`,
-          )
-          const last = linesOf(added.stdout).at(-1)
-          if (added.exitCode !== 0 || (last !== 'INFRA_DEPLOYKEY_ADDED' && last !== 'INFRA_DEPLOYKEY_PRESENT')) {
-            print(
-              `FAIL the host did not confirm the new public key (exit ${added.exitCode}). The secret was not changed.`,
-            )
-            return false
-          }
-          print(`The new public key is in ${session.access.user}'s authorized_keys beside the old one (${last}).`)
-
-          // Prove the new key logs in before anything depends on it.
-          const login = await withSession(
-            app,
-            host,
-            {command: 'cert-cutover rotate-deploy-key', forceCertificate: false},
-            {
-              ...deps,
-              open: async () => ({ok: true as const, access: keyAccess(app, keyPath, deps.env ?? process.env)}),
-            },
-            async keySession => {
-              const result = await keySession.run('echo INFRA_DEPLOYKEY_LOGIN_OK')
-              return result.exitCode === 0 && linesOf(result.stdout).at(-1) === 'INFRA_DEPLOYKEY_LOGIN_OK'
-            },
-          )
-          if (!login) {
-            print(
-              'FAIL the new key did not log in. The secret was not changed; the new public key is authorized and unused (`keys retire` removes it).',
-            )
-            return false
-          }
-
-          const secret = secretNameFor(app)
-          const privateKey = readFileSync(keyPath, 'utf8')
-          const set = await exec(['gh', 'secret', 'set', secret, '--env', app, '--repo', options.repo], {
-            stdin: privateKey,
-            env: {
-              PATH: process.env.PATH ?? '/usr/bin:/bin',
-              HOME: process.env.HOME ?? '/tmp',
-              ...(process.env.GH_TOKEN === undefined ? {} : {GH_TOKEN: process.env.GH_TOKEN}),
-            },
-          })
-          if (set.exitCode !== 0) {
-            print(
-              `FAIL gh could not set ${secret} (exit ${set.exitCode}). The new public key (${fingerprint}) is authorized on the host and nothing uses it: run this again, or remove it with \`keys retire\`.`,
-            )
-            return false
-          }
-          print(
-            `Set the ${app} Environment secret ${secret} on ${options.repo}. Keep ${fingerprint} in the keep set for \`keys retire\`.`,
-          )
-          print('PASS')
-          return true
-        } finally {
-          await held.release()
+        const added = await session.run(remoteScript(renderRotationBeginScript()), `${publicKey}\n`)
+        const lines = linesOf(added.stdout)
+        const last = lines.at(-1)
+        if (added.exitCode === 75 && last === 'INFRA_KEYS_LOCK_BUSY') {
+          print(`FAIL ${LOCK_BUSY_MESSAGE} The secret was not changed.`)
+          return false
         }
+        const other = lines.find(line => line.startsWith('INFRA_ROTATION_PENDING_OTHER '))
+        if (added.exitCode === 1 && other !== undefined) {
+          print(
+            `FAIL another rotation is pending on the host (key ${other.slice('INFRA_ROTATION_PENDING_OTHER '.length)}). Check which key the GitHub Environment secret holds, then run \`keys rotation-clear\` and start again. The secret was not changed.`,
+          )
+          return false
+        }
+        const pending = lines.find(line => line.startsWith('INFRA_ROTATION_PENDING '))
+        if (
+          added.exitCode !== 0 ||
+          (last !== 'INFRA_DEPLOYKEY_ADDED' && last !== 'INFRA_DEPLOYKEY_PRESENT') ||
+          pending?.slice('INFRA_ROTATION_PENDING '.length) !== fingerprint
+        ) {
+          print(
+            `FAIL the host did not confirm the new public key and its marker (exit ${added.exitCode}). The secret was not changed.`,
+          )
+          return false
+        }
+        print(`The new public key is in ${session.access.user}'s authorized_keys beside the old one (${last}).`)
+        print(`A rotation marker for ${fingerprint} now stops \`keys retire\` on the host until this rotation ends.`)
+        return true
       },
     )
-    return rotated
+    if (!begun) return false
+
+    // Step 2: prove the new key logs in before anything depends on it.
+    const login = await withSession(
+      app,
+      host,
+      {command: 'cert-cutover rotate-deploy-key', forceCertificate: false},
+      {...deps, open: async () => ({ok: true as const, access: keyAccess(app, keyPath, deps.env ?? process.env)})},
+      async keySession => {
+        const result = await keySession.run('echo INFRA_DEPLOYKEY_LOGIN_OK')
+        return result.exitCode === 0 && linesOf(result.stdout).at(-1) === 'INFRA_DEPLOYKEY_LOGIN_OK'
+      },
+    )
+    if (!login) {
+      print(
+        `FAIL the new key did not log in. The secret was not changed; the new public key (${fingerprint}) is authorized and unused, and the rotation marker stays so \`keys retire\` refuses. Run \`keys rotation-clear\` when you have decided, then \`keys retire\` drops the key.`,
+      )
+      return false
+    }
+
+    // Step 3: the secret.
+    const secret = secretNameFor(app)
+    const privateKey = readFileSync(keyPath, 'utf8')
+    const set = await exec(['gh', 'secret', 'set', secret, '--env', app, '--repo', options.repo], {
+      stdin: privateKey,
+      env: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        HOME: process.env.HOME ?? '/tmp',
+        ...(process.env.GH_TOKEN === undefined ? {} : {GH_TOKEN: process.env.GH_TOKEN}),
+      },
+    })
+    if (set.exitCode !== 0) {
+      print(
+        `FAIL gh could not set ${secret} (exit ${set.exitCode}). The new public key (${fingerprint}) is authorized on the host and nothing uses it, and the rotation marker stays so \`keys retire\` refuses. Check which key the secret holds, then run \`keys rotation-clear\`; a retire drops this key unless it is in the keep set.`,
+      )
+      return false
+    }
+
+    // Step 4: the secret is set, so the marker goes, under the lock again.
+    const cleared = await withSession(
+      app,
+      host,
+      {command: 'cert-cutover rotate-deploy-key', forceCertificate: false},
+      deps,
+      async session => {
+        const result = await session.run(remoteScript(renderRotationCompleteScript()), `${fingerprint}\n`)
+        const last = linesOf(result.stdout).at(-1)
+        if (result.exitCode === 0 && last === 'INFRA_ROTATION_COMPLETE') return 'cleared' as const
+        if (result.exitCode === 0 && last === 'INFRA_ROTATION_NOT_PENDING') return 'already' as const
+        return 'failed' as const
+      },
+    )
+    if (cleared === 'failed') {
+      print(
+        `FAIL the ${app} secret was set, but the host did not confirm that the rotation marker for ${fingerprint} is cleared, so \`keys retire\` still refuses. Run \`keys rotation-clear\`, then put ${fingerprint} in the keep set.`,
+      )
+      return false
+    }
+    if (cleared === 'already') print('The rotation marker was already cleared on the host.')
+    print(
+      `Set the ${app} Environment secret ${secret} on ${options.repo}. Keep ${fingerprint} in the keep set for \`keys retire\`.`,
+    )
+    print('PASS')
+    return true
   } finally {
     rmSync(directory, {recursive: true, force: true})
   }
@@ -1132,11 +1186,12 @@ export async function main(
       print(`  remote: ${needsSudo(app) ? 'sudo -n sh -s' : 'sh -s'}  (stdin: the ssh-ca-trust script, run twice)`)
     } else if (first === 'rotate-deploy-key') {
       print('  local:  ssh-keygen -q -t ed25519 -N "" -f <0700 temp dir>/id')
-      print("  remote: sh -c '<fixed script>'  (stdin: the new public key; appends it to authorized_keys)")
+      print("  remote: sh -c '<fixed script>'  (stdin: the new public key; writes the rotation marker, appends it)")
       print('  remote: echo INFRA_DEPLOYKEY_LOGIN_OK  (logging in with the new key alone)')
       print(
         `  local:  gh secret set ${secretNameFor(app)} --env ${app} --repo ${options.repo ?? 'marcusrbrown/infra'}  (stdin: the private key)`,
       )
+      print("  remote: sh -c '<fixed script>'  (stdin: the new fingerprint; clears the rotation marker)")
     } else if (first === 'logins') {
       print(`  remote: ${loginsCommand(app, minutes)}  (reads sshd's journal; writes nothing)`)
     } else {
@@ -1160,7 +1215,8 @@ export async function main(
     case 'keys': {
       if (keysSub === 'list') return listKeys(app, host, deps, print)
       if (keysSub === 'retire') return retireKeys(app, host, parseKeep(options.keep), deps, print)
-      throw new Error('keys takes list or retire')
+      if (keysSub === 'rotation-clear') return clearRotation(app, host, deps, print)
+      throw new Error('keys takes list, retire or rotation-clear')
     }
     case 'static-refused': {
       return checkStaticRefused(app, host, deps, print, {plan})

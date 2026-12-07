@@ -9,7 +9,6 @@ import {
   checkExpired,
   checkLogins,
   checkStaticRefused,
-  defaultHold,
   installTrust,
   interpretRetire,
   listKeys,
@@ -21,11 +20,12 @@ import {
   planCertLoginProof,
   planOperatorLogin,
   remoteScript,
-  renderAppendKeyScript,
-  renderHoldLockScript,
   renderKeysListScript,
   renderLoginsScript,
   renderRetireScript,
+  renderRotationBeginScript,
+  renderRotationClearScript,
+  renderRotationCompleteScript,
   resolveHost,
   retireKeys,
   rotateDeployKey,
@@ -33,13 +33,14 @@ import {
   verifyHost,
   type CutoverDeps,
   type Exec,
-  type HeldLock,
   type OpenRequest,
 } from './cert-cutover'
 import {parseArgs} from './verify-cert-ssh'
 
 setDefaultTimeout(30_000)
 
+const MARKER_FILE = '.infra-rotation-pending'
+const lastLine = (text: string): string => text.trim().split('\n').at(-1) ?? ''
 const LOCK_FILE = '.infra-authorized-keys.lock'
 const TEST_FINGERPRINT = `SHA256:${'T'.repeat(43)}`
 const CA_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl vault-ssh-ca'
@@ -289,12 +290,12 @@ describe('the authorized_keys lock', () => {
   it('retire and the key append both take one flock -n on the same lock file, beside authorized_keys', async () => {
     const [ci, fresh] = [await makeKey('ci'), await makeKey('fresh')]
     authorizedKeys(`${ci.line}\n`)
-    await runRemote(renderAppendKeyScript(), `${fresh.line}\n`)
+    await runRemote(renderRotationBeginScript(), `${fresh.line}\n`)
     await runRemote(renderRetireScript(), `${ci.fingerprint}\n${fresh.fingerprint}\n`)
     expect(log().match(/^flock -n 9$/gm)).toHaveLength(2)
     expect(existsSync(join(sandbox, '.ssh', LOCK_FILE))).toBe(true)
     expect(renderRetireScript()).toContain(`$d/${LOCK_FILE}`)
-    expect(renderAppendKeyScript()).toContain(`$d/${LOCK_FILE}`)
+    expect(renderRotationBeginScript()).toContain(`$d/${LOCK_FILE}`)
   })
 
   it('a busy lock stops retire with a sentinel and a message, and nothing changes', async () => {
@@ -318,7 +319,7 @@ describe('the authorized_keys lock', () => {
     authorizedKeys(`${ci.line}\n`)
     stubBin()
     writeFileSync(join(sandbox, 'ctl', 'lock-busy'), '')
-    const result = await runRemote(renderAppendKeyScript(), `${fresh.line}\n`)
+    const result = await runRemote(renderRotationBeginScript(), `${fresh.line}\n`)
     expect(result.exitCode).toBe(75)
     expect(result.stdout.trim()).toBe('INFRA_KEYS_LOCK_BUSY')
     expect(readFileSync(path(), 'utf8')).toBe(`${ci.line}\n`)
@@ -337,69 +338,138 @@ describe('the authorized_keys lock', () => {
     expect(readdirSync(join(sandbox, '.ssh')).filter(name => name.startsWith('authorized_keys.'))).toEqual([])
   })
 
-  it('retire is refused while a rotation holds the lock, and runs once the hold ends', async () => {
-    const [ci, old] = [await makeKey('ci'), await makeKey('old')]
-    const original = `${ci.line}\n${old.line}\n`
-    authorizedKeys(original)
-    const {bin} = stubBin()
-    const holder = Bun.spawn(['sh', '-c', remoteScript(renderHoldLockScript())], {
-      stdin: 'pipe',
-      stdout: 'pipe',
-      stderr: 'ignore',
-      env: {HOME: sandbox, TMPDIR: sandbox, PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`},
-    })
-    try {
-      const reader = holder.stdout.getReader()
-      const first = new TextDecoder().decode((await reader.read()).value)
-      expect(first.trim()).toBe('INFRA_KEYS_LOCKED')
-
-      const refused = await runRemote(renderRetireScript(), `${ci.fingerprint}\n`)
-      expect(refused.exitCode).toBe(75)
-      expect(refused.stdout.trim()).toBe('INFRA_KEYS_LOCK_BUSY')
-      expect(readFileSync(path(), 'utf8')).toBe(original)
-
-      // A second rotation is refused too, and the append that the holder's own rotation runs is not.
-      const second = await runRemote(renderHoldLockScript())
-      expect(second.stdout.trim()).toBe('INFRA_KEYS_LOCK_BUSY')
-      const fresh = await makeKey('fresh')
-      const appended = await runRemote(renderAppendKeyScript(undefined, {lockHeld: true}), `${fresh.line}\n`)
-      expect(appended.stdout.trim()).toBe('INFRA_DEPLOYKEY_ADDED')
-
-      // Closing the session's stdin, as a finished or a crashed rotation does, frees the lock.
-      await holder.stdin.end()
-      await holder.exited
-      const done = interpretRetire(await runRemote(renderRetireScript(), `${ci.fingerprint}\n${fresh.fingerprint}\n`))
-      expect(done.ok).toBe(true)
-    } finally {
-      holder.kill()
-    }
+  it('the rotation begin step appends the key and writes the marker under one lock, in one remote command', async () => {
+    const [ci, fresh] = [await makeKey('ci'), await makeKey('fresh')]
+    const file = authorizedKeys(`${ci.line}\n`)
+    const result = await runRemote(renderRotationBeginScript(), `${fresh.line}\n`)
+    expect(result.exitCode).toBe(0)
+    expect(result.stdout.trim().split('\n')).toEqual([
+      `INFRA_ROTATION_PENDING ${fresh.fingerprint}`,
+      'INFRA_DEPLOYKEY_ADDED',
+    ])
+    expect(readFileSync(file, 'utf8')).toBe(`${ci.line}\n${fresh.line}\n`)
+    expect(readFileSync(join(sandbox, '.ssh', MARKER_FILE), 'utf8')).toBe(`${fresh.fingerprint}\n`)
+    expect(statSync(join(sandbox, '.ssh', MARKER_FILE)).mode & 0o777).toBe(0o600)
+    expect(log().match(/^flock -n 9$/gm)).toHaveLength(1)
   })
 
-  it('the held session says nothing but its sentinel, and writes nothing under the lock but the lock file', async () => {
+  it('retire is refused while the marker exists, names its fingerprint and how to resolve it, and changes nothing', async () => {
+    const [ci, fresh] = [await makeKey('ci'), await makeKey('fresh')]
+    const file = authorizedKeys(`${ci.line}\n`)
+    await runRemote(renderRotationBeginScript(), `${fresh.line}\n`)
+    const before = readFileSync(file, 'utf8')
+    const result = await runRemote(renderRetireScript(), `${ci.fingerprint}\n`)
+    expect(result.exitCode).toBe(1)
+    expect(result.stdout.trim()).toBe(`INFRA_RETIRE_ROTATION_PENDING ${fresh.fingerprint}`)
+    const outcome = interpretRetire(result)
+    expect(outcome.ok).toBe(false)
+    const reason = outcome.ok ? '' : outcome.reason
+    expect(reason).toContain(fresh.fingerprint)
+    expect(reason).toContain('rotation-clear')
+    expect(reason).toContain('Nothing was changed')
+    expect(readFileSync(file, 'utf8')).toBe(before)
+    expect(readdirSync(join(sandbox, '.ssh')).filter(name => name.startsWith('authorized_keys.'))).toEqual([])
+  })
+
+  it('the marker outlives the process that wrote it: the lock holder dropping after the proof does not unprotect the new key', async () => {
+    // The whole point: begin returned, its lock is gone (the process ended), and retire is still refused.
+    const [ci, fresh] = [await makeKey('ci'), await makeKey('fresh')]
+    authorizedKeys(`${ci.line}\n`)
+    await runRemote(renderRotationBeginScript(), `${fresh.line}\n`)
+    rmSync(join(sandbox, 'ctl', 'lockdir'), {recursive: true, force: true})
+    const result = await runRemote(renderRetireScript(), `${ci.fingerprint}\n`)
+    expect(lastLine(result.stdout)).toBe(`INFRA_RETIRE_ROTATION_PENDING ${fresh.fingerprint}`)
+  })
+
+  it('a second rotation with another key is refused while one is pending, and the first key and marker stay', async () => {
+    const [ci, first, second] = [await makeKey('ci'), await makeKey('first'), await makeKey('second')]
+    const file = authorizedKeys(`${ci.line}\n`)
+    await runRemote(renderRotationBeginScript(), `${first.line}\n`)
+    const result = await runRemote(renderRotationBeginScript(), `${second.line}\n`)
+    expect(result.exitCode).toBe(1)
+    expect(result.stdout.trim()).toBe(`INFRA_ROTATION_PENDING_OTHER ${first.fingerprint}`)
+    expect(readFileSync(file, 'utf8')).toBe(`${ci.line}\n${first.line}\n`)
+    expect(readFileSync(join(sandbox, '.ssh', MARKER_FILE), 'utf8')).toBe(`${first.fingerprint}\n`)
+  })
+
+  it('beginning again with the same key is idempotent', async () => {
+    const [ci, fresh] = [await makeKey('ci'), await makeKey('fresh')]
+    const file = authorizedKeys(`${ci.line}\n`)
+    await runRemote(renderRotationBeginScript(), `${fresh.line}\n`)
+    const again = await runRemote(renderRotationBeginScript(), `${fresh.line}\n`)
+    expect(lastLine(again.stdout)).toBe('INFRA_DEPLOYKEY_PRESENT')
+    expect(readFileSync(file, 'utf8')).toBe(`${ci.line}\n${fresh.line}\n`)
+  })
+
+  it('a successful rotation clears the marker under the lock, and only its own', async () => {
+    const [ci, fresh, other] = [await makeKey('ci'), await makeKey('fresh'), await makeKey('other')]
+    authorizedKeys(`${ci.line}\n`)
+    await runRemote(renderRotationBeginScript(), `${fresh.line}\n`)
+
+    const wrong = await runRemote(renderRotationCompleteScript(), `${other.fingerprint}\n`)
+    expect(wrong.exitCode).toBe(1)
+    expect(wrong.stdout.trim()).toBe(`INFRA_ROTATION_PENDING_OTHER ${fresh.fingerprint}`)
+    expect(existsSync(join(sandbox, '.ssh', MARKER_FILE))).toBe(true)
+
+    const done = await runRemote(renderRotationCompleteScript(), `${fresh.fingerprint}\n`)
+    expect(done.exitCode).toBe(0)
+    expect(done.stdout.trim()).toBe('INFRA_ROTATION_COMPLETE')
+    expect(existsSync(join(sandbox, '.ssh', MARKER_FILE))).toBe(false)
+
+    const retire = interpretRetire(await runRemote(renderRetireScript(), `${ci.fingerprint}\n${fresh.fingerprint}\n`))
+    expect(retire.ok).toBe(true)
+  })
+
+  it('completing with no marker says so instead of failing, and a busy lock stops it', async () => {
+    const fresh = await makeKey('fresh')
+    authorizedKeys(`${fresh.line}\n`)
+    const none = await runRemote(renderRotationCompleteScript(), `${fresh.fingerprint}\n`)
+    expect(none.exitCode).toBe(0)
+    expect(none.stdout.trim()).toBe('INFRA_ROTATION_NOT_PENDING')
+    stubBin()
+    writeFileSync(join(sandbox, 'ctl', 'lock-busy'), '')
+    const busy = await runRemote(renderRotationCompleteScript(), `${fresh.fingerprint}\n`)
+    expect(busy.exitCode).toBe(75)
+    expect(busy.stdout.trim()).toBe('INFRA_KEYS_LOCK_BUSY')
+  })
+
+  it('rotation-clear removes the marker under the lock, prints what it removed, and lets retire run', async () => {
+    const [ci, fresh] = [await makeKey('ci'), await makeKey('fresh')]
+    authorizedKeys(`${ci.line}\n`)
+    await runRemote(renderRotationBeginScript(), `${fresh.line}\n`)
+    const cleared = await runRemote(renderRotationClearScript())
+    expect(cleared.exitCode).toBe(0)
+    expect(cleared.stdout.trim()).toBe(`INFRA_ROTATION_CLEARED ${fresh.fingerprint}`)
+    expect(existsSync(join(sandbox, '.ssh', MARKER_FILE))).toBe(false)
+    // The key itself stays authorized until a retire decides about it.
+    expect(readFileSync(join(sandbox, '.ssh', 'authorized_keys'), 'utf8')).toContain(fresh.line)
+    expect(interpretRetire(await runRemote(renderRetireScript(), `${ci.fingerprint}\n`)).ok).toBe(true)
+  })
+
+  it('rotation-clear with no marker says there was none, and a busy lock stops it', async () => {
+    authorizedKeys('')
+    const none = await runRemote(renderRotationClearScript())
+    expect(none.exitCode).toBe(0)
+    expect(none.stdout.trim()).toBe('INFRA_ROTATION_NONE')
+    stubBin()
+    writeFileSync(join(sandbox, 'ctl', 'lock-busy'), '')
+    const busy = await runRemote(renderRotationClearScript())
+    expect(busy.exitCode).toBe(75)
+    expect(busy.stdout.trim()).toBe('INFRA_KEYS_LOCK_BUSY')
+  })
+
+  it('an unreadable marker is not trusted: retire refuses and names what it found', async () => {
     const ci = await makeKey('ci')
     authorizedKeys(`${ci.line}\n`)
-    const {bin} = stubBin()
-    const holder = Bun.spawn(['sh', '-c', remoteScript(renderHoldLockScript())], {
-      stdin: 'pipe',
-      stdout: 'pipe',
-      stderr: 'pipe',
-      env: {HOME: sandbox, TMPDIR: sandbox, PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`},
-    })
-    await holder.stdin.end()
-    expect((await new Response(holder.stdout).text()).trim()).toBe('INFRA_KEYS_LOCKED')
-    expect(await holder.exited).toBe(0)
-    expect(readFileSync(path(), 'utf8')).toBe(`${ci.line}\n`)
-    expect(readdirSync(join(sandbox, '.ssh')).sort()).toEqual([LOCK_FILE, 'authorized_keys'])
-  })
-
-  it('the key append takes no lock of its own when its caller holds it', () => {
-    expect(renderAppendKeyScript(undefined, {lockHeld: true})).not.toContain('flock')
-    expect(renderAppendKeyScript()).toContain('flock -n 9')
+    writeFileSync(join(sandbox, '.ssh', MARKER_FILE), '', {mode: 0o600})
+    const result = await runRemote(renderRetireScript(), `${ci.fingerprint}\n`)
+    expect(result.exitCode).toBe(1)
+    expect(result.stdout.trim()).toStartWith('INFRA_RETIRE_ROTATION_PENDING')
   })
 
   it('fails closed when it cannot hash the file or lock it: no flock means no change', () => {
     expect(renderRetireScript()).toContain('command -v flock')
-    expect(renderAppendKeyScript()).toContain('command -v flock')
+    expect(renderRotationBeginScript()).toContain('command -v flock')
     expect(interpretRetire({exitCode: 1, stdout: 'INFRA_KEYS_NO_FLOCK\n'}).ok).toBe(false)
   })
 
@@ -412,7 +482,7 @@ describe('the authorized_keys lock', () => {
       const holder = Bun.spawn(['flock', '-n', lock, 'sleep', '5'], {stdout: 'ignore', stderr: 'ignore'})
       await Bun.sleep(300)
       try {
-        const result = await runRemote(renderAppendKeyScript(), `${fresh.line}\n`, {realFlock: true})
+        const result = await runRemote(renderRotationBeginScript(), `${fresh.line}\n`, {realFlock: true})
         expect(result.stdout.trim()).toBe('INFRA_KEYS_LOCK_BUSY')
         expect(readFileSync(path(), 'utf8')).toBe(`${ci.line}\n`)
       } finally {
@@ -426,23 +496,23 @@ describe('the append-key script', () => {
   it('adds the public key beside the old one and leaves the old lines as they were', async () => {
     const [old, fresh] = [await makeKey('old'), await makeKey('fresh')]
     const path = authorizedKeys(`${old.line}`)
-    const result = await runRemote(renderAppendKeyScript(), `${fresh.line}\n`)
-    expect(result.stdout.trim()).toBe('INFRA_DEPLOYKEY_ADDED')
+    const result = await runRemote(renderRotationBeginScript(), `${fresh.line}\n`)
+    expect(lastLine(result.stdout)).toBe('INFRA_DEPLOYKEY_ADDED')
     expect(readFileSync(path, 'utf8')).toBe(`${old.line}\n${fresh.line}\n`)
   })
 
   it('is idempotent', async () => {
     const fresh = await makeKey('fresh')
     const path = authorizedKeys(`${fresh.line}\n`)
-    const result = await runRemote(renderAppendKeyScript(), `${fresh.line}\n`)
-    expect(result.stdout.trim()).toBe('INFRA_DEPLOYKEY_PRESENT')
+    const result = await runRemote(renderRotationBeginScript(), `${fresh.line}\n`)
+    expect(lastLine(result.stdout)).toBe('INFRA_DEPLOYKEY_PRESENT')
     expect(readFileSync(path, 'utf8')).toBe(`${fresh.line}\n`)
   })
 
   it('creates the file and directory with private modes when there are none', async () => {
     const fresh = await makeKey('fresh')
-    const result = await runRemote(renderAppendKeyScript(), `${fresh.line}\n`)
-    expect(result.stdout.trim()).toBe('INFRA_DEPLOYKEY_ADDED')
+    const result = await runRemote(renderRotationBeginScript(), `${fresh.line}\n`)
+    expect(lastLine(result.stdout)).toBe('INFRA_DEPLOYKEY_ADDED')
     expect(statSync(join(sandbox, '.ssh')).mode & 0o777).toBe(0o700)
     expect(statSync(join(sandbox, '.ssh', 'authorized_keys')).mode & 0o777).toBe(0o600)
   })
@@ -457,7 +527,7 @@ describe('the append-key script', () => {
   ])('refuses %s, and changes nothing', async (_name, key) => {
     const old = await makeKey('old')
     const path = authorizedKeys(`${old.line}\n`)
-    const result = await runRemote(renderAppendKeyScript(), `${key}\n`)
+    const result = await runRemote(renderRotationBeginScript(), `${key}\n`)
     expect(result.exitCode).toBe(1)
     expect(result.stdout.trim()).toBe('INFRA_DEPLOYKEY_BAD_KEY')
     expect(readFileSync(path, 'utf8')).toBe(`${old.line}\n`)
@@ -466,7 +536,7 @@ describe('the append-key script', () => {
   it('refuses an unsafe path in any script', () => {
     expect(() => renderKeysListScript('/tmp/x; rm -rf /')).toThrow('Unsafe')
     expect(() => renderRetireScript('$HOME/../x')).toThrow('Unsafe')
-    expect(() => renderAppendKeyScript('a b')).toThrow('Unsafe')
+    expect(() => renderRotationBeginScript('a b')).toThrow('Unsafe')
   })
 })
 
@@ -526,9 +596,6 @@ function harness(
     user?: string
     answers?: (argv: string[], stdin: string | undefined) => {exitCode: number; stdout?: string; stderr?: string}
     fetch?: CutoverDeps['fetch']
-    /** What the first line of the held lock session says. Default: it took the lock. */
-    holdAck?: string
-    holdNeverAcks?: boolean
   } = {},
 ) {
   const calls: Recorded[] = []
@@ -536,7 +603,6 @@ function harness(
   const sleeps: number[] = []
   const printed: string[] = []
   const events: string[] = []
-  const holds: {argv: string[]}[] = []
   cleanups.count = 0
   const exec: Exec = async (argv, request) => {
     calls.push({argv, stdin: request.stdin, env: request.env})
@@ -564,23 +630,9 @@ function harness(
     },
     tempRoot: sandbox,
     fingerprint: async () => TEST_FINGERPRINT,
-    holdAckTimeoutMs: 50,
-    hold: argv => {
-      holds.push({argv})
-      events.push('hold:start')
-      return {
-        acknowledged:
-          options.holdNeverAcks === true
-            ? new Promise<string>(() => undefined)
-            : Promise.resolve(options.holdAck ?? 'INFRA_KEYS_LOCKED'),
-        release: async () => {
-          events.push('hold:release')
-        },
-      } satisfies HeldLock
-    },
     print: line => printed.push(line),
   }
-  return {calls, opens, sleeps, printed, events, holds, deps, print: (line: string) => printed.push(line)}
+  return {calls, opens, sleeps, printed, events, deps, print: (line: string) => printed.push(line)}
 }
 
 describe('install-trust', () => {
@@ -727,136 +779,163 @@ describe('keys list and keys retire', () => {
   })
 })
 
-describe('the held session, with a real process', () => {
-  const env = {PATH: process.env.PATH ?? '/usr/bin:/bin'}
-
-  it('reads the first line, stays up until released, and ends when its stdin closes', async () => {
-    const marker = join(sandbox, 'ended')
-    const held = defaultHold(['sh', '-c', `echo INFRA_KEYS_LOCKED; cat > /dev/null; : > "${marker}"`], {env})
-    expect(await held.acknowledged).toBe('INFRA_KEYS_LOCKED')
-    await Bun.sleep(100)
-    expect(existsSync(marker)).toBe(false)
-    await held.release()
-    expect(existsSync(marker)).toBe(true)
-    await held.release()
-  })
-
-  it('reports an empty answer when the process ends without a line, and can still be released', async () => {
-    const held = defaultHold(['sh', '-c', 'exit 3'], {env})
-    expect(await held.acknowledged).toBe('')
-    await held.release()
-  })
-})
-
 describe('rotate-deploy-key', () => {
   const REPO = 'marcusrbrown/infra'
+  const fpOf = (publicKeyLine: string): string =>
+    new TextDecoder()
+      .decode(Bun.spawnSync(['ssh-keygen', '-lf', '-'], {stdin: new TextEncoder().encode(publicKeyLine)}).stdout)
+      .split(/\s+/)[1] ?? ''
 
-  const happyAnswers = (argv: string[], stdin: string | undefined) => {
-    if (argv[0] === 'gh') return {exitCode: 0}
-    return stdin === undefined
-      ? {exitCode: 0, stdout: 'INFRA_DEPLOYKEY_LOGIN_OK\n'}
-      : {exitCode: 0, stdout: 'INFRA_DEPLOYKEY_ADDED\n'}
+  const isBegin = (argv: string[]): boolean => argv.at(-1) === remoteScript(renderRotationBeginScript())
+  const isComplete = (argv: string[]): boolean => argv.at(-1) === remoteScript(renderRotationCompleteScript())
+  const isLogin = (argv: string[]): boolean => argv.at(-1) === 'echo INFRA_DEPLOYKEY_LOGIN_OK'
+
+  interface Answer {
+    exitCode: number
+    stdout?: string
+    stderr?: string
   }
-  const sequence = (events: string[]) => events.filter(event => event !== 'exec:ssh-keygen')
+  /** What a correct host and gh say; each test overrides one step. */
+  const answers =
+    (override: (argv: string[], stdin: string | undefined) => Answer | undefined = () => undefined) =>
+    (argv: string[], stdin: string | undefined): Answer => {
+      const overridden = override(argv, stdin)
+      if (overridden !== undefined) return overridden
+      if (argv[0] === 'gh') return {exitCode: 0}
+      if (isBegin(argv)) {
+        return {exitCode: 0, stdout: `INFRA_ROTATION_PENDING ${fpOf(stdin ?? '')}\nINFRA_DEPLOYKEY_ADDED\n`}
+      }
+      if (isLogin(argv)) return {exitCode: 0, stdout: 'INFRA_DEPLOYKEY_LOGIN_OK\n'}
+      if (isComplete(argv)) return {exitCode: 0, stdout: 'INFRA_ROTATION_COMPLETE\n'}
+      return {exitCode: 255}
+    }
+  const steps = (calls: Recorded[]): string[] =>
+    calls
+      .filter(call => call.argv[0] !== 'ssh-keygen')
+      .map(call =>
+        call.argv[0] === 'gh'
+          ? 'gh'
+          : isBegin(call.argv)
+            ? 'begin'
+            : isLogin(call.argv)
+              ? 'login'
+              : isComplete(call.argv)
+                ? 'complete'
+                : 'other',
+      )
+  const rotate = (h: ReturnType<typeof harness>) =>
+    rotateDeployKey('umami', 'h.example.test', {repo: REPO}, h.deps, h.print)
 
-  it('stops with a clear message when another change holds the authorized_keys lock, and leaves the secret alone', async () => {
-    const h = harness({mode: 'static', holdAck: 'INFRA_KEYS_LOCK_BUSY', answers: happyAnswers})
-    expect(await rotateDeployKey('umami', 'h.example.test', {repo: REPO}, h.deps, h.print)).toBe(false)
-    expect(h.calls.some(call => call.argv[0] === 'gh' || call.argv[0] === 'ssh')).toBe(false)
-    expect(h.printed.join('\n')).toContain('another change to authorized_keys')
-    expect(h.printed.join('\n')).toContain('run it again')
-    expect(sequence(h.events)).toEqual(['hold:start', 'hold:release'])
-  })
-
-  it('holds the lock for the whole rotation: before the append, through the login proof and the secret, then releases', async () => {
-    const h = harness({mode: 'static', answers: happyAnswers})
-    expect(await rotateDeployKey('umami', 'h.example.test', {repo: REPO}, h.deps, h.print)).toBe(true)
-    expect(sequence(h.events)).toEqual(['hold:start', 'exec:ssh', 'exec:ssh', 'exec:gh', 'hold:release'])
-    // The held session runs the fixed hold script on the same session as the append, and sends nothing on stdin.
-    expect(h.holds).toHaveLength(1)
-    expect(h.holds[0]?.argv.at(-1)).toBe(remoteScript(renderHoldLockScript()))
-    expect(h.holds[0]?.argv.at(-2)).toBe('root@h.example.test')
-    expect(h.holds[0]?.argv).toContain('StrictHostKeyChecking=yes')
-    // The append does not take the lock a second time: its caller holds it.
-    expect(h.calls.find(call => call.argv[0] === 'ssh')?.argv.at(-1)).toBe(
-      remoteScript(renderAppendKeyScript(undefined, {lockHeld: true})),
-    )
-  })
-
-  it.each([
-    [
-      'the host does not confirm the new key',
-      (_argv: string[], stdin: string | undefined) =>
-        stdin === undefined ? {exitCode: 255} : {exitCode: 0, stdout: 'INFRA_DEPLOYKEY_BAD_KEY\n'},
-      ['hold:start', 'exec:ssh', 'hold:release'],
-    ],
-    [
-      'the new key cannot log in',
-      (_argv: string[], stdin: string | undefined) =>
-        stdin === undefined ? {exitCode: 255} : {exitCode: 0, stdout: 'INFRA_DEPLOYKEY_ADDED\n'},
-      ['hold:start', 'exec:ssh', 'exec:ssh', 'hold:release'],
-    ],
-    [
-      'gh fails',
-      (argv: string[], stdin: string | undefined) => (argv[0] === 'gh' ? {exitCode: 1} : happyAnswers(argv, stdin)),
-      ['hold:start', 'exec:ssh', 'exec:ssh', 'exec:gh', 'hold:release'],
-    ],
-  ])('releases the lock when %s', async (_name, answers, expected) => {
-    const h = harness({mode: 'static', answers})
-    expect(await rotateDeployKey('umami', 'h.example.test', {repo: REPO}, h.deps, h.print)).toBe(false)
-    expect(sequence(h.events)).toEqual(expected)
-  })
-
-  it('releases the lock when a step throws', async () => {
-    const h = harness({
-      mode: 'static',
-      answers: () => {
-        throw new Error('ssh could not start')
-      },
-    })
-    await expect(rotateDeployKey('umami', 'h.example.test', {repo: REPO}, h.deps, h.print)).rejects.toThrow(
-      'could not start',
-    )
-    expect(h.events.at(-1)).toBe('hold:release')
-  })
-
-  it('fails closed when the held session never says it has the lock: nothing is appended', async () => {
-    const h = harness({mode: 'static', holdNeverAcks: true, answers: happyAnswers})
-    expect(await rotateDeployKey('umami', 'h.example.test', {repo: REPO}, h.deps, h.print)).toBe(false)
-    expect(sequence(h.events)).toEqual(['hold:start', 'hold:release'])
-    expect(h.printed.join('\n')).toContain('did not confirm the lock')
-  })
-
-  it('fails closed on a first line that is not the lock sentinel', async () => {
-    const h = harness({mode: 'static', holdAck: 'Permission denied', answers: happyAnswers})
-    expect(await rotateDeployKey('umami', 'h.example.test', {repo: REPO}, h.deps, h.print)).toBe(false)
-    expect(h.calls.some(call => call.argv[0] === 'ssh')).toBe(false)
-  })
-
-  it('appends the new public key, proves the new key logs in, then sets the Environment secret from stdin', async () => {
-    const h = harness({
-      mode: 'static',
-      answers: (argv, stdin) => {
-        if (argv[0] === 'gh') return {exitCode: 0}
-        if (stdin !== undefined) return {exitCode: 0, stdout: 'INFRA_DEPLOYKEY_ADDED\n'}
-        return {exitCode: 0, stdout: 'INFRA_DEPLOYKEY_LOGIN_OK\n'}
-      },
-    })
-    expect(await rotateDeployKey('umami', 'h.example.test', {repo: REPO}, h.deps, h.print)).toBe(true)
-    const order = h.calls.filter(call => call.argv[0] !== 'ssh-keygen').map(call => call.argv[0])
-    expect(order).toEqual(['ssh', 'ssh', 'gh'])
-
-    const [append, login, gh] = h.calls.filter(call => call.argv[0] !== 'ssh-keygen')
-    // The public key travels on stdin of the append, and only that.
-    expect(append?.stdin).toMatch(/^ssh-ed25519 \S+ infra-ci-umami-\d{8}\n$/)
-    expect(append?.argv.at(-1)).toBe(remoteScript(renderAppendKeyScript(undefined, {lockHeld: true})))
+  it('begins under the lock, proves the new key, sets the secret from stdin, then clears the marker', async () => {
+    const h = harness({mode: 'static', answers: answers()})
+    expect(await rotate(h)).toBe(true)
+    expect(steps(h.calls)).toEqual(['begin', 'login', 'gh', 'complete'])
+    const [begin, login, gh, complete] = h.calls.filter(call => call.argv[0] !== 'ssh-keygen')
+    // The public key travels on stdin of the begin step, and only that.
+    expect(begin?.stdin).toMatch(/^ssh-ed25519 \S+ infra-ci-umami-\d{8}\n$/)
     // The login uses the new key alone.
     expect(login?.argv).toContain('IdentityAgent=none')
     expect(login?.argv).toContain('IdentitiesOnly=yes')
-    expect(login?.argv.at(-1)).toBe('echo INFRA_DEPLOYKEY_LOGIN_OK')
     // The secret: name, Environment and repo in argv, the private key on stdin.
     expect(gh?.argv).toEqual(['gh', 'secret', 'set', 'UMAMI_SSH_KEY', '--env', 'umami', '--repo', REPO])
     expect(gh?.stdin).toContain('-----BEGIN OPENSSH PRIVATE KEY-----')
+    // The marker is cleared only after the secret, for the fingerprint begin reported, which is the local key's.
+    expect(complete?.stdin).toBe(`${fpOf(begin?.stdin ?? '')}\n`)
+    expect(h.printed.join('\n')).toContain('PASS')
+  })
+
+  it('stops, and leaves the secret alone, when another change holds the authorized_keys lock', async () => {
+    const h = harness({
+      mode: 'static',
+      answers: answers(argv => (isBegin(argv) ? {exitCode: 75, stdout: 'INFRA_KEYS_LOCK_BUSY\n'} : undefined)),
+    })
+    expect(await rotate(h)).toBe(false)
+    expect(steps(h.calls)).toEqual(['begin'])
+    expect(h.printed.join('\n')).toContain('another change to authorized_keys')
+    expect(h.printed.join('\n')).toContain('run it again')
+  })
+
+  it('refuses to start over a rotation that is still pending, naming it and how to resolve it', async () => {
+    const pending = `SHA256:${'P'.repeat(43)}`
+    const h = harness({
+      mode: 'static',
+      answers: answers(argv =>
+        isBegin(argv) ? {exitCode: 1, stdout: `INFRA_ROTATION_PENDING_OTHER ${pending}\n`} : undefined,
+      ),
+    })
+    expect(await rotate(h)).toBe(false)
+    expect(steps(h.calls)).toEqual(['begin'])
+    const text = h.printed.join('\n')
+    expect(text).toContain(pending)
+    expect(text).toContain('rotation-clear')
+  })
+
+  it.each([
+    ['says the key is bad', {exitCode: 1, stdout: 'INFRA_DEPLOYKEY_BAD_KEY\n'}],
+    ['fails', {exitCode: 255}],
+    ['answers with no sentinel', {exitCode: 0, stdout: 'hello\n'}],
+    ['reports success with no pending line', {exitCode: 0, stdout: 'INFRA_DEPLOYKEY_ADDED\n'}],
+    [
+      'reports a different key as pending',
+      {exitCode: 0, stdout: `INFRA_ROTATION_PENDING SHA256:${'Z'.repeat(43)}\nINFRA_DEPLOYKEY_ADDED\n`},
+    ],
+  ])('does not touch the secret when the begin step %s', async (_name, answer) => {
+    const h = harness({mode: 'static', answers: answers(argv => (isBegin(argv) ? answer : undefined))})
+    expect(await rotate(h)).toBe(false)
+    expect(steps(h.calls)).toEqual(['begin'])
+    expect(h.printed.join('\n')).toContain('The secret was not changed')
+  })
+
+  it('keeps the marker, so retire stays refused, when the new key cannot log in', async () => {
+    const h = harness({mode: 'static', answers: answers(argv => (isLogin(argv) ? {exitCode: 255} : undefined))})
+    expect(await rotate(h)).toBe(false)
+    expect(steps(h.calls)).toEqual(['begin', 'login'])
+    const text = h.printed.join('\n')
+    expect(text).toContain('authorized and unused')
+    expect(text).toContain('rotation-clear')
+  })
+
+  it('keeps the marker when the connection drops after the proof, and never reaches the secret', async () => {
+    const h = harness({
+      mode: 'static',
+      answers: answers(argv => {
+        if (isLogin(argv)) throw new Error('connection reset')
+        return undefined
+      }),
+    })
+    await expect(rotate(h)).rejects.toThrow('connection reset')
+    expect(steps(h.calls)).toEqual(['begin', 'login'])
+    expect(h.calls.some(call => isComplete(call.argv))).toBe(false)
+  })
+
+  it('keeps the marker, and says which key GitHub may hold, when gh fails', async () => {
+    const h = harness({
+      mode: 'static',
+      answers: answers(argv => (argv[0] === 'gh' ? {exitCode: 1, stderr: 'HTTP 403'} : undefined)),
+    })
+    expect(await rotate(h)).toBe(false)
+    expect(steps(h.calls)).toEqual(['begin', 'login', 'gh'])
+    const text = h.printed.join('\n')
+    expect(text).toMatch(/SHA256:\S+\) is authorized on the host and nothing uses it/)
+    expect(text).toContain('rotation-clear')
+  })
+
+  it('reports a marker that could not be cleared after the secret was set: the secret is set, retire stays refused', async () => {
+    const h = harness({mode: 'static', answers: answers(argv => (isComplete(argv) ? {exitCode: 255} : undefined))})
+    expect(await rotate(h)).toBe(false)
+    expect(steps(h.calls)).toEqual(['begin', 'login', 'gh', 'complete'])
+    const text = h.printed.join('\n')
+    expect(text).toContain('secret was set')
+    expect(text).toContain('rotation-clear')
+  })
+
+  it('treats a marker that is already gone at the end as done, with a note', async () => {
+    const h = harness({
+      mode: 'static',
+      answers: answers(argv => (isComplete(argv) ? {exitCode: 0, stdout: 'INFRA_ROTATION_NOT_PENDING\n'} : undefined)),
+    })
+    expect(await rotate(h)).toBe(true)
+    expect(h.printed.join('\n')).toContain('was already cleared')
   })
 
   it('puts no private key byte in any argv or any printed line, and removes the temp directory', async () => {
@@ -864,19 +943,14 @@ describe('rotate-deploy-key', () => {
     let keyDirectory = ''
     const h = harness({
       mode: 'static',
-      answers: (argv, stdin) => {
-        if (argv[0] === 'gh') {
-          privateKey = stdin ?? ''
-          return {exitCode: 0}
-        }
+      answers: answers((argv, stdin) => {
+        if (argv[0] === 'gh') privateKey = stdin ?? ''
         const identity = argv.indexOf('-i')
         if (identity !== -1) keyDirectory = (argv[identity + 1] ?? '').replace(/\/id$/, '')
-        return stdin === undefined
-          ? {exitCode: 0, stdout: 'INFRA_DEPLOYKEY_LOGIN_OK\n'}
-          : {exitCode: 0, stdout: 'INFRA_DEPLOYKEY_ADDED\n'}
-      },
+        return undefined
+      }),
     })
-    await rotateDeployKey('umami', 'h.example.test', {repo: REPO}, h.deps, h.print)
+    await rotate(h)
     const body = privateKey.split('\n').find(line => line !== '' && !line.startsWith('-----')) ?? ''
     expect(body.length).toBeGreaterThan(20)
     expect(JSON.stringify(h.calls.map(call => call.argv))).not.toContain(body)
@@ -885,37 +959,43 @@ describe('rotate-deploy-key', () => {
     expect(keyDirectory).toStartWith(sandbox)
     expect(existsSync(keyDirectory)).toBe(false)
   })
+})
 
-  it('does not touch the secret when the host does not confirm the new public key', async () => {
-    const h = harness({mode: 'static', answers: () => ({exitCode: 0, stdout: 'INFRA_DEPLOYKEY_BAD_KEY\n'})})
-    expect(await rotateDeployKey('umami', 'h.example.test', {repo: REPO}, h.deps, h.print)).toBe(false)
-    expect(h.calls.some(call => call.argv[0] === 'gh')).toBe(false)
-    expect(h.printed.join('\n')).toContain('The secret was not changed')
+describe('keys rotation-clear', () => {
+  const base = ['keys', 'rotation-clear', '--app', 'umami', '--host', 'h.example.test']
+  const FP = `SHA256:${'Q'.repeat(43)}`
+
+  it('needs a certificate session, runs the fixed script, and prints what it removed', async () => {
+    const h = harness({answers: () => ({exitCode: 0, stdout: `INFRA_ROTATION_CLEARED ${FP}\n`})})
+    expect(await main(base, h.deps, h.print)).toBe(true)
+    expect(h.opens[0]?.forceCertificate).toBe(true)
+    expect(h.calls[0]?.argv.at(-1)).toBe(remoteScript(renderRotationClearScript()))
+    const text = h.printed.join('\n')
+    expect(text).toContain(`Removed the rotation marker for ${FP}`)
+    expect(text).toContain('keep')
   })
 
-  it('does not touch the secret when the new key cannot log in, and says the public key is authorized and unused', async () => {
-    const h = harness({
-      mode: 'static',
-      answers: (_argv, stdin) =>
-        stdin === undefined ? {exitCode: 255} : {exitCode: 0, stdout: 'INFRA_DEPLOYKEY_ADDED\n'},
-    })
-    expect(await rotateDeployKey('umami', 'h.example.test', {repo: REPO}, h.deps, h.print)).toBe(false)
-    expect(h.calls.some(call => call.argv[0] === 'gh')).toBe(false)
-    expect(h.printed.join('\n')).toContain('authorized and unused')
+  it('says when there was nothing to clear', async () => {
+    const h = harness({answers: () => ({exitCode: 0, stdout: 'INFRA_ROTATION_NONE\n'})})
+    expect(await main(base, h.deps, h.print)).toBe(true)
+    expect(h.printed.join('\n')).toContain('No rotation was pending')
   })
 
-  it('reports a failed gh with the fingerprint, and the new key stays authorized for a retry or for retire', async () => {
-    const h = harness({
-      mode: 'static',
-      answers: (argv, stdin) => {
-        if (argv[0] === 'gh') return {exitCode: 1, stderr: 'HTTP 403'}
-        return stdin === undefined
-          ? {exitCode: 0, stdout: 'INFRA_DEPLOYKEY_LOGIN_OK\n'}
-          : {exitCode: 0, stdout: 'INFRA_DEPLOYKEY_ADDED\n'}
-      },
-    })
-    expect(await rotateDeployKey('umami', 'h.example.test', {repo: REPO}, h.deps, h.print)).toBe(false)
-    expect(h.printed.join('\n')).toMatch(/SHA256:\S+\) is authorized on the host and nothing uses it/)
+  it('stops on a busy lock, and fails closed on any other answer', async () => {
+    const busy = harness({answers: () => ({exitCode: 75, stdout: 'INFRA_KEYS_LOCK_BUSY\n'})})
+    expect(await main(base, busy.deps, busy.print)).toBe(false)
+    expect(busy.printed.join('\n')).toContain('another change to authorized_keys')
+    const odd = harness({answers: () => ({exitCode: 0, stdout: 'hello\n'})})
+    expect(await main(base, odd.deps, odd.print)).toBe(false)
+    const failed = harness({answers: () => ({exitCode: 255})})
+    expect(await main(base, failed.deps, failed.print)).toBe(false)
+  })
+
+  it('--plan runs nothing', async () => {
+    const h = harness()
+    expect(await main([...base, '--plan'], h.deps, h.print)).toBe(true)
+    expect(h.calls).toHaveLength(0)
+    expect(h.opens).toHaveLength(0)
   })
 })
 

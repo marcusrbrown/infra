@@ -22,20 +22,21 @@ Every command takes `--app $A`, takes `--host H` (default: the app's host variab
 | --- | --- | --- |
 | `install-trust` | 1 | Fetches the CA public key from the store's public endpoint (`/v1/ssh/public_key`, no token) and runs the `ssh-ca-trust` script on the host twice. The second run must say UNCHANGED. Static keys stay authorized. |
 | `verify` | 2 | A certificate logs in as the host login user, and the host's own sshd journal shows that exact key logging in as `ED25519-CERT`. A status certificate runs only the status script, gets no pty and no forwarding, and `sshd -T` reports the status account's settings. Steps are paced under the host's `ufw limit 22/tcp`. |
-| `rotate-deploy-key` | 3 | New ed25519 key in a 0700 temp directory, its public half appended to `authorized_keys` beside the old key, a login with the new key alone, then `gh secret set <APP>_SSH_KEY --env <app>` with the private key on stdin. |
+| `rotate-deploy-key` | 3 | New ed25519 key in a 0700 temp directory. One locked host step writes a rotation marker and appends the public half to `authorized_keys` beside the old key; a login with the new key alone; `gh secret set <APP>_SSH_KEY --env <app>` with the private key on stdin; one more locked step clears the marker. |
+| `keys rotation-clear` | 3, 5 | Removes the host's rotation marker under the lock and prints the fingerprint it held. For a rotation that died. |
 | `keys list` | 5 | The login user's `authorized_keys` fingerprints. |
 | `keys retire --keep FP[,FP]` | 5 | Keeps exactly the named fingerprints and removes the rest. `--keep` may repeat and mix with commas; the full keep set prints before the host is touched. |
 | `logins --serial N [--minutes M]` | 4 | Reads the host's sshd journal for the last M minutes (default 10). Passes only if a login of the certificate with serial N is in it and no static key logged in. N is the serial the `--local` deploy printed; a login of any other certificate, this command's own included, does not count. |
 | `static-refused` | 5 | With the workstation's own ssh-agent, ssh config and default identity files, a login is refused (`Permission denied (publickey)`). It prints what it offered. |
 | `expired` | 5 | A certificate works, then, after its 5 minutes are up, is refused. |
 
-What the scripts send to the host, all of it: the `ssh-ca-trust` script on stdin to `sh -s` (`sudo -n sh -s` on the VPN box); `sh -c '<fixed script>'` for `keys list`, `keys retire` and the key append, with the keep fingerprints or the new public key on stdin; `echo INFRA_..._OK` for logins; `journalctl` for the sshd journal (`sudo -n` on the VPN box), read-only; `status`; the checks `verify-cert-ssh.ts` documents. No secret is in an argv. Every remote answer needs exit 0 and a recognised sentinel; anything else is a failure, never a pass.
+What the scripts send to the host, all of it: the `ssh-ca-trust` script on stdin to `sh -s` (`sudo -n sh -s` on the VPN box); `sh -c '<fixed script>'` for `keys list`, `keys retire` and the key append, with the keep fingerprints, the new public key or the new fingerprint on stdin; `echo INFRA_..._OK` for logins; `journalctl` for the sshd journal (`sudo -n` on the VPN box), read-only; `status`; the checks `verify-cert-ssh.ts` documents. No secret is in an argv. Every remote answer needs exit 0 and a recognised sentinel; anything else is a failure, never a pass.
 
 ## What cannot lock you out
 
 - `ssh-ca-trust` only adds trust: a CA file, principals files, a sudoers rule, the `infra-status` account and an sshd drop-in. It never touches `authorized_keys`. If `sshd -t` fails or the reload fails, it puts every file back (the rejected copy is `<file>.rejected`).
 - Every deploy ends with the same script in reconcile mode, but only on a host that already trusts the CA. A host that does not is left alone, and a store that is away or sealed skips the step before any SSH. CI deploys keep using the injected deploy key throughout.
-- `rotate-deploy-key` holds the same lock on a session of its own from before the append until after `gh secret set`, so a retire started in between is refused and cannot remove the new key. There is no marker to go stale: the lock is freed when the rotation ends, or when the workstation crashes or the connection drops. A retire that finds it busy says so and changes nothing; run it again once the rotation has finished.
+- `rotate-deploy-key` writes a marker on the host, under the lock and before it appends the new key: `~/.ssh/.infra-rotation-pending` (0600), one line, the new key's fingerprint. While it exists `keys retire` refuses, naming the fingerprint, so a retire can never remove the new key before the CI secret is set, whatever happens to the workstation or its connection in between. The marker is removed, under the lock again, only after `gh secret set` succeeds. Nothing expires it: a rotation that dies leaves it, and retire stays refused until an operator resolves it (below). The lock itself is a short `flock -n` per step, so a step that finds it busy says so and changes nothing.
 - `keys retire` refuses unless the connection is a certificate, every `--keep` fingerprint is in the file, every line is readable and the keep set is not empty. It takes the host's `authorized_keys` lock (`flock -n` on `.infra-authorized-keys.lock` beside the file, shared with the deploy-key rotation, so no `sudo` and a busy lock stops the run with a message), works on a snapshot, and refuses if the file's hash changed before the move. It writes nothing before those checks pass, and it keeps the old file as `authorized_keys.retired-<time>`.
 - Before step 5, flipping the host's flag back restores the static path. After step 5, the way back in is the provider console (DigitalOcean, Lightsail), or on the vault host the kit key.
 
@@ -95,6 +96,14 @@ $C rotate-deploy-key --app $A
 Pass: the host confirmed the new public key, a login with the new key alone worked, and `gh secret set` succeeded. The output ends with the new key's fingerprint; keep it for step 5. If `gh` fails, the new public key is authorized and nothing uses it: run the command again. The old key is not touched.
 
 `gh` needs permission to set an Environment secret on `marcusrbrown/infra`. Pass `--repo OWNER/REPO` to name another repository.
+
+**A rotation that stops part way leaves the marker, and `keys retire` refuses until you resolve it.** The private key of a dead rotation is gone, so it cannot be finished; resolve it by checking which key GitHub holds, not by guessing:
+
+1. Find out which key the `<APP>_SSH_KEY` Environment secret holds. The quickest proof is a CI deploy (`$I $A deploy`, approve the Environment) and `$C keys list --app $A` beside the fingerprint the failed rotation printed (the `FAIL` line and the retire refusal name it).
+2. `$C keys rotation-clear --app $A` (a certificate session, Touch ID). It removes the marker under the lock and prints the fingerprint it held. The new key stays authorized.
+3. Put the key that the secret holds in the step 5 keep set. If the secret was updated, that is the new fingerprint, so keep it. If it still holds the old key, leave the new one out and the retire drops it; run `rotate-deploy-key` again for a fresh key.
+
+A busy lock at any step means another retire or rotation is running: wait for it and run the command again.
 
 ### Step 4: prove both deploy paths
 

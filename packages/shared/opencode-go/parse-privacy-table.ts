@@ -352,7 +352,15 @@ const NAME_WITH_OF = String.raw`[A-Z][A-Za-z\d]*(?:['’]s)?(?:(?: of)? [A-Z][A-
 const INFORMATIONAL_SENTENCES: ReadonlySet<string> = new Set([
   'ZDR disables important API features that depend on stored data, including the stateful Responses API, Files and Collections, and the Batch API.',
   'ZDR agreement is renewed monthly.',
+  // A free-tier notice: it changes no field.
+  'Free for a limited time.',
 ])
+/**
+ * Says prompts are not used for training, and that requests are retained. Changes no field, but contradicts a
+ * `0 days` row: a retained request is not zero retention. Exact text.
+ */
+const RETAINED_NO_TRAINING_SENTENCE =
+  'No data training: your prompts and completions are not used to train models, but requests are retained and may be reviewed by the provider to detect misuse.'
 /** Sentences that say the model's prompts and completions are used for training. Exact text. */
 const TRAINING_SENTENCES: ReadonlySet<string> = new Set([
   'Heavily discounted token pricing in exchange for permission to use your prompts and completions to train future Meta models.',
@@ -414,6 +422,14 @@ function applyFootnotes(lines: readonly string[], accumulators: ReadonlyMap<stri
           if (target.row.retentionDays !== Number(retained[1])) {
             throw new PrivacyTableError(
               `${quoted(label)}: footnote retention contradicts the table for ${quoted(target.row.name)}`,
+            )
+          }
+        }
+      } else if (sentence === RETAINED_NO_TRAINING_SENTENCE) {
+        for (const target of targets) {
+          if (target.row.retentionDays === 0) {
+            throw new PrivacyTableError(
+              `${quoted(label)}: footnote says requests are retained but the table says 0 days for ${quoted(target.row.name)}`,
             )
           }
         }

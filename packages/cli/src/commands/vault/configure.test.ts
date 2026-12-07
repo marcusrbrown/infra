@@ -193,7 +193,7 @@ describe('vaultConfigureAction --root: the first run', () => {
     expect(child?.command.slice(0, 3)).toEqual([process.execPath, '--env-file=/dev/null', SCRIPT])
     expect(child?.command).toContain('--reenrol')
     expect(child?.command.join(' ')).not.toContain(OIDC_SECRET)
-    expect(child?.env.VAULT_OIDC_CLIENT_SECRET).toBe(OIDC_SECRET)
+    expect(child?.env?.VAULT_OIDC_CLIENT_SECRET).toBe(OIDC_SECRET)
     expect(child?.env).not.toHaveProperty('UNRELATED_KIT_VALUE')
   })
 

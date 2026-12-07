@@ -16,7 +16,8 @@ import {describeReply, openSession} from '../../lib/vault/client'
  * vault host cut over to certificate trust.
  *
  * A search is COMPLETE only when it can show it covered the token's whole life: every audit file readable, the oldest
- * record at or before the token's creation, and no restore of the store after that creation. Anything else is PARTIAL,
+ * record at or before the token's creation, no rotated file missing from the weekly sequence since then, and no restore
+ * of the store after that creation. Anything else is PARTIAL,
  * and a PARTIAL search never reports "none": it says to rotate everything the token's policies could read.
  */
 
@@ -103,6 +104,67 @@ export function readablePaths(policy: string): {read: string[]; sign: string[]} 
     if (path.startsWith('ssh/sign/') && granted.includes('update')) sign.push(path)
   }
   return {read, sign}
+}
+
+// ─── Rotation sequence ────────────────────────────────────────────────────────
+
+/**
+ * The host rotates the audit log weekly with `dateext` (`hardeningFiles` in `apps/vault/server/provision.ts`; a test pins
+ * both words), so rotated files are named `audit.log-YYYYMMDD` for the day they rotated and are about 7 days apart.
+ * More than this many days between two neighbours (a rotated file and the next, or the newest one and the start of the
+ * active log) means a rotated file between them is missing. One day of slack covers a rotation that ran late.
+ */
+export const MAX_ROTATION_GAP_DAYS = 8
+
+const DAY_MS = 86_400_000
+const ROTATED_NAME = /^audit\.log-(\d{4})(\d{2})(\d{2})$/
+
+/** The rotation date a name carries, as midnight UTC, or `undefined` for a name that is not a valid rotation. */
+function rotationDate(name: string): number | undefined {
+  const match = ROTATED_NAME.exec(name)
+  if (match === null) return undefined
+  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])]
+  const time = Date.UTC(year, month - 1, day)
+  const date = new Date(time)
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+    ? time
+    : undefined
+}
+
+const isoDay = (time: number): string => new Date(time).toISOString().slice(0, 10)
+
+/**
+ * Reasons the files do not form an unbroken weekly sequence. A gap that ended before the token was created is no
+ * concern: no record of the token's life can have fallen in it. A rotated file whose name is not a rotation has no
+ * place in the sequence, so the sequence cannot be shown whole.
+ */
+function sequenceReasons(files: AuditFile[], created: number | undefined): string[] {
+  const reasons: string[] = []
+  const points: number[] = []
+  for (const file of files) {
+    if (file.name === 'audit.log') {
+      if (file.first !== null) points.push(file.first)
+      continue
+    }
+    const date = rotationDate(file.name)
+    if (date === undefined) {
+      reasons.push(
+        `the audit file ${file.name} is not named like a weekly rotation, so its place in the sequence is unknown`,
+      )
+    } else {
+      points.push(date)
+    }
+  }
+  points.sort((a, b) => a - b)
+  for (let index = 1; index < points.length; index += 1) {
+    const [before, after] = [points[index - 1] ?? 0, points[index] ?? 0]
+    if ((after - before) / DAY_MS <= MAX_ROTATION_GAP_DAYS) continue
+    if (created !== undefined && after <= created) continue
+    reasons.push(
+      `a rotated audit file is missing between ${isoDay(before)} and ${isoDay(after)} (logrotate rotates weekly)`,
+    )
+  }
+  return reasons
 }
 
 // ─── Remote output ────────────────────────────────────────────────────────────
@@ -309,6 +371,7 @@ export async function runReads(options: ReadsOptions, deps: ReadsDeps = {}): Pro
   } else if (earliest === undefined || earliest > created) {
     reasons.push('the oldest audit record is later than the token was created: older rotated files are missing')
   }
+  reasons.push(...sequenceReasons(parsed.files, created))
   if (parsed.unparsed > 0) {
     reasons.push(
       `${parsed.unparsed} matching audit ${parsed.unparsed === 1 ? 'record' : 'records'} could not be parsed`,

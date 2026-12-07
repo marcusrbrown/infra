@@ -531,6 +531,56 @@ describe('parsePrivacyDocs on the Beam Contributor footnote', () => {
   })
 })
 
+describe('parsePrivacyDocs on the SubQ Savant 1.4 Free footnote', () => {
+  const ROW = '| SubQ Savant 1.4 Free       | Not ZDR        |'
+  const LIMITED_TIME = 'Free for a limited time.'
+  const NO_TRAINING =
+    'No data training: your prompts and completions are not used to train models, but requests are retained and may be reviewed by the provider to detect misuse.'
+  const HY4_FLASH_ROW = '| Hy4 flash Free             | 0 days         |'
+  const ARGON_NOTICE = '**Gemini 4 Argon:** The 50% discount applies through November 30, 2026.'
+  const subq = (footnote: string, notice?: string): string => {
+    const withRow = mutate(HY4_FLASH_ROW, `${HY4_FLASH_ROW}\n${ROW}`)
+    const withFootnote = withRow.replace(
+      '- **DeepSeek:**',
+      () => `- **SubQ Savant 1.4 Free:** ${footnote}\n- **DeepSeek:**`,
+    )
+    return notice === undefined
+      ? withFootnote
+      : withFootnote.replace(ARGON_NOTICE, () => `${notice}\n\n${ARGON_NOTICE}`)
+  }
+
+  test('the real footnote parses and leaves the Not ZDR row without training or limits', () => {
+    expect(rowsByName(subq(`${LIMITED_TIME} ${NO_TRAINING}`)).get('SubQ Savant 1.4 Free')).toEqual({
+      name: 'SubQ Savant 1.4 Free',
+      retentionDays: null,
+      ...plain,
+    })
+  })
+
+  test('each sentence parses alone', () => {
+    expect(() => parsePrivacyDocs(subq(LIMITED_TIME))).not.toThrow()
+    expect(() => parsePrivacyDocs(subq(NO_TRAINING))).not.toThrow()
+  })
+
+  test('the Models-section line "Free for a limited time." changes no field', () => {
+    const rows = rowsByName(subq(`${LIMITED_TIME} ${NO_TRAINING}`, `**SubQ Savant 1.4 Free:** ${LIMITED_TIME}`))
+    expect(rows.get('SubQ Savant 1.4 Free')).toEqual({name: 'SubQ Savant 1.4 Free', retentionDays: null, ...plain})
+  })
+
+  test.each([
+    ['a reworded limited-time sentence', 'Free for a short time.'],
+    ['a limited-time sentence with a clause added', 'Free for a limited time and trains on your data.'],
+    [
+      'a reworded no-training sentence',
+      'No data training: your prompts and completions are not used to train models, but requests are retained.',
+    ],
+    ['a no-training sentence with a clause added', `${NO_TRAINING.slice(0, -1)} and shared with partners.`],
+    ['a no-training sentence that flips the claim', NO_TRAINING.replace('are not used', 'are used')],
+  ])('a near miss (%s) still throws', (_label, sentence) => {
+    expect(() => parsePrivacyDocs(subq(sentence))).toThrow(/unmapped footnote sentence/)
+  })
+})
+
 describe('parsePrivacyDocs resolves labels by exact name or a reviewed mapping', () => {
   const HY4_ROW = '| Hy4                        | 0 days         |'
   const withoutHy4 = (): string => mutate(`${HY4_ROW}\n`, '')

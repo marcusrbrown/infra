@@ -352,6 +352,9 @@ const NAME_WITH_OF = String.raw`[A-Z][A-Za-z\d]*(?:['’]s)?(?:(?: of)? [A-Z][A-
 const INFORMATIONAL_SENTENCES: ReadonlySet<string> = new Set([
   'ZDR disables important API features that depend on stored data, including the stateful Responses API, Files and Collections, and the Batch API.',
   'ZDR agreement is renewed monthly.',
+  // A free-tier notice and a no-training statement: a Not ZDR row is already excluded, and neither grants training.
+  'Free for a limited time.',
+  'No data training: your prompts and completions are not used to train models, but requests are retained and may be reviewed by the provider to detect misuse.',
 ])
 /** Sentences that say the model's prompts and completions are used for training. Exact text. */
 const TRAINING_SENTENCES: ReadonlySet<string> = new Set([

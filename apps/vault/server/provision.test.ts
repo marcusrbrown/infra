@@ -2,8 +2,8 @@ import type {Runner, RunResult} from '../src/remote'
 import type {ProvisionDeps, ProvisionInput} from './provision'
 
 import {Buffer} from 'node:buffer'
-import {mkdtempSync, rmSync, writeFileSync} from 'node:fs'
-import {afterAll, describe, expect, it} from 'bun:test'
+import {mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync} from 'node:fs'
+import {afterAll, beforeEach, describe, expect, it} from 'bun:test'
 
 import {readInputs} from '../src/deploy'
 import {VAULT_DATA_DIRS, VAULT_SENTINEL_PATH, VAULT_VOLUME_MOUNT} from '../src/host'
@@ -20,6 +20,8 @@ import {
   parseInitOutput,
   parseProvisionArgs,
   restoreCheckScript,
+  restoreMountScript,
+  restoreVolumeCountScript,
   rulePortsCover,
   runProvision,
   SIGNATURE_PROBE,
@@ -61,7 +63,13 @@ interface WorldOptions {
   /** A remove-rules that the read-back does not show. */
   firewallIgnoresClose?: boolean
   /** What the restore probe reports about the attached volume. Default: its UUID matches. */
-  restoreProbe?: 'match' | 'mismatch' | 'unreadable' | 'blank' | 'garbage'
+  restoreProbe?: 'match' | 'mismatch' | 'unreadable' | 'blank' | 'garbage' | 'extra-volumes'
+  /** The original `vault-data` volume attached to this same droplet (a restore run on the old droplet). */
+  originalAttached?: boolean
+  /** The firewall IDs `list-by-droplet` reports. Default: `fw-1`, the firewall the world creates. */
+  attachedFirewalls?: string[]
+  /** What the host says about `/mnt/vault` before the mount, and after it. Default: not mounted, then the right device. */
+  restoreMount?: {before?: 'absent' | 'other-device' | 'unknown'; after?: 'verified' | 'other-device' | 'not-mounted'}
 }
 
 function world(options: WorldOptions = {}) {
@@ -84,8 +92,15 @@ function world(options: WorldOptions = {}) {
 
   const volumeRows = (): string =>
     JSON.stringify([
-      ...(options.originalVolume === true
-        ? [{id: 'vol-0', name: 'vault-data', description: '', droplet_ids: [7]}]
+      ...(options.originalVolume === true || options.originalAttached === true
+        ? [
+            {
+              id: 'vol-0',
+              name: 'vault-data',
+              description: '',
+              droplet_ids: [options.originalAttached === true ? 4242 : 7],
+            },
+          ]
         : []),
       ...(state.volume === 'missing'
         ? []
@@ -123,7 +138,7 @@ function world(options: WorldOptions = {}) {
         state.firewall = 'ssh-only'
         return ok('')
       case 'compute firewall list-by-droplet':
-        return ok('fw-1\n')
+        return ok((options.attachedFirewalls ?? ['fw-1']).map(id => `${id}\n`).join(''))
       case 'compute firewall get':
         return ok(`${inboundText()}\n`)
       case 'compute firewall add-rules':
@@ -164,8 +179,30 @@ function world(options: WorldOptions = {}) {
           return {exitCode: 1, stdout: 'VAULT_FS_NONE\n', stderr: ''}
         case 'garbage':
           return ok('something else\n')
+        case 'extra-volumes':
+          return {exitCode: 1, stdout: 'VAULT_VOLUME_COUNT\n', stderr: ''}
         default:
           return ok('VAULT_UUID_MATCH\n')
+      }
+    }
+    if (script.includes('# vault-step:restore-mount-guard')) {
+      switch (options.restoreMount?.before ?? 'absent') {
+        case 'other-device':
+          return {exitCode: 1, stdout: 'VAULT_MOUNT_OTHER_DEVICE\n', stderr: ''}
+        case 'unknown':
+          return {exitCode: 1, stdout: 'VAULT_MOUNT_SOURCE_UNKNOWN\n', stderr: ''}
+        default:
+          return ok('VAULT_MOUNT_ABSENT\n')
+      }
+    }
+    if (script.includes('# vault-step:restore-mount-verify')) {
+      switch (options.restoreMount?.after ?? 'verified') {
+        case 'other-device':
+          return {exitCode: 1, stdout: 'VAULT_MOUNT_OTHER_DEVICE\n', stderr: ''}
+        case 'not-mounted':
+          return {exitCode: 1, stdout: 'VAULT_NOT_MOUNTED\n', stderr: ''}
+        default:
+          return ok('VAULT_MOUNT_VERIFIED\n')
       }
     }
     if (script.includes('# vault-step:verify-volume')) return ok('VAULT_VOLUME_OK\n')
@@ -410,45 +447,49 @@ describe('the data volume name (VAULT_DATA_VOLUME)', () => {
       originalVolume: true,
       droplet: 'exists',
       firewall: 'ssh-only',
+      state: 'sealed',
     })
-    await runProvision({...INPUT, volumeName: RESTORE}, w.deps)
+    await runProvision({...INPUT, volumeName: RESTORE, restoreUuid: '0f8c1d2e-4b5a-4c6d-8e7f-0123456789ab'}, w.deps)
     const attach = w.calls.find(call => call.label.startsWith('doctl compute volume-action attach'))
     expect(attach?.argv).toContain('vol-1')
     expect(attach?.argv).not.toContain('vol-0')
     expect(labels(w)).not.toContain('doctl compute volume create')
   })
 
-  it('creates the named volume when it does not exist', async () => {
+  it('refuses a non-default volume name without VAULT_RESTORE_UUID, before any cloud call: it only makes sense for a restore', async () => {
     const w = world({volumeName: RESTORE})
-    await runProvision({...INPUT, volumeName: RESTORE}, w.deps)
-    const create = w.calls.find(call => call.label.startsWith('doctl compute volume create'))
-    expect(create?.argv).toContain(RESTORE)
+    await expect(runProvision({...INPUT, volumeName: RESTORE}, w.deps)).rejects.toThrow(
+      /VAULT_DATA_VOLUME.*VAULT_RESTORE_UUID/s,
+    )
+    expect(w.calls).toHaveLength(0)
   })
 
-  it('probes, formats and mounts the device of the named volume', async () => {
-    const w = world({volumeName: RESTORE})
-    await runProvision({...INPUT, volumeName: RESTORE}, w.deps)
+  it('still takes the default name without VAULT_RESTORE_UUID', async () => {
+    const w = world()
+    await runProvision(INPUT, w.deps)
+    expect(labels(w)).toContain('doctl compute volume create')
+  })
+
+  it('probes and mounts the device of the named volume', async () => {
+    const w = world({volume: 'free', volumeName: RESTORE, droplet: 'exists', firewall: 'ssh-only', state: 'sealed'})
+    await runProvision({...INPUT, volumeName: RESTORE, restoreUuid: '0f8c1d2e-4b5a-4c6d-8e7f-0123456789ab'}, w.deps)
     const scripts = w.calls.map(call => String(call.argv.at(-1)))
     const device = `/dev/disk/by-id/scsi-0DO_Volume_${RESTORE}`
-    for (const step of ['fs-probe', 'mkfs', 'mount']) {
+    for (const step of ['restore-probe', 'restore-mount-guard', 'mount', 'restore-mount-verify']) {
       expect(
         scripts.find(script => script.includes(`# vault-step:${step}`)),
         step,
       ).toContain(device)
     }
-    expect(scripts.some(script => script.includes('scsi-0DO_Volume_vault-data\n'))).toBe(false)
   })
 
-  it('keeps the filesystem label vault-data, which the restore check reads and which fits a 16-character label', async () => {
-    const w = world({volumeName: RESTORE})
-    await runProvision({...INPUT, volumeName: RESTORE}, w.deps)
-    const mkfs = w.calls.map(call => String(call.argv.at(-1))).find(script => script.includes('# vault-step:mkfs'))
-    expect(mkfs).toContain('mkfs.ext4 -q -L vault-data "$dev"')
+  it('keeps the filesystem label vault-data whatever the volume is named: it fits a 16-character label', () => {
+    expect(mkfsScript(`/dev/disk/by-id/scsi-0DO_Volume_${RESTORE}`)).toContain('mkfs.ext4 -q -L vault-data "$dev"')
   })
 
   it('names the attached volume in the closing message', async () => {
-    const w = world({volumeName: RESTORE})
-    await runProvision({...INPUT, volumeName: RESTORE}, w.deps)
+    const w = world({volume: 'free', volumeName: RESTORE, droplet: 'exists', firewall: 'ssh-only', state: 'sealed'})
+    await runProvision({...INPUT, volumeName: RESTORE, restoreUuid: '0f8c1d2e-4b5a-4c6d-8e7f-0123456789ab'}, w.deps)
     expect(w.logs.join('\n')).toContain(`Volume: ${RESTORE}`)
   })
 })
@@ -483,8 +524,10 @@ describe('restore mode (VAULT_RESTORE_UUID)', () => {
     expect(probe).toContain(`/dev/disk/by-id/scsi-0DO_Volume_${RESTORE}`)
     expect(probe).toContain(UUID)
     const order = labels(w)
-    expect(order.indexOf('ssh restore-probe')).toBeLessThan(order.indexOf('ssh mount'))
-    expect(order.indexOf('ssh mount')).toBeLessThan(order.indexOf('ssh verify-volume'))
+    expect(order.indexOf('ssh restore-probe')).toBeLessThan(order.indexOf('ssh restore-mount-guard'))
+    expect(order.indexOf('ssh restore-mount-guard')).toBeLessThan(order.indexOf('ssh mount'))
+    expect(order.indexOf('ssh mount')).toBeLessThan(order.indexOf('ssh restore-mount-verify'))
+    expect(order.indexOf('ssh restore-mount-verify')).toBeLessThan(order.indexOf('ssh verify-volume'))
     expect(order.indexOf('ssh verify-volume')).toBeLessThan(order.indexOf('ssh compose-up'))
     expect(ran(w, 'fs-probe')).toBe(false)
     expect(ran(w, 'sentinel')).toBe(false)
@@ -551,6 +594,79 @@ describe('restore mode (VAULT_RESTORE_UUID)', () => {
     expectNeverInitialisedOrOpened(w)
   })
 
+  it('refuses when the original vault-data volume is still attached to this droplet, before it attaches or starts anything', async () => {
+    const w = restored({originalAttached: true})
+    await expect(runProvision(restoreInput, w.deps)).rejects.toThrow(/more than one|another .*volume/i)
+
+    expect(doctlCalls(w, 'compute volume-action attach')).toBe(false)
+    expect(ranRemoteStep(w)).toBe(false)
+    expect(ran(w, 'compose-up')).toBe(false)
+    expectNeverInitialisedOrOpened(w)
+  })
+
+  it('refuses when the host shows more than one vault volume device, though the cloud listing looks clean', async () => {
+    const w = restored({restoreProbe: 'extra-volumes'})
+    await expect(runProvision(restoreInput, w.deps)).rejects.toThrow(/more than one|exactly one/i)
+
+    expect(ran(w, 'mount')).toBe(false)
+    expect(ran(w, 'compose-up')).toBe(false)
+    expectNeverInitialisedOrOpened(w)
+  })
+
+  it('refuses when /mnt/vault is already mounted from another device, before it mounts or starts anything', async () => {
+    for (const before of ['other-device', 'unknown'] as const) {
+      const w = restored({restoreMount: {before}})
+      await expect(runProvision(restoreInput, w.deps), before).rejects.toThrow(/Restore refused/)
+
+      expect(ran(w, 'mount'), before).toBe(false)
+      expect(ran(w, 'compose-up'), before).toBe(false)
+      expectNeverInitialisedOrOpened(w)
+    }
+  })
+
+  it('refuses when the mount source is not the selected volume after the mount, before any container starts', async () => {
+    for (const after of ['other-device', 'not-mounted'] as const) {
+      const w = restored({restoreMount: {after}})
+      await expect(runProvision(restoreInput, w.deps), after).rejects.toThrow(/Restore refused/)
+
+      expect(ran(w, 'verify-volume'), after).toBe(false)
+      expect(ran(w, 'data-dirs'), after).toBe(false)
+      expect(ran(w, 'compose-up'), after).toBe(false)
+      expectNeverInitialisedOrOpened(w)
+    }
+  })
+
+  it('refuses when the expected firewall is not among those attached, before any ssh', async () => {
+    const w = restored({attachedFirewalls: ['fw-other']})
+    await expect(runProvision(restoreInput, w.deps)).rejects.toThrow(/vault-fw|attached/)
+
+    expect(ranRemoteStep(w)).toBe(false)
+    expectNeverInitialisedOrOpened(w)
+  })
+
+  it('refuses when the attachment listing is empty: no evidence is not "closed"', async () => {
+    const w = restored({attachedFirewalls: []})
+    await expect(runProvision(restoreInput, w.deps)).rejects.toThrow(/vault-fw|attached/)
+
+    expect(ranRemoteStep(w)).toBe(false)
+    expectNeverInitialisedOrOpened(w)
+  })
+
+  it('refuses when another attached firewall admits 443 though vault-fw does not', async () => {
+    const w = restored({attachedFirewalls: ['fw-1', 'fw-2']})
+    const base = w.deps.run
+    w.deps.run = async (argv, options) => {
+      if (argv.slice(1, 4).join(' ') === 'compute firewall get' && argv[4] === 'fw-2') {
+        return ok('protocol:tcp,ports:443,address:0.0.0.0/0,address:::/0\n')
+      }
+      return base(argv, options)
+    }
+    await expect(runProvision(restoreInput, w.deps)).rejects.toThrow(/443/)
+
+    expect(ranRemoteStep(w)).toBe(false)
+    expectNeverInitialisedOrOpened(w)
+  })
+
   it('ends with OpenBao and Dex up, the edge down, 443 closed, and names the next runbook step', async () => {
     const w = restored()
     await runProvision(restoreInput, w.deps)
@@ -598,6 +714,23 @@ describe('restore mode (VAULT_RESTORE_UUID)', () => {
     expect(buildProvisionInput(env).restoreUuid).toBeUndefined()
     expect(buildProvisionInput({...env, VAULT_RESTORE_UUID: UUID.toUpperCase()}).restoreUuid).toBe(UUID)
     expect(() => buildProvisionInput({...env, VAULT_RESTORE_UUID: 'nope'})).toThrow('VAULT_RESTORE_UUID')
+  })
+
+  it('refuses a blank VAULT_RESTORE_UUID, in the environment and as an input, before any cloud call', async () => {
+    const env = {
+      VAULT_HOST: HOST,
+      VAULT_DEX_GITHUB_CLIENT_ID: 'Iv1.testclientid0001',
+      VAULT_DEX_GITHUB_CLIENT_SECRET: GITHUB_SECRET,
+      VAULT_OIDC_CLIENT_SECRET: OIDC_SECRET,
+    }
+    for (const blank of ['', '  ']) {
+      expect(() => buildProvisionInput({...env, VAULT_RESTORE_UUID: blank}), JSON.stringify(blank)).toThrow(
+        'VAULT_RESTORE_UUID',
+      )
+    }
+    const w = world()
+    await expect(runProvision({...INPUT, restoreUuid: ''}, w.deps)).rejects.toThrow('VAULT_RESTORE_UUID')
+    expect(w.calls).toHaveLength(0)
   })
 
   it('refuses a malformed UUID before any cloud call', async () => {
@@ -664,6 +797,103 @@ describe('the restore check script', () => {
       expect(result.exitCode, `exit ${exit}`).not.toBe(0)
       expect(result.stdout, `exit ${exit}`).not.toContain('VAULT_UUID_MATCH')
     }
+  })
+})
+
+describe('the restore volume and mount scripts', () => {
+  const dir = mkdtempSync('/tmp/vault-restore-mount-')
+  const byId = `${dir}/by-id`
+  const wanted = `${byId}/scsi-0DO_Volume_vault-data-restore-20261206`
+  const original = `${byId}/scsi-0DO_Volume_vault-data`
+  const mnt = '/mnt/vault'
+
+  beforeEach(() => {
+    rmSync(dir, {recursive: true, force: true})
+    mkdirSync(byId, {recursive: true})
+    writeFileSync(`${dir}/sdb`, '')
+    writeFileSync(`${dir}/sdc`, '')
+    symlinkSync(`${dir}/sdb`, wanted)
+  })
+  afterAll(() => rmSync(dir, {recursive: true, force: true}))
+
+  const mountStubs = (mounted: false | {source: string} | {fail: true}): string =>
+    `mountpoint() { return ${mounted === false ? 1 : 0}; }\nfindmnt() { ${
+      mounted !== false && 'source' in mounted ? String.raw`printf '%s\n' '${mounted.source}'; return 0;` : 'return 1;'
+    } }`
+
+  describe('the device count', () => {
+    const count = () => `dev=${wanted}\n${restoreVolumeCountScript()}\necho COUNT_OK`
+
+    it('passes with exactly one vault volume device', async () => {
+      const result = await runLocalBash(count(), '')
+      expect(result.exitCode).toBe(0)
+      expect(result.stdout).toContain('COUNT_OK')
+    })
+
+    it('refuses a second vault-family device, whatever its UUID, and ignores partitions', async () => {
+      symlinkSync(`${dir}/sdc`, `${byId}/scsi-0DO_Volume_vault-data-part1`)
+      expect((await runLocalBash(count(), '')).stdout).toContain('COUNT_OK')
+
+      symlinkSync(`${dir}/sdc`, original)
+      const result = await runLocalBash(count(), '')
+      expect(result.exitCode).not.toBe(0)
+      expect(result.stdout.trim().split('\n').at(-1)).toBe('VAULT_VOLUME_COUNT')
+    })
+
+    it('refuses no device at all', async () => {
+      rmSync(wanted)
+      const result = await runLocalBash(count(), '')
+      expect(result.exitCode).not.toBe(0)
+      expect(result.stdout).toContain('VAULT_VOLUME_COUNT')
+    })
+  })
+
+  describe('the mount source', () => {
+    const guard = () => restoreMountScript(wanted, 'guard')
+    const verify = () => restoreMountScript(wanted, 'verify')
+    const last = (stdout: string): string | undefined => stdout.trim().split('\n').at(-1)
+
+    it('before the mount: passes when nothing is mounted, or when the selected device is', async () => {
+      const absent = await runLocalBash(guard(), mountStubs(false))
+      expect(absent.exitCode).toBe(0)
+      expect(last(absent.stdout)).toBe('VAULT_MOUNT_ABSENT')
+
+      const same = await runLocalBash(guard(), mountStubs({source: `${dir}/sdb`}))
+      expect(same.exitCode).toBe(0)
+      expect(last(same.stdout)).toBe('VAULT_MOUNT_SAME_DEVICE')
+    })
+
+    it('before the mount: refuses /mnt/vault mounted from another device, and a source it cannot read', async () => {
+      const other = await runLocalBash(guard(), mountStubs({source: `${dir}/sdc`}))
+      expect(other.exitCode).not.toBe(0)
+      expect(last(other.stdout)).toBe('VAULT_MOUNT_OTHER_DEVICE')
+
+      const unknown = await runLocalBash(guard(), mountStubs({fail: true}))
+      expect(unknown.exitCode).not.toBe(0)
+      expect(last(unknown.stdout)).toBe('VAULT_MOUNT_SOURCE_UNKNOWN')
+    })
+
+    it('after the mount: requires the mount, and the selected device as its source', async () => {
+      const good = await runLocalBash(verify(), mountStubs({source: `${dir}/sdb`}))
+      expect(good.exitCode).toBe(0)
+      expect(last(good.stdout)).toBe('VAULT_MOUNT_VERIFIED')
+
+      const viaLink = await runLocalBash(verify(), mountStubs({source: wanted}))
+      expect(last(viaLink.stdout)).toBe('VAULT_MOUNT_VERIFIED')
+
+      const other = await runLocalBash(verify(), mountStubs({source: `${dir}/sdc`}))
+      expect(other.exitCode).not.toBe(0)
+      expect(last(other.stdout)).toBe('VAULT_MOUNT_OTHER_DEVICE')
+
+      const notMounted = await runLocalBash(verify(), mountStubs(false))
+      expect(notMounted.exitCode).not.toBe(0)
+      expect(last(notMounted.stdout)).toBe('VAULT_NOT_MOUNTED')
+    })
+
+    it('names the mount point and the device it compares, and nothing else', () => {
+      expect(guard()).toContain(`mnt=${mnt}`)
+      expect(guard()).toContain(`dev=${wanted}`)
+    })
   })
 })
 

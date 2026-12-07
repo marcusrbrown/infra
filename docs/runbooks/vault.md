@@ -151,9 +151,23 @@ Do not run `bun run provision:vault` before step 1 has proved the new volume and
 
 Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's host key in the agent. The volume's filesystem UUID (the last item of the kit's snapshot locations) goes in `VAULT_RESTORE_UUID` in step 2. Provisioning reads the other inputs from the checkout's `.env`; while the store is being restored, set them from the kit.
 
-1. **Pick the snapshot, make the volume, and close 443.**
+1. **Retire the old droplet, pick the snapshot, make the volume, and close 443.**
 
-   Record when the restore starts, and name the volume. The restore volume gets its own name, so the original stays for rollback (DigitalOcean volumes cannot be renamed). Provisioning attaches the volume named by `VAULT_DATA_VOLUME`:
+   Retire the old droplet first, if there is one. Provisioning reuses a droplet named `vault`, and a volume made from a snapshot has the same filesystem UUID as the original: on the old droplet, with the original still mounted at `/mnt/vault`, a UUID check passes on the wrong disk. Rename the old droplet so provisioning creates a fresh `vault`, then power it off so it stops serving. Do not destroy it: the original volume stays attached to it, untouched, for rollback. Renaming is the safest choice because it keeps the droplet, its disk and its volume exactly as they are, and powering off alone would leave the name taken.
+
+   ```bash
+   OLD_ID=$(doctl compute droplet list --format ID,Name --no-header | awk '$2 == "vault" {print $1}')
+   if [ -n "$OLD_ID" ]; then
+     doctl compute droplet-action rename "$OLD_ID" --droplet-name "vault-old-$(date -u +%Y%m%d)" --wait
+     doctl compute droplet-action power-off "$OLD_ID" --wait
+   fi
+   ( [ -z "$(doctl compute droplet list --format Name --no-header | awk '$1 == "vault"')" ] \
+     || { echo "REFUSED: a droplet named vault still exists. Stop here."; exit 1; } ) && echo "OK: no droplet is named vault"
+   ```
+
+   Do not continue until the check prints `OK`. Provisioning also refuses, before anything starts, when more than one vault volume is attached to the droplet, when the host shows more than one vault volume device, and when `/mnt/vault` is mounted from a device other than the restored volume; the rename keeps those checks from ever being the first line of defence. If no droplet is named `vault` (the host is gone), skip this.
+
+   Record when the restore starts, and name the volume. The restore volume gets its own name, so the original stays for rollback (DigitalOcean volumes cannot be renamed). Provisioning attaches the volume named by `VAULT_DATA_VOLUME`, and refuses a name other than `vault-data` unless `VAULT_RESTORE_UUID` is set too (step 2):
 
    ```bash
    RESTORE_START=$(date -u +%Y-%m-%dT%H:%M:%SZ)       # step 6 compares the new snapshot marker against this
@@ -209,7 +223,7 @@ Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's
      bun run provision:vault
      ```
 
-     `VAULT_RESTORE_UUID` is what makes this a restore. Provisioning then attaches the existing `VAULT_DATA_VOLUME` volume (it never creates one), creates the droplet, pins the host keys (stop at the fingerprint prompt and compare each with the DigitalOcean console) and hardens the host. Before it mounts anything or starts a container it reads the volume's filesystem and UUID and refuses unless the volume is ext4 with exactly that UUID: a blank volume, another filesystem, an unreadable UUID or a different UUID stops the run with nothing mounted. It then mounts the volume by UUID, verifies the sentinel, creates the data directories, starts OpenBao alone and reads the store state. A store that is not initialised is stopped and refused: restore mode never runs init, never shows a kit, never adds a 443 rule and never starts Caddy. It also refuses before any SSH when an attached firewall admits 443. It ends with `Restore provisioning finished` and the next step. Without `VAULT_RESTORE_UUID`, provisioning is the first-install flow and formats and initialises a blank volume: never run it without the variable during a restore.
+     `VAULT_RESTORE_UUID` is what makes this a restore. Provisioning then attaches the existing `VAULT_DATA_VOLUME` volume (it never creates one), creates the droplet, pins the host keys (stop at the fingerprint prompt and compare each with the DigitalOcean console) and hardens the host. Before it attaches the volume it refuses when another vault volume is attached to the droplet, and before it mounts anything or starts a container it requires exactly one vault volume device on the host and reads the volume's filesystem and UUID: unless the volume is ext4 with exactly that UUID, a blank volume, another filesystem, an unreadable UUID or a different UUID stops the run with nothing mounted. It refuses when `/mnt/vault` is already mounted from another device. It then mounts the volume by UUID, checks that the device behind `/mnt/vault` is the selected volume's (by device, not by UUID, since a clone shares the original's), verifies the sentinel, creates the data directories, starts OpenBao alone and reads the store state. A store that is not initialised is stopped and refused: restore mode never runs init, never shows a kit, never adds a 443 rule and never starts Caddy. It also refuses before any SSH unless `vault-fw` is among the firewalls attached to the droplet and no attached firewall admits 443: an empty or missing listing is a refusal, not a pass. A `VAULT_RESTORE_UUID` that is set but empty is an error, and so is a `VAULT_DATA_VOLUME` other than `vault-data` without it. It ends with `Restore provisioning finished` and the next step. Without `VAULT_RESTORE_UUID`, provisioning is the first-install flow and formats and initialises a blank volume: never run it without the variable during a restore.
 
    - **Cross-check the filesystem UUID** against the kit if you want a second look: provisioning has already refused a mismatch, so this only confirms the value you typed.
 
@@ -318,7 +332,7 @@ Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's
 
 A restored store is never rebuilt on a failure: the volume holds the store. Provisioning with `VAULT_RESTORE_UUID` and `VAULT_DATA_VOLUME` set is safe to run again only while all of these hold:
 
-- one droplet is named `vault`, and it is the one this restore made;
+- one droplet is named `vault`, and it is the one this restore made (not the old one: rename and power off the old droplet as in step 1);
 - the volume named by `VAULT_DATA_VOLUME` shows `ext4` and the label `vault-data`, and is either unattached or attached to that droplet;
 - no other `vault-data*` volume is attached to that droplet;
 - `vault-fw` shows exactly one inbound rule, port 22. With any 443 rule on an initialised store, provisioning starts Caddy.

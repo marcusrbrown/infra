@@ -95,14 +95,14 @@ export function readDataVolumeName(env: EnvLike): string {
 const FS_UUID_RE = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/
 
 /**
- * `VAULT_RESTORE_UUID`, the filesystem UUID of the volume a restore expects, from the offline kit. Unset or blank is
- * `undefined`: not a restore. A set value is trimmed and lower-cased; one that is not a UUID throws, naming the input
- * and never the value.
+ * `VAULT_RESTORE_UUID`, the filesystem UUID of the volume a restore expects, from the offline kit. Unset is `undefined`:
+ * not a restore. A variable that is set must hold a UUID: an empty or blank value is an error, never a quiet fall back to
+ * a first install. The value is trimmed and lower-cased. The error names the input and never the value.
  */
 export function readRestoreUuid(env: EnvLike): string | undefined {
-  const value = env.VAULT_RESTORE_UUID?.trim().toLowerCase() ?? ''
-  if (value === '') return undefined
-  return validateRestoreUuid(value)
+  const raw = env.VAULT_RESTORE_UUID
+  if (raw === undefined) return undefined
+  return validateRestoreUuid(raw.trim().toLowerCase())
 }
 
 export function validateRestoreUuid(value: string): string {

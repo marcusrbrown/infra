@@ -28,9 +28,11 @@
  *
  * Restore mode (`VAULT_RESTORE_UUID` set, from the offline kit) replaces steps 4 and 5: the volume must already exist and
  * is never created or formatted. After the host keys are confirmed, the volume's filesystem UUID is read and must match
- * before anything is mounted or started. Only OpenBao starts, and a store that is not initialised is stopped and refused.
- * Nothing is initialised, no kit is shown, 443 is never added, Caddy never starts, and a firewall that already admits 443
- * stops the run before any SSH.
+ * before anything is mounted or started, no other vault volume may be attached to the droplet or shown on the host, and
+ * `/mnt/vault` must be backed by the selected device (a clone shares the original's UUID, so this is checked by device).
+ * Only OpenBao starts, and a store that is not initialised is stopped and refused. Nothing is initialised, no kit is
+ * shown, 443 is never added and Caddy never starts. Before any SSH, `vault-fw` must be attached and no attached firewall
+ * may admit 443. A non-default `VAULT_DATA_VOLUME` needs restore mode.
  *
  * The 443 gate is the cloud firewall plus the `edge` compose profile. UFW cannot hold it: Docker-published ports
  * bypass UFW, and Caddy cannot get a certificate while 443 is closed (PoC findings 12 and A7).
@@ -389,6 +391,11 @@ export function parseVolumeRows(raw: string): VolumeRow[] {
   })
 }
 
+/** The volume family the backup job selects from: `vault-data`, or `vault-data-<suffix>`. */
+function isVolumeFamily(name: string): boolean {
+  return name === VAULT_VOLUME_NAME || name.startsWith(`${VAULT_VOLUME_NAME}-`)
+}
+
 async function listVolumes(run: Runner): Promise<VolumeRow[]> {
   return parseVolumeRows(
     await doctl(run, ['compute', 'volume', 'list', '--region', DROPLET_REGION, '--output', 'json']),
@@ -561,12 +568,39 @@ export async function ensureFirewall(run: Runner, dropletId: string, log: Provis
   return created
 }
 
-/** True when any firewall attached to the droplet admits 443. */
+/** True when any firewall attached to the droplet admits 443. An empty listing reads as false: restore mode uses `requireClosedFirewall`. */
 async function ingressAdmitted(run: Runner, dropletId: string): Promise<boolean> {
   for (const id of await listAttachedFirewallIds(run, dropletId)) {
     if (admitsIngress(await readInboundRules(run, id))) return true
   }
   return false
+}
+
+/**
+ * Restore mode's proof that 443 is closed. It needs evidence: the listing of firewalls attached to the droplet must show
+ * `vault-fw` (an empty or missing listing proves nothing), `vault-fw` must read back with its SSH rule, and no attached
+ * firewall may admit 443. Anything else stops the restore before any SSH.
+ */
+export async function requireClosedFirewall(run: Runner, dropletId: string, firewallId: string): Promise<void> {
+  const attached = await listAttachedFirewallIds(run, dropletId)
+  if (!attached.includes(firewallId)) {
+    throw new Error(
+      `Restore refused: ${VAULT_FIREWALL_NAME} (${firewallId}) is not among the firewalls attached to droplet ${dropletId} (${attached.length === 0 ? 'none listed' : attached.join(', ')}), so 443 cannot be confirmed closed. Attach it and read the firewall back (the runbook's Restore, step 1), then run provisioning again.`,
+    )
+  }
+  for (const id of attached) {
+    const rules = await readInboundRules(run, id)
+    if (admitsIngress(rules)) {
+      throw new Error(
+        `Restore refused: firewall ${id} attached to the droplet admits ${INGRESS_PORT}. A restore never opens it and does not start while it is open: remove the rule and read the firewall back (the runbook's Restore, step 1), then run provisioning again.`,
+      )
+    }
+    if (id === firewallId && !rules.some(rule => rule.protocol === 'tcp' && rule.ports === String(SSH_PORT))) {
+      throw new Error(
+        `Restore refused: ${VAULT_FIREWALL_NAME} (${id}) shows no SSH rule in the read-back, so its rules are not confirmed.`,
+      )
+    }
+  }
 }
 
 /**
@@ -844,13 +878,51 @@ if [ -z "$found" ]; then echo VAULT_UUID_UNREADABLE; exit 1; fi
 if [ "$found" = ${validateRestoreUuid(uuid)} ]; then echo VAULT_UUID_MATCH; else echo VAULT_UUID_MISMATCH; exit 1; fi`
 }
 
+/**
+ * Runs with `dev` set. Requires exactly one vault volume device beside it in the same directory (a partition entry is not
+ * a device). A snapshot clone has the original's filesystem UUID, so a droplet that still carries the original cannot be
+ * told apart by UUID: two devices stop the run whatever their UUIDs are.
+ */
+export function restoreVolumeCountScript(): string {
+  return `count=0
+for d in "$(dirname "$dev")"/scsi-0DO_Volume_${VAULT_VOLUME_NAME}*; do
+  [ -e "$d" ] || continue
+  case "$d" in *-part[0-9]*) continue ;; esac
+  count=$((count + 1))
+done
+if [ "$count" != 1 ]; then echo VAULT_VOLUME_COUNT; exit 1; fi`
+}
+
 export function restoreProbeScript(device: string, uuid: string): string {
   return `set -eu
 # vault-step:restore-probe
 dev=${safePath(device)}
 for i in $(seq 1 30); do if [ -b "$dev" ]; then break; fi; sleep 2; done
 if [ ! -b "$dev" ]; then echo VAULT_DEVICE_MISSING; exit 1; fi
+${restoreVolumeCountScript()}
 ${restoreCheckScript(uuid)}`
+}
+
+/**
+ * Compares the device behind `/mnt/vault` with the selected volume, by the block device each resolves to (`readlink -f`),
+ * never by UUID. `guard` runs before the mount: nothing mounted, or the selected device mounted, passes; another device
+ * stops the run. `verify` runs after it and requires the selected device. A source or device that cannot be resolved
+ * fails closed.
+ */
+export function restoreMountScript(device: string, phase: 'guard' | 'verify'): string {
+  const absent = phase === 'guard' ? 'echo VAULT_MOUNT_ABSENT; exit 0' : 'echo VAULT_NOT_MOUNTED; exit 1'
+  const same = phase === 'guard' ? 'VAULT_MOUNT_SAME_DEVICE' : 'VAULT_MOUNT_VERIFIED'
+  return `set -eu
+# vault-step:restore-mount-${phase}
+dev=${safePath(device)}
+mnt=${safePath(VAULT_VOLUME_MOUNT)}
+if ! mountpoint -q "$mnt"; then ${absent}; fi
+src=$(findmnt -n -o SOURCE --mountpoint "$mnt") || src=''
+want=$(readlink -f "$dev") || want=''
+have=''
+if [ -n "$src" ]; then have=$(readlink -f "$src") || have=''; fi
+if [ -z "$want" ] || [ -z "$have" ]; then echo VAULT_MOUNT_SOURCE_UNKNOWN; exit 1; fi
+if [ "$have" = "$want" ]; then echo ${same}; else echo VAULT_MOUNT_OTHER_DEVICE; exit 1; fi`
 }
 
 const RESTORE_REFUSALS: Record<string, string> = {
@@ -863,17 +935,22 @@ const RESTORE_REFUSALS: Record<string, string> = {
   VAULT_FS_AMBIGUOUS: 'the volume has an ambiguous filesystem signature',
   VAULT_DEVICE_UNREADABLE: 'the volume device could not be read',
   VAULT_BLKID_FAILED: 'blkid failed on the volume',
+  VAULT_VOLUME_COUNT:
+    'the host does not show exactly one vault volume device (more than one, or none); the original disk may still be attached',
+  VAULT_NOT_MOUNTED: 'the volume is not mounted at the vault mount point',
+  VAULT_MOUNT_OTHER_DEVICE: 'the vault mount point is backed by a device other than the selected volume',
+  VAULT_MOUNT_SOURCE_UNKNOWN: 'the device behind the vault mount point could not be resolved',
 }
 
-/** Proves the attached volume is the one the kit names, before anything on it is mounted or started. Fails closed. */
-async function verifyRestoreVolume(exec: RemoteExec, device: string, uuid: string): Promise<void> {
-  const result = await exec(bashCommand(restoreProbeScript(device, uuid)))
+/** Runs one restore check on the host. Exit 0 and an accepted sentinel as the last line, or the restore stops. */
+async function runRestoreCheck(exec: RemoteExec, script: string, accepted: readonly string[]): Promise<void> {
+  const result = await exec(bashCommand(script))
   const last = nonEmptyLines(result.stdout).at(-1)
-  if (result.exitCode === 0 && last === 'VAULT_UUID_MATCH') return
+  if (result.exitCode === 0 && last !== undefined && accepted.includes(last)) return
   const reason =
     (last === undefined ? undefined : RESTORE_REFUSALS[last]) ??
     `the host's answer did not prove the volume (exit ${result.exitCode})`
-  throw new Error(`Restore refused: ${reason}. Nothing was mounted or started.`)
+  throw new Error(`Restore refused: ${reason}. Nothing was started.`)
 }
 
 /**
@@ -886,8 +963,11 @@ async function provisionRestored(
 ): Promise<void> {
   const {host, input, volumeName, restoreUuid, log} = options
   log('Restore mode: proving the volume before anything starts')
-  await verifyRestoreVolume(exec, volumeDevicePath(volumeName), restoreUuid)
-  await runStep(exec, 'mount volume', mountScript(volumeDevicePath(volumeName)), MOUNT_SENTINELS)
+  const device = volumeDevicePath(volumeName)
+  await runRestoreCheck(exec, restoreProbeScript(device, restoreUuid), ['VAULT_UUID_MATCH'])
+  await runRestoreCheck(exec, restoreMountScript(device, 'guard'), ['VAULT_MOUNT_ABSENT', 'VAULT_MOUNT_SAME_DEVICE'])
+  await runStep(exec, 'mount volume', mountScript(device), MOUNT_SENTINELS)
+  await runRestoreCheck(exec, restoreMountScript(device, 'verify'), ['VAULT_MOUNT_VERIFIED'])
   await verifyVolume(exec)
   await createDataDirs(exec)
   await checkDocker(exec)
@@ -1070,6 +1150,11 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
   validateStackSecrets(input.stack)
   const volumeName = validateDataVolumeName(input.volumeName)
   const restoreUuid = input.restoreUuid === undefined ? undefined : validateRestoreUuid(input.restoreUuid)
+  if (volumeName !== VAULT_VOLUME_NAME && restoreUuid === undefined) {
+    throw new Error(
+      `VAULT_DATA_VOLUME names a volume other than ${VAULT_VOLUME_NAME}, which only makes sense for a restore. Set VAULT_RESTORE_UUID (the filesystem UUID from the offline kit), or unset VAULT_DATA_VOLUME. Nothing was created.`,
+    )
+  }
   const host = validateVaultHost(input.host)
   const {run, log} = deps
 
@@ -1098,7 +1183,8 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
 
   const dropletId = await getDropletId(run)
 
-  let volume = (await listVolumes(run)).find(row => row.name === volumeName)
+  const volumes = await listVolumes(run)
+  let volume = volumes.find(row => row.name === volumeName)
   if (!volume && restoreUuid !== undefined) {
     throw new Error(
       `Restore refused: volume "${volumeName}" does not exist. Create it from the snapshot first (the runbook's Restore, step 1); a restore never creates a blank volume.`,
@@ -1113,16 +1199,24 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
   if (volume.dropletIds.length > 0 && !volume.dropletIds.includes(dropletId)) {
     throw new Error(`Volume "${volumeName}" is attached to another droplet (${volume.dropletIds.join(', ')})`)
   }
+  if (restoreUuid !== undefined) {
+    // A snapshot clone has the original's filesystem UUID, and the host mounts by UUID: a droplet that still carries the
+    // original could mount it instead. The cloud listing is the first check; the host's devices are the second.
+    const carried = volumes.filter(
+      row => row.id !== volume.id && isVolumeFamily(row.name) && row.dropletIds.includes(dropletId),
+    )
+    if (carried.length > 0) {
+      throw new Error(
+        `Restore refused: more than one vault volume is attached to droplet ${dropletId} (${[volume.name, ...carried.map(row => row.name)].join(', ')}). The restored volume has the original's filesystem UUID, so the host could mount the original. Retire the old droplet first and let provisioning create a fresh one (the runbook's Restore, step 1).`,
+      )
+    }
+  }
   if (!volume.dropletIds.includes(dropletId)) {
     await attachVolume(run, deps, volume, dropletId)
   }
 
   const firewallId = await ensureFirewall(run, dropletId, log)
-  if (restoreUuid !== undefined && (await ingressAdmitted(run, dropletId))) {
-    throw new Error(
-      `Restore refused: a firewall attached to the droplet admits ${INGRESS_PORT}. A restore never opens it and does not start while it is open: remove the rule and read the firewall back (the runbook's Restore, step 1), then run provisioning again.`,
-    )
-  }
+  if (restoreUuid !== undefined) await requireClosedFirewall(run, dropletId, firewallId)
 
   const dropletIp = await getDropletIp(run, deps)
   await requireDns(host, dropletIp, deps)

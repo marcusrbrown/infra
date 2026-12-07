@@ -103,9 +103,18 @@ describe('readOidcClientSecret', () => {
 describe('readRestoreUuid', () => {
   const UUID = '0f8c1d2e-4b5a-4c6d-8e7f-0123456789ab'
 
-  it('is undefined when unset or blank: not a restore', () => {
+  it('is undefined only when unset', () => {
     expect(readRestoreUuid({})).toBeUndefined()
-    expect(readRestoreUuid({VAULT_RESTORE_UUID: ' \n'})).toBeUndefined()
+    expect(readRestoreUuid({VAULT_RESTORE_UUID: undefined})).toBeUndefined()
+  })
+
+  it('refuses a variable that is set but empty or blank, rather than falling back to a first install', () => {
+    for (const blank of ['', ' ', ' \n\t']) {
+      expect(
+        message(() => readRestoreUuid({VAULT_RESTORE_UUID: blank})),
+        JSON.stringify(blank),
+      ).toContain('VAULT_RESTORE_UUID')
+    }
   })
 
   it('returns a filesystem UUID trimmed and lower-cased, as blkid prints it', () => {

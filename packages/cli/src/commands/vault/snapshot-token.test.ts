@@ -312,6 +312,25 @@ describe('vault snapshot-token: an install that did not report success', () => {
     expect(message).not.toContain(NEW_TOKEN)
   })
 
+  it('treats a read-back that timed out on the host lock as an unknown state: nothing revoked, recovery steps given', async () => {
+    const h = harness({
+      replies: {
+        install: {exitCode: 255, stdout: '', stderr: 'client_loop: send disconnect'},
+        readback: reply(75, 'INFRA_SNAPSHOT_READBACK_LOCK_TIMEOUT'),
+      },
+    })
+    const result = await runSnapshotToken({}, h.deps)
+
+    expect(result.ok).toBe(false)
+    expect(h.revokes()).toEqual([])
+    expect(h.phases()).toEqual(['install', 'readback'])
+    const message = failure(result)
+    expect(message).toContain('INFRA_SNAPSHOT_READBACK_LOCK_TIMEOUT')
+    expect(message).toContain('could not be confirmed')
+    expect(message).toContain('infra vault snapshot-token')
+    expect(message).toContain(`grep '^X-Infra' ${SNAPSHOT_TOKEN_PATH}`)
+  })
+
   it('fails closed on a read-back that exits 0 without its sentinel, and revokes nothing', async () => {
     const h = harness({
       replies: {

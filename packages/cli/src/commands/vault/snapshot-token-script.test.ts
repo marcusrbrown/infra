@@ -45,15 +45,35 @@ interface Sandbox {
 
 let sandbox: Sandbox
 
-// `lock-busy`: another run holds the lock (the real `flock` is not on every dev machine, so a stub stands in).
+// `flock` is not on every dev machine (macOS has none), so a stub stands in. It is a mkdir lock whose holder is the
+// calling shell, taken over once that process is gone, as the kernel frees a flock when its holder dies. `-n` fails at
+// once and `-w N` polls for N seconds. `lock-busy`: a `-n` call fails, as if another run held the lock when it asked. `lock-busy-w`:
+// a waiting call fails, as if the lock never freed up. `wait-cap`: a waiting call gives up after that many seconds. `hold-curl`: the snapshot
+// call signals `curl-started`, then blocks until `release` exists.
 // `fail-curl`: the snapshot endpoint rejects the token. `empty-curl`: it answers with no body. `only-token`: it accepts
 // only the token that text names. `fail-mv` and `kill-in-mv`: the commit rename fails, or kills the script outright
 // (SIGKILL: no trap runs). `fail-systemctl`: the snapshot service fails.
 const STUBS: Record<string, string> = {
   flock: `#!/bin/sh
 echo "flock $*" >> "$SANDBOX_LOG"
-if [ -e "$SANDBOX_CTL/lock-busy" ]; then exit 1; fi
-exit 0
+wait=0
+if [ "$1" = -w ]; then wait=$2; fi
+if [ "$1" = -n ] && [ -e "$SANDBOX_CTL/lock-busy" ]; then exit 1; fi
+if [ "$1" = -w ] && [ -e "$SANDBOX_CTL/lock-busy-w" ]; then exit 1; fi
+if [ -e "$SANDBOX_CTL/wait-cap" ]; then
+  cap=$(cat "$SANDBOX_CTL/wait-cap")
+  if [ "$wait" -gt "$cap" ]; then wait=$cap; fi
+fi
+lock="$SANDBOX_CTL/lockdir"
+tries=$((wait * 20))
+while :; do
+  if mkdir "$lock" 2>/dev/null; then echo "$PPID" > "$lock/pid"; exit 0; fi
+  holder=$(cat "$lock/pid" 2>/dev/null || true)
+  if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then rm -rf "$lock"; continue; fi
+  if [ "$tries" -le 0 ]; then exit 1; fi
+  tries=$((tries - 1))
+  sleep 0.05
+done
 `,
   curl: `#!/bin/sh
 header=''; out=''
@@ -65,6 +85,11 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 echo "curl header=$header" >> "$SANDBOX_LOG"
+if [ -e "$SANDBOX_CTL/hold-curl" ]; then
+  : > "$SANDBOX_CTL/curl-started"
+  while [ ! -e "$SANDBOX_CTL/release" ]; do sleep 0.05; done
+fi
+if [ -e "$SANDBOX_CTL/term-in-curl" ]; then kill -TERM "$PPID"; sleep 1; exit 1; fi
 if [ -e "$SANDBOX_CTL/fail-curl" ]; then exit 22; fi
 if [ -e "$SANDBOX_CTL/only-token" ] && ! grep -qF -- "$(cat "$SANDBOX_CTL/only-token")" "$header"; then exit 22; fi
 if [ -e "$SANDBOX_CTL/empty-curl" ]; then : > "$out"; exit 0; fi
@@ -148,6 +173,11 @@ async function execute(argv: readonly string[], stdin: string): Promise<Ran> {
     child.exited,
   ])
   return {exitCode, stdout, stderr}
+}
+
+async function waitFor(done: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 200 && !done(); attempt += 1) await Bun.sleep(50)
+  expect(done()).toBe(true)
 }
 
 const lastLine = (stdout: string): string | undefined => stdout.trim().split('\n').at(-1)
@@ -257,6 +287,17 @@ describe.each(SHELLS)('the install script under %s', shell => {
     expect(leftovers()).toEqual([])
   })
 
+  it('leaves the old token installed, and no staged file, when the session ends with a signal during the check', async () => {
+    const before = seedOldToken()
+    ctl('term-in-curl')
+    const result = await install()
+
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stdout).not.toContain('INFRA_SNAPSHOT_TOKEN_INSTALLED')
+    expect(tokenFile()).toBe(before)
+    expect(leftovers()).toEqual([])
+  })
+
   it('refuses an accessor or token that is not the shape the store issues, and writes nothing', async () => {
     for (const input of [`bad accessor\n${NEW_TOKEN}\n`, `${NEW_ACCESSOR}\nshort\n`, '', `${NEW_ACCESSOR}\n`]) {
       const result = await install(input)
@@ -294,6 +335,62 @@ describe.each(SHELLS)('the read-back script under %s', shell => {
       'INFRA_SNAPSHOT_READBACK_OK',
     ])
     expect(result.stdout + result.stderr).not.toContain(NEW_TOKEN)
+  })
+
+  it('waits for an install that holds the lock, then reports the accessor that install committed', async () => {
+    seedOldToken()
+    ctl('hold-curl')
+    const installing = execute([shell, '-c', renderInstallScript(sandbox.paths)], `${NEW_ACCESSOR}\n${NEW_TOKEN}\n`)
+    await waitFor(() => existsSync(join(sandbox.base, 'ctl', 'curl-started')))
+
+    const reading = readback()
+    expect(await Promise.race([reading.then(() => 'finished'), Bun.sleep(500).then(() => 'waiting')])).toBe('waiting')
+
+    ctl('release')
+    const [installed, read] = await Promise.all([installing, reading])
+    expect(installed.exitCode).toBe(0)
+    expect(read.exitCode).toBe(0)
+    expect(read.stdout.trim().split('\n')).toEqual([
+      `INFRA_SNAPSHOT_ACCESSOR ${NEW_ACCESSOR}`,
+      `INFRA_SNAPSHOT_PREVIOUS ${OLD_ACCESSOR}`,
+      'INFRA_SNAPSHOT_READBACK_OK',
+    ])
+  })
+
+  it('prints a distinct sentinel and no accessor when the lock does not free up in time', async () => {
+    seedOldToken()
+    ctl('hold-curl')
+    ctl('wait-cap', '1')
+    const installing = execute([shell, '-c', renderInstallScript(sandbox.paths)], `${NEW_ACCESSOR}\n${NEW_TOKEN}\n`)
+    await waitFor(() => existsSync(join(sandbox.base, 'ctl', 'curl-started')))
+
+    const read = await readback()
+    expect(read.exitCode).toBe(75)
+    expect(lastLine(read.stdout)).toBe('INFRA_SNAPSHOT_READBACK_LOCK_TIMEOUT')
+    expect(read.stdout).not.toContain('INFRA_SNAPSHOT_ACCESSOR')
+    expect(read.stdout).not.toContain('INFRA_SNAPSHOT_READBACK_OK')
+
+    ctl('release')
+    expect((await installing).exitCode).toBe(0)
+  })
+
+  it('waits longer than the install can take: its curl limit plus the commit', () => {
+    const verify = Number(/--max-time (\d+)/.exec(renderInstallScript(sandbox.paths))?.[1])
+    const wait = Number(/flock -w (\d+) 9/.exec(renderReadbackScript(sandbox.paths))?.[1])
+    expect(verify).toBeGreaterThan(0)
+    expect(wait).toBeGreaterThan(verify)
+  })
+
+  it('reads the installed file, never a staged one an install killed outright left behind', async () => {
+    seedOldToken()
+    ctl('kill-in-mv')
+    await execute([shell, '-c', renderInstallScript(sandbox.paths)], `${NEW_ACCESSOR}\n${NEW_TOKEN}\n`)
+    expect(leftovers().length).toBeGreaterThan(0)
+
+    const read = await readback()
+    expect(read.exitCode).toBe(0)
+    expect(read.stdout).toContain(`INFRA_SNAPSHOT_ACCESSOR ${OLD_ACCESSOR}`)
+    expect(read.stdout).not.toContain(NEW_ACCESSOR)
   })
 
   it('says none when no token is installed', async () => {
@@ -438,6 +535,19 @@ describe('vault snapshot-token against the real scripts', () => {
     expect(result.ok).toBe(false)
     expect(h.revokes()).toEqual([])
     expect(text(result)).toContain('could not be confirmed')
+  })
+
+  it('revokes nothing when the response is lost and the read-back times out on the lock', async () => {
+    seedOldToken()
+    ctl('lock-busy-w')
+    const h = command({after: (phase, real) => (phase === 'install' ? LOST : real)})
+    const result = await h.run()
+
+    expect(result.ok).toBe(false)
+    expect(h.revokes()).toEqual([])
+    expect(text(result)).toContain('INFRA_SNAPSHOT_READBACK_LOCK_TIMEOUT')
+    expect(text(result)).toContain('could not be confirmed')
+    expect(log().some(line => line.startsWith('systemctl'))).toBe(false)
   })
 
   it('exits nonzero when the first snapshot run fails: the new token is installed and the old one is revoked', async () => {

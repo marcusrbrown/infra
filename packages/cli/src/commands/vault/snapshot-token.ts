@@ -28,8 +28,9 @@ import {resolveVaultHost} from './host'
  *    and also names the accessor it holds and the one it replaced, so token and accessor are one object. The sentinel is
  *    printed before any snapshot starts.
  * 2. Read-back, only when the install did not confirm itself (a lost response, a refusal, an unrecognised answer). It
- *    reads the installed accessor. The token that is not installed is revoked; when the read-back fails too, nothing is
- *    revoked and the state is reported as unknown.
+ *    waits for the install lock, so an install still running finishes first, then reads the installed accessor. The token
+ *    that is not installed is revoked; when the read-back fails or the lock wait times out, nothing is revoked and the
+ *    state is reported as unknown.
  * 3. Run. After a confirmed install the previous token is revoked, then one snapshot runs. A failed run exits nonzero
  *    and says the new token is installed.
  *
@@ -48,6 +49,10 @@ const MIN_LIFETIME_SECONDS = (LIFETIME_DAYS - 5) * 86_400
 const LOOPBACK = 'http://127.0.0.1:8200'
 const INSTALLED = 'INFRA_SNAPSHOT_TOKEN_INSTALLED'
 const READBACK_OK = 'INFRA_SNAPSHOT_READBACK_OK'
+/** The install's check of the new token against the snapshot endpoint. */
+const VERIFY_TIMEOUT_SECONDS = 120
+/** The read-back waits for the install lock longer than an install can take: the check above, the sync and the rename. */
+const READBACK_LOCK_WAIT_SECONDS = VERIFY_TIMEOUT_SECONDS + 30
 const RAN = 'INFRA_SNAPSHOT_RAN'
 const ACCESSOR_SHAPE = /^[\w-]{8,128}$/
 
@@ -131,17 +136,25 @@ check=$(mktemp "$dir/.snapshot-check.XXXXXX")
   if [ -n "$previous" ]; then printf 'X-Infra-Previous-Accessor: %s\n' "$previous"; fi
 } > "$stage"
 chmod 0600 "$stage"
-if curl -fsS --max-time 120 --header "@$stage" --output "$check" ${LOOPBACK}/v1/sys/storage/raft/snapshot && [ -s "$check" ]; then :; else echo INFRA_SNAPSHOT_VERIFY_FAILED; exit 1; fi
+if curl -fsS --max-time ${VERIFY_TIMEOUT_SECONDS} --header "@$stage" --output "$check" ${LOOPBACK}/v1/sys/storage/raft/snapshot && [ -s "$check" ]; then :; else echo INFRA_SNAPSHOT_VERIFY_FAILED; exit 1; fi
 sync
 mv -f "$stage" "$t"
 if [ -n "$previous" ]; then echo "INFRA_SNAPSHOT_PREVIOUS $previous"; elif [ -n "$had" ]; then echo INFRA_SNAPSHOT_PREVIOUS_UNKNOWN; else echo INFRA_SNAPSHOT_PREVIOUS; fi
 echo ${INSTALLED}`
 }
 
-/** Prints the installed accessor and the one it replaced, from the installed file's accessor lines only. */
+/**
+ * Prints the installed accessor and the one it replaced, from the installed file's accessor lines only. It takes the
+ * install lock first, so an install that is still checking or committing finishes before the file is read; a lock that
+ * does not free up in time is reported, never read around. Only the installed path is read: a staged file an install
+ * left behind has another name.
+ */
 export function renderReadbackScript(paths: HostPaths = HOST_PATHS): string {
   return `set -eu
 t=${safeHostPath(paths.tokenFile)}
+lock=${safeHostPath(paths.lockFile)}
+exec 9>"$lock"
+flock -w ${READBACK_LOCK_WAIT_SECONDS} 9 || { echo INFRA_SNAPSHOT_READBACK_LOCK_TIMEOUT; exit 75; }
 if [ ! -f "$t" ]; then echo INFRA_SNAPSHOT_NONE; echo ${READBACK_OK}; exit 0; fi
 acc=$(sed -n 's/^X-Infra-Accessor: //p' "$t" | head -n 1)
 prev=$(sed -n 's/^X-Infra-Previous-Accessor: //p' "$t" | head -n 1)

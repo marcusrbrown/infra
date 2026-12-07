@@ -122,7 +122,7 @@ bunx @marcusrbrown/infra vault snapshot-token --address <droplet-ip>   # during 
 The command issues the token through the orphan `snapshot` role and then makes three SSH calls, each with its own sentinel:
 
 1. **Install.** The token goes over SSH stdin (never argv, never printed). On the host, under a non-blocking lock, it is staged in a temp file beside the installed one, proved against the snapshot endpoint from the staged file, and committed with one rename. The installed file is the curl header file and also names its accessor (`X-Infra-Accessor`) and the one it replaced (`X-Infra-Previous-Accessor`), so token and accessor change together.
-2. **Read-back,** only when the install did not confirm itself (a lost response, a refusal). A fresh SSH call reads the installed accessor. The token that is not installed is revoked: the new one when the old one is still there, the old one when the lost response hid a commit.
+2. **Read-back,** only when the install did not confirm itself (a lost response, a refusal). A fresh SSH call waits for the install lock (up to 150 seconds, longer than an install can take), so an install still running finishes first, then reads the installed accessor. The token that is not installed is revoked: the new one when the old one is still there, the old one when the lost response hid a commit.
 3. **Run.** After a confirmed install the previous token is revoked, then one snapshot runs and refreshes the marker.
 
 Reading the outcome:
@@ -132,7 +132,7 @@ Reading the outcome:
 | success, `vault status` shows a fresh `Snapshot` | done |
 | `INFRA_SNAPSHOT_LOCK_BUSY` | another install holds the lock on the host. The new token was revoked and the old one is still installed. Wait, then rerun |
 | `INFRA_SNAPSHOT_VERIFY_FAILED` | the host could not read the snapshot with the new token. The new token was revoked and the old one is still installed. Check the store is unsealed, then rerun |
-| `could not be confirmed ... Nothing was revoked` | the install and the read-back both failed, so the installed token is unknown. Rerun the command (it replaces whatever is installed and revokes the accessor it finds). To see which accessor is installed first: `vault_ssh "grep '^X-Infra' /opt/vault/snapshot-token"` (accessors only, never the token). If the new accessor named in the message is not the installed one, revoke it with `infra auth revoke-all` |
+| `could not be confirmed ... Nothing was revoked` | the install and the read-back both failed (or the read-back printed `INFRA_SNAPSHOT_READBACK_LOCK_TIMEOUT`: an install on the host is still running), so the installed token is unknown. Rerun the command (it replaces whatever is installed and revokes the accessor it finds). To see which accessor is installed first: `vault_ssh "grep '^X-Infra' /opt/vault/snapshot-token"` (accessors only, never the token). If the new accessor named in the message is not the installed one, revoke it with `infra auth revoke-all` |
 | `The new token IS installed ... The first snapshot run failed` | exit 1, but the token is installed and the previous one is revoked (or named, if that failed). Do not reissue: read `journalctl -u vault-raft-snapshot -n 50 --no-pager` on the host and start the service again |
 
 ---

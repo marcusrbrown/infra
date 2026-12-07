@@ -1,0 +1,13 @@
+[Unit]
+Description=Daily OpenBao Raft snapshot
+
+[Timer]
+# The run lands between 02:30 and 03:00 UTC. The volume snapshot workflow (vault-backup.yaml) runs after this window.
+OnCalendar=*-*-* 02:30:00 UTC
+Persistent=true
+RandomizedDelaySec=30min
+AccuracySec=1min
+Unit=vault-raft-snapshot.service
+
+[Install]
+WantedBy=timers.target

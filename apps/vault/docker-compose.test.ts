@@ -1,6 +1,6 @@
 import {describe, expect, it} from 'bun:test'
 
-import {OPENBAO_GID, OPENBAO_UID, VAULT_DATA_DIRS, VAULT_VOLUME_MOUNT} from './src/host'
+import {OPENBAO_GID, OPENBAO_UID, VAULT_DATA_DIRS, VAULT_MARKER_DIR, VAULT_VOLUME_MOUNT} from './src/host'
 
 // Reads the real compose file and the configs beside it. Image tags and digests are Renovate-managed, so these
 // tests assert their format and never copy a value.
@@ -109,6 +109,7 @@ describe('vault docker compose: only service data lives on the volume', () => {
         VAULT_DATA_DIRS.dex.path,
         VAULT_DATA_DIRS.caddyData.path,
         VAULT_DATA_DIRS.caddyConfig.path,
+        VAULT_MARKER_DIR,
       ].toSorted(),
     )
     for (const mount of volumeBinds) {
@@ -116,6 +117,17 @@ describe('vault docker compose: only service data lives on the volume', () => {
       // A missing volume must stop the container, not let it write the store onto the root disk.
       expect(mount.createHostPath, mount.source).toBe(false)
     }
+  })
+
+  it('mounts the marker directory into Caddy only, read-only, where the Caddyfile serves it from', () => {
+    const markerMounts = ['openbao', 'dex', 'caddy'].flatMap(name =>
+      mounts(name)
+        .filter(mount => mount.source === VAULT_MARKER_DIR)
+        .map(mount => ({name, ...mount})),
+    )
+
+    expect(markerMounts).toHaveLength(1)
+    expect(markerMounts[0]).toMatchObject({name: 'caddy', target: '/srv/marker', readOnly: true})
   })
 
   it('uses no named volume and declares no top-level volumes', () => {

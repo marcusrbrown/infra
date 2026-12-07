@@ -125,6 +125,14 @@ services:
         target: /config
         bind:
           create_host_path: false
+      # The snapshot freshness marker, served at /snapshot-marker. A directory, not the file: the timer replaces the file
+      # by rename, which a single-file bind mount would not follow.
+      - type: bind
+        source: /mnt/vault/marker
+        target: /srv/marker
+        read_only: true
+        bind:
+          create_host_path: false
     networks:
       default:
         # OpenBao validates Dex's issuer URL (https://<vault-host>/dex) from inside the compose network. The alias

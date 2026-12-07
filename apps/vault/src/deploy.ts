@@ -9,15 +9,18 @@
 //   1. validate every input, before any SSH
 //   2. verify the volume is mounted and carries the sentinel, and that every data directory has its owner and mode.
 //      A missing volume stops the run: nothing is written to the host
-//   3. write the compose file, the three service configs and the `.env` (the secrets travel over stdin only)
-//   4. recreate Dex first when its config is newer than the running container (a crash-looping Dex fails the health
+//   3. install the Raft snapshot timer: the snapshot and marker directories, the script and the two units, and enable
+//      the timer. The directories come first because Caddy mounts the marker directory
+//   4. write the compose file, the three service configs and the `.env` (the secrets travel over stdin only)
+//   5. recreate Dex first when its config is newer than the running container (a crash-looping Dex fails the health
 //      wait of a plain start), then start OpenBao and Dex (`docker compose up -d`, no edge profile), then read the store
 //      state on the loopback. An OpenBao config change is NOT applied: a restart seals the store, so the deploy says
 //      so and leaves the restart to the operator
-//   5. start Caddy (the `edge` profile) only when the store is proven initialised, and recreate it if its config
+//   6. start Caddy (the `edge` profile) only when the store is proven initialised, and recreate it if its config
 //      changed. When the store is uninitialised, or its state cannot be read, a Caddy that already runs is stopped and
 //      removed and the deploy proves nothing publishes 443 (`stopEdge`); a state that cannot be read then fails the run
-//   6. prune unused images (a failure only warns), read the state again, and check the public route answers as OpenBao
+//   7. prune unused images (a failure only warns), read the state again under the same guard as step 5, and check the
+//      public route answers as OpenBao
 //
 // A restart of OpenBao (an image bump changes its compose definition) leaves the store sealed. The deploy reports it
 // and succeeds: unsealing needs the operator's share, which the deploy never holds.
@@ -27,7 +30,8 @@
 // Rules this file keeps:
 //   - a secret travels over SSH stdin only; the ssh argv and the ssh child's environment carry none
 //   - the inputs are exactly `VAULT_DEPLOY_SECRETS` and `VAULT_DEPLOY_VARS`; a conventions test compares them with the
-//     workflow. No root token, snapshot token or cloud API token is ever read
+//     workflow. No root token, snapshot token or cloud API token is ever read: the timer's token is installed by
+//     `infra vault snapshot-token`, never by the deploy
 //   - host keys are checked (`StrictHostKeyChecking=yes`) against the pinned `.github/known_hosts`
 //   - a remote probe prints a sentinel and needs exit 0 plus a recognised sentinel; anything else fails closed
 
@@ -43,6 +47,7 @@ import {materializeIdentityFile} from '@marcusrbrown/infra-shared/server/droplet
 import {validateVaultHost} from './host'
 import {readStackSecrets} from './inputs'
 import {makeControlDir, runStep, withRemote} from './remote'
+import {installSnapshotTimer} from './snapshot'
 import {
   composeUp,
   configPending,
@@ -221,6 +226,23 @@ async function stopEdgeOrWarn(exec: RemoteExec, log: DeployDeps['log']): Promise
 }
 
 /**
+ * Reads the store state, and keeps the edge down whenever the state does not prove an initialised store: a read that
+ * fails stops it before the error propagates, and `uninitialized` stops it before the state is returned. Every read of
+ * the state in this file goes through here, so the first check and the last apply the same policy.
+ */
+async function readStateGuardingEdge(exec: RemoteExec, log: DeployDeps['log']): Promise<StoreState> {
+  let state: StoreState
+  try {
+    state = await probeStoreState(exec)
+  } catch (error) {
+    await stopEdgeOrWarn(exec, log)
+    throw error
+  }
+  if (state === 'uninitialized') await stopEdge(exec)
+  return state
+}
+
+/**
  * Deploys the store stack. Inputs are validated before any SSH argv exists; then the shared connection and the steps in
  * the file header run in order.
  */
@@ -238,6 +260,9 @@ export async function deploy(options: {env?: EnvLike; deps?: Partial<DeployDeps>
       log('Checking the volume')
       await verifyVolume(exec)
       await verifyDataDirs(exec)
+
+      log('Installing the snapshot timer')
+      await installSnapshotTimer(exec, APP_ROOT)
 
       log('Writing the stack files')
       await syncStack(exec, loadStackFiles(APP_ROOT, inputs))
@@ -257,13 +282,7 @@ export async function deploy(options: {env?: EnvLike; deps?: Partial<DeployDeps>
       // Caddy is the only public service. A start without the `edge` profile does not stop one that already runs, so
       // whenever the store is not proven initialised, the edge is stopped and removed here: the unauthenticated init
       // endpoint must never sit behind a public route.
-      let state: StoreState
-      try {
-        state = await probeStoreState(exec)
-      } catch (error) {
-        await stopEdgeOrWarn(exec, log)
-        throw error
-      }
+      let state = await readStateGuardingEdge(exec, log)
       const edgeStarted = state !== 'uninitialized'
       if (edgeStarted) {
         log('Starting Caddy (the edge profile)')
@@ -273,7 +292,6 @@ export async function deploy(options: {env?: EnvLike; deps?: Partial<DeployDeps>
           await composeUp(exec, {edge: true, recreate: 'caddy'})
         }
       } else {
-        await stopEdge(exec)
         log('The store is not initialised: Caddy is down. Run provisioning to initialise it before 443 opens.')
       }
 
@@ -291,7 +309,12 @@ echo VAULT_PRUNED`,
         log(`Image prune failed (non-fatal): ${error instanceof Error ? error.message : String(error)}`)
       }
 
-      state = await probeStoreState(exec)
+      state = await readStateGuardingEdge(exec, log)
+      if (edgeStarted && state === 'uninitialized') {
+        throw new Error(
+          'The store reports uninitialised after Caddy started. The edge was stopped and nothing publishes 443. Do not reopen it until the store is understood: check the volume and the data directories.',
+        )
+      }
       return {state, edgeStarted, openbaoConfigPending} satisfies DeployResult
     },
   )

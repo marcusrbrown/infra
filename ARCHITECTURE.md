@@ -48,12 +48,14 @@ Role → path. Reference symbols and files; no line numbers (they rot).
 | Traces health reporter | `apps/traces/src/health-report.ts` |
 | Traces CLI command group | `packages/cli/src/commands/traces/` (`status.ts`, `deploy.ts`, `logs.ts`, `open.ts`, `ingest.ts`, `sender.ts`, `index.ts` → `registerTracesCommands`) |
 | Traces monitor and snapshot automation | `.github/workflows/traces-monitor.yaml`, `.github/workflows/traces-backup.yaml`, `packages/cli/scripts/traces-monitor.ts`, `packages/cli/scripts/traces-backup.ts` |
+| Volume snapshot backup engine | `packages/cli/scripts/volume-backup.ts` (`createVolumeBackup(profile)`), bound to the trace stack by `traces-backup.ts` and to the secret store by `vault-backup.ts` / `.github/workflows/vault-backup.yaml` |
 | Trace privacy page | `apps/docs/src/content/docs/trace-privacy.md` |
 | Vault stack | `apps/vault/docker-compose.yaml` (OpenBao, Dex and Caddy; Caddy in the `edge` profile), `apps/vault/config/` (`openbao.hcl`, `dex.yaml`, `Caddyfile`, `policies/`, `roles/`) |
 | Vault provisioning | `apps/vault/server/provision.ts` (droplet, volume, cloud firewall, host hardening, init, 443 gate) |
 | Vault deploy and configuration | `apps/vault/src/deploy.ts`, `apps/vault/src/configure.ts`, `apps/vault/src/host.ts` |
+| Vault Raft snapshot timer | `apps/vault/config/vault-raft-snapshot.{service,timer}`, `apps/vault/src/snapshot.ts` (the rendered script, the marker, the install step the deploy runs); `vault snapshot-token` installs the timer's token |
 | Vault CLI command group | `packages/cli/src/commands/vault/` (`status.ts`, `deploy.ts`, `unseal.ts`, `configure.ts`, `index.ts` → `registerVaultCommands`) |
-| Vault public status probe | `packages/cli/src/status/public-probes.ts` (`probeVault`: seal state from `sys/seal-status`, no token; snapshot freshness marker behind a switch), `packages/cli/src/commands/vault/status.ts` (`classifySealResponse`) |
+| Vault public status probe | `packages/cli/src/status/public-probes.ts` (`probeVault`: seal state from `sys/seal-status`, no token; snapshot freshness marker, on by `VAULT_SNAPSHOT_MARKER_ENABLED`), `packages/cli/src/commands/vault/status.ts` (`classifySealResponse`) |
 | Vault snapshot freshness marker contract | `packages/shared/status/vault-snapshot-marker.ts` (`VAULT_SNAPSHOT_MARKER_PATH`, `VAULT_SNAPSHOT_MAX_AGE_MS`, `VAULT_SNAPSHOT_MARKER_ENABLED`, `classifySnapshotMarker`) |
 | Agent AWS provisioner (operator-run, no deploy) | `apps/agent/server/provision.ts` (IAM + S3 convergence, readback verification, handoff manifest, `--teardown`) |
 | Agent action key layout | `apps/agent/src/key-layout.ts` (S3 session/coordination-lock paths the Action uses, independent of the Action version) |

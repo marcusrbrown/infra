@@ -7,6 +7,8 @@ import {
   VAULT_APP_DIR,
   VAULT_DATA_DIRS,
   VAULT_DEFAULT_HOST,
+  VAULT_MARKER_DATA_DIR,
+  VAULT_MARKER_DIR,
   VAULT_SENTINEL_PATH,
   VAULT_VOLUME_MOUNT,
 } from './host'
@@ -65,6 +67,11 @@ describe('host layout', () => {
   it('owns the OpenBao directories by the id its image runs as', () => {
     expect(VAULT_DATA_DIRS.openbaoFile).toMatchObject({uid: OPENBAO_UID, gid: OPENBAO_GID})
     expect(VAULT_DATA_DIRS.openbaoAudit).toMatchObject({uid: OPENBAO_UID, gid: OPENBAO_GID})
+  })
+
+  it('describes the marker directory once: root-owned, world-readable, on the volume', () => {
+    expect(VAULT_MARKER_DATA_DIR).toEqual({path: VAULT_MARKER_DIR, uid: 0, gid: 0, mode: '0755'})
+    expect(VAULT_MARKER_DIR.startsWith(`${VAULT_VOLUME_MOUNT}/`)).toBe(true)
   })
 
   it('keeps the audit trail and the store data on separate directories, owner-only', () => {

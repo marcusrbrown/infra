@@ -1,3 +1,4 @@
+import {VAULT_SNAPSHOT_MARKER_PATH} from '@marcusrbrown/infra-shared/status/vault-snapshot-marker'
 import {describe, expect, it} from 'bun:test'
 
 // The three service configs. Each assertion pins a finding of the sign-in proof of concept
@@ -144,6 +145,28 @@ describe('Caddyfile', () => {
     expect(deny).toBeGreaterThan(-1)
     expect(deny).toBeLessThan(caddy.indexOf('handle /v1/*'))
     expect(deny).toBeLessThan(caddy.indexOf('handle /dex/*'))
+    expect(deny).toBeLessThan(caddy.indexOf('reverse_proxy'))
+  })
+
+  it('serves the snapshot marker at /snapshot-marker, read-only, for GET and HEAD, from the mounted marker directory', async () => {
+    const caddy = stripComments(await read('Caddyfile'))
+    expect(caddy).toMatch(/@marker \{\s*path \/snapshot-marker\s*method GET HEAD\s*\}/)
+    const block = /handle @marker \{([^}]*)\}/.exec(caddy)?.[1] ?? ''
+    expect(block).toContain('root * /srv/marker')
+    expect(block).toContain('file_server')
+    expect(block).toContain('header Cache-Control "no-store"')
+    // A directory listing would expose the directory.
+    expect(block).not.toContain('browse')
+    // Only the marker route reads the file system.
+    expect(caddy.match(/file_server/g)).toHaveLength(1)
+    expect(VAULT_SNAPSHOT_MARKER_PATH).toBe('/snapshot-marker')
+  })
+
+  it('keeps the init refusal first, ahead of the marker route and every proxy', async () => {
+    const caddy = stripComments(await read('Caddyfile'))
+    const deny = caddy.indexOf('handle @init')
+    expect(deny).toBeGreaterThan(-1)
+    expect(deny).toBeLessThan(caddy.indexOf('handle @marker'))
     expect(deny).toBeLessThan(caddy.indexOf('reverse_proxy'))
   })
 

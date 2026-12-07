@@ -1,0 +1,15 @@
+[Unit]
+Description=Write an OpenBao Raft snapshot to the volume, then refresh its freshness marker
+After=docker.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+# Rendered from apps/vault/src/snapshot.ts and installed by the deploy.
+ExecStart=/opt/vault/raft-snapshot
+TimeoutStartSec=10min
+Restart=no
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes

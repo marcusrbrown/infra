@@ -71,6 +71,8 @@ function fakeHost(options: HostOptions = {}) {
         : ok('VAULT_VOLUME_OK\n')
     }
     if (script.includes('# vault-step:verify-dirs')) return ok('VAULT_DIRS_OK\n')
+    if (script.includes('# vault-step:snapshot-dirs')) return ok('VAULT_SNAPSHOT_DIRS_OK\n')
+    if (script.includes('# vault-step:snapshot-timer')) return ok('VAULT_SNAPSHOT_TIMER_ACTIVE\n')
     const file = /# vault-step:file:(\S+)/.exec(script)?.[1]
     if (file !== undefined) {
       const name = [...stale].find(candidate => file.endsWith(candidate))
@@ -279,6 +281,11 @@ describe('deploy: order and gates', () => {
     expect(steps(h.calls)).toEqual([
       'verify-volume',
       'verify-dirs',
+      'snapshot-dirs',
+      'file:/opt/vault/raft-snapshot',
+      'file:/etc/systemd/system/vault-raft-snapshot.service',
+      'file:/etc/systemd/system/vault-raft-snapshot.timer',
+      'snapshot-timer',
       'file:/opt/vault/docker-compose.yaml',
       'file:/opt/vault/config/openbao.hcl',
       'file:/opt/vault/config/dex.yaml',
@@ -317,7 +324,8 @@ describe('deploy: order and gates', () => {
       'system prune',
       'rm -rf',
       'mkfs',
-      'raft',
+      'operator raft',
+      'storage/raft',
     ]) {
       expect(everything, forbidden).not.toContain(forbidden)
     }
@@ -417,6 +425,45 @@ describe('deploy: the store state decides what is public', () => {
       return inner(argv, options)
     }
     await expect(deploy({env: ENV, deps: {...h.deps, run}})).rejects.toThrow('unrecognised store state')
+    expect(h.isCaddyRunning()).toBe(false)
+  })
+
+  it('stops Caddy when the final read of the store state fails after Caddy started, then fails the deploy', async () => {
+    const h = harness({states: ['sealed', 'sealed'], caddyRunning: true})
+    const inner = h.deps.run
+    if (inner === undefined) throw new Error('no runner')
+    let reads = 0
+    const run: typeof inner = async (argv, options) => {
+      if (String(argv.at(-1)).includes('# vault-step:store-state')) {
+        reads += 1
+        if (reads === 2) return {exitCode: 1, stdout: '', stderr: 'connection refused'}
+      }
+      return inner(argv, options)
+    }
+    await expect(deploy({env: ENV, deps: {...h.deps, run}})).rejects.toThrow('read the store state failed')
+
+    const order = steps(h.calls)
+    expect(reads).toBe(2)
+    expect(order.lastIndexOf('edge-stop')).toBeGreaterThan(order.lastIndexOf('store-state'))
+    expect(h.isCaddyRunning()).toBe(false)
+  })
+
+  it('stops Caddy and fails when the final read says the store is uninitialised after Caddy started', async () => {
+    const h = harness({states: ['sealed', 'uninitialized'], caddyRunning: true})
+    await expect(deploy({env: ENV, deps: h.deps})).rejects.toThrow('uninitialised after Caddy started')
+
+    const order = steps(h.calls)
+    expect(order.lastIndexOf('edge-stop')).toBeGreaterThan(order.lastIndexOf('store-state'))
+    expect(h.isCaddyRunning()).toBe(false)
+    // No public request: the route is down.
+    expect(h.fetched).toEqual([])
+  })
+
+  it('applies one guard to both reads: an uninitialised store that never had an edge is not an error', async () => {
+    const h = harness({states: ['uninitialized', 'uninitialized'], caddyRunning: false})
+    const result = await deploy({env: ENV, deps: h.deps})
+
+    expect(result).toMatchObject({state: 'uninitialized', edgeStarted: false})
     expect(h.isCaddyRunning()).toBe(false)
   })
 

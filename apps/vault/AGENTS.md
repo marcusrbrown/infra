@@ -10,7 +10,7 @@ The secret store at `vault.fro.bot`: OpenBao (the store), Dex (GitHub sign-in) a
 | OpenBao config | `config/openbao.hcl` | Raft, declarative `audit` file device, `max_lease_ttl = "8760h"`, `disable_mlock` |
 | Dex config | `config/dex.yaml` | One GitHub connector, one static client (`openbao`), approval screen always on, sessions off |
 | Caddy config | `config/Caddyfile` | Serves `/dex/*` and `/v1/*` only; every other path is 404 |
-| Provision droplet | `server/provision.ts` | Droplet, volume, cloud firewall, DNS preflight, host hardening, pinned host keys, init |
+| Provision droplet | `server/provision.ts` | Droplet, volume, cloud firewall, DNS preflight, host hardening, pinned host keys, init; restore mode with `VAULT_RESTORE_UUID` |
 | Deploy script | `src/deploy.ts` | Volume check, stack files, compose up, Caddy only after init. Exports the deploy input lists |
 | Host validator and layout | `src/host.ts` | `validateVaultHost`, the data directories, uids, names |
 | Remote runner | `src/remote.ts` | One multiplexed SSH session, sentinel-checked steps, managed files |
@@ -56,6 +56,10 @@ Steps:
 
 The share and the root token go to the terminal only: never to a log, a file, a redirected stdout or a child process. Do not run provisioning with its output redirected. The store is left sealed.
 
+`VAULT_RESTORE_UUID` (optional, the volume's filesystem UUID from the offline kit) turns provisioning into restore mode. The volume must already exist (it is never created or formatted). Order: the droplet; the volume, which must exist, with no other vault-family volume attached to the droplet (the cloud listing is checked before the attach, because a snapshot clone shares the original's UUID and a droplet that still carries the original could mount it); the firewall, which must show `vault-fw` among those attached with no attached firewall admitting 443 (an empty listing is a refusal; all before any SSH); DNS, host-key confirmation and hardening; then on the host exactly one vault volume device, and the volume ext4 with exactly that UUID, or nothing is mounted. Then a refusal if `/mnt/vault` is mounted from another device, the mount, a check that the device behind `/mnt/vault` resolves (`readlink -f`) to the selected volume's `by-id` device, then the sentinel, sentinel, data directories, stack files, edge removal, OpenBao alone, and the store state: a store that is not initialised is stopped and refused. Dex starts last. It never runs init, never shows a kit, never adds a 443 rule and never starts Caddy; it ends by naming the runbook's next step. A set-but-empty or malformed value stops provisioning before any cloud call, and so does a `VAULT_DATA_VOLUME` other than `vault-data` without `VAULT_RESTORE_UUID`: a non-default volume name only makes sense for a restore. See `docs/runbooks/vault.md`, Restore.
+
+`VAULT_DATA_VOLUME` (optional, default `vault-data`) names the volume provisioning attaches: `vault-data`, or `vault-data-<lower-case words>` for a restore that keeps the original for rollback (it needs `VAULT_RESTORE_UUID` too, and provisioning refuses it without). The name is checked before any cloud call. The filesystem label stays `vault-data`. The volume backup selects the volume of that name family that is attached to the `vault` droplet, so it follows the override. The deploy takes no volume name: it checks the mount point and the sentinel.
+
 Provisioning reads the three Dex and OIDC secrets through the same reader as the deploy (`src/inputs.ts`) before it creates anything, so a value the deploy would refuse stops provisioning first.
 
 After provisioning, commit the updated `.github/known_hosts` and copy it byte-identical to `packages/cli/src/resources/known_hosts`. The vault host did not exist when this unit was written, so neither file carries a vault entry yet, and a CI deploy fails closed until they do.
@@ -66,11 +70,12 @@ After provisioning, commit the updated `.github/known_hosts` and copy it byte-id
 
 1. Validate every input before any SSH argv exists.
 2. Verify the volume is mounted and carries the sentinel, and that every data directory has its owner and mode. A missing volume stops the run.
-3. Write the compose file, the three service configs and the `.env`, each with its bytes, mode and owner (root). A file with the right bytes and the wrong mode or owner is rewritten. The secrets travel over SSH stdin only.
-4. `docker compose up -d` for OpenBao and Dex, then read the store state on the loopback.
-5. Recreate Dex (and Caddy when it runs) if its config file is newer than the running container. This is read from the host on every run (file mtime against the container's start time), not from what this run wrote, so a retry after a failed run still applies it. An OpenBao config change is not applied: a restart seals the store, so the deploy warns on every run until OpenBao has restarted, and leaves the restart to the operator.
-6. Start Caddy only when the store is initialised.
-7. Prune unused images (a failure only warns), read the state again, and check the public route answers as OpenBao.
+3. Install the Raft snapshot timer: create `/mnt/vault/snapshots` (0700) and `/mnt/vault/marker` (0755), install the rendered `/opt/vault/raft-snapshot` (0700) and `vault-raft-snapshot.{service,timer}` (0644) with their owner and mode enforced, and enable the timer. The marker directory exists before Caddy starts, because Caddy mounts it read-only and a missing source stops it.
+4. Write the compose file, the three service configs and the `.env`, each with its bytes, mode and owner (root). A file with the right bytes and the wrong mode or owner is rewritten. The secrets travel over SSH stdin only.
+5. `docker compose up -d` for OpenBao and Dex, then read the store state on the loopback.
+6. Recreate Dex (and Caddy when it runs) if its config file is newer than the running container. This is read from the host on every run (file mtime against the container's start time), not from what this run wrote, so a retry after a failed run still applies it. An OpenBao config change is not applied: a restart seals the store, so the deploy warns on every run until OpenBao has restarted, and leaves the restart to the operator.
+7. Start Caddy only when the store is initialised.
+8. Prune unused images (a failure only warns), read the state again, and check the public route answers as OpenBao. Both reads of the state share one guard: a read that fails, or says uninitialised, stops Caddy first, and an uninitialised store after Caddy started fails the deploy.
 
 Compose and prune run under a remote `timeout` (300s and 120s), and the deploy job has `timeout-minutes: 30`, the same as `deploy-dashboard`.
 
@@ -100,6 +105,7 @@ Never passed to the deploy: the root token, the unseal share, a snapshot token a
 | --- | --- |
 | `bunx @marcusrbrown/infra vault status` | Reachability, sealed or unsealed, and whether the audit device writes. Public HTTPS, no token. MCP-exposed |
 | `bunx @marcusrbrown/infra vault unseal` | Sends the unseal share over HTTPS. Reads it at a hidden prompt (or stdin with no terminal). CLI-only |
+| `bunx @marcusrbrown/infra vault snapshot-token [--address IP]` | Issues the snapshot-only token the host timer reads, installs it over SSH stdin (`/opt/vault/snapshot-token`, root, 0600), proves it on the host, revokes the token it replaces once the install is confirmed, then runs one snapshot (a failed run exits nonzero, with the new token installed). A lost install response is settled by a read-back of the installed accessor; when that fails too, nothing is revoked. 360 days, not renewable. `--address` is the connect address only. CLI-only |
 | `bunx @marcusrbrown/infra vault deploy` | Triggers the Deploy Vault workflow (default) or runs `src/deploy.ts` with `--local`. CLI-only |
 | `bun packages/cli/src/cli.ts vault configure --root` | **Checkout only** (the published package does not ship `apps/vault`; elsewhere it fails with "vault configure runs from a marcusrbrown/infra checkout"). First run: reads the init root token at a hidden prompt, applies `config/`, enrols the operator's TOTP (seed shown once, terminal only). It does NOT revoke the root token. Later runs take the operator session (`infra login`, Touch ID on each run). CLI-only |
 | `… vault configure --revoke-root` | Reads the root token at a hidden prompt, revokes it (`revoke-self`) and confirms a 403. Does nothing else. Run it once `infra login` works with the TOTP code. CLI-only |
@@ -109,7 +115,7 @@ Never passed to the deploy: the root token, the unseal share, a snapshot token a
 
 ## ANTI-PATTERNS
 
-- **Never relocate Docker's data root onto the volume**, and never bind-mount anything else from it. A restore needs the engine state on the root disk.
+- **Never relocate Docker's data root onto the volume**, and never bind-mount anything else from it. The one addition to the service data directories is the marker directory, mounted read-only into Caddy. A restore needs the engine state on the root disk.
 - **Never open 443 or start Caddy before init**, and never trust a store this run did not initialise. Rebuild instead.
 - **Never write a share, a root token or a `.env` value to a log, a file or argv.** The kit text goes to the operator's terminal only. Secrets go over SSH stdin.
 - **Never pass the root token, the unseal share, a snapshot token or the account-wide DigitalOcean token to the deploy.**

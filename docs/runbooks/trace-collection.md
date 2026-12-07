@@ -782,7 +782,7 @@ A client that sends HTTP Basic auth (the Langfuse CLI does) works too. Set its b
 - **What it snapshots.** The one volume named `traces-data` or `traces-data-*` that is attached to the droplet named `traces`. After a restore that is the `traces-data-restore-*` volume. Zero or several matches is a failure, never a guess.
 - **Snapshot names.** `traces-<yyyymmdd>-<hhmm>` (UTC) with the tag `traces-backup`. A manual pre-upgrade snapshot is named `traces-pre-<label>`. Only a daily snapshot counts as "the newest", so a manual one cannot hide a broken daily job.
 - **Retention.** Snapshots older than 8 days are deleted, oldest first, at most 10 per run, and only after the newest daily snapshot is no more than 36 hours old. A broken backup never erases history. A snapshot with any other name is never touched: delete it by hand.
-- **The job.** It holds the repository secret `TRACES_SNAPSHOT_DO_TOKEN` (scoped to volume and snapshot actions) and declares no Environment, so it never waits for a reviewer. While `TRACES_DOMAIN` is unset it exits green; once the variable is set, a missing token fails the run.
+- **The job.** It holds the repository secret `TRACES_SNAPSHOT_DO_TOKEN` (scoped to exactly `droplet:read`, `block_storage:read`, `block_storage_snapshot:create`, `block_storage_snapshot:delete`, `snapshot:read`, `tag:create` and `tag:read`: it lists the droplets first to find the attached volume, so it needs `droplet:read` as well as the volume and snapshot scopes) and declares no Environment, so it never waits for a reviewer. While `TRACES_DOMAIN` is unset it exits green; once the variable is set, a missing token fails the run.
 
 ### Dispatch a backup by hand
 
@@ -801,7 +801,7 @@ One issue labelled `traces-backup-failure`, titled "Trace data backup is failing
 | Reason | Do |
 | --- | --- |
 | `snapshot-token-missing` | set the repository secret `TRACES_SNAPSHOT_DO_TOKEN` |
-| `do-api:<stage>:http-401` or `http-403` | the token is invalid or lacks a scope for that stage (`list-droplets`, `list-volumes`, `create-snapshot`, `list-snapshots`, `delete-snapshot`) |
+| `do-api:<stage>:http-401` or `http-403` | the token is invalid or lacks the scope for that stage (`list-droplets`: `droplet:read`; `list-volumes`: `block_storage:read`; `create-snapshot`: `block_storage_snapshot:create` and `tag:create`; `list-snapshots`: `snapshot:read` and `tag:read`; `delete-snapshot`: `block_storage_snapshot:delete`) |
 | `do-api:<stage>:timeout`, `:network`, `:http-5xx`, `:malformed:*` | transient API trouble: dispatch a backup by hand |
 | `do-api:create-snapshot:http-429` | DigitalOcean refused the snapshot, usually because another snapshot of the volume was taken minutes before. List the snapshots and volumes as in [Dispatch a backup by hand](#dispatch-a-backup-by-hand). If a recent daily snapshot has the attached volume as its `ResourceId`, nothing is missing: close the issue with a note. Otherwise leave it open and dispatch again later |
 | `droplet-not-found`, `droplet-ambiguous` | no droplet, or more than one, is named `traces` |

@@ -3,7 +3,7 @@ import type {FetchFn} from './status'
 import {describe, expect, it} from 'bun:test'
 
 import {createCapturedCtx, MockProcessExit} from '../../lib/mcp-ctx-fixture'
-import {classifySealResponse, readVaultStatus, vaultStatusAction} from './status'
+import {classifySealResponse, readSnapshotAge, readVaultStatus, vaultStatusAction} from './status'
 
 const ORIGIN = 'https://vault.example.test'
 
@@ -11,9 +11,18 @@ function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {status})
 }
 
+function text(body: string, status = 200): Response {
+  return new Response(body, {status})
+}
+
+const NOW = new Date('2026-12-06T12:00:00.000Z')
+const hoursAgo = (hours: number): string =>
+  new Date(NOW.getTime() - hours * 3_600_000).toISOString().replace('.000Z', 'Z')
+
 interface Route {
   seal?: () => Response | Promise<Response>
   mounts?: () => Response | Promise<Response>
+  marker?: () => Response | Promise<Response>
 }
 
 function fetcher(routes: Route): {fetch: FetchFn; requests: {url: string; method: string; auth: string | null}[]} {
@@ -29,6 +38,7 @@ function fetcher(routes: Route): {fetch: FetchFn; requests: {url: string; method
       return (routes.seal ?? (() => json({initialized: true, sealed: false})))()
     if (target.endsWith('/v1/sys/mounts'))
       return (routes.mounts ?? (() => json({errors: ['permission denied']}, 403)))()
+    if (target.endsWith('/snapshot-marker')) return (routes.marker ?? (() => text(`${hoursAgo(3)}\n`)))()
     throw new Error(`unexpected request: ${target}`)
   }
   return {fetch, requests}
@@ -146,7 +156,7 @@ async function run(routes: Route, options: {json?: boolean} = {}, env: Record<st
   const {ctx, captured} = createCapturedCtx()
   let exit: number | null = null
   try {
-    await vaultStatusAction(options, ctx, {env, fetch: fetcher(routes).fetch})
+    await vaultStatusAction(options, ctx, {env, fetch: fetcher(routes).fetch, now: () => NOW})
   } catch (error) {
     if (error instanceof MockProcessExit) exit = error.code
     else throw error
@@ -195,11 +205,21 @@ describe('vaultStatusAction', () => {
 
   it('emits one JSON object with --json, and exits 1 when the store is not usable', async () => {
     const good = await run({}, {json: true})
-    expect(JSON.parse(good.text)).toEqual({ok: true, state: 'unsealed', audit: 'writable'})
+    expect(JSON.parse(good.text)).toEqual({
+      ok: true,
+      state: 'unsealed',
+      audit: 'writable',
+      snapshot: {state: 'fresh', at: hoursAgo(3), ageHours: 3},
+    })
     expect(good.exit).toBeNull()
 
     const sealed = await run({seal: () => json({initialized: true, sealed: true})}, {json: true})
-    expect(JSON.parse(sealed.text)).toEqual({ok: false, state: 'sealed', audit: 'not-checked'})
+    expect(JSON.parse(sealed.text)).toEqual({
+      ok: false,
+      state: 'sealed',
+      audit: 'not-checked',
+      snapshot: {state: 'fresh', at: hoursAgo(3), ageHours: 3},
+    })
     expect(sealed.exit).toBe(1)
   })
 
@@ -228,11 +248,104 @@ describe('vaultStatusAction', () => {
     const {ctx} = createCapturedCtx()
     await vaultStatusAction({}, ctx, {
       env: {VAULT_HOST: 'vault.example.test'},
+      now: () => NOW,
       fetch: async url => {
         seen.push(String(url))
+        if (String(url).endsWith('snapshot-marker')) return text(`${hoursAgo(1)}\n`)
         return String(url).endsWith('seal-status') ? json({initialized: true, sealed: false}) : json({}, 403)
       },
     })
-    expect(seen.every(url => url.startsWith('https://vault.example.test/v1/sys/'))).toBe(true)
+    expect(seen.every(url => url.startsWith('https://vault.example.test/'))).toBe(true)
+    expect(seen.filter(url => !url.includes('/v1/sys/'))).toEqual(['https://vault.example.test/snapshot-marker'])
+  })
+})
+
+describe('readSnapshotAge', () => {
+  const read = (marker: () => Response | Promise<Response>) =>
+    readSnapshotAge(ORIGIN, {fetch: fetcher({marker}).fetch, now: () => NOW})
+
+  it('reports a fresh marker with its timestamp and age in whole hours', async () => {
+    expect(await read(() => text(`${hoursAgo(5)}\n`))).toEqual({state: 'fresh', at: hoursAgo(5), ageHours: 5})
+  })
+
+  it('reports a marker older than 36 hours as stale, with the age', async () => {
+    expect(await read(() => text(`${hoursAgo(40)}\n`))).toEqual({state: 'stale', at: hoursAgo(40), ageHours: 40})
+    expect((await read(() => text(`${hoursAgo(35)}\n`))).state).toBe('fresh')
+  })
+
+  it('reports a 404 as a missing marker', async () => {
+    expect(await read(() => text('not found', 404))).toEqual({state: 'missing'})
+  })
+
+  it('reports anything else as unreadable: another status, a body that is not one timestamp, or no answer', async () => {
+    for (const marker of [
+      () => text('', 500),
+      () => text('<html>nope</html>'),
+      () => text(`${hoursAgo(1)}\nextra`),
+      () => text(hoursAgo(-2)),
+      () => {
+        throw new Error('down')
+      },
+    ]) {
+      expect((await read(marker)).state).toBe('unreadable')
+    }
+  })
+
+  it('reads over plain GET with no credential, at the shared marker path', async () => {
+    const routes = fetcher({})
+    await readSnapshotAge(ORIGIN, {fetch: routes.fetch, now: () => NOW})
+
+    expect(routes.requests).toEqual([{url: `${ORIGIN}/snapshot-marker`, method: 'GET', auth: null}])
+  })
+})
+
+describe('vaultStatusAction: the snapshot age', () => {
+  it('shows the age of the last snapshot, while the store is sealed too', async () => {
+    const {text: out} = await run({
+      seal: () => json({initialized: true, sealed: true}),
+      marker: () => text(`${hoursAgo(7)}\n`),
+    })
+
+    expect(out).toContain('Store: sealed')
+    expect(out).toContain(`Snapshot: fresh, 7 h old (${hoursAgo(7)})`)
+  })
+
+  it('names a stale marker, says what to check, and exits 1 even though the store is usable', async () => {
+    const {text: out, errors, exit} = await run({marker: () => text(`${hoursAgo(50)}\n`)})
+
+    expect(out).toContain(`Snapshot: STALE, 50 h old (${hoursAgo(50)})`)
+    expect(errors).toContain('vault-raft-snapshot')
+    expect(errors).toContain('infra vault snapshot-token')
+    expect(out).toContain('Status: DEGRADED')
+    expect(exit).toBe(1)
+  })
+
+  it('names a missing marker, and exits 1', async () => {
+    const {text: out, errors, exit} = await run({marker: () => text('missing', 404)})
+
+    expect(out).toContain('Snapshot: missing')
+    expect(errors).toContain('no snapshot has succeeded')
+    expect(exit).toBe(1)
+  })
+
+  it('names an unreadable marker, and exits 1', async () => {
+    const {text: out, exit} = await run({marker: () => text('garbage')})
+
+    expect(out).toContain('Snapshot: unreadable')
+    expect(exit).toBe(1)
+  })
+
+  it('puts the snapshot in the JSON object, with ok false when it is stale or missing', async () => {
+    const stale = await run({marker: () => text(`${hoursAgo(50)}\n`)}, {json: true})
+    expect(JSON.parse(stale.text)).toMatchObject({
+      ok: false,
+      state: 'unsealed',
+      snapshot: {state: 'stale', at: hoursAgo(50), ageHours: 50},
+    })
+    expect(stale.exit).toBe(1)
+
+    const missing = await run({marker: () => text('missing', 404)}, {json: true})
+    expect(JSON.parse(missing.text)).toMatchObject({ok: false, snapshot: {state: 'missing'}})
+    expect(missing.exit).toBe(1)
   })
 })

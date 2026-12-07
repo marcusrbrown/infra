@@ -281,8 +281,8 @@ Commands:
     --json                                       Output one JSON object, {langfuse, grafana}: each is placeholder, installed, pending-old-revocation or missing.
     --key [key]                                  Environment variable name holding the SSH host. Falls back to TRACES_HOST, then traces.fro.bot.
 
-  vault status                                   Show whether the secret store is reachable, sealed or unsealed, and whether its audit device writes. Reads over public HTTPS and needs no token.
-    --json                                       Output one JSON object with ok, state and audit.
+  vault status                                   Show whether the secret store is reachable, sealed or unsealed, whether its audit device writes, and how old its last Raft snapshot is (from the public freshness marker, also while sealed). Reads over public HTTPS and needs no token.
+    --json                                       Output one JSON object with ok, state, audit and snapshot.
 
   vault deploy                                   Deploy the secret store stack. Default mode triggers the GitHub Deploy Vault workflow, while --local runs apps/vault/src/deploy.ts directly with Bun.
     --local                                      Run local deployment with Bun using apps/vault/src/deploy.ts instead of triggering GitHub Actions. (default: false)
@@ -295,6 +295,9 @@ Commands:
     --reenrol                                    With --root: destroy the operator's TOTP secret, then generate a new one and show the seed once. For a first run whose seed never arrived. (default: false)
     --rotate-oidc-secret                         Write the OIDC client secret (VAULT_OIDC_CLIENT_SECRET, required with this flag) again even if nothing else changed. OpenBao cannot read it back, so a rotated secret needs this. (default: false)
     --dry-run                                    Print what would run, with input names and no values, and ask for nothing. (default: false)
+
+  vault snapshot-token                           Issue the snapshot-only token the vault host's Raft snapshot timer reads, install it on the host over SSH stdin (root, 0600), prove it there, revoke the token it replaces once the install is confirmed, and run one snapshot (a failed run exits nonzero, with the new token installed). Needs the operator session (Touch ID). The token lives on the host only and is never printed. It lasts 360 days and is not renewable: reissue before then, and after every restore or revoke-all.
+    --address [address]                          Connect to this IPv4 address or DNS name instead of the name VAULT_HOST resolves to. Host keys are still checked against the pinned name.
 
   status                                         Show status of all deployments
     --json                                       Output a schema-versioned JSON envelope: schemaVersion, generatedAt, and one entry per app with typed observations (id, kind, result, observedAt, source) and facts. The gateway workspace memory status is in facts.workspace.

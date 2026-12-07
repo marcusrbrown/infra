@@ -4,7 +4,7 @@
 // the probes of the volume and of the store. Every probe prints a sentinel; a caller needs exit 0 AND a recognised last
 // line, and anything else fails closed.
 
-import type {VaultService} from './host'
+import type {DataDir, VaultService} from './host'
 import type {ManagedFile, RemoteExec} from './remote'
 import {readFileSync} from 'node:fs'
 import {join} from 'node:path'
@@ -13,6 +13,7 @@ import {
   VAULT_APP_DIR,
   VAULT_DATA_DIRS,
   VAULT_LOOPBACK_URL,
+  VAULT_MARKER_DATA_DIR,
   VAULT_SENTINEL_CONTENT,
   VAULT_SENTINEL_PATH,
   VAULT_VOLUME_MOUNT,
@@ -94,6 +95,8 @@ export interface ComposeUpOptions {
   edge: boolean
   /** Recreate this one service, without its dependencies. Never OpenBao: a restart seals the store. */
   recreate?: Exclude<VaultService, 'openbao'>
+  /** Start this one service and nothing it depends on. A restore starts OpenBao alone to read the store first. */
+  only?: Exclude<VaultService, 'caddy'>
 }
 
 /**
@@ -103,13 +106,18 @@ export interface ComposeUpOptions {
 export async function composeUp(exec: RemoteExec, options: ComposeUpOptions): Promise<void> {
   const profile = options.edge ? `--profile ${EDGE_PROFILE} ` : ''
   const recreate = options.recreate === undefined ? '' : ` --force-recreate --no-deps ${options.recreate}`
+  const only = options.only === undefined ? '' : ` --no-deps ${options.only}`
   await runStep(
     exec,
-    options.recreate === undefined ? 'start the stack' : `recreate ${options.recreate}`,
+    options.recreate === undefined
+      ? options.only === undefined
+        ? 'start the stack'
+        : `start ${options.only}`
+      : `recreate ${options.recreate}`,
     `set -eu
 # vault-step:compose-up
 cd ${safePath(VAULT_APP_DIR)}
-timeout ${COMPOSE_DEADLINE_SECONDS} docker compose ${profile}up -d ${COMPOSE_WAIT}${recreate}
+timeout ${COMPOSE_DEADLINE_SECONDS} docker compose ${profile}up -d ${COMPOSE_WAIT}${recreate}${only}
 echo VAULT_COMPOSE_UP`,
     ['VAULT_COMPOSE_UP'],
   )
@@ -167,6 +175,24 @@ docker compose --profile ${EDGE_PROFILE} rm -sf caddy
 if [ -n "$(docker ps -q --filter publish=443)" ]; then echo VAULT_EDGE_STILL_UP; exit 1; fi
 echo VAULT_EDGE_DOWN`,
     ['VAULT_EDGE_DOWN'],
+  )
+}
+
+/**
+ * Stops OpenBao and Dex and proves nothing in the stack is running. A restore uses it when the store it started is not
+ * the one it expected, so nothing keeps answering on the host.
+ */
+export async function stopServices(exec: RemoteExec): Promise<void> {
+  await runStep(
+    exec,
+    'stop the services',
+    `set -eu
+# vault-step:services-stop
+cd ${safePath(VAULT_APP_DIR)}
+docker compose --profile ${EDGE_PROFILE} stop
+if [ -n "$(docker compose --profile ${EDGE_PROFILE} ps -q --status running)" ]; then echo VAULT_SERVICES_STILL_UP; exit 1; fi
+echo VAULT_SERVICES_STOPPED`,
+    ['VAULT_SERVICES_STOPPED'],
   )
 }
 
@@ -233,11 +259,13 @@ if [ "$(cat ${file})" = ${VAULT_SENTINEL_CONTENT} ]; then echo VAULT_VOLUME_OK; 
 }
 
 const DIRECTORIES = Object.values(VAULT_DATA_DIRS)
+/** What provisioning creates: the service directories and the marker directory Caddy bind-mounts. */
+const CREATED_DIRECTORIES: readonly DataDir[] = [...DIRECTORIES, VAULT_MARKER_DATA_DIR]
 
 /** Creates the data directories with their owner and mode: root-owned parents first, then each service directory. */
 export function dataDirsScript(): string {
   const mount = safePath(VAULT_VOLUME_MOUNT)
-  const parents = [...new Set(DIRECTORIES.map(dir => dir.path.slice(0, dir.path.lastIndexOf('/'))))].filter(
+  const parents = [...new Set(CREATED_DIRECTORIES.map(dir => dir.path.slice(0, dir.path.lastIndexOf('/'))))].filter(
     parent => parent !== VAULT_VOLUME_MOUNT,
   )
   return `set -eu
@@ -245,7 +273,7 @@ export function dataDirsScript(): string {
 if ! mountpoint -q ${mount}; then echo VAULT_NOT_MOUNTED; exit 1; fi
 grep -qx ${VAULT_SENTINEL_CONTENT} ${safePath(VAULT_SENTINEL_PATH)}
 ${parents.map(parent => `install -d -m 0700 -o 0 -g 0 ${safePath(parent)}`).join('\n')}
-${DIRECTORIES.map(dir => `install -d -m ${dir.mode} -o ${dir.uid} -g ${dir.gid} ${safePath(dir.path)}`).join('\n')}
+${CREATED_DIRECTORIES.map(dir => `install -d -m ${dir.mode} -o ${dir.uid} -g ${dir.gid} ${safePath(dir.path)}`).join('\n')}
 echo VAULT_DIRS_OK`
 }
 

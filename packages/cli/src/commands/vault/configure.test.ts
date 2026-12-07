@@ -183,6 +183,20 @@ describe('vaultConfigureAction --root: the first run', () => {
     })
   })
 
+  it('hands a secret given to the one command (not a .env) to the --reenrol child through its environment, never argv', async () => {
+    const {deps, spawned} = makeDeps({
+      env: {PATH: '/usr/bin', HOME: '/home/op', VAULT_OIDC_CLIENT_SECRET: OIDC_SECRET, UNRELATED_KIT_VALUE: 'kept-out'},
+    })
+    await vaultConfigureAction(options({root: true, reenrol: true}), deps)
+
+    const [child] = spawned
+    expect(child?.command.slice(0, 3)).toEqual([process.execPath, '--env-file=/dev/null', SCRIPT])
+    expect(child?.command).toContain('--reenrol')
+    expect(child?.command.join(' ')).not.toContain(OIDC_SECRET)
+    expect(child?.env?.VAULT_OIDC_CLIENT_SECRET).toBe(OIDC_SECRET)
+    expect(child?.env).not.toHaveProperty('UNRELATED_KIT_VALUE')
+  })
+
   it('prints nothing that carries the token or the OIDC client secret', async () => {
     const {deps, lines} = makeDeps()
     await vaultConfigureAction(options({root: true}), deps)

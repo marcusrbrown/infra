@@ -20,11 +20,11 @@ export const VAULT_SNAPSHOT_MAX_AGE_MS = 36 * 60 * 60_000
 const MAX_FUTURE_SKEW_MS = 5 * 60_000
 
 /**
- * The marker probe's switch. Off until the timer and the Caddy route exist (the snapshot-timer unit), so the probe
- * never reads a path that is not served yet and the status pages never alert on it. Turning it on adds the
- * `snapshot-freshness` observation everywhere it is declared: nothing else changes.
+ * The marker probe's switch. On: the snapshot timer and the Caddy route exist. Turning it off removes the
+ * `snapshot-freshness` observation everywhere it is declared, so the status pages stop reading a path that is not
+ * served: nothing else changes.
  */
-export const VAULT_SNAPSHOT_MARKER_ENABLED = false as boolean
+export const VAULT_SNAPSHOT_MARKER_ENABLED = true as boolean
 
 export type SnapshotMarkerVerdict =
   {status: 'fresh'; at: string} | {status: 'stale'; at: string} | {status: 'invalid'; at?: undefined}

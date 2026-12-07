@@ -26,6 +26,12 @@
  * never initialise a store behind a public route. The offline kit goes to a terminal only (the sink is opened before
  * init), so a run with output redirected to a file or a pipe stops before it initialises anything.
  *
+ * Restore mode (`VAULT_RESTORE_UUID` set, from the offline kit) replaces steps 4 and 5: the volume must already exist and
+ * is never created or formatted. After the host keys are confirmed, the volume's filesystem UUID is read and must match
+ * before anything is mounted or started. Only OpenBao starts, and a store that is not initialised is stopped and refused.
+ * Nothing is initialised, no kit is shown, 443 is never added, Caddy never starts, and a firewall that already admits 443
+ * stops the run before any SSH.
+ *
  * The 443 gate is the cloud firewall plus the `edge` compose profile. UFW cannot hold it: Docker-published ports
  * bypass UFW, and Caddy cannot get a certificate while 443 is closed (PoC findings 12 and A7).
  *
@@ -34,7 +40,7 @@
 
 import type {WaitForSshOptions} from '@marcusrbrown/infra-shared/server/droplet-helpers'
 import type {ManagedFile, RemoteDeps, RemoteExec, Runner, RunResult} from '../src/remote'
-import type {StackInputs} from '../src/stack'
+import type {StackInputs, StoreState} from '../src/stack'
 
 import {closeSync, openSync, readFileSync, writeSync} from 'node:fs'
 import {resolve} from 'node:path'
@@ -62,7 +68,14 @@ import {
   VAULT_VOLUME_MOUNT,
   VAULT_VOLUME_NAME,
 } from '../src/host'
-import {readDataVolumeName, readStackSecrets, validateDataVolumeName, validateStackSecrets} from '../src/inputs'
+import {
+  readDataVolumeName,
+  readRestoreUuid,
+  readStackSecrets,
+  validateDataVolumeName,
+  validateRestoreUuid,
+  validateStackSecrets,
+} from '../src/inputs'
 import {
   applyManagedFile,
   bashCommand,
@@ -72,7 +85,16 @@ import {
   safePath,
   withRemote,
 } from '../src/remote'
-import {composeUp, createDataDirs, loadStackFiles, probeStoreState, stopEdge, syncStack} from '../src/stack'
+import {
+  composeUp,
+  createDataDirs,
+  loadStackFiles,
+  probeStoreState,
+  stopEdge,
+  stopServices,
+  syncStack,
+  verifyVolume,
+} from '../src/stack'
 
 export const DROPLET_IMAGE = 'docker-20-04'
 /** Peak OpenBao RSS in the proof of concept was 136 MiB, and the whole stack stayed under 25% of 2 GiB. */
@@ -807,6 +829,91 @@ export async function setupVolume(exec: RemoteExec, volumeName: string): Promise
   return {formatted, changed}
 }
 
+// ─── Restore mode ─────────────────────────────────────────────────────────────
+
+/**
+ * Runs with `dev` set. Requires an ext4 filesystem whose UUID is the expected one, and nothing else: a blank device, any
+ * other filesystem, an unreadable or empty UUID and a different UUID each stop with their own sentinel. It never formats.
+ */
+export function restoreCheckScript(uuid: string): string {
+  return `${SIGNATURE_PROBE}
+if [ -z "$fs" ]; then echo VAULT_FS_NONE; exit 1; fi
+if [ "$fs" != ext4 ]; then echo VAULT_FS_OTHER; exit 1; fi
+found=$(blkid -p -o value -s UUID "$dev") || { echo VAULT_UUID_UNREADABLE; exit 1; }
+if [ -z "$found" ]; then echo VAULT_UUID_UNREADABLE; exit 1; fi
+if [ "$found" = ${validateRestoreUuid(uuid)} ]; then echo VAULT_UUID_MATCH; else echo VAULT_UUID_MISMATCH; exit 1; fi`
+}
+
+export function restoreProbeScript(device: string, uuid: string): string {
+  return `set -eu
+# vault-step:restore-probe
+dev=${safePath(device)}
+for i in $(seq 1 30); do if [ -b "$dev" ]; then break; fi; sleep 2; done
+if [ ! -b "$dev" ]; then echo VAULT_DEVICE_MISSING; exit 1; fi
+${restoreCheckScript(uuid)}`
+}
+
+const RESTORE_REFUSALS: Record<string, string> = {
+  VAULT_UUID_MISMATCH:
+    "the volume's filesystem UUID is not VAULT_RESTORE_UUID, so it is not the volume this restore expects",
+  VAULT_UUID_UNREADABLE: "the volume's filesystem UUID could not be read",
+  VAULT_FS_NONE: 'the volume has no filesystem (it is blank); a restore never formats a volume',
+  VAULT_FS_OTHER: 'the volume holds a filesystem other than ext4',
+  VAULT_DEVICE_MISSING: 'the volume device did not appear on the host',
+  VAULT_FS_AMBIGUOUS: 'the volume has an ambiguous filesystem signature',
+  VAULT_DEVICE_UNREADABLE: 'the volume device could not be read',
+  VAULT_BLKID_FAILED: 'blkid failed on the volume',
+}
+
+/** Proves the attached volume is the one the kit names, before anything on it is mounted or started. Fails closed. */
+async function verifyRestoreVolume(exec: RemoteExec, device: string, uuid: string): Promise<void> {
+  const result = await exec(bashCommand(restoreProbeScript(device, uuid)))
+  const last = nonEmptyLines(result.stdout).at(-1)
+  if (result.exitCode === 0 && last === 'VAULT_UUID_MATCH') return
+  const reason =
+    (last === undefined ? undefined : RESTORE_REFUSALS[last]) ??
+    `the host's answer did not prove the volume (exit ${result.exitCode})`
+  throw new Error(`Restore refused: ${reason}. Nothing was mounted or started.`)
+}
+
+/**
+ * Brings a restored store up on the host and stops: the volume is proved first, only OpenBao starts, and a store that
+ * is not initialised is stopped and refused. It never formats, never initialises, never starts Caddy.
+ */
+async function provisionRestored(
+  exec: RemoteExec,
+  options: {host: string; input: ProvisionInput; volumeName: string; restoreUuid: string; log: ProvisionDeps['log']},
+): Promise<void> {
+  const {host, input, volumeName, restoreUuid, log} = options
+  log('Restore mode: proving the volume before anything starts')
+  await verifyRestoreVolume(exec, volumeDevicePath(volumeName), restoreUuid)
+  await runStep(exec, 'mount volume', mountScript(volumeDevicePath(volumeName)), MOUNT_SENTINELS)
+  await verifyVolume(exec)
+  await createDataDirs(exec)
+  await checkDocker(exec)
+
+  log('Writing the stack and starting OpenBao')
+  await syncStack(exec, loadStackFiles(APP_ROOT, {host, ...input.stack}))
+  await stopEdge(exec)
+  await composeUp(exec, {edge: false, only: 'openbao'})
+
+  let state: StoreState
+  try {
+    state = await probeStoreState(exec)
+  } catch (error) {
+    await stopServices(exec)
+    throw error
+  }
+  if (state === 'uninitialized') {
+    await stopServices(exec)
+    throw new Error(
+      'Restore refused: the store on this volume is not initialised, so this is not a restored store. The services were stopped; 443 stays closed and nothing was initialised.',
+    )
+  }
+  await composeUp(exec, {edge: false})
+  log(`OpenBao and Dex are up (the store is ${state}). Caddy is down and 443 is closed.`)
+}
+
 // ─── Docker ───────────────────────────────────────────────────────────────────
 
 /** The droplet image ships Docker and the compose plugin. Docker's state stays on the root disk: nothing is moved. */
@@ -948,6 +1055,11 @@ export interface ProvisionInput {
   remoteUser: string
   /** The DigitalOcean volume to attach: `vault-data`, or a `vault-data-*` name when a restore keeps the original. */
   volumeName: string
+  /**
+   * The filesystem UUID the kit records for the volume. When set, provisioning restores: it attaches an existing volume,
+   * proves its UUID before anything starts, never formats or initialises, and never opens 443 or starts Caddy.
+   */
+  restoreUuid: string | undefined
   /** The Dex and OIDC secrets the stack's `.env` carries. The host name is `host`. */
   stack: Omit<StackInputs, 'host'>
 }
@@ -957,6 +1069,7 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
   // Before any cloud call: the secrets go into the host `.env`, and a value the deploy would refuse must stop here.
   validateStackSecrets(input.stack)
   const volumeName = validateDataVolumeName(input.volumeName)
+  const restoreUuid = input.restoreUuid === undefined ? undefined : validateRestoreUuid(input.restoreUuid)
   const host = validateVaultHost(input.host)
   const {run, log} = deps
 
@@ -986,6 +1099,11 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
   const dropletId = await getDropletId(run)
 
   let volume = (await listVolumes(run)).find(row => row.name === volumeName)
+  if (!volume && restoreUuid !== undefined) {
+    throw new Error(
+      `Restore refused: volume "${volumeName}" does not exist. Create it from the snapshot first (the runbook's Restore, step 1); a restore never creates a blank volume.`,
+    )
+  }
   if (!volume) {
     await doctl(run, ['compute', 'volume', 'create', volumeName, '--region', DROPLET_REGION, '--size', VOLUME_SIZE])
     const rows = await pollVolumeListing(run, deps, listing => listing.some(row => row.name === volumeName))
@@ -1000,6 +1118,11 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
   }
 
   const firewallId = await ensureFirewall(run, dropletId, log)
+  if (restoreUuid !== undefined && (await ingressAdmitted(run, dropletId))) {
+    throw new Error(
+      `Restore refused: a firewall attached to the droplet admits ${INGRESS_PORT}. A restore never opens it and does not start while it is open: remove the rule and read the firewall back (the runbook's Restore, step 1), then run provisioning again.`,
+    )
+  }
 
   const dropletIp = await getDropletIp(run, deps)
   await requireDns(host, dropletIp, deps)
@@ -1027,6 +1150,11 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
 
       log('Hardening the host (swap, core dumps, SSH passwords, journal, audit rotation)')
       const hardened = await applyHardening(exec)
+
+      if (restoreUuid !== undefined) {
+        await provisionRestored(exec, {host, input, volumeName, restoreUuid, log})
+        return
+      }
 
       log('Preparing the volume and the data directories')
       const volumeResult = await setupVolume(exec, volumeName)
@@ -1071,7 +1199,27 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
     },
   )
 
+  if (restoreUuid !== undefined) {
+    printRestoreMessage({dropletIp, volumeName, log})
+    return
+  }
   printOperatorSetupMessage({dropletIp, host, firewallId, volumeName, log})
+}
+
+/** The end of a restore: what is up, what is closed, and the runbook step that comes next. */
+export function printRestoreMessage(args: {
+  dropletIp: string
+  volumeName: string
+  log: (message: string) => void
+}): void {
+  const {dropletIp, volumeName, log} = args
+  log('\n\u001B[1;32m✓\u001B[0m Restore provisioning finished\n')
+  log(`Droplet IP: ${dropletIp}`)
+  log(`Volume: ${volumeName}, filesystem UUID checked against VAULT_RESTORE_UUID before anything started`)
+  log('OpenBao and Dex are up. Caddy is down, 443 is closed, nothing was initialised and no kit was shown.')
+  log(
+    '\nNext: docs/runbooks/vault.md, Restore, step 3 (deploy from the checkout with `bun run deploy:vault`, then open the access path). Commit the updated .github/known_hosts only if the host key changed on purpose.',
+  )
 }
 
 export function printOperatorSetupMessage(args: {
@@ -1109,6 +1257,7 @@ export function buildProvisionInput(env: Partial<Record<string, string>>): Provi
     sshKeyName: env.VAULT_SSH_KEY_NAME ?? DEFAULT_SSH_KEY_NAME,
     remoteUser: env.REMOTE_USER ?? 'root',
     volumeName: readDataVolumeName(env),
+    restoreUuid: readRestoreUuid(env),
     stack: readStackSecrets(env),
   }
 }

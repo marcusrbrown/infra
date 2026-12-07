@@ -1,6 +1,6 @@
 import {describe, expect, it} from 'bun:test'
 
-import {readOidcClientSecret, readStackSecrets, validateStackSecrets} from './inputs'
+import {readOidcClientSecret, readRestoreUuid, readStackSecrets, validateStackSecrets} from './inputs'
 
 const GOOD = {
   VAULT_DEX_GITHUB_CLIENT_ID: 'Iv1.testclientid0001',
@@ -96,6 +96,35 @@ describe('readOidcClientSecret', () => {
       const text = message(() => readOidcClientSecret({VAULT_OIDC_CLIENT_SECRET: bad}))
       expect(text, bad).toContain('VAULT_OIDC_CLIENT_SECRET')
       expect(text, bad).not.toContain(bad)
+    }
+  })
+})
+
+describe('readRestoreUuid', () => {
+  const UUID = '0f8c1d2e-4b5a-4c6d-8e7f-0123456789ab'
+
+  it('is undefined when unset or blank: not a restore', () => {
+    expect(readRestoreUuid({})).toBeUndefined()
+    expect(readRestoreUuid({VAULT_RESTORE_UUID: ' \n'})).toBeUndefined()
+  })
+
+  it('returns a filesystem UUID trimmed and lower-cased, as blkid prints it', () => {
+    expect(readRestoreUuid({VAULT_RESTORE_UUID: `  ${UUID.toUpperCase()}\n`})).toBe(UUID)
+  })
+
+  it('refuses anything else, naming the input and never its value', () => {
+    for (const bad of [
+      'not-a-uuid',
+      UUID.slice(1),
+      `${UUID}0`,
+      `${UUID}\nextra`,
+      UUID.replaceAll('-', ''),
+      'zzzzzzzz-4b5a-4c6d-8e7f-0123456789ab',
+      `$(touch /tmp/x)${UUID}`,
+    ]) {
+      const text = message(() => readRestoreUuid({VAULT_RESTORE_UUID: bad}))
+      expect(text, JSON.stringify(bad)).toContain('VAULT_RESTORE_UUID')
+      expect(text, JSON.stringify(bad)).not.toContain(bad.trim().slice(0, 12))
     }
   })
 })

@@ -90,3 +90,24 @@ export function readDataVolumeName(env: EnvLike): string {
   const value = env.VAULT_DATA_VOLUME?.trim() ?? ''
   return value === '' ? VAULT_VOLUME_NAME : validateDataVolumeName(value)
 }
+
+/** A filesystem UUID as `blkid` prints it: 8-4-4-4-12 hex digits. */
+const FS_UUID_RE = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/
+
+/**
+ * `VAULT_RESTORE_UUID`, the filesystem UUID of the volume a restore expects, from the offline kit. Unset or blank is
+ * `undefined`: not a restore. A set value is trimmed and lower-cased; one that is not a UUID throws, naming the input
+ * and never the value.
+ */
+export function readRestoreUuid(env: EnvLike): string | undefined {
+  const value = env.VAULT_RESTORE_UUID?.trim().toLowerCase() ?? ''
+  if (value === '') return undefined
+  return validateRestoreUuid(value)
+}
+
+export function validateRestoreUuid(value: string): string {
+  if (!FS_UUID_RE.test(value)) {
+    throw new Error('VAULT_RESTORE_UUID must be a filesystem UUID (8-4-4-4-12 hex digits, as blkid prints it)')
+  }
+  return value
+}

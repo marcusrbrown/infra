@@ -147,9 +147,9 @@ Run every command from the checkout (the repository root). Provisioning writes t
 infra() { bun --env-file=/dev/null packages/cli/src/cli.ts "$@"; }
 ```
 
-Do not run `bun run provision:vault` before step 1 has proved the new volume and closed 443. Provisioning formats a device that has no filesystem signature at all and initialises a store on it: a blank volume looks like a fresh install.
+Do not run `bun run provision:vault` before step 1 has proved the new volume and closed 443, and never run it for a restore without `VAULT_RESTORE_UUID`. Without that variable provisioning formats a device that has no filesystem signature at all and initialises a store on it: a blank volume looks like a fresh install. With it, provisioning refuses a blank volume, never formats, never initialises and never opens 443.
 
-Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's host key in the agent. Provisioning reads the other inputs from the checkout's `.env`; while the store is being restored, set them from the kit.
+Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's host key in the agent. The volume's filesystem UUID (the last item of the kit's snapshot locations) goes in `VAULT_RESTORE_UUID` in step 2. Provisioning reads the other inputs from the checkout's `.env`; while the store is being restored, set them from the kit.
 
 1. **Pick the snapshot, make the volume, and close 443.**
 
@@ -160,7 +160,7 @@ Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's
    export VAULT_DATA_VOLUME=vault-data-restore-$(date -u +%Y%m%d)
    ```
 
-   If the restore is interrupted and resumed later, set `RESTORE_START` to the original time and `VAULT_DATA_VOLUME` to the name already in use.
+   If the restore is interrupted and resumed later, set `RESTORE_START` to the original time and `VAULT_DATA_VOLUME` to the name already in use. Provisioning needs both `VAULT_DATA_VOLUME` and `VAULT_RESTORE_UUID` (step 2) in the shell.
 
    Look the snapshot up by name. An empty `--snapshot` silently creates a blank volume, so the volume is created only when the check passes:
 
@@ -187,7 +187,7 @@ Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's
 
    A blank volume shows neither `ext4` nor the label. Do not continue past a `REFUSED`.
 
-   Then remove the 443 inbound rule from `vault-fw` and read the rules back. This matters because provisioning treats an initialised store with 443 open as already provisioned and starts Caddy at once, before any check in step 2. With 443 closed, an initialised store ends provisioning in a refusal, which is the end this restore wants (step 2). If `vault-fw` does not exist, provisioning creates it with 22 only: skip to step 2.
+   Then remove the 443 inbound rule from `vault-fw` and read the rules back. Restore-mode provisioning also refuses, before any SSH, when an attached firewall admits 443; this manual step keeps the rule closed first and shows you the read-back. Without restore mode, an initialised store with 443 open counts as already provisioned and Caddy starts at once. If `vault-fw` does not exist, provisioning creates it with 22 only: skip to step 2.
 
    ```bash
    FW_ID=$(doctl compute firewall list --format ID,Name --no-header | awk '$2 == "vault-fw" {print $1}')
@@ -202,15 +202,23 @@ Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's
 2. **Provision the host on the restored volume.**
 
    - Point the `vault.fro.bot` A record at the new droplet (provisioning's DNS preflight stops until it resolves).
-   - Run `bun run provision:vault` with `VAULT_DATA_VOLUME` still exported. It creates the droplet, attaches the volume, pins the host keys (stop at the fingerprint prompt and compare each with the DigitalOcean console), hardens the host, mounts the volume by UUID (it does not format a device with a signature), verifies the sentinel, creates the data directories, starts OpenBao and Dex without Caddy, and reads the store state. The restored store is initialised and 443 is closed, so it ends by refusing: `The store is already initialised, but 443 is closed ... nothing was changed.` That refusal is the expected end here. Caddy is not running and nothing public is open.
-   - **Verify the filesystem UUID** against the value recorded in the kit, before step 3 starts Caddy and before step 6 opens 443:
+   - Set the kit's filesystem UUID for the volume and run provisioning in restore mode:
+
+     ```bash
+     export VAULT_RESTORE_UUID=<filesystem UUID from the kit>
+     bun run provision:vault
+     ```
+
+     `VAULT_RESTORE_UUID` is what makes this a restore. Provisioning then attaches the existing `VAULT_DATA_VOLUME` volume (it never creates one), creates the droplet, pins the host keys (stop at the fingerprint prompt and compare each with the DigitalOcean console) and hardens the host. Before it mounts anything or starts a container it reads the volume's filesystem and UUID and refuses unless the volume is ext4 with exactly that UUID: a blank volume, another filesystem, an unreadable UUID or a different UUID stops the run with nothing mounted. It then mounts the volume by UUID, verifies the sentinel, creates the data directories, starts OpenBao alone and reads the store state. A store that is not initialised is stopped and refused: restore mode never runs init, never shows a kit, never adds a 443 rule and never starts Caddy. It also refuses before any SSH when an attached firewall admits 443. It ends with `Restore provisioning finished` and the next step. Without `VAULT_RESTORE_UUID`, provisioning is the first-install flow and formats and initialises a blank volume: never run it without the variable during a restore.
+
+   - **Cross-check the filesystem UUID** against the kit if you want a second look: provisioning has already refused a mismatch, so this only confirms the value you typed.
 
      ```bash
      export VAULT_ADDR_IP=<droplet-ip>
      vault_ssh 'findmnt -n -o UUID --mountpoint /mnt/vault'
      ```
 
-     A different UUID means the wrong volume: stop. `vault_ssh 'cd /opt/vault && docker compose down'`, and go back to step 1. Provisioning has already started OpenBao and Dex on the loopback by this point, and nothing else (no Caddy, no 443). The volume's type and label were already checked in step 1, before provisioning.
+     A different UUID means `VAULT_RESTORE_UUID` was not the kit's: stop. `vault_ssh 'cd /opt/vault && docker compose down'`, and go back to step 1. The volume's type and label were checked in step 1, and its UUID by provisioning, before step 3 starts Caddy and before step 6 opens 443.
 
    Commit the updated `.github/known_hosts` only when the host key changed on purpose (a new droplet has new host keys).
 
@@ -300,7 +308,7 @@ Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's
 
 ### Interrupted restore
 
-A restored store is never rebuilt on a failure: the volume holds the store. Provisioning is safe to run again only while all of these hold:
+A restored store is never rebuilt on a failure: the volume holds the store. Provisioning with `VAULT_RESTORE_UUID` and `VAULT_DATA_VOLUME` set is safe to run again only while all of these hold:
 
 - one droplet is named `vault`, and it is the one this restore made;
 - the volume named by `VAULT_DATA_VOLUME` shows `ext4` and the label `vault-data`, and is either unattached or attached to that droplet;

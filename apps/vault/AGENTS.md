@@ -10,7 +10,7 @@ The secret store at `vault.fro.bot`: OpenBao (the store), Dex (GitHub sign-in) a
 | OpenBao config | `config/openbao.hcl` | Raft, declarative `audit` file device, `max_lease_ttl = "8760h"`, `disable_mlock` |
 | Dex config | `config/dex.yaml` | One GitHub connector, one static client (`openbao`), approval screen always on, sessions off |
 | Caddy config | `config/Caddyfile` | Serves `/dex/*` and `/v1/*` only; every other path is 404 |
-| Provision droplet | `server/provision.ts` | Droplet, volume, cloud firewall, DNS preflight, host hardening, pinned host keys, init |
+| Provision droplet | `server/provision.ts` | Droplet, volume, cloud firewall, DNS preflight, host hardening, pinned host keys, init; restore mode with `VAULT_RESTORE_UUID` |
 | Deploy script | `src/deploy.ts` | Volume check, stack files, compose up, Caddy only after init. Exports the deploy input lists |
 | Host validator and layout | `src/host.ts` | `validateVaultHost`, the data directories, uids, names |
 | Remote runner | `src/remote.ts` | One multiplexed SSH session, sentinel-checked steps, managed files |
@@ -55,6 +55,8 @@ Steps:
 5. If the store is uninitialised: prove 443 is closed, run `bao operator init` (one share, threshold one) over loopback SSH, print the share and the root token once to the operator's terminal (stdout when stdin and stdout are both terminals, otherwise `/dev/tty`; with neither, provisioning stops before init), open 443, start Caddy. If anything about init is unexpected (a failed exit, a second share, no root token), 443 stays closed and the answer is to rebuild.
 
 The share and the root token go to the terminal only: never to a log, a file, a redirected stdout or a child process. Do not run provisioning with its output redirected. The store is left sealed.
+
+`VAULT_RESTORE_UUID` (optional, the volume's filesystem UUID from the offline kit) turns provisioning into restore mode. The volume must already exist (it is never created or formatted). Order: the droplet and volume attach, the firewall (refused before any SSH when an attached firewall admits 443), DNS, host-key confirmation and hardening; then the volume is read on the host and must be ext4 with exactly that UUID, or nothing is mounted. Then mount, sentinel, data directories, stack files, edge removal, OpenBao alone, and the store state: a store that is not initialised is stopped and refused. Dex starts last. It never runs init, never shows a kit, never adds a 443 rule and never starts Caddy; it ends by naming the runbook's next step. A malformed value stops provisioning before any cloud call. See `docs/runbooks/vault.md`, Restore.
 
 `VAULT_DATA_VOLUME` (optional, default `vault-data`) names the volume provisioning attaches: `vault-data`, or `vault-data-<lower-case words>` for a restore that keeps the original for rollback. The name is checked before any cloud call. The filesystem label stays `vault-data`. The volume backup selects the volume of that name family that is attached to the `vault` droplet, so it follows the override. The deploy takes no volume name: it checks the mount point and the sentinel.
 

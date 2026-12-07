@@ -19,6 +19,7 @@ import {
   parseInboundRules,
   parseInitOutput,
   parseProvisionArgs,
+  restoreCheckScript,
   rulePortsCover,
   runProvision,
   SIGNATURE_PROBE,
@@ -59,6 +60,8 @@ interface WorldOptions {
   firewallIgnoresOpen?: boolean
   /** A remove-rules that the read-back does not show. */
   firewallIgnoresClose?: boolean
+  /** What the restore probe reports about the attached volume. Default: its UUID matches. */
+  restoreProbe?: 'match' | 'mismatch' | 'unreadable' | 'blank' | 'garbage'
 }
 
 function world(options: WorldOptions = {}) {
@@ -151,6 +154,22 @@ function world(options: WorldOptions = {}) {
       state.edgeRunning = false
       return ok('VAULT_EDGE_DOWN\n')
     }
+    if (script.includes('# vault-step:restore-probe')) {
+      switch (options.restoreProbe ?? 'match') {
+        case 'mismatch':
+          return {exitCode: 1, stdout: 'VAULT_UUID_MISMATCH\n', stderr: ''}
+        case 'unreadable':
+          return {exitCode: 1, stdout: 'VAULT_UUID_UNREADABLE\n', stderr: ''}
+        case 'blank':
+          return {exitCode: 1, stdout: 'VAULT_FS_NONE\n', stderr: ''}
+        case 'garbage':
+          return ok('something else\n')
+        default:
+          return ok('VAULT_UUID_MATCH\n')
+      }
+    }
+    if (script.includes('# vault-step:verify-volume')) return ok('VAULT_VOLUME_OK\n')
+    if (script.includes('# vault-step:services-stop')) return ok('VAULT_SERVICES_STOPPED\n')
     if (script.includes('# vault-step:mkfs')) return ok('VAULT_MKFS_DONE\n')
     if (script.includes('# vault-step:mount')) return ok('VAULT_MOUNT_DONE\n')
     if (script.includes('# vault-step:sentinel')) return ok('VAULT_SENTINEL_CREATED\n')
@@ -246,6 +265,7 @@ const INPUT: ProvisionInput = {
   sshKeyName: 'fro-bot-vault',
   remoteUser: 'root',
   volumeName: 'vault-data',
+  restoreUuid: undefined,
   stack: {githubClientId: 'Iv1.testclientid0001', githubClientSecret: GITHUB_SECRET, oidcClientSecret: OIDC_SECRET},
 }
 
@@ -430,6 +450,220 @@ describe('the data volume name (VAULT_DATA_VOLUME)', () => {
     const w = world({volumeName: RESTORE})
     await runProvision({...INPUT, volumeName: RESTORE}, w.deps)
     expect(w.logs.join('\n')).toContain(`Volume: ${RESTORE}`)
+  })
+})
+
+describe('restore mode (VAULT_RESTORE_UUID)', () => {
+  const UUID = '0f8c1d2e-4b5a-4c6d-8e7f-0123456789ab'
+  const RESTORE = 'vault-data-restore-20261206'
+  const restoreInput: ProvisionInput = {...INPUT, volumeName: RESTORE, restoreUuid: UUID}
+  const restored = (options: WorldOptions = {}) =>
+    world({droplet: 'exists', volume: 'free', volumeName: RESTORE, firewall: 'ssh-only', state: 'sealed', ...options})
+  const scripts = (w: ReturnType<typeof world>): string[] => w.calls.map(call => String(call.argv.at(-1)))
+  const ran = (w: ReturnType<typeof world>, step: string): boolean =>
+    scripts(w).some(script => script.includes(`# vault-step:${step}`))
+  const doctlCalls = (w: ReturnType<typeof world>, verb: string): boolean =>
+    w.calls.some(call => call.label.startsWith(`doctl ${verb}`))
+  /** Nothing a restore must never do happened. */
+  function expectNeverInitialisedOrOpened(w: ReturnType<typeof world>): void {
+    expect(ran(w, 'init')).toBe(false)
+    expect(ran(w, 'mkfs')).toBe(false)
+    expect(doctlCalls(w, 'compute firewall add-rules')).toBe(false)
+    expect(doctlCalls(w, 'compute volume create')).toBe(false)
+    expect(w.revealed).toEqual([])
+    expect(w.events).not.toContain('open-reveal-sink')
+    expect(scripts(w).some(script => /--profile edge up/.test(script))).toBe(false)
+  }
+
+  it('reads the UUID, the filesystem and the sentinel before any container starts, with the device of the named volume', async () => {
+    const w = restored()
+    await runProvision(restoreInput, w.deps)
+
+    const probe = scripts(w).find(script => script.includes('# vault-step:restore-probe')) ?? ''
+    expect(probe).toContain(`/dev/disk/by-id/scsi-0DO_Volume_${RESTORE}`)
+    expect(probe).toContain(UUID)
+    const order = labels(w)
+    expect(order.indexOf('ssh restore-probe')).toBeLessThan(order.indexOf('ssh mount'))
+    expect(order.indexOf('ssh mount')).toBeLessThan(order.indexOf('ssh verify-volume'))
+    expect(order.indexOf('ssh verify-volume')).toBeLessThan(order.indexOf('ssh compose-up'))
+    expect(ran(w, 'fs-probe')).toBe(false)
+    expect(ran(w, 'sentinel')).toBe(false)
+  })
+
+  it('refuses a UUID mismatch before it starts anything, and opens nothing', async () => {
+    const w = restored({restoreProbe: 'mismatch'})
+    await expect(runProvision(restoreInput, w.deps)).rejects.toThrow(/UUID.*VAULT_RESTORE_UUID/s)
+
+    expect(ran(w, 'compose-up')).toBe(false)
+    expect(ran(w, 'mount')).toBe(false)
+    expect(ran(w, 'store-state')).toBe(false)
+    expectNeverInitialisedOrOpened(w)
+  })
+
+  it('refuses a UUID read that is inconclusive: an unreadable UUID, an exit 0 with no sentinel, or a failed ssh', async () => {
+    for (const restoreProbe of ['unreadable', 'garbage'] as const) {
+      const w = restored({restoreProbe})
+      await expect(runProvision(restoreInput, w.deps), restoreProbe).rejects.toThrow(/restore refused/i)
+      expect(ran(w, 'compose-up'), restoreProbe).toBe(false)
+      expectNeverInitialisedOrOpened(w)
+    }
+  })
+
+  it('refuses a blank volume and never formats it', async () => {
+    const w = restored({restoreProbe: 'blank'})
+    await expect(runProvision(restoreInput, w.deps)).rejects.toThrow(/no filesystem|blank/i)
+
+    expect(ran(w, 'compose-up')).toBe(false)
+    expectNeverInitialisedOrOpened(w)
+  })
+
+  it('does not create a volume that is missing: a restore attaches the one made from the snapshot', async () => {
+    const w = world({droplet: 'exists', firewall: 'ssh-only', volumeName: RESTORE})
+    await expect(runProvision(restoreInput, w.deps)).rejects.toThrow(/does not exist/)
+
+    expect(ranRemoteStep(w)).toBe(false)
+    expectNeverInitialisedOrOpened(w)
+  })
+
+  it('stops the services and refuses when the store is not initialised: no init, no kit, no 443', async () => {
+    const w = restored({state: 'uninitialized'})
+    await expect(runProvision(restoreInput, w.deps)).rejects.toThrow(/not initialised/)
+
+    expect(ran(w, 'services-stop')).toBe(true)
+    expect(indexOf(w, 'ssh services-stop')).toBeGreaterThan(indexOf(w, 'ssh store-state'))
+    expectNeverInitialisedOrOpened(w)
+  })
+
+  it('stops the services when the store state cannot be read, and refuses', async () => {
+    const w = restored({state: 'inconclusive'})
+    await expect(runProvision(restoreInput, w.deps)).rejects.toThrow()
+
+    expect(ran(w, 'services-stop')).toBe(true)
+    expectNeverInitialisedOrOpened(w)
+  })
+
+  it('refuses when 443 is open on an attached firewall, before any ssh, and changes no rule', async () => {
+    const w = restored({firewall: 'ssh-and-443'})
+    await expect(runProvision(restoreInput, w.deps)).rejects.toThrow(/443/)
+
+    expect(ranRemoteStep(w)).toBe(false)
+    expect(doctlCalls(w, 'compute firewall remove-rules')).toBe(false)
+    expectNeverInitialisedOrOpened(w)
+  })
+
+  it('ends with OpenBao and Dex up, the edge down, 443 closed, and names the next runbook step', async () => {
+    const w = restored()
+    await runProvision(restoreInput, w.deps)
+
+    const composes = scripts(w).filter(script => script.includes('# vault-step:compose-up'))
+    expect(composes).toHaveLength(2)
+    expect(composes[0]).toMatch(/--no-deps openbao\b/)
+    expect(composes[0]).not.toContain('dex')
+    expect(composes[1]).not.toContain('--no-deps')
+    expect(scripts(w).some(script => script.includes('# vault-step:edge-stop'))).toBe(true)
+    expect(indexOf(w, 'ssh edge-stop')).toBeLessThan(indexOf(w, 'ssh compose-up'))
+    expect(indexOf(w, 'ssh store-state')).toBeLessThan(w.calls.map(call => call.label).lastIndexOf('ssh compose-up'))
+    expect(w.state.edgeRunning).toBe(false)
+    expect(doctlCalls(w, 'compute firewall add-rules')).toBe(false)
+    expectNeverInitialisedOrOpened(w)
+    const log = w.logs.join('\n')
+    expect(log).toContain('docs/runbooks/vault.md')
+    expect(log).toMatch(/Restore, step 3/)
+    expect(log).not.toContain('OFFLINE KIT')
+    expect(log).not.toContain('bunx @marcusrbrown/infra vault unseal')
+  })
+
+  it('does not start Caddy on a rerun that finds one running: it is removed first', async () => {
+    const w = restored({edge: 'running'})
+    await runProvision(restoreInput, w.deps)
+
+    expect(w.state.edgeRunning).toBe(false)
+    expectNeverInitialisedOrOpened(w)
+  })
+
+  it('is the same provisioning without the input: the UUID step does not run', async () => {
+    const w = world({droplet: 'exists', volume: 'attached', firewall: 'ssh-only', state: 'uninitialized'})
+    await runProvision(INPUT, w.deps)
+
+    expect(ran(w, 'restore-probe')).toBe(false)
+  })
+
+  it('reads the input from the environment', () => {
+    const env = {
+      VAULT_HOST: HOST,
+      VAULT_DEX_GITHUB_CLIENT_ID: 'Iv1.testclientid0001',
+      VAULT_DEX_GITHUB_CLIENT_SECRET: GITHUB_SECRET,
+      VAULT_OIDC_CLIENT_SECRET: OIDC_SECRET,
+    }
+    expect(buildProvisionInput(env).restoreUuid).toBeUndefined()
+    expect(buildProvisionInput({...env, VAULT_RESTORE_UUID: UUID.toUpperCase()}).restoreUuid).toBe(UUID)
+    expect(() => buildProvisionInput({...env, VAULT_RESTORE_UUID: 'nope'})).toThrow('VAULT_RESTORE_UUID')
+  })
+
+  it('refuses a malformed UUID before any cloud call', async () => {
+    const w = world()
+    await expect(runProvision({...INPUT, restoreUuid: 'nope'}, w.deps)).rejects.toThrow('VAULT_RESTORE_UUID')
+    expect(w.calls).toHaveLength(0)
+  })
+})
+
+describe('the restore check script', () => {
+  const UUID = '0f8c1d2e-4b5a-4c6d-8e7f-0123456789ab'
+  const dir = mkdtempSync('/tmp/vault-restore-')
+  const readable = `${dir}/dev`
+  writeFileSync(readable, Buffer.alloc(8192))
+  const stubs = (blkid: {type?: {exit: number; out?: string}; uuid?: {exit: number; out?: string}}): string => {
+    const part = (spec: {exit: number; out?: string} | undefined): string =>
+      spec === undefined
+        ? 'return 2'
+        : `${spec.out === undefined ? '' : String.raw`printf '%s\n' '${spec.out}';`} return ${spec.exit}`
+    return `blkid() { case "$*" in *TYPE*) ${part(blkid.type)};; *UUID*) ${part(blkid.uuid)};; esac; }\nmkfs.ext4() { echo MKFS_CALLED; }`
+  }
+  const check = (device = readable) => `dev=${device}\n${restoreCheckScript(UUID)}`
+
+  afterAll(() => rmSync(dir, {recursive: true, force: true}))
+
+  it('accepts only an ext4 volume whose UUID is the expected one', async () => {
+    const result = await runLocalBash(check(), stubs({type: {exit: 0, out: 'ext4'}, uuid: {exit: 0, out: UUID}}))
+    expect(result.exitCode).toBe(0)
+    expect(result.stdout.trim().split('\n').at(-1)).toBe('VAULT_UUID_MATCH')
+  })
+
+  it('refuses another UUID', async () => {
+    const result = await runLocalBash(
+      check(),
+      stubs({type: {exit: 0, out: 'ext4'}, uuid: {exit: 0, out: '11111111-4b5a-4c6d-8e7f-0123456789ab'}}),
+    )
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stdout.trim().split('\n').at(-1)).toBe('VAULT_UUID_MISMATCH')
+  })
+
+  it('refuses an unreadable or empty UUID', async () => {
+    for (const uuid of [{exit: 1}, {exit: 0}, {exit: 0, out: ''}]) {
+      const result = await runLocalBash(check(), stubs({type: {exit: 0, out: 'ext4'}, uuid}))
+      expect(result.exitCode, JSON.stringify(uuid)).not.toBe(0)
+      expect(result.stdout.trim().split('\n').at(-1), JSON.stringify(uuid)).toBe('VAULT_UUID_UNREADABLE')
+    }
+  })
+
+  it('refuses a blank device (no signature) and never formats it', async () => {
+    const result = await runLocalBash(check(), stubs({}))
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stdout).toContain('VAULT_FS_NONE')
+    expect(result.stdout).not.toContain('MKFS_CALLED')
+    expect(restoreCheckScript(UUID)).not.toContain('mkfs')
+  })
+
+  it('refuses another filesystem, and an I/O error from blkid', async () => {
+    const other = await runLocalBash(check(), stubs({type: {exit: 0, out: 'xfs'}, uuid: {exit: 0, out: UUID}}))
+    expect(other.exitCode).not.toBe(0)
+    expect(other.stdout.trim().split('\n').at(-1)).toBe('VAULT_FS_OTHER')
+
+    for (const exit of [1, 4, 8]) {
+      const result = await runLocalBash(check(), stubs({type: {exit}, uuid: {exit: 0, out: UUID}}))
+      expect(result.exitCode, `exit ${exit}`).not.toBe(0)
+      expect(result.stdout, `exit ${exit}`).not.toContain('VAULT_UUID_MATCH')
+    }
   })
 })
 

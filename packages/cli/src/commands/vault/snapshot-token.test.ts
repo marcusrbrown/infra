@@ -419,6 +419,33 @@ describe('vault snapshot-token: what stops it before anything is sent', () => {
     expect(argv).toContain('root@vault.example.test')
   })
 
+  it('checks the host key against the pinned name on every call when --address is given, and adds no alias without it', async () => {
+    const withAddress = harness({replies: {install: {exitCode: 255, stdout: '', stderr: 'lost'}}})
+    await runSnapshotToken({address: '203.0.113.10'}, withAddress.deps)
+    expect(withAddress.phases()).toEqual(['install', 'readback', 'run'])
+    for (const call of withAddress.sshCalls) {
+      expect(call.argv, call.phase).toContain('HostName=203.0.113.10')
+      expect(call.argv, call.phase).toContain('HostKeyAlias=vault.example.test')
+      expect(
+        call.argv.filter(entry => entry.startsWith('HostKeyAlias=')),
+        call.phase,
+      ).toHaveLength(1)
+    }
+
+    const without = harness()
+    await runSnapshotToken({}, without.deps)
+    for (const call of without.sshCalls) {
+      expect(
+        call.argv.some(entry => entry.startsWith('HostKeyAlias=')),
+        call.phase,
+      ).toBe(false)
+      expect(
+        call.argv.some(entry => entry.startsWith('HostName=')),
+        call.phase,
+      ).toBe(false)
+    }
+  })
+
   it('refuses an --address that ssh would read as an option or that is not an address', async () => {
     for (const address of ['-oProxyCommand=x', 'vault host', '999.1.1.1', '1.2.3', '']) {
       const h = harness()

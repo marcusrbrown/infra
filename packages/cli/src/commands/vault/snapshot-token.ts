@@ -209,7 +209,9 @@ function sshArgv(options: {
     'StrictHostKeyChecking=yes',
     ...buildKnownHostsArgs(),
     ...options.accessArgs,
-    ...(options.address === undefined ? [] : ['-o', `HostName=${options.address}`]),
+    ...(options.address === undefined
+      ? []
+      : ['-o', `HostName=${options.address}`, '-o', `HostKeyAlias=${options.host}`]),
     `${options.user}@${options.host}`,
     `bash -o pipefail -c ${quote(options.script)}`,
   ]

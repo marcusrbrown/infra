@@ -274,6 +274,7 @@ jobs:
         run: mkdir -p ~/.ssh && cp .github/known_hosts ~/.ssh/known_hosts
 
       - name: Deploy
+        id: deploy
         env:
           DASHBOARD_SSH_KEY: ${{ secrets.DASHBOARD_SSH_KEY }}
           DASHBOARD_DOMAIN: ${{ secrets.DASHBOARD_DOMAIN }}
@@ -293,7 +294,9 @@ jobs:
 
       - name: Get audit PR app token
         id: get-audit-app-token
-        if: inputs.version != ''
+        # The Deploy step writes shipped=true once the version is live and its pin is on disk, so a failure in what
+        # follows (the CA trust reconcile) still gets its audit PR. The job still fails with that step.
+        if: ${{ always() && inputs.version != '' && steps.deploy.outputs.shipped == 'true' }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.APPLICATION_ID }}
@@ -302,7 +305,7 @@ jobs:
           permission-pull-requests: write
 
       - name: Open audit PR for compose pin
-        if: inputs.version != ''
+        if: ${{ always() && inputs.version != '' && steps.deploy.outputs.shipped == 'true' }}
         env:
           GH_TOKEN: ${{ steps.get-audit-app-token.outputs.token }}
           INPUT_VERSION: ${{ inputs.version }}

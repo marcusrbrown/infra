@@ -2916,6 +2916,25 @@ describe('deploy.yaml: deploy-dashboard is decoupled from deploy-gateway', () =>
 describe('deploy-dashboard.yaml: dispatch/call inputs and job structure', () => {
   const DEPLOY_DASHBOARD_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy-dashboard.yaml')
 
+  it('the audit steps run when the version shipped, even if a later part of the deploy failed', async () => {
+    const parsed = parseYaml(await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()) as {
+      jobs?: {'deploy-dashboard'?: {steps?: {id?: string; name?: string; if?: string; 'continue-on-error'?: unknown}[]}}
+    }
+    const steps = parsed.jobs?.['deploy-dashboard']?.steps ?? []
+    const deploy = steps.find(step => step.name === 'Deploy')
+    expect(deploy?.id).toBe('deploy')
+    // The job must still fail with the deploy: no continue-on-error on it.
+    expect(deploy?.['continue-on-error']).toBeUndefined()
+    for (const name of ['Get audit PR app token', 'Open audit PR for compose pin']) {
+      const condition = steps.find(step => step.name === name)?.if ?? ''
+      expect(condition).toContain('always()')
+      expect(condition).toContain("inputs.version != ''")
+      expect(condition).toContain("steps.deploy.outputs.shipped == 'true'")
+    }
+    const order = steps.map(step => step.name)
+    expect(order.indexOf('Deploy')).toBeLessThan(order.indexOf('Get audit PR app token'))
+  })
+
   it('workflow_dispatch and workflow_call both declare version input with default empty string', async () => {
     const text = await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()
     const parsed = parseYaml(text) as {
@@ -3102,8 +3121,10 @@ describe('deploy-dashboard.yaml: dispatch/call inputs and job structure', () => 
     )
     expect(mintIndex).toBeGreaterThan(-1)
     expect(auditIndex).toBe(mintIndex + 1)
-    expect(steps[mintIndex]?.if).toBe("inputs.version != ''")
-    expect(steps[auditIndex]?.if).toBe("inputs.version != ''")
+    // Both run when the version shipped, even if a later part of the deploy failed (see the next test).
+    const shipped = '${' + "{ always() && inputs.version != '' && steps.deploy.outputs.shipped == 'true' }}"
+    expect(steps[mintIndex]?.if).toBe(shipped)
+    expect(steps[auditIndex]?.if).toBe(shipped)
     expect(permissions).toEqual({'permission-contents': 'write', 'permission-pull-requests': 'write'})
     expect(steps[auditIndex]?.env?.GH_TOKEN).toBe('${' + '{ steps.get-audit-app-token.outputs.token }}')
   })

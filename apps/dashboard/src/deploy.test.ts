@@ -2957,6 +2957,118 @@ describe('CA trust reconcile', () => {
   })
 })
 
+/** A child that never exits until it is killed, as a connection that went quiet does. */
+function hungChild(): SpawnResult & {killed: string[]} {
+  const killed: string[] = []
+  let finish: (code: number) => void = () => undefined
+  const exited = new Promise<number>(done => {
+    finish = done
+  })
+  const empty = () =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.close()
+      },
+    })
+  return {
+    stdout: empty(),
+    stderr: empty(),
+    stdin: {write: () => undefined, end: () => undefined},
+    exited,
+    kill: signal => {
+      killed.push(signal)
+      finish(143)
+    },
+    killed,
+  }
+}
+
+describe('CA trust reconcile: a hung host, and the shipped marker', () => {
+  const installed = 'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'
+
+  const versioned = (dir: string, extra: Record<string, unknown> = {}) => ({
+    ...baseOpts,
+    version: '2026.06.47',
+    digest: RESOLVED_DIGEST,
+    localComposePath: join(dir, 'docker-compose.yaml'),
+    ...extra,
+  })
+
+  it('gives the reconcile ssh a liveness check, so a dead connection ends on its own', async () => {
+    const {spawnFn, calls} = makeFakeSpawn([
+      ...makeHappyPathResponses(),
+      makeSpawnResult(installed),
+      makeSpawnResult('INFRA_CA_TRUST_UNCHANGED\n'),
+    ])
+    await deploy({...baseOpts, spawn: spawnFn, caTrust: {fetch: caFetch}})
+    for (const call of trustCalls(calls)) {
+      expect(call.cmd).toContain('ServerAliveInterval=15')
+      expect(call.cmd).toContain('ServerAliveCountMax=3')
+    }
+  })
+
+  it('kills a reconcile that outlives its deadline, and fails the run with no hang', async () => {
+    const hung = hungChild()
+    const {spawnFn} = makeFakeSpawn(makeHappyPathResponses())
+    let reconcileStarted = false
+    const spawnWithHang: SpawnFn = (cmd, spawnOpts) => {
+      if (cmd.includes('sh -s') || cmd.at(-1) === 'sh -s') {
+        reconcileStarted = true
+        return hung
+      }
+      return spawnFn(cmd, spawnOpts)
+    }
+    await expect(
+      deploy({...baseOpts, spawn: spawnWithHang, caTrust: {fetch: caFetch}, reconcileDeadlineMs: 20}),
+    ).rejects.toThrow('did not say')
+    expect(reconcileStarted).toBe(true)
+    expect(hung.killed.length).toBeGreaterThan(0)
+  })
+
+  it('marks the deploy shipped after the audit pin is written, even when the reconcile then fails', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deploy-shipped-'))
+    const output = join(dir, 'github-output')
+    writeFileSync(output, '', 'utf8')
+    writeFileSync(join(dir, 'docker-compose.yaml'), 'committed\n', 'utf8')
+    try {
+      const {spawnFn} = makeFakeSpawn([
+        ...makeVersionedHappyPathResponses(),
+        makeSpawnResult(installed),
+        makeSpawnResult('INFRA_SSHD_INVALID\n', '', 1),
+      ])
+      await expect(
+        deploy({...versioned(dir, {githubOutput: output}), spawn: spawnFn, caTrust: {fetch: caFetch}}),
+      ).rejects.toThrow('sshd-invalid')
+      expect(readFileSync(output, 'utf8')).toBe('shipped=true\n')
+      // The pin the audit PR commits is already on disk when the marker says so.
+      expect(readFileSync(join(dir, 'docker-compose.yaml'), 'utf8')).not.toBe('committed\n')
+    } finally {
+      rmSync(dir, {recursive: true, force: true})
+    }
+  })
+
+  it('does not mark a deploy that failed before it shipped, or one with no version', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deploy-not-shipped-'))
+    const output = join(dir, 'github-output')
+    writeFileSync(output, '', 'utf8')
+    writeFileSync(join(dir, 'docker-compose.yaml'), 'committed\n', 'utf8')
+    try {
+      const failing = makeVersionedHappyPathResponses()
+      failing[1] = makeSpawnResult('stage=lock-contention\n', '', 75)
+      await expect(
+        deploy({...versioned(dir, {githubOutput: output}), spawn: makeFakeSpawn(failing).spawnFn}),
+      ).rejects.toThrow()
+      expect(readFileSync(output, 'utf8')).toBe('')
+
+      const {spawnFn} = makeFakeSpawn(makeHappyPathResponses())
+      await deploy({...baseOpts, githubOutput: output, spawn: spawnFn})
+      expect(readFileSync(output, 'utf8')).toBe('')
+    } finally {
+      rmSync(dir, {recursive: true, force: true})
+    }
+  })
+})
+
 // ─── Certificate run ──────────────────────────────────────────────────────────
 
 describe('a certificate run', () => {

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-import {chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {appendFileSync, chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
@@ -55,6 +55,14 @@ export interface DeployOpts {
    * The entry point passes it; a test that calls `deploy()` does not touch the network.
    */
   caTrust?: CaTrustDeployOption
+  /** How long the trust reconcile's ssh may run before it is killed. Default 120 seconds. */
+  reconcileDeadlineMs?: number
+  /**
+   * The file a workflow reads step outputs from (`GITHUB_OUTPUT`); the entry point passes it, a test that calls `deploy()`
+   * does not. The deploy appends `shipped=true` once the version is
+   * live and its audit pin is written, so the audit steps can run even when a later step fails.
+   */
+  githubOutput?: string | undefined
   /**
    * Directory with the issued key and certificate of a certificate run (`INFRA_SSH_CERT_DIR`). Absent: the static
    * identity, as before.
@@ -903,6 +911,11 @@ async function runDeploy(opts: DeployOpts): Promise<void> {
     if (version && localComposePath !== undefined) {
       writeFileSync(localComposePath, composeContentForRemote, 'utf8')
       console.warn(`\u001B[1;32m✓\u001B[0m Updated local compose pin: ${localComposePath}`)
+      // The version is live and the audit pin is on disk: say so before anything that can still fail (the trust
+      // reconcile below), so the workflow still opens the audit PR and the job still fails.
+      if (opts.githubOutput !== undefined && opts.githubOutput !== '') {
+        appendFileSync(opts.githubOutput, 'shipped=true\n')
+      }
     }
 
     // Last, so a trust problem never keeps the app from shipping; it still fails the run.
@@ -912,16 +925,22 @@ async function runDeploy(opts: DeployOpts): Promise<void> {
         mode: 'reconcile',
         fetch: opts.caTrust.fetch,
         log: message => console.warn(message),
-        run: (command, stdin) =>
-          collectRun(
-            spawnFn(buildPlainSshCommand({host, keyPath, command}), {
-              env: deployEnv,
-              stdout: 'pipe',
-              stderr: 'pipe',
-              stdin: 'pipe',
-            }),
-            stdin,
-          ),
+        // A connection that goes quiet must not hold the job: the child is killed at the deadline, and the reconcile then
+        // reports that the host did not answer.
+        run: async (command, stdin) => {
+          const child = spawnFn(buildPlainSshCommand({host, keyPath, command}), {
+            env: deployEnv,
+            stdout: 'pipe',
+            stderr: 'pipe',
+            stdin: 'pipe',
+          })
+          const deadline = setTimeout(() => child.kill('SIGKILL'), opts.reconcileDeadlineMs ?? 120_000)
+          try {
+            return await collectRun(child, stdin)
+          } finally {
+            clearTimeout(deadline)
+          }
+        },
       })
     }
 
@@ -944,6 +963,7 @@ if (import.meta.main) {
     // the updated pin back for the workflow's audit PR step.
     localComposePath: join(import.meta.dir, '..', 'docker-compose.yaml'),
     caTrust: {fetch: (url, init) => globalThis.fetch(url, init)},
+    githubOutput: process.env.GITHUB_OUTPUT,
   }).catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : error)
     process.exit(1)

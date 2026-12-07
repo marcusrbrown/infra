@@ -806,8 +806,9 @@ export function buildRemoteSshCommand(options: RemoteSshCommandOptions): string[
 }
 
 /**
- * One plain command on the host, as root: the same host-key and batch settings as the transaction. It carries the CA
- * trust reconcile, which sends its script on stdin. One connection per call.
+ * One plain command on the host, as root: the same host-key and batch settings as the transaction, plus a liveness
+ * check (three missed 15-second probes end the connection). It carries the CA trust reconcile, which sends its script
+ * on stdin. One connection per call.
  */
 export function buildPlainSshCommand(options: {host: string; keyPath?: string; command: string}): string[] {
   if (!HOST_RE.test(options.host)) {
@@ -821,6 +822,10 @@ export function buildPlainSshCommand(options: {host: string; keyPath?: string; c
     'BatchMode=yes',
     '-o',
     `ConnectTimeout=${REMOTE_SSH_CONNECT_TIMEOUT_SECONDS}`,
+    '-o',
+    'ServerAliveInterval=15',
+    '-o',
+    'ServerAliveCountMax=3',
     '-o',
     'StrictHostKeyChecking=yes',
     `root@${options.host}`,

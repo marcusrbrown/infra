@@ -4,6 +4,7 @@ import {existsSync} from 'node:fs'
 import {join} from 'node:path'
 import {z} from 'zod'
 import {getScriptLocalDeployArgv} from '../../lib/local-deploy'
+import {openLocalDeployIdentity} from '../../lib/local-deploy-identity'
 import {findRepoRoot} from '../../lib/repo-root'
 
 const REPO = 'marcusrbrown/infra'
@@ -128,15 +129,20 @@ export function registerCliproxyDeploy(cli: CliInstance): void {
           return
         }
 
-        const child = Bun.spawn(command, {
-          env,
-          stdout: 'inherit',
-          stderr: 'inherit',
-        })
+        const identity = await openLocalDeployIdentity({app: 'cliproxy', command: 'cliproxy deploy', env})
+        try {
+          const child = Bun.spawn(command, {
+            env: identity.env,
+            stdout: 'inherit',
+            stderr: 'inherit',
+          })
 
-        const exitCode = await child.exited
-        if (exitCode !== 0) {
-          throw new Error(`Local deploy failed with exit code ${exitCode}`)
+          const exitCode = await child.exited
+          if (exitCode !== 0) {
+            throw new Error(`Local deploy failed with exit code ${exitCode}`)
+          }
+        } finally {
+          identity.cleanup()
         }
 
         return

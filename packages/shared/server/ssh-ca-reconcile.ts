@@ -131,3 +131,29 @@ export async function ensureCaTrust(options: EnsureCaTrustOptions): Promise<CaTr
   }
   throw new Error(`${label} failed (${outcome}): ${REMEDIATION[outcome] ?? 'unknown outcome'}.`)
 }
+
+/** What a deploy passes to turn the reconcile on: the fetch it reads the CA key with. Absent means the deploy leaves trust alone. */
+export interface CaTrustDeployOption {
+  fetch: FetchLike
+}
+
+/** The part of a spawned child `collectRun` needs. `Bun.spawn(..., {stdin: 'pipe'})` and the deploys' `SpawnResult` fit it. */
+export interface SpawnedChild {
+  stdout: ReadableStream<Uint8Array> | null
+  stderr?: ReadableStream<Uint8Array> | null
+  stdin?: {write: (data: Uint8Array) => unknown; end: () => unknown} | undefined
+  exited: Promise<number>
+}
+
+/** Writes `stdin` to a child that was spawned with a stdin pipe, and returns its exit code and output. */
+export async function collectRun(child: SpawnedChild, stdin: string): Promise<{exitCode: number; stdout: string}> {
+  if (child.stdin === undefined) throw new Error('The child has no stdin pipe, so the CA trust script cannot be sent.')
+  child.stdin.write(new TextEncoder().encode(stdin))
+  child.stdin.end()
+  const [stdout, , exitCode] = await Promise.all([
+    child.stdout === null ? '' : new Response(child.stdout).text(),
+    child.stderr == null ? '' : new Response(child.stderr).text(),
+    child.exited,
+  ])
+  return {exitCode, stdout}
+}

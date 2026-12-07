@@ -4,6 +4,7 @@ import {existsSync} from 'node:fs'
 import {join} from 'node:path'
 import {z} from 'zod'
 import {getScriptLocalDeployArgv} from '../../lib/local-deploy'
+import {openLocalDeployIdentity} from '../../lib/local-deploy-identity'
 import {findRepoRoot} from '../../lib/repo-root'
 
 declare const process: {
@@ -161,9 +162,14 @@ export async function tracesDeployAction(options: DeployOptions, deps: DeployDep
       return
     }
 
-    const exitCode = await deps.spawn(command, {env}).exited
-    if (exitCode !== 0) {
-      throw new Error(`Local deploy failed with exit code ${exitCode}`)
+    const identity = await openLocalDeployIdentity({app: 'traces', command: 'traces deploy', env})
+    try {
+      const exitCode = await deps.spawn(command, {env: identity.env}).exited
+      if (exitCode !== 0) {
+        throw new Error(`Local deploy failed with exit code ${exitCode}`)
+      }
+    } finally {
+      identity.cleanup()
     }
 
     return

@@ -3,6 +3,7 @@ import type {goke} from 'goke'
 import {z} from 'zod'
 
 import {getAppLocalDeployCommand, type LocalDeployCommand} from '../../lib/local-deploy'
+import {openLocalDeployIdentity} from '../../lib/local-deploy-identity'
 
 declare const process: {
   env: Record<string, string | undefined>
@@ -143,16 +144,21 @@ export function registerGatewayDeploy(cli: CliInstance): void {
 
         const env = getGatewayDeployEnv()
 
-        const child = Bun.spawn(command, {
-          cwd,
-          env,
-          stdout: 'inherit',
-          stderr: 'inherit',
-        })
+        const identity = await openLocalDeployIdentity({app: 'gateway', command: 'gateway deploy', env})
+        try {
+          const child = Bun.spawn(command, {
+            cwd,
+            env: identity.env,
+            stdout: 'inherit',
+            stderr: 'inherit',
+          })
 
-        const exitCode = await child.exited
-        if (exitCode !== 0) {
-          throw new Error(`Local deploy failed with exit code ${exitCode}`)
+          const exitCode = await child.exited
+          if (exitCode !== 0) {
+            throw new Error(`Local deploy failed with exit code ${exitCode}`)
+          }
+        } finally {
+          identity.cleanup()
         }
 
         return

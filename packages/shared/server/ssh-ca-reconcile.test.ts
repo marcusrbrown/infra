@@ -2,6 +2,7 @@ import {describe, expect, it} from 'bun:test'
 
 import {buildWorkspaceProbeScript} from './gateway-workspace-probe'
 import {
+  collectRun,
   ensureCaTrust,
   fetchCaPublicKey,
   SSH_CA_PUBLIC_KEY_URL,
@@ -196,5 +197,41 @@ describe('ensureCaTrust: reconcile (a deploy)', () => {
     const h = harness([], {mode: 'reconcile', fetch: keyFetch('', 500)})
     expect(await ensureCaTrust(h.options)).toEqual({status: 'skipped', reason: 'ca-unavailable'})
     expect(h.calls).toHaveLength(0)
+  })
+})
+
+describe('collectRun', () => {
+  const stream = (text: string): ReadableStream<Uint8Array> =>
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(text))
+        controller.close()
+      },
+    })
+
+  it('writes stdin, closes it, and returns the exit code and stdout', async () => {
+    const written: Uint8Array[] = []
+    let ended = false
+    const result = await collectRun(
+      {
+        stdout: stream('INFRA_CA_TRUST_UNCHANGED\n'),
+        stderr: stream('noise'),
+        stdin: {
+          write: data => written.push(data),
+          end: () => {
+            ended = true
+          },
+        },
+        exited: Promise.resolve(0),
+      },
+      'the script',
+    )
+    expect(result).toEqual({exitCode: 0, stdout: 'INFRA_CA_TRUST_UNCHANGED\n'})
+    expect(new TextDecoder().decode(written[0])).toBe('the script')
+    expect(ended).toBe(true)
+  })
+
+  it('refuses a child with no stdin pipe', async () => {
+    await expect(collectRun({stdout: stream(''), exited: Promise.resolve(0)}, 'x')).rejects.toThrow('no stdin pipe')
   })
 })

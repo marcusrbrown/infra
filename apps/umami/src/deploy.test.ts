@@ -1,9 +1,14 @@
-import {mkdirSync, mkdtempSync, rmSync} from 'node:fs'
+import {mkdirSync, mkdtempSync, readdirSync, rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {describe, expect, it} from 'bun:test'
 
-import {expectCertArgv, isSshChild, makeCertDir} from '../../../packages/shared/server/__fixtures__/cert-policy'
+import {
+  expectCertArgv,
+  expectMasterClosed,
+  isSshChild,
+  makeCertDir,
+} from '../../../packages/shared/server/__fixtures__/cert-policy'
 import {
   buildEnvFileContents,
   computeDbPasswordFingerprint,
@@ -1823,7 +1828,9 @@ describe('CA trust reconcile', () => {
     expect(trust[1]?.stdinData).not.toMatch(/authorized_keys/)
     expect(trust[1]?.cmd).toContain('root@metrics.fro.bot')
     expect(trust[1]?.cmd.join(' ')).toContain('ControlPath=')
-    expect(calls.at(-1)).toBe(trust[1])
+    // The trust reconcile is the last step of the deploy; only the master's `-O exit` follows it.
+    expect(calls.at(-2)).toBe(trust[1])
+    expect(calls.at(-1)?.cmd).toContain('-O')
     expect(warnings.join('\n')).toContain('UNCHANGED')
   })
 
@@ -1886,6 +1893,46 @@ async function certRun(
     cert.cleanup()
   }
 }
+
+describe('closing the shared master', () => {
+  const closed = async (certificate: boolean) => {
+    if (certificate) return (await certRun()).calls
+    const {spawnFn, calls} = makeFakeSpawn([])
+    const tempRoot = mkdtempSync(join(tmpdir(), 'umami-close-test-'))
+    try {
+      await deploy({env: VALID_ENV, spawn: spawnFn, resolve: resolvesOk, fetch: fetchHeartbeatOk, tempRoot})
+    } finally {
+      rmSync(tempRoot, {recursive: true, force: true})
+    }
+    return calls
+  }
+
+  it.each([true, false])(
+    'ends the master with ssh -O exit on the same socket, certificate run: %p',
+    async certificate => {
+      const calls = await closed(certificate)
+      expectMasterClosed(
+        calls.map(call => call.cmd),
+        'root',
+        'metrics.fro.bot',
+      )
+    },
+  )
+
+  it('still closes it, and removes the directory, when the deploy fails', async () => {
+    const {spawnFn, calls} = makeFakeSpawn([makeSpawnResult('', 'boom', 1)])
+    const tempRoot = mkdtempSync(join(tmpdir(), 'umami-close-test-'))
+    try {
+      await expect(
+        deploy({env: VALID_ENV, spawn: spawnFn, resolve: resolvesOk, fetch: fetchHeartbeatOk, tempRoot}),
+      ).rejects.toThrow()
+      expect(calls.at(-1)?.cmd).toContain('-O')
+      expect(readdirSync(tempRoot)).toEqual([])
+    } finally {
+      rmSync(tempRoot, {recursive: true, force: true})
+    }
+  })
+})
 
 describe('a certificate run', () => {
   it('needs neither a static key nor an agent: the issued certificate is the SSH context', async () => {

@@ -32,6 +32,7 @@ import {
   sshIdentityArgs,
   useCertPolicy,
 } from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
+import {closeControlMaster, trackSshUse} from '@marcusrbrown/infra-shared/server/ssh-control'
 
 import {validateBrokerHost} from './host'
 
@@ -421,7 +422,11 @@ export async function deploy(deps: DeployDeps = {}): Promise<void> {
   }
 }
 
-async function runDeploy(deps: DeployDeps, privateControlPath: string | undefined): Promise<void> {
+async function runDeploy(callerDeps: DeployDeps, privateControlPath: string | undefined): Promise<void> {
+  // Tells the closing step whether any ssh ran: a deploy that stopped before its first connection has no master to end.
+  const rawSpawn = callerDeps.spawn ?? Bun.spawn
+  const sshUse = trackSshUse(rawSpawn)
+  const deps: DeployDeps = {...callerDeps, spawn: sshUse.spawn}
   const files = validatePreconditions()
   const env = getDeployEnv()
   const host = env.BROKER_HOST
@@ -433,84 +438,101 @@ async function runDeploy(deps: DeployDeps, privateControlPath: string | undefine
   // Generate a single ControlPath for all SSH/SCP calls in this deploy.
   const controlPath = privateControlPath ?? makeControlPath(host)
 
-  // Preflight: verify management keys and cliproxy reachability BEFORE any compose change.
-  await preflightChecks(env, deps)
-
-  // Build the self-contained bundle BEFORE any remote mutation.
-  await buildBundle(appRoot, deps)
-
-  // Create remote directories.
-  await runCommand(
-    'Creating remote directories',
-    sshCommand(host, `mkdir -p ${REMOTE_DIR}/config ${REMOTE_DIR}/dist`, controlPath),
-    env,
-    deps,
-  )
-
-  // Upload compose, Caddyfile, and bundle.
-  await runCommand(
-    'Uploading docker-compose.yaml',
-    scpCommand(host, files.compose, `${REMOTE_DIR}/docker-compose.yaml`, controlPath),
-    env,
-    deps,
-  )
-  await runCommand(
-    'Uploading config/Caddyfile',
-    scpCommand(host, files.caddy, `${REMOTE_DIR}/config/Caddyfile`, controlPath),
-    env,
-    deps,
-  )
-  await runCommand(
-    'Uploading dist/main.js',
-    scpCommand(host, files.bundle, `${REMOTE_DIR}/dist/main.js`, controlPath),
-    env,
-    deps,
-  )
-
-  // Materialize secrets via stdin (never argv).
-  await writeRemoteEnvFile(host, env, controlPath, deps)
-
-  // Reclaim disk from unused images before pulling (best-effort; failure only warns).
   try {
+    // Preflight: verify management keys and cliproxy reachability BEFORE any compose change.
+    await preflightChecks(env, deps)
+
+    // Build the self-contained bundle BEFORE any remote mutation.
+    await buildBundle(appRoot, deps)
+
+    // Create remote directories.
     await runCommand(
-      'Pruning unused images (disk reclaim)',
-      sshCommand(host, 'docker image prune -af', controlPath),
+      'Creating remote directories',
+      sshCommand(host, `mkdir -p ${REMOTE_DIR}/config ${REMOTE_DIR}/dist`, controlPath),
       env,
       deps,
     )
-  } catch (error) {
-    console.warn('[deploy] Image prune failed (non-fatal, continuing):', error instanceof Error ? error.message : error)
-  }
 
-  // Pull and start the stack.
-  await runCommand(
-    'Updating Docker Compose stack',
-    sshCommand(
+    // Upload compose, Caddyfile, and bundle.
+    await runCommand(
+      'Uploading docker-compose.yaml',
+      scpCommand(host, files.compose, `${REMOTE_DIR}/docker-compose.yaml`, controlPath),
+      env,
+      deps,
+    )
+    await runCommand(
+      'Uploading config/Caddyfile',
+      scpCommand(host, files.caddy, `${REMOTE_DIR}/config/Caddyfile`, controlPath),
+      env,
+      deps,
+    )
+    await runCommand(
+      'Uploading dist/main.js',
+      scpCommand(host, files.bundle, `${REMOTE_DIR}/dist/main.js`, controlPath),
+      env,
+      deps,
+    )
+
+    // Materialize secrets via stdin (never argv).
+    await writeRemoteEnvFile(host, env, controlPath, deps)
+
+    // Reclaim disk from unused images before pulling (best-effort; failure only warns).
+    try {
+      await runCommand(
+        'Pruning unused images (disk reclaim)',
+        sshCommand(host, 'docker image prune -af', controlPath),
+        env,
+        deps,
+      )
+    } catch (error) {
+      console.warn(
+        '[deploy] Image prune failed (non-fatal, continuing):',
+        error instanceof Error ? error.message : error,
+      )
+    }
+
+    // Pull and start the stack.
+    await runCommand(
+      'Updating Docker Compose stack',
+      sshCommand(
+        host,
+        `cd ${REMOTE_DIR} && docker compose pull && docker compose up -d --force-recreate --wait --wait-timeout 90`,
+        controlPath,
+      ),
+      env,
+      deps,
+    )
+
+    // Post-deploy health check.
+    await healthCheck(env, deps)
+
+    // Last, so a trust problem never keeps the broker from shipping; it still fails the run. Same control socket as
+    // every other call.
+    if (deps.caTrust) {
+      const spawnFn = deps.spawn ?? Bun.spawn
+      await ensureCaTrust({
+        hostType: 'broker',
+        mode: 'reconcile',
+        fetch: deps.caTrust.fetch,
+        log: message => console.warn(message),
+        run: (command, stdin) =>
+          collectRun(
+            spawnFn(sshCommand(host, command, controlPath), {env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe'}),
+            stdin,
+          ),
+      })
+    }
+  } finally {
+    // End the shared master before the caller removes its directory: removing the socket would leave it logged in until it idles out.
+    await closeControlMaster({
+      controlPath: sshUse.used() ? controlPath : undefined,
+      user: DEFAULT_REMOTE_USER,
       host,
-      `cd ${REMOTE_DIR} && docker compose pull && docker compose up -d --force-recreate --wait --wait-timeout 90`,
-      controlPath,
-    ),
-    env,
-    deps,
-  )
-
-  // Post-deploy health check.
-  await healthCheck(env, deps)
-
-  // Last, so a trust problem never keeps the broker from shipping; it still fails the run. Same control socket as
-  // every other call.
-  if (deps.caTrust) {
-    const spawnFn = deps.spawn ?? Bun.spawn
-    await ensureCaTrust({
-      hostType: 'broker',
-      mode: 'reconcile',
-      fetch: deps.caTrust.fetch,
-      log: message => console.warn(message),
-      run: (command, stdin) =>
-        collectRun(
-          spawnFn(sshCommand(host, command, controlPath), {env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe'}),
-          stdin,
-        ),
+      identityArgs: sshIdentityArgs(undefined),
+      run: async argv => {
+        const proc = rawSpawn(argv, {env, stdout: 'pipe', stderr: 'pipe'})
+        await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
+      },
     })
   }
 }

@@ -8,7 +8,12 @@ import {join} from 'node:path'
 import {DeleteObjectCommand, PutObjectCommand} from '@aws-sdk/client-s3'
 import {afterEach, beforeEach, describe, expect, mock, test} from 'bun:test'
 
-import {expectCertArgv, isSshChild, makeCertDir} from '../../../packages/shared/server/__fixtures__/cert-policy'
+import {
+  expectCertArgv,
+  expectMasterClosed,
+  isSshChild,
+  makeCertDir,
+} from '../../../packages/shared/server/__fixtures__/cert-policy'
 import {WORKSPACE_MEMORY_LIMIT_BYTES} from './deploy'
 
 // ─── Test digest fixtures ─────────────────────────────────────────────────────
@@ -2022,7 +2027,8 @@ describe('SSH ControlMaster multiplexing', () => {
       spawn: spawnFn,
     })
 
-    const sshCalls = calls.filter(cmd => cmd[0] === 'ssh')
+    // The deploy's own commands share the master; the one `ssh -O exit` that ends it carries only the socket.
+    const sshCalls = calls.filter(cmd => cmd[0] === 'ssh' && !cmd.includes('-O'))
     expect(sshCalls.length).toBeGreaterThan(0)
 
     for (const cmd of sshCalls) {
@@ -2045,7 +2051,7 @@ describe('SSH ControlMaster multiplexing', () => {
       spawn: spawnFn,
     })
 
-    const sshCalls = calls.filter(cmd => cmd[0] === 'ssh')
+    const sshCalls = calls.filter(cmd => cmd[0] === 'ssh' && !cmd.includes('-O'))
     expect(sshCalls.length).toBeGreaterThan(0)
 
     for (const cmd of sshCalls) {
@@ -2068,7 +2074,7 @@ describe('SSH ControlMaster multiplexing', () => {
       spawn: spawnFn,
     })
 
-    const sshCalls = calls.filter(cmd => cmd[0] === 'ssh')
+    const sshCalls = calls.filter(cmd => cmd[0] === 'ssh' && !cmd.includes('-O'))
     expect(sshCalls.length).toBeGreaterThan(0)
 
     for (const cmd of sshCalls) {
@@ -2088,7 +2094,8 @@ describe('SSH ControlMaster multiplexing', () => {
       spawn: spawnFn,
     })
 
-    const sshCalls = calls.filter(cmd => cmd[0] === 'ssh')
+    // The deploy's own commands share the master; the one `ssh -O exit` that ends it carries only the socket.
+    const sshCalls = calls.filter(cmd => cmd[0] === 'ssh' && !cmd.includes('-O'))
     expect(sshCalls.length).toBeGreaterThan(0)
 
     for (const cmd of sshCalls) {
@@ -2109,7 +2116,7 @@ describe('SSH ControlMaster multiplexing', () => {
       spawn: spawnFn,
     })
 
-    const sshCalls = calls.filter(cmd => cmd[0] === 'ssh')
+    const sshCalls = calls.filter(cmd => cmd[0] === 'ssh' && !cmd.includes('-O'))
     expect(sshCalls.length).toBeGreaterThan(0)
 
     for (const cmd of sshCalls) {
@@ -13194,7 +13201,9 @@ describe('main: CA trust reconcile', () => {
     expect(script).toContain('TrustedUserCAKeys')
     expect(script).toContain('@@ws-id@@')
     expect(script).not.toMatch(/authorized_keys/)
-    expect(calls.at(-1)).toBe(trust[1]?.cmd)
+    // The trust reconcile is the last step of the deploy; only the master's `-O exit` follows it.
+    expect(calls.at(-2)).toBe(trust[1]?.cmd)
+    expect(calls.at(-1)).toContain('-O')
   })
 
   test('skips a host that does not trust the CA yet', async () => {
@@ -13240,6 +13249,21 @@ async function runCertMain(sshCertDir?: string, env: Record<string, string> = ma
   })
   return calls
 }
+
+describe('main: closing the shared master', () => {
+  test.each([true, false])(
+    'ends the master with ssh -O exit on the same socket, certificate run: %p',
+    async certificate => {
+      const cert = makeCertDir()
+      try {
+        const calls = (await runCertMain(certificate ? cert.dir : undefined)).filter(isSshChild)
+        expectMasterClosed(calls, 'root', 'gateway.fro.bot')
+      } finally {
+        cert.cleanup()
+      }
+    },
+  )
+})
 
 describe('main: a certificate run', () => {
   test('needs neither a static key nor an agent: the issued certificate is the SSH context', async () => {

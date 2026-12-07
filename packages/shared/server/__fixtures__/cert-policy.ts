@@ -61,3 +61,20 @@ export function persistSeconds(value: string): number {
   const unit = {'': 1, s: 1, m: 60, h: 3600, d: 86_400}[match[2] ?? ''] ?? 1
   return Number(match[1]) * unit
 }
+
+/**
+ * The deploy ends its shared master: the last ssh is `-O exit` through the very ControlPath the others used, with no
+ * connection options of its own, and every earlier ssh that names a ControlPath names that one.
+ */
+export function expectMasterClosed(argvs: readonly (readonly string[])[], user: string, host: string): void {
+  const ssh = argvs.filter(argv => argv[0] === 'ssh')
+  const exits = ssh.filter(argv => argv.includes('-O'))
+  expect(exits).toHaveLength(1)
+  const exit = exits[0] ?? []
+  expect(exit.slice(exit.indexOf('-O'))).toEqual(['-O', 'exit', `${user}@${host}`])
+  expect(ssh.at(-1)).toBe(exit)
+  const pathOf = (argv: readonly string[]): string | undefined => argv.find(arg => arg.startsWith('ControlPath='))
+  const sockets = new Set(ssh.map(pathOf).filter(path => path !== undefined && path !== 'ControlPath=none'))
+  expect(sockets.size).toBe(1)
+  expect(pathOf(exit)).toBe([...sockets][0])
+}

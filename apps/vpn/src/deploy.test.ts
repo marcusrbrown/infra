@@ -6,7 +6,12 @@ import {join} from 'node:path'
 
 import {describe, expect, it} from 'bun:test'
 
-import {expectCertArgv, isSshChild, makeCertDir} from '../../../packages/shared/server/__fixtures__/cert-policy'
+import {
+  expectCertArgv,
+  expectMasterClosed,
+  isSshChild,
+  makeCertDir,
+} from '../../../packages/shared/server/__fixtures__/cert-policy'
 import {deploy, validateEnv} from './deploy'
 
 // ─── Mock helpers ─────────────────────────────────────────────────────────────
@@ -1926,7 +1931,9 @@ describe('deploy: CA trust reconcile', () => {
     expect(trust[1]?.cmd).toContain('ubuntu@1.2.3.4')
     expect(trust[1]?.stdin).toContain('"$principals/ubuntu"')
     expect(trust[1]?.stdin).not.toMatch(/authorized_keys/)
-    expect(calls.at(-1)).toBe(trust[1])
+    // The trust reconcile is the last step of the deploy; only the master's `-O exit` follows it.
+    expect(calls.at(-2)).toBe(trust[1])
+    expect(calls.at(-1)?.cmd).toContain('-O')
   })
 
   it('skips a box that does not trust the CA yet', async () => {
@@ -1977,6 +1984,25 @@ async function certDeploy(sshCertDir?: string, env: Record<string, string> = BAS
   }
   return calls
 }
+
+describe('deploy: closing the shared master', () => {
+  it.each([true, false])(
+    'ends the master with ssh -O exit on the same socket, certificate run: %p',
+    async certificate => {
+      const cert = makeCertDir()
+      try {
+        const calls = await certDeploy(certificate ? cert.dir : undefined)
+        expectMasterClosed(
+          calls.map(call => call.cmd),
+          'ubuntu',
+          '1.2.3.4',
+        )
+      } finally {
+        cert.cleanup()
+      }
+    },
+  )
+})
 
 describe('deploy: a certificate run', () => {
   it('needs neither a static key nor an agent: the issued certificate is the SSH context', async () => {

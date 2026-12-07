@@ -14,6 +14,7 @@ import {
   sshIdentityArgs,
   useCertPolicy,
 } from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
+import {closeControlMaster, trackSshUse} from '@marcusrbrown/infra-shared/server/ssh-control'
 
 import {validateGatewayHost} from './host'
 
@@ -2675,7 +2676,10 @@ async function runMain(opts: MainOpts): Promise<void> {
   const args = opts.args ?? process.argv.slice(2)
   const fetchFn = opts.fetch ?? globalThis.fetch
   const sleepFn = opts.sleep ?? ((ms: number) => new Promise(r => setTimeout(r, ms)))
-  const spawnFn = opts.spawn ?? defaultSpawn
+  const rawSpawn = opts.spawn ?? defaultSpawn
+  // Tells the closing step whether any ssh ran: a deploy that stopped before its first connection has no master to end.
+  const sshUse = trackSshUse(rawSpawn)
+  const spawnFn = sshUse.spawn
   const tcpConnectFn = opts.tcpConnect ?? defaultTcpConnect
   const maxAttempts = opts.maxAttempts ?? 10
   const intervalMs = opts.intervalMs ?? 3000
@@ -2954,6 +2958,7 @@ async function runMain(opts: MainOpts): Promise<void> {
   // bytes → ssh fails with "ControlPath too long". The private key file stays in the
   // secure os.tmpdir()-rooted dir (user-owned mode-700); only the socket moves to /tmp.
   let controlTmpDir: string | undefined
+  let closePath: string | undefined
 
   try {
     // Key dir: secure, user-owned, under os.tmpdir() (may be long on macOS — that's fine
@@ -2982,6 +2987,7 @@ async function runMain(opts: MainOpts): Promise<void> {
     // ControlPath socket lives inside controlTmpDir (short /tmp-rooted path).
     // %C expands to a hash of the connection tuple.
     const controlPath = join(controlTmpDir, 'cm-%C')
+    closePath = controlPath
 
     // Phase 4: Ensure droplet workspace
     await runCommand(
@@ -3792,6 +3798,17 @@ SCRIPT`
 
     console.warn('\u001B[1;32m✓\u001B[0m Deploy complete.')
   } finally {
+    // End the shared master before its directory goes: removing the socket would leave it logged in until it idles out.
+    await closeControlMaster({
+      controlPath: sshUse.used() ? closePath : undefined,
+      user: DEFAULT_REMOTE_USER,
+      host,
+      identityArgs: sshIdentityArgs(keyPath),
+      run: async argv => {
+        const proc = rawSpawn(argv, {env: deployEnv, stdout: 'pipe', stderr: 'pipe'})
+        await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
+      },
+    })
     // Clean up both tmp directories regardless of success or failure.
     if (keyTmpDir) {
       rmSync(keyTmpDir, {recursive: true, force: true})

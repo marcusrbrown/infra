@@ -5,7 +5,7 @@ import {join} from 'node:path'
 import snapshotJson from '@marcusrbrown/infra-shared/opencode-go/privacy-snapshot.json'
 import {afterEach, beforeEach, describe, expect, mock, spyOn, test} from 'bun:test'
 
-import {expectCertArgv, makeCertDir} from '../../../packages/shared/server/__fixtures__/cert-policy'
+import {expectCertArgv, expectMasterClosed, makeCertDir} from '../../../packages/shared/server/__fixtures__/cert-policy'
 import {
   applyOAuthModelAliasStep,
   applyOpenCodeGoStep,
@@ -362,7 +362,11 @@ function controlPathOf(command: string[]): string | undefined {
 }
 
 function expectSharedSocket(calls: string[][], tempRoot: string, expectedCount: number): void {
-  const remote = remoteCalls(calls)
+  // The deploy's own commands, then the one `ssh -O exit` that ends the master on the same socket.
+  const all = remoteCalls(calls)
+  expect(all.at(-1)?.slice(-3, -1)).toEqual(['-O', 'exit'])
+  expect(controlPathOf(all.at(-1) ?? [])).toBe(controlPathOf(all[0] ?? []))
+  const remote = all.slice(0, -1)
   expect(remote).toHaveLength(expectedCount)
 
   const socket = controlPathOf(remote[0] ?? [])
@@ -2212,7 +2216,9 @@ describe('deploy: CA trust reconcile', () => {
     expect(trust).toHaveLength(2)
     expect(trust[1]?.stdin).toContain('TrustedUserCAKeys')
     expect(trust[1]?.stdin).not.toMatch(/authorized_keys/)
-    expect(calls.at(-1)).toBe(trust[1])
+    // The trust reconcile is the last step of the deploy; only the master's `-O exit` follows it.
+    expect(calls.at(-2)).toBe(trust[1])
+    expect(calls.at(-1)?.command).toContain('-O')
     const sockets = new Set(calls.filter(call => call.command[0] === 'ssh').map(call => controlPathOf(call.command)))
     expect(sockets.size).toBe(1)
   })
@@ -2262,6 +2268,21 @@ async function runCertDeploy(sshCertDir?: string, options: {fromProcessEnv?: boo
   })
   return remoteCalls(calls)
 }
+
+describe('deploy: closing the shared master', () => {
+  test.each([true, false])(
+    'ends the master with ssh -O exit on the same socket, certificate run: %p',
+    async certificate => {
+      const cert = makeCertDir()
+      try {
+        const calls = await runCertDeploy(certificate ? cert.dir : undefined)
+        expectMasterClosed(calls, 'root', 'cliproxy.fro.bot')
+      } finally {
+        cert.cleanup()
+      }
+    },
+  )
+})
 
 describe('deploy: a certificate run', () => {
   test('reads its environment from the process and needs neither a static key nor an agent', async () => {

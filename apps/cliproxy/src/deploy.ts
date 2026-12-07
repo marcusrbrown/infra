@@ -27,6 +27,7 @@ import {
   sshIdentityArgs,
   useCertPolicy,
 } from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
+import {closeControlMaster, trackSshUse} from '@marcusrbrown/infra-shared/server/ssh-control'
 
 const DEFAULT_REMOTE_USER = process.env.REMOTE_USER ?? 'root'
 const REMOTE_DIR = '/opt/cliproxy'
@@ -952,7 +953,10 @@ async function runDeploy(opts: DeployOptions): Promise<void> {
   const host = env.CLIPROXY_DOMAIN
   const forceConfig = process.argv.includes('--force-config')
   const fetchImpl = opts.fetch ?? globalThis.fetch
-  const spawnFn = opts.spawn ?? Bun.spawn
+  const rawSpawn = opts.spawn ?? Bun.spawn
+  // Tells the closing step whether any ssh ran: a deploy that stopped before its first connection has no master to end.
+  const sshUse = trackSshUse(rawSpawn)
+  const spawnFn = sshUse.spawn
 
   // Validate management key before any SSH, upload, or container operation.
   await preflightManagementKeyCheck(env, files, fetchImpl)
@@ -962,11 +966,13 @@ async function runDeploy(opts: DeployOptions): Promise<void> {
   const childEnv = childProcessEnv(env)
 
   let tmpDir: string | undefined
+  let closePath: string | undefined
 
   try {
     // Control socket lives in a per-deploy temp dir; a short fixed name keeps the path under the unix socket limit.
     tmpDir = mkdtempSync(join(opts.tempRoot ?? tmpdir(), 'cliproxy-deploy-'))
     const controlPath = join(tmpDir, 'cm')
+    closePath = controlPath
 
     await runCommand(
       'Creating remote directories',
@@ -1074,6 +1080,17 @@ async function runDeploy(opts: DeployOptions): Promise<void> {
       })
     }
   } finally {
+    // End the shared master before its directory goes: removing the socket would leave it logged in until it idles out.
+    await closeControlMaster({
+      controlPath: sshUse.used() ? closePath : undefined,
+      user: DEFAULT_REMOTE_USER,
+      host,
+      identityArgs: sshIdentityArgs(undefined),
+      run: async argv => {
+        const proc = rawSpawn(argv, {env: childEnv, stdout: 'pipe', stderr: 'pipe'})
+        await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
+      },
+    })
     if (tmpDir) {
       rmSync(tmpDir, {recursive: true, force: true})
     }

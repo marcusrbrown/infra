@@ -4,7 +4,12 @@ import {tmpdir} from 'node:os'
 
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
-import {expectCertArgv, isSshChild, makeCertDir} from '../../../packages/shared/server/__fixtures__/cert-policy'
+import {
+  expectCertArgv,
+  expectMasterClosed,
+  isSshChild,
+  makeCertDir,
+} from '../../../packages/shared/server/__fixtures__/cert-policy'
 import {
   buildBundle,
   deploy,
@@ -697,7 +702,9 @@ describe('deploy (broker)', () => {
       expect(trust).toHaveLength(2)
       expect(trust[1]?.stdin).toContain('TrustedUserCAKeys')
       expect(trust[1]?.stdin).not.toMatch(/authorized_keys/)
-      expect(calls.at(-1)).toBe(trust[1])
+      // The trust reconcile is the last step of the deploy; only the master's `-O exit` follows it.
+      expect(calls.at(-2)).toBe(trust[1])
+      expect(calls.at(-1)?.cmd).toContain('-O')
       const sockets = new Set(
         calls.filter(call => call.cmd[0] === 'ssh').map(call => call.cmd.find(arg => arg.startsWith('ControlPath='))),
       )
@@ -729,6 +736,21 @@ describe('deploy (broker)', () => {
         ),
       ).rejects.toThrow('CA trust (broker) failed')
     })
+  })
+
+  describe('deploy — closing the shared master', () => {
+    it.each([true, false])(
+      'ends the master with ssh -O exit on the same socket, certificate run: %p',
+      async certificate => {
+        const cert = makeCertDir()
+        try {
+          const calls = await runCertDeploy(certificate ? cert.dir : undefined)
+          expectMasterClosed(calls, 'root', 'broker.fro.bot')
+        } finally {
+          cert.cleanup()
+        }
+      },
+    )
   })
 
   describe('deploy — a certificate run', () => {

@@ -436,16 +436,16 @@ Every host `infra` connects to, this one included, moves from a workstation stat
 
 The vault host trusts its own CA like every other host. Its kit key stays in `authorized_keys` as the break-glass path, and only the CI deploy key rotates. Afterwards the kit key and the CI deploy key are the only static keys on this host; every other host keeps only its CI deploy key. None is on the workstation.
 
-1. [ ] Before: the store is unsealed, `infra login` and `infra auth status-token issue` are done, and a CI deploy has passed since the last change (`bunx @marcusrbrown/infra vault status`).
+1. [ ] Before: the store is unsealed, `$I login` and `$I auth status-token issue` are done, and a CI deploy has passed since the last change (`$I vault status`).
 2. [ ] Install trust beside the existing keys: `$C install-trust --app vault --plan`, then without `--plan`. Pass: the second run says UNCHANGED. The kit key and the CI deploy key still work.
 3. [ ] `$C verify --app vault`. Pass: an operator login, a status login that runs only the status script, no pty and no forwarding, and `sshd -T` reports the status account's settings. Then flip `CERT_HOSTS.vault` to `true` in `packages/cli/src/lib/cert-hosts.ts` in a PR.
 4. [ ] Rotate the CI deploy key: `$C rotate-deploy-key --app vault`. It sets the `vault` Environment secret `VAULT_SSH_KEY`. The new public key sits beside the old one.
-5. [ ] Prove both paths: `bunx @marcusrbrown/infra vault deploy` (approve the Environment) and `bunx @marcusrbrown/infra vault deploy --local`. Each ends with `CA trust (vault): UNCHANGED`.
+5. [ ] Prove both paths, local first: `$I vault deploy --local`, then `$C logins --app vault --minutes 10` (a certificate login and no static key), then `$I vault deploy` (approve the Environment). Each deploy ends with `CA trust (vault): UNCHANGED`.
 6. [ ] Retire the static keys: `$C keys list --app vault`, then `$C keys retire --app vault --keep SHA256:<new CI key>,SHA256:<kit key>`. The kit key's fingerprint is `ssh-keygen -lf` of its public key in the offline kit. Delete the workstation copies of everything dropped.
-7. [ ] `$C static-refused --app vault`, `$C expired --app vault`, then one more CI deploy and one `--local` deploy.
-8. [ ] Vault only: `bunx @marcusrbrown/infra auth reads <accessor>` finds a known read over an operator-certificate session, and the kit key still logs in as root (`ssh-add <kit-key-file>`, then the helper at the top of this runbook).
+7. [ ] `$C static-refused --app vault` (before deleting the workstation copies, with their keys loaded in the agent), delete the dropped workstation keys, then `$C expired --app vault`, then one more CI deploy and one `--local` deploy.
+8. [ ] Vault only: `$I auth reads <accessor>` finds a known read over an operator-certificate session, and the kit key still logs in as root (`ssh-add <kit-key-file>`, then the helper at the top of this runbook).
 
-`$C` is `bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts`. Record each check in the table in `cert-ssh-cutover.md`. If the certificate path breaks after step 6, the kit key is the way in; `authorized_keys.retired-<time>` beside `authorized_keys` holds the file as it was.
+`$C` is `bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts` and `$I` is `bun --env-file=/dev/null packages/cli/src/cli.ts`, both run from the checkout (never `bunx`). Record each check in the table in `cert-ssh-cutover.md`. If the certificate path breaks after step 6, the kit key is the way in; `authorized_keys.retired-<time>` beside `authorized_keys` holds the file as it was.
 
 ## CA rotation
 

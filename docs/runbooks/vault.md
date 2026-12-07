@@ -43,7 +43,7 @@ The kit is encrypted, stored offline and never readable by `infra`. It holds:
 | Dex GitHub OAuth app client ID and secret | `VAULT_DEX_GITHUB_CLIENT_ID`, `VAULT_DEX_GITHUB_CLIENT_SECRET` for the deploy |
 | OpenBao-to-Dex client secret | `VAULT_OIDC_CLIENT_SECRET`: login after a restore needs it |
 | Operator TOTP seed | a new authenticator; the phone holds the working copy |
-| Snapshot locations | the volume snapshot name prefix (`vault-`), the region (`nyc1`), the volume name (`vault-data`) and the volume's filesystem UUID |
+| Snapshot locations | the volume snapshot name prefix (`vault-`), the region (`nyc1`), the volume name (`vault-data`, or the `vault-data-restore-<date>` in use after a restore) and the volume's filesystem UUID |
 
 Record the filesystem UUID when the store is first provisioned, and again after any rebuild: `vault_ssh 'findmnt -n -o UUID --mountpoint /mnt/vault'`. The restore compares against it, and a replacement host cannot supply it.
 
@@ -104,7 +104,7 @@ One issue labelled `vault-backup-failure`, titled "Secret store backup is failin
 | `do-api:<stage>:timeout`, `:network`, `:http-5xx`, `:malformed:*` | transient API trouble: dispatch a backup by hand |
 | `do-api:create-snapshot:http-429` | DigitalOcean refused the snapshot, usually because another was taken minutes before. List the snapshots (`doctl compute snapshot list --resource volume --format Name,ResourceId,CreatedAt`) and volumes; if a recent daily snapshot has the attached volume as its `ResourceId`, close the issue with a note |
 | `droplet-not-found`, `droplet-ambiguous` | no droplet, or more than one, is named `vault` |
-| `volume-not-found`, `volume-ambiguous` | no `vault-data*` volume, or more than one, is attached to the droplet |
+| `volume-not-found`, `volume-ambiguous` | no `vault-data` or `vault-data-*` volume, or more than one, is attached to the droplet |
 | `created-snapshot-not-listed`, `created-snapshot-not-newest` | the listing did not show the new snapshot within about 2 minutes: dispatch a backup by hand |
 | `newest-snapshot-too-old` | no daily snapshot in the last 36 hours, so nothing was pruned: dispatch a backup by hand |
 
@@ -116,10 +116,24 @@ Reissue the host's snapshot token after a restore, after `auth revoke-all`, afte
 
 ```bash
 bunx @marcusrbrown/infra vault snapshot-token            # the name leads to the droplet
-bunx @marcusrbrown/infra vault snapshot-token --address <droplet-ip>   # during a restore
+bunx @marcusrbrown/infra vault snapshot-token --address <droplet-ip>   # during a restore (run it from the checkout, see Restore)
 ```
 
-The command issues the token through the orphan `snapshot` role, writes it on the host over SSH stdin (never argv, never printed), proves it there against the snapshot endpoint, replaces the installed token only if that works, starts one snapshot (which refreshes the marker), and revokes the token it replaced. A failed install revokes the new token and leaves the old one. Success ends with `vault status` showing a fresh `Snapshot`.
+The command issues the token through the orphan `snapshot` role and then makes three SSH calls, each with its own sentinel:
+
+1. **Install.** The token goes over SSH stdin (never argv, never printed). On the host, under a non-blocking lock, it is staged in a temp file beside the installed one, proved against the snapshot endpoint from the staged file, and committed with one rename. The installed file is the curl header file and also names its accessor (`X-Infra-Accessor`) and the one it replaced (`X-Infra-Previous-Accessor`), so token and accessor change together.
+2. **Read-back,** only when the install did not confirm itself (a lost response, a refusal). A fresh SSH call reads the installed accessor. The token that is not installed is revoked: the new one when the old one is still there, the old one when the lost response hid a commit.
+3. **Run.** After a confirmed install the previous token is revoked, then one snapshot runs and refreshes the marker.
+
+Reading the outcome:
+
+| Output | Meaning and next step |
+| --- | --- |
+| success, `vault status` shows a fresh `Snapshot` | done |
+| `INFRA_SNAPSHOT_LOCK_BUSY` | another install holds the lock on the host. The new token was revoked and the old one is still installed. Wait, then rerun |
+| `INFRA_SNAPSHOT_VERIFY_FAILED` | the host could not read the snapshot with the new token. The new token was revoked and the old one is still installed. Check the store is unsealed, then rerun |
+| `could not be confirmed ... Nothing was revoked` | the install and the read-back both failed, so the installed token is unknown. Rerun the command (it replaces whatever is installed and revokes the accessor it finds). To see which accessor is installed first: `vault_ssh "grep '^X-Infra' /opt/vault/snapshot-token"` (accessors only, never the token). If the new accessor named in the message is not the installed one, revoke it with `infra auth revoke-all` |
+| `The new token IS installed ... The first snapshot run failed` | exit 1, but the token is installed and the previous one is revoked (or named, if that failed). Do not reissue: read `journalctl -u vault-raft-snapshot -n 50 --no-pager` on the host and start the service again |
 
 ---
 
@@ -127,40 +141,76 @@ The command issues the token through the orphan `snapshot` role, writes it on th
 
 A restore makes a new volume from a volume snapshot, provisions a fresh droplet on it, and brings the store back with public 443 closed until every check passes. Everything below uses only the offline kit. The restore ends with revoke-all, because tokens revoked after the snapshot come back with it.
 
-Do not run `bun run provision:vault` before step 2 passes. Provisioning formats a device that has no filesystem signature at all and initialises a store on it: a blank volume looks like a fresh install.
+Run every command from the checkout (the repository root). Provisioning writes the replacement droplet's host keys to `.github/known_hosts`, and the CLI reads them from the checkout; a published `bunx @marcusrbrown/infra` carries the pins it was built with and refuses the new droplet. Define the helper once, in the terminal you use for the whole restore:
+
+```bash
+infra() { bun --env-file=/dev/null packages/cli/src/cli.ts "$@"; }
+```
+
+Do not run `bun run provision:vault` before step 1 has proved the new volume and closed 443. Provisioning formats a device that has no filesystem signature at all and initialises a store on it: a blank volume looks like a fresh install.
 
 Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's host key in the agent. Provisioning reads the other inputs from the checkout's `.env`; while the store is being restored, set them from the kit.
 
-1. **Look the snapshot up by name, and refuse an empty ID.** An empty `--snapshot` silently creates a blank volume.
+1. **Pick the snapshot, make the volume, and close 443.**
+
+   Record when the restore starts, and name the volume. The restore volume gets its own name, so the original stays for rollback (DigitalOcean volumes cannot be renamed). Provisioning attaches the volume named by `VAULT_DATA_VOLUME`:
+
+   ```bash
+   RESTORE_START=$(date -u +%Y-%m-%dT%H:%M:%SZ)       # step 6 compares the new snapshot marker against this
+   export VAULT_DATA_VOLUME=vault-data-restore-$(date -u +%Y%m%d)
+   ```
+
+   If the restore is interrupted and resumed later, set `RESTORE_START` to the original time and `VAULT_DATA_VOLUME` to the name already in use.
+
+   Look the snapshot up by name. An empty `--snapshot` silently creates a blank volume, so the volume is created only when the check passes:
 
    ```bash
    doctl compute snapshot list --resource volume --format Name,CreatedAt --no-header | sort | tail -10
    NAME=vault-<yyyymmdd>-<hhmm>           # pick a daily snapshot
    SNAP_ID=$(doctl compute snapshot list --resource volume --format ID,Name --no-header | awk -v n="$NAME" '$2 == n {print $1}')
-   [ -n "$SNAP_ID" ] && [ "$(printf '%s\n' "$SNAP_ID" | wc -l | tr -d ' ')" = 1 ] || { echo "REFUSED: no single snapshot named $NAME"; false; }
+   ( [ -n "$SNAP_ID" ] && [ "$(printf '%s\n' "$SNAP_ID" | wc -l | tr -d ' ')" = 1 ] || { echo "REFUSED: no single snapshot named $NAME. Stop here."; exit 1; } ) \
+     && doctl compute volume create "$VAULT_DATA_VOLUME" --region nyc1 --size 5GiB --snapshot "$SNAP_ID"
    ```
 
-   Continue only when the check prints nothing. Then make the volume under the name provisioning looks for:
+   If the check prints `REFUSED`, stop here: nothing was created. Then list the volume. DigitalOcean listings lag a create by a few seconds, so retry up to 12 times, 5 seconds apart, and refuse when it never shows up with its filesystem:
 
    ```bash
-   doctl compute volume create vault-data --region nyc1 --size 5GiB --snapshot "$SNAP_ID"
-   doctl compute volume list --region nyc1 --format ID,Name,FilesystemType,FilesystemLabel
+   ROW=''
+   for _ in $(seq 1 12); do
+     ROW=$(doctl compute volume list --region nyc1 --format Name,FilesystemType,FilesystemLabel --no-header | awk -v n="$VAULT_DATA_VOLUME" '$1 == n')
+     printf '%s\n' "$ROW" | grep -Eq '[[:space:]]ext4[[:space:]]+vault-data$' && break
+     sleep 5
+   done
+   ( printf '%s\n' "$ROW" | grep -Eq '[[:space:]]ext4[[:space:]]+vault-data$' || { echo "REFUSED: $VAULT_DATA_VOLUME is not listed with ext4 and the label vault-data (row: $ROW). Stop here."; exit 1; } ) \
+     && echo "OK: $ROW"
    ```
 
-   The new `vault-data` must show `ext4` and the label `vault-data`: a blank volume shows neither. If a `vault-data` volume already exists (a rehearsal against a live store), create this one as `vault-data-restore-<yyyymmdd>` and rename it after the old one is detached; provisioning matches the exact name `vault-data`.
+   A blank volume shows neither `ext4` nor the label. Do not continue past a `REFUSED`.
+
+   Then remove the 443 inbound rule from `vault-fw` and read the rules back. This matters because provisioning treats an initialised store with 443 open as already provisioned and starts Caddy at once, before any check in step 2. With 443 closed, an initialised store ends provisioning in a refusal, which is the end this restore wants (step 2). If `vault-fw` does not exist, provisioning creates it with 22 only: skip to step 2.
+
+   ```bash
+   FW_ID=$(doctl compute firewall list --format ID,Name --no-header | awk '$2 == "vault-fw" {print $1}')
+   doctl compute firewall remove-rules "$FW_ID" --inbound-rules "protocol:tcp,ports:443,address:0.0.0.0/0,address:::/0"
+   RULES=$(doctl compute firewall get "$FW_ID" --format InboundRules --no-header)
+   ( [ "$(printf '%s\n' "$RULES" | tr ' ' '\n' | grep -c .)" = 1 ] && printf '%s' "$RULES" | grep -q '^protocol:tcp,ports:22,' \
+     || { echo "REFUSED: vault-fw admits more than port 22 (rules: $RULES). Stop here."; exit 1; } ) && echo "OK: only 22 is open"
+   ```
+
+   The rules read back must be exactly one rule, for TCP port 22. If a `remove-rules` error says the rule does not match (a rule with other addresses), remove it by its exact text from `doctl compute firewall get "$FW_ID"` and read back again. Do not continue until the check prints `OK`.
 
 2. **Provision the host on the restored volume.**
 
    - Point the `vault.fro.bot` A record at the new droplet (provisioning's DNS preflight stops until it resolves).
-   - Run `bun run provision:vault`. It creates the droplet, attaches `vault-data`, pins the host keys (stop at the fingerprint prompt and compare each with the DigitalOcean console), hardens the host, mounts the volume by UUID (it does not format a device with a signature), verifies the sentinel, creates the data directories, starts OpenBao and Dex without Caddy, and reads the store state. The restored store is initialised and 443 is closed, so it ends by refusing: `The store is already initialised, but 443 is closed ... nothing was changed.` That refusal is the expected end here. Nothing public is open.
-   - **Verify the filesystem UUID** before anything else runs, against the value recorded in the kit:
+   - Run `bun run provision:vault` with `VAULT_DATA_VOLUME` still exported. It creates the droplet, attaches the volume, pins the host keys (stop at the fingerprint prompt and compare each with the DigitalOcean console), hardens the host, mounts the volume by UUID (it does not format a device with a signature), verifies the sentinel, creates the data directories, starts OpenBao and Dex without Caddy, and reads the store state. The restored store is initialised and 443 is closed, so it ends by refusing: `The store is already initialised, but 443 is closed ... nothing was changed.` That refusal is the expected end here. Caddy is not running and nothing public is open.
+   - **Verify the filesystem UUID** against the value recorded in the kit, before step 3 starts Caddy and before step 6 opens 443:
 
      ```bash
      export VAULT_ADDR_IP=<droplet-ip>
      vault_ssh 'findmnt -n -o UUID --mountpoint /mnt/vault'
      ```
 
-     A different UUID means the wrong volume: stop. `vault_ssh 'cd /opt/vault && docker compose down'`, and go back to step 1. Provisioning has already started OpenBao and Dex on the loopback by this point, and nothing else (no Caddy, no 443).
+     A different UUID means the wrong volume: stop. `vault_ssh 'cd /opt/vault && docker compose down'`, and go back to step 1. Provisioning has already started OpenBao and Dex on the loopback by this point, and nothing else (no Caddy, no 443). The volume's type and label were already checked in step 1, before provisioning.
 
    Commit the updated `.github/known_hosts` only when the host key changed on purpose (a new droplet has new host keys).
 
@@ -191,15 +241,15 @@ Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's
 
      Use a browser with secure DNS (DNS over HTTPS) off, so it reads the hosts file. Check: `curl -fsS https://vault.fro.bot/v1/sys/seal-status` returns the store's JSON with no certificate warning.
 
-   - While the entry is in place, `vault.fro.bot` no longer leads to the droplet, so SSH goes by IP (`VAULT_ADDR_IP`, and `--address` on `vault snapshot-token`).
+   - While the entry is in place, `vault.fro.bot` no longer leads to the droplet, so SSH to the vault host goes by IP (`VAULT_ADDR_IP`, and `--address` on `vault snapshot-token`). A command that connects to the vault host by name (`infra auth reads`) cannot run until the entry is removed.
 
-   `infra login`, `vault unseal`, `vault status`, `vault configure` and the other store commands all work through this path. Remove the hosts entry and stop the forward in step 6, before 443 opens.
+   `infra login`, `infra vault unseal`, `infra vault status`, `infra vault configure` and the other store commands all work through this path. Remove the hosts entry and stop the forward in step 6, after every check passes and before 443 opens.
 
 4. **Unseal and log in.**
 
    ```bash
-   bunx @marcusrbrown/infra vault unseal
-   bunx @marcusrbrown/infra login
+   infra vault unseal
+   infra login
    ```
 
    Unseal with the kit share. The TOTP seed travels in Raft, so the existing authenticator entry works. `infra login` takes Touch ID, then GitHub through Dex (the approval screen shows), then the authenticator code. With the restored OpenBao-to-Dex secret in `VAULT_OIDC_CLIENT_SECRET`, Dex accepts the login. If no authenticator entry is left, recover a root token instead: [Root recovery](#root-recovery-from-the-unseal-share), then re-enrol ([TOTP](#totp-enrolment-and-lost-phone)).
@@ -207,41 +257,59 @@ Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's
 5. **Retire a recovered root token.** Skip this step when you logged in with a TOTP code. After the recovery work is done:
 
    ```bash
-   bun packages/cli/src/cli.ts vault configure --revoke-root
+   infra vault configure --revoke-root
    ```
 
    It revokes the token (`auth/token/revoke-self`) and requires a 403 on a follow-up request with the same token before it says "revoked". Revoke-all cannot do this: its accessor sweep skips the caller, and revoking the `auth/oidc` prefix does not cover a root token.
 
-6. **Revoke everything minted before the restore, then verify, then open 443.**
+6. **Revoke everything minted before the restore, verify, then open 443.**
 
    ```bash
-   bunx @marcusrbrown/infra auth revoke-all
-   bunx @marcusrbrown/infra login                                  # a fresh login: TOTP code again
-   bunx @marcusrbrown/infra vault snapshot-token --address <droplet-ip>
+   infra auth revoke-all
+   infra login                                  # a fresh login: TOTP code again
+   infra vault snapshot-token --address <droplet-ip>
    ```
 
-   Revoke-all ends every token, status tokens and the host snapshot token included, and your own session last; the fresh login is what reissues the snapshot token. Then, in this order:
+   Revoke-all ends every token, status tokens and the host snapshot token included, and your own session last; the fresh login is what reissues the snapshot token, and the snapshot it runs writes a new marker. Every check below passes while the access path (the hosts entry and the forward) is still in place. In this order:
 
    1. A TOTP login works (the login above).
-   2. Signing works: a command that connects with an operator certificate, such as `bunx @marcusrbrown/infra auth reads <accessor>` (it signs, connects to the vault host and searches the audit log; it needs the host's certificate flag on), or the first certificate command of a host that is cut over. A hosts entry must not be in the way: the command connects by `VAULT_HOST`, so run it after the access path is removed if it fails here.
-   3. Audit writes: `bunx @marcusrbrown/infra vault status` reads `Audit: writable` and `Snapshot: fresh`.
-   4. The recovered root token, if there was one, is dead: a request with it returned 403 in step 5.
+   2. Signing works: run a command that signs an operator certificate and connects to a host that is cut over to certificate trust, other than the vault host (for example `infra gateway status`). The store is reached through the forward, and the other host's name is not affected by the hosts entry. `infra auth reads <accessor>` connects to the vault host by name, so it cannot run here: do not use it for this check. If no host is cut over yet, signing is not exercised by this restore: record that, and do not count it as passed.
+   3. Audit writes: `infra vault status` reads `Audit: writable`.
+   4. The snapshot marker was written after the restore started. `Snapshot: fresh` alone is not enough: a restored volume carries the marker of the snapshot it came from. Compare it with the time recorded in step 1:
 
-   Only then remove the access path and open the firewall:
+      ```bash
+      MARKER=$(vault_ssh 'cat /mnt/vault/marker/snapshot-marker')
+      ( [[ "$MARKER" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] && [[ "$MARKER" > "$RESTORE_START" ]] \
+        || { echo "REFUSED: marker '$MARKER' is not newer than the restore start $RESTORE_START. Stop here."; exit 1; } ) \
+        && echo "OK: marker $MARKER is newer than $RESTORE_START"
+      ```
+
+   5. The recovered root token, if there was one, is dead: a request with it returned 403 in step 5.
+
+   Do not continue past a failed check. Only when all pass, remove the access path and open the firewall:
 
    ```bash
    sudo sed -i.bak '/ vault\.fro\.bot$/d' /etc/hosts        # check /etc/hosts afterwards; delete the .bak
    # stop the ssh forward (Ctrl-C in its terminal), flush the resolver cache as above
    FW_ID=$(doctl compute firewall list --format ID,Name --no-header | awk '$2 == "vault-fw" {print $1}')
    doctl compute firewall add-rules "$FW_ID" --inbound-rules "protocol:tcp,ports:443,address:0.0.0.0/0,address:::/0"
-   bunx @marcusrbrown/infra vault status
+   infra vault status
    ```
 
-   `vault status` now reads over the public route. Then dispatch a volume backup ([Dispatch a backup by hand](#dispatch-a-backup-by-hand)) and keep the old volume (if any) until the new host has run a full day. A restore from an older snapshot brings back the seed it held: if the seed was rotated since, rotate it again ([TOTP](#totp-enrolment-and-lost-phone)).
+   `vault status` now reads over the public route. Then dispatch a volume backup ([Dispatch a backup by hand](#dispatch-a-backup-by-hand)): the backup snapshots whichever `vault-data` or `vault-data-*` volume is attached to the droplet, so it follows the restore volume. Keep the old volume (if any) until the new host has run a full day. A restore from an older snapshot brings back the seed it held: if the seed was rotated since, rotate it again ([TOTP](#totp-enrolment-and-lost-phone)).
 
 ### Interrupted restore
 
-Provisioning is safe to repeat. Before running it again, check `doctl compute volume list` (each `vault-data*` volume and the droplet it is attached to) and `doctl compute firewall get "$FW_ID"` (443 must not be in the inbound rules until step 6). A restored store is never rebuilt on a failure: the volume holds the store. If the filesystem UUID check fails, `docker compose down` first. If `vault-fw` shows a 443 rule before step 6, remove it with `doctl compute firewall remove-rules`.
+A restored store is never rebuilt on a failure: the volume holds the store. Provisioning is safe to run again only while all of these hold:
+
+- one droplet is named `vault`, and it is the one this restore made;
+- the volume named by `VAULT_DATA_VOLUME` shows `ext4` and the label `vault-data`, and is either unattached or attached to that droplet;
+- no other `vault-data*` volume is attached to that droplet;
+- `vault-fw` shows exactly one inbound rule, port 22. With any 443 rule on an initialised store, provisioning starts Caddy.
+
+Check them with `doctl compute droplet list --format ID,Name`, `doctl compute volume list --region nyc1 --format ID,Name,FilesystemType,FilesystemLabel,DropletIDs` and `doctl compute firewall get "$FW_ID"`. Stop, and do not run provisioning again, when the volume's identity or attachment is ambiguous: two volumes match, a volume is attached to a droplet you do not expect, an attach ended with `Could not confirm the attach`, or the listing does not show the volume. Settle it by hand first, by volume ID in the DigitalOcean console.
+
+If the filesystem UUID check fails, `docker compose down` first. If `vault-fw` shows a 443 rule before step 6, remove it with `doctl compute firewall remove-rules` and read the rules back as in step 1.
 
 ---
 

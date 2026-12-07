@@ -107,13 +107,13 @@ export type StepRunner = (step: Step) => Promise<RunResult>
 
 const HOST = /^[\w.:-]+$/
 
-function validateHost(host: string): void {
+export function validateHost(host: string): void {
   if (host === '' || host.startsWith('-') || !HOST.test(host)) throw new Error(`Invalid host: ${JSON.stringify(host)}`)
 }
 
 // ─── ssh argument builders ────────────────────────────────────────────────────
 
-function sshBase(target: Target): string[] {
+export function sshBase(target: Target): string[] {
   validateHost(target.host)
   return [
     'ssh',
@@ -138,7 +138,7 @@ function sshBase(target: Target): string[] {
 }
 
 /** Key and certificate only: no agent, no default identity. */
-function certIdentity(files: {keyFile: string; certFile: string}): string[] {
+export function certIdentity(files: {keyFile: string; certFile: string}): string[] {
   return [
     '-i',
     files.keyFile,
@@ -152,15 +152,15 @@ function certIdentity(files: {keyFile: string; certFile: string}): string[] {
 }
 
 /** The remote text for something that needs root: as is for root, through `sudo -n` (never a prompt) for anyone else. */
-function asRoot(target: Target, command: string): string {
+export function asRoot(target: Target, command: string): string {
   return target.bootstrapUser === 'root' ? command : `sudo -n ${command}`
 }
 
-function bootstrapIdentity(identityFile: string): string[] {
+export function bootstrapIdentity(identityFile: string): string[] {
   return ['-i', identityFile, '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none']
 }
 
-function exitedOk(result: RunResult): string | undefined {
+export function exitedOk(result: RunResult): string | undefined {
   return result.exitCode === 0 ? undefined : `exit ${result.exitCode}: ${result.stderr.trim().slice(0, 200)}`
 }
 
@@ -209,7 +209,7 @@ export function planApply(
 const IGNORED_MARKER = 'SHOULD-NOT-RUN'
 const IGNORED_COMMAND = `id; echo ${IGNORED_MARKER}`
 
-function statusOutputCheck(target: Target, result: RunResult): string | undefined {
+export function statusOutputCheck(target: Target, result: RunResult): string | undefined {
   if (result.exitCode !== 0) return `exit ${result.exitCode}: ${result.stderr.trim().slice(0, 200)}`
   const parsed = parseStatusSections(result.stdout, target.hostType, {workspaceProbe: 'any'})
   return parsed.ok ? undefined : `output is not the status script (${parsed.reason})`
@@ -275,10 +275,8 @@ function forwardRefused(result: RunResult): string | undefined {
   return `inconclusive: exit ${result.exitCode} without a channel refusal, so the forward may never have been asked for`
 }
 
-export function planRestrictions(
-  target: Target,
-  files: {identityFile: string; keyFile: string; certFile: string},
-): Step[] {
+/** What a status certificate must be refused, whatever it carries: all but the host's own view of its sshd config. */
+export function planStatusRestrictions(target: Target, files: {keyFile: string; certFile: string}): Step[] {
   const asStatus = [...sshBase(target), ...certIdentity(files)]
   const user = `${STATUS_USER}@${target.host}`
   return [
@@ -344,22 +342,32 @@ export function planRestrictions(
       check: result =>
         statusOutputCheck(target, result) === undefined || result.exitCode === 0 ? undefined : exitedOk(result),
     },
-    {
-      name: 'effective sshd settings for infra-status',
-      argv: [
-        ...sshBase(target),
-        ...bootstrapIdentity(files.identityFile),
-        `${target.bootstrapUser}@${target.host}`,
-        asRoot(target, 'sshd -T -C user=infra-status,host=localhost,addr=127.0.0.1'),
-      ],
-      remote: asRoot(target, 'sshd -T -C user=infra-status,host=localhost,addr=127.0.0.1'),
-      check: result => {
-        if (result.exitCode !== 0) return `exit ${result.exitCode}: ${result.stderr.trim().slice(0, 200)}`
-        const lines = new Set(result.stdout.split('\n').map(line => line.trim()))
-        const missing = EXPECTED_EFFECTIVE.filter(line => !lines.has(line))
-        return missing.length === 0 ? undefined : `sshd does not report: ${missing.join(', ')}`
-      },
+  ]
+}
+
+/** `sshd -T` for the status account, run as root through the given login (`-i`/certificate arguments). */
+export function planEffectiveSettings(target: Target, loginArgs: string[]): Step {
+  const remote = asRoot(target, 'sshd -T -C user=infra-status,host=localhost,addr=127.0.0.1')
+  return {
+    name: 'effective sshd settings for infra-status',
+    argv: [...sshBase(target), ...loginArgs, `${target.bootstrapUser}@${target.host}`, remote],
+    remote,
+    check: result => {
+      if (result.exitCode !== 0) return `exit ${result.exitCode}: ${result.stderr.trim().slice(0, 200)}`
+      const lines = new Set(result.stdout.split('\n').map(line => line.trim()))
+      const missing = EXPECTED_EFFECTIVE.filter(line => !lines.has(line))
+      return missing.length === 0 ? undefined : `sshd does not report: ${missing.join(', ')}`
     },
+  }
+}
+
+export function planRestrictions(
+  target: Target,
+  files: {identityFile: string; keyFile: string; certFile: string},
+): Step[] {
+  return [
+    ...planStatusRestrictions(target, files),
+    planEffectiveSettings(target, bootstrapIdentity(files.identityFile)),
   ]
 }
 
@@ -369,7 +377,7 @@ export async function runSteps(
   steps: Step[],
   runner: StepRunner,
   print: (line: string) => void,
-  options: {plan?: boolean} = {},
+  options: {plan?: boolean; pauseMs?: number; sleep?: (ms: number) => Promise<void>} = {},
 ): Promise<boolean> {
   if (options.plan === true) {
     for (const step of steps) {
@@ -382,7 +390,10 @@ export async function runSteps(
     return true
   }
   let allPassed = true
-  for (const step of steps) {
+  const pause = options.sleep ?? ((ms: number) => new Promise<void>(done => setTimeout(done, ms)))
+  for (const [index, step] of steps.entries()) {
+    // A host with `ufw limit 22/tcp` refuses a source after six new connections in 30 seconds.
+    if (index > 0 && (options.pauseMs ?? 0) > 0) await pause(options.pauseMs ?? 0)
     let failure: string | undefined
     try {
       failure = step.check(await runner(step))
@@ -395,7 +406,7 @@ export async function runSteps(
   return allPassed
 }
 
-async function spawnRunner(step: Step): Promise<RunResult> {
+export async function spawnRunner(step: Step): Promise<RunResult> {
   const child = Bun.spawn(step.argv, {
     stdin: step.stdin === undefined ? new Blob(['']) : new Blob([step.stdin]),
     stdout: 'pipe',

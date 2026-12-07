@@ -12,6 +12,7 @@ import {
   validateDoctl,
   waitForSsh,
 } from '@marcusrbrown/infra-shared/server/droplet-helpers'
+import {caTrustHandoff} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
 
 import {validateDashboardHost} from '../src/host'
 
@@ -94,6 +95,7 @@ function printOperatorSetupMessage(dropletIp: string, dashboardHost: string): vo
   console.log('    DASHBOARD_SSH_KEY            — private key for SSH access to the droplet')
   console.log(`    DASHBOARD_DOMAIN             — ${dashboardHost}`)
   console.log('\nCommit the updated .github/known_hosts before triggering a CI deploy.')
+  console.log(caTrustHandoff('dashboard'))
 }
 
 // ---------------------------------------------------------------------------

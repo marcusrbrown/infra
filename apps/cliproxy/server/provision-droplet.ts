@@ -22,6 +22,7 @@ import {
   type SshControlOptions,
   type SshExecOptions,
 } from '@marcusrbrown/infra-shared/server/droplet-helpers'
+import {caTrustHandoff} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
 
 const DROPLET_NAME = 'cliproxy'
 const DROPLET_IMAGE = 'docker-20-04'
@@ -376,6 +377,7 @@ async function provision(): Promise<void> {
     '\n⚠️  Save this key now — it cannot be recovered. Copy it into CLIPROXY_MANAGEMENT_KEY (GitHub secret + local .env), then delete the file.',
   )
   console.log('\nCommit the updated .github/known_hosts before triggering a CI deploy.')
+  console.log(caTrustHandoff('cliproxy'))
 }
 
 if (import.meta.main) {

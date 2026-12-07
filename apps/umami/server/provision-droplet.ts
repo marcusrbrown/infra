@@ -12,6 +12,7 @@ import {
   validateDoctl,
   waitForSsh,
 } from '@marcusrbrown/infra-shared/server/droplet-helpers'
+import {caTrustHandoff} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
 
 import {validateUmamiHost} from '../src/host'
 
@@ -89,6 +90,7 @@ function printOperatorSetupMessage(dropletIp: string, umamiHost: string): void {
   console.log('    UMAMI_SSH_KEY            — private key for SSH access to the droplet')
   console.log(`    UMAMI_DOMAIN             — ${umamiHost}`)
   console.log('\nCommit the updated .github/known_hosts before triggering a CI deploy.')
+  console.log(caTrustHandoff('umami'))
 }
 
 // ---------------------------------------------------------------------------

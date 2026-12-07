@@ -2,6 +2,7 @@ import {describe, expect, it} from 'bun:test'
 
 import {buildWorkspaceProbeScript} from './gateway-workspace-probe'
 import {
+  caTrustHandoff,
   collectRun,
   ensureCaTrust,
   fetchCaPublicKey,
@@ -233,5 +234,14 @@ describe('collectRun', () => {
 
   it('refuses a child with no stdin pipe', async () => {
     await expect(collectRun({stdout: stream(''), exited: Promise.resolve(0)}, 'x')).rejects.toThrow('no stdin pipe')
+  })
+})
+
+describe('caTrustHandoff', () => {
+  it('names the app and the runbook step, and runs nothing', () => {
+    const line = caTrustHandoff('umami')
+    expect(line).toContain('--app umami')
+    expect(line).toContain('--plan')
+    expect(line).toContain('docs/runbooks/cert-ssh-cutover.md')
   })
 })

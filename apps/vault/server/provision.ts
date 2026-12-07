@@ -58,6 +58,7 @@ import {
   validateDoctl,
   waitForSsh,
 } from '@marcusrbrown/infra-shared/server/droplet-helpers'
+import {caTrustHandoff} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
 
 import {
   validateVaultHost,
@@ -1338,6 +1339,7 @@ export function printOperatorSetupMessage(args: {
   )
   log(`  (VAULT_HOST is ${host}.)`)
   log('\nCommit the updated .github/known_hosts and packages/cli/src/resources/known_hosts (byte-identical) first.')
+  log(caTrustHandoff('vault'))
 }
 
 // ─── Main ─────────────────────────────────────────────────────────────────────

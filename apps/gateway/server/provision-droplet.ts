@@ -20,6 +20,7 @@ import {
   validateDoctl,
   waitForSsh,
 } from '@marcusrbrown/infra-shared/server/droplet-helpers'
+import {caTrustHandoff} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
 
 import {validateGatewayHost} from '../src/host'
 
@@ -271,6 +272,7 @@ function printOperatorSetupMessage(dropletIp: string, gatewayHost: string): void
   console.log('\n  Required variables:')
   console.log(`    GATEWAY_HOST             — ${gatewayHost}`)
   console.log('\nCommit the updated .github/known_hosts before triggering a CI deploy.')
+  console.log(caTrustHandoff('gateway'))
 }
 
 // ---------------------------------------------------------------------------

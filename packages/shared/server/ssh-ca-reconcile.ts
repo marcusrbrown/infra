@@ -157,3 +157,12 @@ export async function collectRun(child: SpawnedChild, stdin: string): Promise<{e
   ])
   return {exitCode, stdout}
 }
+
+/**
+ * The line a provisioner prints for a new host. Trust is not installed during provisioning: the store may be away or
+ * sealed (and the vault host's own CA does not exist yet), and the host still has the provisioning key, so the install
+ * is the first step of the host's cutover, after its first deploy. See `docs/runbooks/cert-ssh-cutover.md`.
+ */
+export function caTrustHandoff(app: string): string {
+  return `\nThen, after the first deploy, put the host on certificate SSH: \`bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts install-trust --app ${app} --plan\` (docs/runbooks/cert-ssh-cutover.md, step 1).`
+}

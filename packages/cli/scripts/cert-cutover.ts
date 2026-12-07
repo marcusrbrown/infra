@@ -202,10 +202,11 @@ echo INFRA_RETIRE_DONE`
 }
 
 /**
- * Appends the public key on stdin unless it is already there, under the same lock as `renderRetireScript`. The file's
- * other lines are not changed.
+ * Appends the public key on stdin unless it is already there. The file's other lines are not changed. By default it takes
+ * the same lock as `renderRetireScript`; a rotation holds that lock for its whole length with `renderHoldLockScript`
+ * (a second flock from here would find it busy), so it passes `lockHeld` and the append takes none.
  */
-export function renderAppendKeyScript(path: string = AUTHORIZED_KEYS): string {
+export function renderAppendKeyScript(path: string = AUTHORIZED_KEYS, options: {lockHeld?: boolean} = {}): string {
   return String.raw`set -eu
 umask 077
 f="${keysPath(path)}"
@@ -214,13 +215,30 @@ IFS= read -r key || true
 printf '%s' "$key" | grep -Eq '^ssh-ed25519 [A-Za-z0-9+/]{40,}={0,2}( [ -~]{1,128})?$' || { echo INFRA_DEPLOYKEY_BAD_KEY; exit 1; }
 mkdir -p "$d"
 chmod 700 "$d"
-${TAKE_LOCK}
+${options.lockHeld === true ? '' : TAKE_LOCK}
 touch "$f"
 chmod 600 "$f"
 if grep -qxF -- "$key" "$f"; then echo INFRA_DEPLOYKEY_PRESENT; exit 0; fi
 if [ -s "$f" ] && [ "$(tail -c 1 "$f" | wc -l)" -eq 0 ]; then printf '\n' >> "$f"; fi
 printf '%s\n' "$key" >> "$f"
 echo INFRA_DEPLOYKEY_ADDED`
+}
+
+/**
+ * Takes the authorized_keys lock and holds it until its stdin closes. A rotation runs this on one SSH session for its
+ * whole length (the append, the new key's login, the secret), so `keys retire` cannot run in between and remove the new
+ * key. There is no marker to go stale: when the rotation ends, or the workstation crashes or loses the connection, sshd
+ * closes the session, `cat` sees end of input, and the kernel frees the lock.
+ */
+export function renderHoldLockScript(path: string = AUTHORIZED_KEYS): string {
+  return `set -eu
+f="${keysPath(path)}"
+d=$(dirname "$f")
+mkdir -p "$d"
+chmod 700 "$d"
+${TAKE_LOCK}
+echo INFRA_KEYS_LOCKED
+cat > /dev/null`
 }
 
 /** One remote command that runs `script`, so the script's own stdin is free for its input. */
@@ -300,6 +318,16 @@ export function interpretRetire(result: {exitCode: number; stdout: string}): Ret
 
 // ─── Connections ──────────────────────────────────────────────────────────────
 
+/** A remote command kept running on its own connection: its first line of output, and a way to end it. */
+export interface HeldLock {
+  /** The first line the command printed, or an empty string if it ended without printing one. */
+  acknowledged: Promise<string>
+  /** Closes the command's stdin (which ends it) and waits for it to finish. Safe to call twice. */
+  release: () => Promise<void>
+}
+
+export type HoldFn = (argv: string[], request: {env: Record<string, string>}) => HeldLock
+
 export type Exec = (
   argv: string[],
   request: {stdin?: string | undefined; env: Record<string, string>},
@@ -318,9 +346,47 @@ export interface CutoverDeps {
   sleep?: (ms: number) => Promise<void>
   /** Where the temp directory for a new deploy key goes. Default `/tmp`. */
   tempRoot?: string
+  /** Starts a long-lived remote command. Default: `Bun.spawn`. */
+  hold?: HoldFn
+  /** How long to wait for the held lock to be confirmed. Default 20 seconds. */
+  holdAckTimeoutMs?: number
   /** The SHA256 fingerprint of a public key file. Default: `ssh-keygen -lf`. */
   fingerprint?: (publicKeyFile: string) => Promise<string>
   print?: (line: string) => void
+}
+
+/** Runs `argv` with a stdin pipe and reads its first output line; `release` closes stdin and waits for it to exit. */
+export const defaultHold: HoldFn = (argv, request) => {
+  const child = Bun.spawn(argv, {stdin: 'pipe', stdout: 'pipe', stderr: 'ignore', env: request.env})
+  const acknowledged = (async () => {
+    const reader = child.stdout.getReader()
+    const decoder = new TextDecoder()
+    let text = ''
+    for (;;) {
+      const {done, value} = await reader.read()
+      if (value !== undefined) text += decoder.decode(value, {stream: true})
+      const newline = text.indexOf('\n')
+      if (newline !== -1) return text.slice(0, newline).trim()
+      if (done) return text.trim()
+    }
+  })()
+  let released: Promise<void> | undefined
+  return {
+    acknowledged,
+    release: () => {
+      released ??= (async () => {
+        try {
+          await child.stdin.end()
+        } catch {
+          // The connection may already be gone: then the lock is already free.
+        }
+        const killer = setTimeout(() => child.kill(), 5000)
+        await child.exited
+        clearTimeout(killer)
+      })()
+      return released
+    },
+  }
 }
 
 const defaultExec: Exec = async (argv, request) => {
@@ -552,70 +618,95 @@ export async function rotateDeployKey(
     const fingerprint = printed.stdout.split(/\s+/)[1] ?? '(unknown)'
     print(`New CI deploy key for ${app}: ${fingerprint}`)
 
-    const appended = await withSession(
+    // One session holds the authorized_keys lock for the whole rotation, so `keys retire` cannot run between the append
+    // and the secret and remove the new key. It ends when this block does, or when this process or its connection dies.
+    const rotated = await withSession(
       app,
       host,
       {command: 'cert-cutover rotate-deploy-key', forceCertificate: false},
       deps,
       async session => {
-        const added = await session.run(remoteScript(renderAppendKeyScript()), `${publicKey}\n`)
-        const lines = linesOf(added.stdout)
-        const last = lines.at(-1)
-        if (added.exitCode === 75 && last === 'INFRA_KEYS_LOCK_BUSY') {
-          print(`FAIL ${LOCK_BUSY_MESSAGE} The secret was not changed.`)
-          return false
-        }
-        if (added.exitCode !== 0 || (last !== 'INFRA_DEPLOYKEY_ADDED' && last !== 'INFRA_DEPLOYKEY_PRESENT')) {
-          print(
-            `FAIL the host did not confirm the new public key (exit ${added.exitCode}). The secret was not changed.`,
+        const held = (deps.hold ?? defaultHold)(session.argv(remoteScript(renderHoldLockScript())), {
+          env: session.access.env,
+        })
+        try {
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const timeout = new Promise<string>(resolve => {
+            timer = setTimeout(() => resolve(''), deps.holdAckTimeoutMs ?? 20_000)
+          })
+          const ack = await Promise.race([held.acknowledged, timeout]).finally(() => clearTimeout(timer))
+          if (ack === 'INFRA_KEYS_LOCK_BUSY') {
+            print(`FAIL ${LOCK_BUSY_MESSAGE} The secret was not changed.`)
+            return false
+          }
+          if (ack !== 'INFRA_KEYS_LOCKED') {
+            print(
+              `FAIL the host did not confirm the lock on authorized_keys (${ack === '' ? 'no answer' : 'unexpected answer'}). Nothing was changed.`,
+            )
+            return false
+          }
+
+          const added = await session.run(
+            remoteScript(renderAppendKeyScript(undefined, {lockHeld: true})),
+            `${publicKey}\n`,
           )
-          return false
+          const last = linesOf(added.stdout).at(-1)
+          if (added.exitCode !== 0 || (last !== 'INFRA_DEPLOYKEY_ADDED' && last !== 'INFRA_DEPLOYKEY_PRESENT')) {
+            print(
+              `FAIL the host did not confirm the new public key (exit ${added.exitCode}). The secret was not changed.`,
+            )
+            return false
+          }
+          print(`The new public key is in ${session.access.user}'s authorized_keys beside the old one (${last}).`)
+
+          // Prove the new key logs in before anything depends on it.
+          const login = await withSession(
+            app,
+            host,
+            {command: 'cert-cutover rotate-deploy-key', forceCertificate: false},
+            {
+              ...deps,
+              open: async () => ({ok: true as const, access: keyAccess(app, keyPath, deps.env ?? process.env)}),
+            },
+            async keySession => {
+              const result = await keySession.run('echo INFRA_DEPLOYKEY_LOGIN_OK')
+              return result.exitCode === 0 && linesOf(result.stdout).at(-1) === 'INFRA_DEPLOYKEY_LOGIN_OK'
+            },
+          )
+          if (!login) {
+            print(
+              'FAIL the new key did not log in. The secret was not changed; the new public key is authorized and unused (`keys retire` removes it).',
+            )
+            return false
+          }
+
+          const secret = secretNameFor(app)
+          const privateKey = readFileSync(keyPath, 'utf8')
+          const set = await exec(['gh', 'secret', 'set', secret, '--env', app, '--repo', options.repo], {
+            stdin: privateKey,
+            env: {
+              PATH: process.env.PATH ?? '/usr/bin:/bin',
+              HOME: process.env.HOME ?? '/tmp',
+              ...(process.env.GH_TOKEN === undefined ? {} : {GH_TOKEN: process.env.GH_TOKEN}),
+            },
+          })
+          if (set.exitCode !== 0) {
+            print(
+              `FAIL gh could not set ${secret} (exit ${set.exitCode}). The new public key (${fingerprint}) is authorized on the host and nothing uses it: run this again, or remove it with \`keys retire\`.`,
+            )
+            return false
+          }
+          print(
+            `Set the ${app} Environment secret ${secret} on ${options.repo}. Keep ${fingerprint} in the keep set for \`keys retire\`.`,
+          )
+          print('PASS')
+          return true
+        } finally {
+          await held.release()
         }
-        print(`The new public key is in ${session.access.user}'s authorized_keys beside the old one (${last}).`)
-        return true
       },
     )
-    if (!appended) return false
-
-    // Prove the new key logs in before anything depends on it.
-    const login = await withSession(
-      app,
-      host,
-      {command: 'cert-cutover rotate-deploy-key', forceCertificate: false},
-      {...deps, open: async () => ({ok: true as const, access: keyAccess(app, keyPath, deps.env ?? process.env)})},
-      async session => {
-        const result = await session.run('echo INFRA_DEPLOYKEY_LOGIN_OK')
-        return result.exitCode === 0 && linesOf(result.stdout).at(-1) === 'INFRA_DEPLOYKEY_LOGIN_OK'
-      },
-    )
-    if (!login) {
-      print(
-        'FAIL the new key did not log in. The secret was not changed; the new public key is authorized and unused (`keys retire` removes it).',
-      )
-      return false
-    }
-
-    const secret = secretNameFor(app)
-    const privateKey = readFileSync(keyPath, 'utf8')
-    const set = await exec(['gh', 'secret', 'set', secret, '--env', app, '--repo', options.repo], {
-      stdin: privateKey,
-      env: {
-        PATH: process.env.PATH ?? '/usr/bin:/bin',
-        HOME: process.env.HOME ?? '/tmp',
-        ...(process.env.GH_TOKEN === undefined ? {} : {GH_TOKEN: process.env.GH_TOKEN}),
-      },
-    })
-    if (set.exitCode !== 0) {
-      print(
-        `FAIL gh could not set ${secret} (exit ${set.exitCode}). The new public key (${fingerprint}) is authorized on the host and nothing uses it: run this again, or remove it with \`keys retire\`.`,
-      )
-      return false
-    }
-    print(
-      `Set the ${app} Environment secret ${secret} on ${options.repo}. Keep ${fingerprint} in the keep set for \`keys retire\`.`,
-    )
-    print('PASS')
-    return true
+    return rotated
   } finally {
     rmSync(directory, {recursive: true, force: true})
   }

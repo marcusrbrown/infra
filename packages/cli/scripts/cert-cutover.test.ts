@@ -9,6 +9,7 @@ import {
   checkExpired,
   checkLogins,
   checkStaticRefused,
+  defaultHold,
   installTrust,
   interpretRetire,
   listKeys,
@@ -21,6 +22,7 @@ import {
   planOperatorLogin,
   remoteScript,
   renderAppendKeyScript,
+  renderHoldLockScript,
   renderKeysListScript,
   renderLoginsScript,
   renderRetireScript,
@@ -31,6 +33,7 @@ import {
   verifyHost,
   type CutoverDeps,
   type Exec,
+  type HeldLock,
   type OpenRequest,
 } from './cert-cutover'
 import {parseArgs} from './verify-cert-ssh'
@@ -90,7 +93,19 @@ function stubBin(): {bin: string; ctl: string} {
   mkdirSync(ctl, {recursive: true})
   writeFileSync(
     join(bin, 'flock'),
-    `#!/bin/sh\necho "flock $*" >> "${ctl}/log"\nif [ "$1" = -n ] && [ -e "${ctl}/lock-busy" ]; then exit 1; fi\nexit 0\n`,
+    [
+      '#!/bin/sh',
+      `echo "flock $*" >> "${ctl}/log"`,
+      `if [ "$1" = -n ] && [ -e "${ctl}/lock-busy" ]; then exit 1; fi`,
+      // A mkdir lock whose holder is the calling shell, taken over once that process is gone, as the kernel frees a
+      // flock when its holder dies.
+      `lock="${ctl}/lockdir"`,
+      'if mkdir "$lock" 2>/dev/null; then echo "$PPID" > "$lock/pid"; exit 0; fi',
+      'holder=$(cat "$lock/pid" 2>/dev/null || true)',
+      'if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then rm -rf "$lock"; mkdir "$lock" && echo "$PPID" > "$lock/pid" && exit 0; fi',
+      'exit 1',
+      '',
+    ].join('\n'),
     {mode: 0o755},
   )
   writeFileSync(
@@ -322,6 +337,66 @@ describe('the authorized_keys lock', () => {
     expect(readdirSync(join(sandbox, '.ssh')).filter(name => name.startsWith('authorized_keys.'))).toEqual([])
   })
 
+  it('retire is refused while a rotation holds the lock, and runs once the hold ends', async () => {
+    const [ci, old] = [await makeKey('ci'), await makeKey('old')]
+    const original = `${ci.line}\n${old.line}\n`
+    authorizedKeys(original)
+    const {bin} = stubBin()
+    const holder = Bun.spawn(['sh', '-c', remoteScript(renderHoldLockScript())], {
+      stdin: 'pipe',
+      stdout: 'pipe',
+      stderr: 'ignore',
+      env: {HOME: sandbox, TMPDIR: sandbox, PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`},
+    })
+    try {
+      const reader = holder.stdout.getReader()
+      const first = new TextDecoder().decode((await reader.read()).value)
+      expect(first.trim()).toBe('INFRA_KEYS_LOCKED')
+
+      const refused = await runRemote(renderRetireScript(), `${ci.fingerprint}\n`)
+      expect(refused.exitCode).toBe(75)
+      expect(refused.stdout.trim()).toBe('INFRA_KEYS_LOCK_BUSY')
+      expect(readFileSync(path(), 'utf8')).toBe(original)
+
+      // A second rotation is refused too, and the append that the holder's own rotation runs is not.
+      const second = await runRemote(renderHoldLockScript())
+      expect(second.stdout.trim()).toBe('INFRA_KEYS_LOCK_BUSY')
+      const fresh = await makeKey('fresh')
+      const appended = await runRemote(renderAppendKeyScript(undefined, {lockHeld: true}), `${fresh.line}\n`)
+      expect(appended.stdout.trim()).toBe('INFRA_DEPLOYKEY_ADDED')
+
+      // Closing the session's stdin, as a finished or a crashed rotation does, frees the lock.
+      await holder.stdin.end()
+      await holder.exited
+      const done = interpretRetire(await runRemote(renderRetireScript(), `${ci.fingerprint}\n${fresh.fingerprint}\n`))
+      expect(done.ok).toBe(true)
+    } finally {
+      holder.kill()
+    }
+  })
+
+  it('the held session says nothing but its sentinel, and writes nothing under the lock but the lock file', async () => {
+    const ci = await makeKey('ci')
+    authorizedKeys(`${ci.line}\n`)
+    const {bin} = stubBin()
+    const holder = Bun.spawn(['sh', '-c', remoteScript(renderHoldLockScript())], {
+      stdin: 'pipe',
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: {HOME: sandbox, TMPDIR: sandbox, PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`},
+    })
+    await holder.stdin.end()
+    expect((await new Response(holder.stdout).text()).trim()).toBe('INFRA_KEYS_LOCKED')
+    expect(await holder.exited).toBe(0)
+    expect(readFileSync(path(), 'utf8')).toBe(`${ci.line}\n`)
+    expect(readdirSync(join(sandbox, '.ssh')).sort()).toEqual([LOCK_FILE, 'authorized_keys'])
+  })
+
+  it('the key append takes no lock of its own when its caller holds it', () => {
+    expect(renderAppendKeyScript(undefined, {lockHeld: true})).not.toContain('flock')
+    expect(renderAppendKeyScript()).toContain('flock -n 9')
+  })
+
   it('fails closed when it cannot hash the file or lock it: no flock means no change', () => {
     expect(renderRetireScript()).toContain('command -v flock')
     expect(renderAppendKeyScript()).toContain('command -v flock')
@@ -451,15 +526,21 @@ function harness(
     user?: string
     answers?: (argv: string[], stdin: string | undefined) => {exitCode: number; stdout?: string; stderr?: string}
     fetch?: CutoverDeps['fetch']
+    /** What the first line of the held lock session says. Default: it took the lock. */
+    holdAck?: string
+    holdNeverAcks?: boolean
   } = {},
 ) {
   const calls: Recorded[] = []
   const opens: OpenRequest[] = []
   const sleeps: number[] = []
   const printed: string[] = []
+  const events: string[] = []
+  const holds: {argv: string[]}[] = []
   cleanups.count = 0
   const exec: Exec = async (argv, request) => {
     calls.push({argv, stdin: request.stdin, env: request.env})
+    events.push(`exec:${argv[0]}`)
     if (argv[0] === 'ssh-keygen') return spawn(argv, request.stdin ?? '')
     const answer = options.answers?.(argv, request.stdin) ?? {exitCode: 0, stdout: ''}
     return {exitCode: answer.exitCode, stdout: answer.stdout ?? '', stderr: answer.stderr ?? ''}
@@ -483,9 +564,23 @@ function harness(
     },
     tempRoot: sandbox,
     fingerprint: async () => TEST_FINGERPRINT,
+    holdAckTimeoutMs: 50,
+    hold: argv => {
+      holds.push({argv})
+      events.push('hold:start')
+      return {
+        acknowledged:
+          options.holdNeverAcks === true
+            ? new Promise<string>(() => undefined)
+            : Promise.resolve(options.holdAck ?? 'INFRA_KEYS_LOCKED'),
+        release: async () => {
+          events.push('hold:release')
+        },
+      } satisfies HeldLock
+    },
     print: line => printed.push(line),
   }
-  return {calls, opens, sleeps, printed, deps, print: (line: string) => printed.push(line)}
+  return {calls, opens, sleeps, printed, events, holds, deps, print: (line: string) => printed.push(line)}
 }
 
 describe('install-trust', () => {
@@ -632,15 +727,110 @@ describe('keys list and keys retire', () => {
   })
 })
 
+describe('the held session, with a real process', () => {
+  const env = {PATH: process.env.PATH ?? '/usr/bin:/bin'}
+
+  it('reads the first line, stays up until released, and ends when its stdin closes', async () => {
+    const marker = join(sandbox, 'ended')
+    const held = defaultHold(['sh', '-c', `echo INFRA_KEYS_LOCKED; cat > /dev/null; : > "${marker}"`], {env})
+    expect(await held.acknowledged).toBe('INFRA_KEYS_LOCKED')
+    await Bun.sleep(100)
+    expect(existsSync(marker)).toBe(false)
+    await held.release()
+    expect(existsSync(marker)).toBe(true)
+    await held.release()
+  })
+
+  it('reports an empty answer when the process ends without a line, and can still be released', async () => {
+    const held = defaultHold(['sh', '-c', 'exit 3'], {env})
+    expect(await held.acknowledged).toBe('')
+    await held.release()
+  })
+})
+
 describe('rotate-deploy-key', () => {
   const REPO = 'marcusrbrown/infra'
 
+  const happyAnswers = (argv: string[], stdin: string | undefined) => {
+    if (argv[0] === 'gh') return {exitCode: 0}
+    return stdin === undefined
+      ? {exitCode: 0, stdout: 'INFRA_DEPLOYKEY_LOGIN_OK\n'}
+      : {exitCode: 0, stdout: 'INFRA_DEPLOYKEY_ADDED\n'}
+  }
+  const sequence = (events: string[]) => events.filter(event => event !== 'exec:ssh-keygen')
+
   it('stops with a clear message when another change holds the authorized_keys lock, and leaves the secret alone', async () => {
-    const h = harness({mode: 'static', answers: () => ({exitCode: 75, stdout: 'INFRA_KEYS_LOCK_BUSY\n'})})
+    const h = harness({mode: 'static', holdAck: 'INFRA_KEYS_LOCK_BUSY', answers: happyAnswers})
     expect(await rotateDeployKey('umami', 'h.example.test', {repo: REPO}, h.deps, h.print)).toBe(false)
-    expect(h.calls.some(call => call.argv[0] === 'gh')).toBe(false)
+    expect(h.calls.some(call => call.argv[0] === 'gh' || call.argv[0] === 'ssh')).toBe(false)
     expect(h.printed.join('\n')).toContain('another change to authorized_keys')
     expect(h.printed.join('\n')).toContain('run it again')
+    expect(sequence(h.events)).toEqual(['hold:start', 'hold:release'])
+  })
+
+  it('holds the lock for the whole rotation: before the append, through the login proof and the secret, then releases', async () => {
+    const h = harness({mode: 'static', answers: happyAnswers})
+    expect(await rotateDeployKey('umami', 'h.example.test', {repo: REPO}, h.deps, h.print)).toBe(true)
+    expect(sequence(h.events)).toEqual(['hold:start', 'exec:ssh', 'exec:ssh', 'exec:gh', 'hold:release'])
+    // The held session runs the fixed hold script on the same session as the append, and sends nothing on stdin.
+    expect(h.holds).toHaveLength(1)
+    expect(h.holds[0]?.argv.at(-1)).toBe(remoteScript(renderHoldLockScript()))
+    expect(h.holds[0]?.argv.at(-2)).toBe('root@h.example.test')
+    expect(h.holds[0]?.argv).toContain('StrictHostKeyChecking=yes')
+    // The append does not take the lock a second time: its caller holds it.
+    expect(h.calls.find(call => call.argv[0] === 'ssh')?.argv.at(-1)).toBe(
+      remoteScript(renderAppendKeyScript(undefined, {lockHeld: true})),
+    )
+  })
+
+  it.each([
+    [
+      'the host does not confirm the new key',
+      (_argv: string[], stdin: string | undefined) =>
+        stdin === undefined ? {exitCode: 255} : {exitCode: 0, stdout: 'INFRA_DEPLOYKEY_BAD_KEY\n'},
+      ['hold:start', 'exec:ssh', 'hold:release'],
+    ],
+    [
+      'the new key cannot log in',
+      (_argv: string[], stdin: string | undefined) =>
+        stdin === undefined ? {exitCode: 255} : {exitCode: 0, stdout: 'INFRA_DEPLOYKEY_ADDED\n'},
+      ['hold:start', 'exec:ssh', 'exec:ssh', 'hold:release'],
+    ],
+    [
+      'gh fails',
+      (argv: string[], stdin: string | undefined) => (argv[0] === 'gh' ? {exitCode: 1} : happyAnswers(argv, stdin)),
+      ['hold:start', 'exec:ssh', 'exec:ssh', 'exec:gh', 'hold:release'],
+    ],
+  ])('releases the lock when %s', async (_name, answers, expected) => {
+    const h = harness({mode: 'static', answers})
+    expect(await rotateDeployKey('umami', 'h.example.test', {repo: REPO}, h.deps, h.print)).toBe(false)
+    expect(sequence(h.events)).toEqual(expected)
+  })
+
+  it('releases the lock when a step throws', async () => {
+    const h = harness({
+      mode: 'static',
+      answers: () => {
+        throw new Error('ssh could not start')
+      },
+    })
+    await expect(rotateDeployKey('umami', 'h.example.test', {repo: REPO}, h.deps, h.print)).rejects.toThrow(
+      'could not start',
+    )
+    expect(h.events.at(-1)).toBe('hold:release')
+  })
+
+  it('fails closed when the held session never says it has the lock: nothing is appended', async () => {
+    const h = harness({mode: 'static', holdNeverAcks: true, answers: happyAnswers})
+    expect(await rotateDeployKey('umami', 'h.example.test', {repo: REPO}, h.deps, h.print)).toBe(false)
+    expect(sequence(h.events)).toEqual(['hold:start', 'hold:release'])
+    expect(h.printed.join('\n')).toContain('did not confirm the lock')
+  })
+
+  it('fails closed on a first line that is not the lock sentinel', async () => {
+    const h = harness({mode: 'static', holdAck: 'Permission denied', answers: happyAnswers})
+    expect(await rotateDeployKey('umami', 'h.example.test', {repo: REPO}, h.deps, h.print)).toBe(false)
+    expect(h.calls.some(call => call.argv[0] === 'ssh')).toBe(false)
   })
 
   it('appends the new public key, proves the new key logs in, then sets the Environment secret from stdin', async () => {
@@ -659,7 +849,7 @@ describe('rotate-deploy-key', () => {
     const [append, login, gh] = h.calls.filter(call => call.argv[0] !== 'ssh-keygen')
     // The public key travels on stdin of the append, and only that.
     expect(append?.stdin).toMatch(/^ssh-ed25519 \S+ infra-ci-umami-\d{8}\n$/)
-    expect(append?.argv.at(-1)).toBe(remoteScript(renderAppendKeyScript()))
+    expect(append?.argv.at(-1)).toBe(remoteScript(renderAppendKeyScript(undefined, {lockHeld: true})))
     // The login uses the new key alone.
     expect(login?.argv).toContain('IdentityAgent=none')
     expect(login?.argv).toContain('IdentitiesOnly=yes')

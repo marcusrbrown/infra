@@ -148,8 +148,9 @@ export const AUTHORIZED_KEYS_LOCK = '.infra-authorized-keys.lock'
  * never remove a key whose secret is not yet set, whatever happens to the workstation or its connection in between.
  *
  * Nothing expires the marker, and no operator command deletes it. A rotation is bound by a deadline instead:
- * - a rotation may reach `gh secret set` only while its marker is at most `ROTATION_BUDGET_SECONDS` old, checked on the host
- *   under the lock just before, and `gh secret set` itself is killed after `GH_TIMEOUT_MS`;
+ * - a rotation may reach `gh secret set` only while its marker is at most `ROTATION_BUDGET_SECONDS` old: checked on the host
+ *   under the lock, and on the workstation's clock before the check, after it and just before `gh` starts. `gh secret set` is
+ *   killed after `GH_TIMEOUT_MS` or at the deadline, whichever is first, so it never runs past the budget;
  * - a new rotation may supersede a pending marker only once it is more than `ROTATION_SUPERSEDE_AFTER_SECONDS` old, which is
  *   longer than the budget plus the `gh` timeout, so the rotation that wrote it can no longer publish.
  * The superseding rotation sets the secret itself, so when it finishes GitHub provably holds its key.
@@ -158,6 +159,8 @@ export const ROTATION_MARKER = '.infra-rotation-pending'
 export const ROTATION_BUDGET_SECONDS = 600
 export const ROTATION_SUPERSEDE_AFTER_SECONDS = 900
 export const GH_TIMEOUT_MS = 120_000
+/** Less than this left in a rotation's window and `gh secret set` is not started. */
+export const GH_MIN_WINDOW_MS = 10_000
 
 const FP_SHAPE = '^SHA256:[A-Za-z0-9+/]{43}$'
 
@@ -687,7 +690,9 @@ export async function rotateDeployKey(
     print(`New CI deploy key for ${app}: ${fingerprint}`)
 
     const now = deps.now ?? Date.now
-    const began = now()
+    // The deadline is fixed once, on this machine's clock, at a moment before the host wrote the marker, so it is never later
+    // than the marker's own start plus the budget. Every later step measures against it, never against a fresh budget.
+    const deadline = now() + ROTATION_BUDGET_SECONDS * 1000
     const waitMinutes = ROTATION_SUPERSEDE_AFTER_SECONDS / 60
     const budgetMinutes = ROTATION_BUDGET_SECONDS / 60
     const supersedeHint = `Run \`rotate-deploy-key --supersede-pending\` once the pending marker is more than ${waitMinutes} minutes old: that run sets a key GitHub provably holds. Then \`keys retire\` with the key it prints.`
@@ -770,14 +775,17 @@ export async function rotateDeployKey(
       return false
     }
 
-    // Step 3: the deadline. On this machine's clock first, then on the host's under the lock: the marker must still be this
-    // rotation's and at most the budget old. Past either, the secret stays as it is and the marker stays too.
-    if (now() - began > ROTATION_BUDGET_SECONDS * 1000) {
+    // Step 3: the deadline. Checked on this machine's clock first, then on the host's under the lock (the marker must still be
+    // this rotation's and at most the budget old), then on this machine's clock again once the host has answered: a
+    // workstation that was suspended while the check was in flight has to find out before it spawns `gh`.
+    const pastDeadline = (): boolean => deadline - now() <= GH_MIN_WINDOW_MS
+    const abortPastDeadline = (): false => {
       print(
         `FAIL this rotation ran past its ${budgetMinutes} minutes before it could set the secret. The secret was not changed; the marker for ${fingerprint} stays. ${supersedeHint}`,
       )
       return false
     }
+    if (pastDeadline()) return abortPastDeadline()
     const checked = await withSession(
       app,
       host,
@@ -803,14 +811,18 @@ export async function rotateDeployKey(
       print(`FAIL ${why}. The secret was not changed; the marker, if it is still there, stays. ${supersedeHint}`)
       return false
     }
+    if (pastDeadline()) return abortPastDeadline()
 
-    // Step 4: the secret, with a deadline of its own: a live rotation that passed the check finishes well inside the time
-    // after which a superseding rotation is allowed to start.
+    // Step 4: the secret. Read the key, look at the clock once more, and give `gh` at most the time left in the window (and
+    // never more than its own limit): a rotation that passed the check can then never be running `gh` after the time at
+    // which a superseding rotation is allowed to start.
     const secret = secretNameFor(app)
     const privateKey = readFileSync(keyPath, 'utf8')
+    const remaining = deadline - now()
+    if (remaining <= GH_MIN_WINDOW_MS) return abortPastDeadline()
     const set = await exec(['gh', 'secret', 'set', secret, '--env', app, '--repo', options.repo], {
       stdin: privateKey,
-      timeoutMs: GH_TIMEOUT_MS,
+      timeoutMs: Math.min(GH_TIMEOUT_MS, remaining),
       env: {
         PATH: process.env.PATH ?? '/usr/bin:/bin',
         HOME: process.env.HOME ?? '/tmp',

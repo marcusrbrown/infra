@@ -10,6 +10,7 @@ import {
   checkLogins,
   checkStaticRefused,
   defaultExec,
+  GH_MIN_WINDOW_MS,
   GH_TIMEOUT_MS,
   installTrust,
   interpretRetire,
@@ -1100,6 +1101,104 @@ describe('rotate-deploy-key', () => {
     expect(await rotate(h)).toBe(false)
     expect(steps(h.calls)).toEqual(['begin', 'login'])
     expect(h.printed.join('\n')).toContain('10 minutes')
+  })
+
+  describe('the absolute deadline', () => {
+    const budgetMs = ROTATION_BUDGET_SECONDS * 1000
+    /** A clock the test moves by hand. */
+    const manual = (h: ReturnType<typeof harness>) => {
+      const clock = {ms: 1_000_000}
+      h.deps.now = () => clock.ms
+      return clock
+    }
+    /** A clock that reads the given values in order, then keeps the last one. */
+    const scripted = (h: ReturnType<typeof harness>, readings: number[]) => {
+      let index = 0
+      h.deps.now = () => readings[Math.min(index++, readings.length - 1)] ?? 0
+    }
+
+    it('a clock that jumps past the deadline while the host check is pending: an OWNED answer no longer sets the secret, and the marker stays', async () => {
+      let clock: {ms: number} | undefined
+      const h = harness({
+        mode: 'static',
+        answers: answers(argv => {
+          if (!isCheck(argv)) return undefined
+          // The workstation is suspended while the check is in flight; the host still answers that it owns the marker.
+          if (clock !== undefined) clock.ms += budgetMs + 1
+          return {exitCode: 0, stdout: 'INFRA_ROTATION_OWNED 30\n'}
+        }),
+      })
+      clock = manual(h)
+      expect(await rotate(h)).toBe(false)
+      expect(steps(h.calls)).toEqual(['begin', 'login', 'check'])
+      expect(h.calls.some(call => call.argv[0] === 'gh')).toBe(false)
+      const text = h.printed.join('\n')
+      expect(text).toContain('FAIL')
+      expect(text).toContain('10 minutes')
+      expect(text).toContain('The secret was not changed')
+      expect(text).toContain('--supersede-pending')
+      expect(text).not.toContain('PASS')
+    })
+
+    it('a clock that passes the deadline between the check and the spawn of gh: gh is never spawned', async () => {
+      const h = harness({mode: 'static', answers: answers()})
+      // Reads: the start, before the check, after the check, immediately before gh.
+      scripted(h, [0, 0, 0, budgetMs + 1])
+      expect(await rotate(h)).toBe(false)
+      expect(steps(h.calls)).toEqual(['begin', 'login', 'check'])
+      expect(h.printed.join('\n')).toContain('The secret was not changed')
+    })
+
+    it('bounds gh by the time left in the window when that is under 2 minutes', async () => {
+      let clock: {ms: number} | undefined
+      const h = harness({
+        mode: 'static',
+        answers: answers(argv => {
+          if (isCheck(argv) && clock !== undefined) clock.ms += budgetMs - 60_000
+          return undefined
+        }),
+      })
+      clock = manual(h)
+      expect(await rotate(h)).toBe(true)
+      expect(h.calls.find(call => call.argv[0] === 'gh')?.timeoutMs).toBe(60_000)
+    })
+
+    it('leaves gh its full 2 minutes when the window has more than that left', async () => {
+      const h = harness({mode: 'static', answers: answers()})
+      const clock = manual(h)
+      expect(await rotate(h)).toBe(true)
+      expect(clock.ms).toBe(1_000_000)
+      expect(h.calls.find(call => call.argv[0] === 'gh')?.timeoutMs).toBe(GH_TIMEOUT_MS)
+    })
+
+    it('the window ends where the budget does: with exactly the floor left it aborts, with a little more it runs', async () => {
+      for (const [left, expected] of [
+        [GH_MIN_WINDOW_MS, false],
+        [GH_MIN_WINDOW_MS - 1, false],
+        [GH_MIN_WINDOW_MS + 1, true],
+      ] as const) {
+        let clock: {ms: number} | undefined
+        const h = harness({
+          mode: 'static',
+          answers: answers(argv => {
+            if (isCheck(argv) && clock !== undefined) clock.ms += budgetMs - left
+            return undefined
+          }),
+        })
+        clock = manual(h)
+        expect(await rotate(h)).toBe(expected)
+        const gh = h.calls.find(call => call.argv[0] === 'gh')
+        expect(gh === undefined).toBe(!expected)
+        if (expected) expect(gh?.timeoutMs).toBe(left)
+      }
+    })
+
+    it('a rotation that gh could not finish inside its window leaves the marker and says so', async () => {
+      const h = harness({mode: 'static', answers: answers(argv => (argv[0] === 'gh' ? {exitCode: 124} : undefined))})
+      expect(await rotate(h)).toBe(false)
+      expect(steps(h.calls)).toEqual(['begin', 'login', 'check', 'gh'])
+      expect(h.printed.join('\n')).toContain('it timed out')
+    })
   })
 
   it('the original rotation finds its marker replaced and reports FAIL, never PASS, when the check cannot find it', async () => {

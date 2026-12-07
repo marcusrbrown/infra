@@ -260,7 +260,15 @@ Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's
    infra login
    ```
 
-   Unseal with the kit share. The TOTP seed travels in Raft, so the existing authenticator entry works. `infra login` takes Touch ID, then GitHub through Dex (the approval screen shows), then the authenticator code. With the restored OpenBao-to-Dex secret in `VAULT_OIDC_CLIENT_SECRET`, Dex accepts the login. If no authenticator entry is left, recover a root token instead: [Root recovery](#root-recovery-from-the-unseal-share), then re-enrol ([TOTP](#totp-enrolment-and-lost-phone)).
+   Unseal with the kit share. The TOTP seed travels in Raft, so the existing authenticator entry works. `infra login` takes Touch ID, then GitHub through Dex (the approval screen shows), then the authenticator code. With the restored OpenBao-to-Dex secret in `VAULT_OIDC_CLIENT_SECRET`, Dex accepts the login. If no authenticator entry is left, recover a root token instead ([Root recovery](#root-recovery-from-the-unseal-share)), then re-enrol. Re-enrolling applies the configuration, which writes the OIDC client secret into the store, so it needs `VAULT_OIDC_CLIENT_SECRET` from the kit. The checkout CLI runs with `--env-file=/dev/null`, so no `.env` is read: give the secret to that one command, from a hidden prompt, and clear it afterwards. The CLI passes it to the configure script through the script's environment (the root token is asked for at its own hidden prompt), and neither goes into argv:
+
+   ```bash
+   read -rs -p 'OIDC client secret (from the kit): ' VAULT_OIDC_CLIENT_SECRET; echo
+   VAULT_OIDC_CLIENT_SECRET="$VAULT_OIDC_CLIENT_SECRET" bun --env-file=/dev/null packages/cli/src/cli.ts vault configure --root --reenrol
+   unset VAULT_OIDC_CLIENT_SECRET
+   ```
+
+   Then log in with the new seed ([TOTP](#totp-enrolment-and-lost-phone)) and continue with step 5. Every other restore-time command needs no kit secret in its environment: `login`, `vault unseal` (hidden prompt), `vault status`, `vault snapshot-token`, `auth revoke-all` and `vault configure --revoke-root` use the session, a prompt or the SSH agent. Provisioning and `bun run deploy:vault` read their inputs (`VAULT_HOST`, `VAULT_DEX_GITHUB_CLIENT_ID`, `VAULT_DEX_GITHUB_CLIENT_SECRET`, `VAULT_OIDC_CLIENT_SECRET`) from the checkout's `.env`, set from the kit as in the setup above.
 
 5. **Retire a recovered root token.** Skip this step when you logged in with a TOTP code. After the recovery work is done:
 
@@ -376,7 +384,7 @@ Run it in one SSH session with a terminal (`vault_ssh -t`), with the store reach
 
    Check that the legacy endpoint is gone: `curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8200/v1/sys/generate-root/attempt` is not 200. The next deploy would also put the repository's `openbao.hcl` back, which has no extra listener.
 
-5. **Use the root token only for the recovery work**, entered at a hidden prompt (`vault configure --root ...`, which reads it that way). Then retire it: `bun packages/cli/src/cli.ts vault configure --revoke-root`, and see the 403 it requires. Do not leave a recovered root token alive.
+5. **Use the root token only for the recovery work**, entered at a hidden prompt (`vault configure --root ...`, which reads it that way; its apply needs `VAULT_OIDC_CLIENT_SECRET` in that one command's environment, as in the Restore, step 4). Then retire it: `bun packages/cli/src/cli.ts vault configure --revoke-root`, and see the 403 it requires. Do not leave a recovered root token alive.
 
 ---
 

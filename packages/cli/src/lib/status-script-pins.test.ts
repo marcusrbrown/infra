@@ -26,7 +26,7 @@ describe('status script commands match what the CLI sends today', () => {
   })
 
   it.each([
-    ['gateway', 'gateway/status.ts', 'gateway/workspace-memory.ts', '/opt/gateway/deploy'],
+    ['gateway', 'gateway/status.ts', '../../../shared/server/gateway-workspace-probe.ts', '/opt/gateway/deploy'],
     ['umami', 'umami/status.ts', 'umami/status.ts', '/opt/umami'],
     ['dashboard', 'dashboard/status.ts', 'dashboard/status.ts', '/opt/dashboard'],
   ] as const)('%s: the compose project directory and command', (type, file, constantFile, directory) => {

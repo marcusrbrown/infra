@@ -41,7 +41,7 @@ export interface StatusSection {
 
 export interface StatusScriptOptions {
   /**
-   * The gateway workspace probe script (`buildWorkspaceProbeScript()` in the CLI). It is a multi-line script, so the
+   * The gateway workspace probe script (`buildWorkspaceProbeScript()` in `gateway-workspace-probe.ts`). It is a multi-line script, so the
    * caller supplies it rather than this module copying it.
    */
   workspaceProbe?: string | undefined

@@ -64,7 +64,12 @@ import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 import {materializeIdentityFile} from '@marcusrbrown/infra-shared/server/droplet-helpers'
 import {ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
-import {SSH_CERT_DIR_ENV, sshIdentityArgs, useCertPolicy} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
+import {
+  certModeActive,
+  SSH_CERT_DIR_ENV,
+  sshIdentityArgs,
+  useCertPolicy,
+} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 
 import {bashCommand, checkTracesStorage, shellQuote} from '../server/provision'
 import {
@@ -267,7 +272,8 @@ export function readInputs(env: EnvLike): DeployInputs {
   if (!EMAIL.test(email)) throw new Error('TRACES_LANGFUSE_USER_EMAIL must be a plain email address')
 
   const sshKey = read(env, 'TRACES_SSH_KEY')
-  if (sshKey === '' && (env.SSH_AUTH_SOCK ?? '') === '') {
+  // A certificate run carries its identity in the issued key and certificate: it needs neither an agent nor a static key.
+  if (!certModeActive() && sshKey === '' && (env.SSH_AUTH_SOCK ?? '') === '') {
     throw new Error('SSH context is required: set TRACES_SSH_KEY (CI) or run with SSH_AUTH_SOCK set (local)')
   }
 

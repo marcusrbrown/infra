@@ -1866,13 +1866,15 @@ describe('CA trust reconcile', () => {
 
 // ─── Certificate run ──────────────────────────────────────────────────────────
 
-async function certRun(): Promise<{calls: SpawnCall[]; dir: string; tempRoot: string}> {
+async function certRun(
+  env: Record<string, string> = {...VALID_ENV, SSH_AUTH_SOCK: '/tmp/ssh-agent.sock'},
+): Promise<{calls: SpawnCall[]; dir: string; tempRoot: string}> {
   const cert = makeCertDir()
   const tempRoot = mkdtempSync(join(tmpdir(), 'umami-cert-test-'))
   const {spawnFn, calls} = makeFakeSpawn([])
   try {
     await deploy({
-      env: {...VALID_ENV, SSH_AUTH_SOCK: '/tmp/ssh-agent.sock'},
+      env,
       spawn: spawnFn,
       resolve: resolvesOk,
       fetch: fetchHeartbeatOk,
@@ -1886,6 +1888,13 @@ async function certRun(): Promise<{calls: SpawnCall[]; dir: string; tempRoot: st
 }
 
 describe('a certificate run', () => {
+  it('needs neither a static key nor an agent: the issued certificate is the SSH context', async () => {
+    const {calls} = await certRun({...VALID_ENV, SSH_AUTH_SOCK: ''})
+    expect(calls.some(call => call.cmd[0] === 'ssh')).toBe(true)
+    // And the same environment on the static path is still refused.
+    expect(() => validateEnv({...VALID_ENV, SSH_AUTH_SOCK: ''})).toThrow(/SSH_AUTH_SOCK|UMAMI_SSH_KEY/)
+  })
+
   it('gives every ssh and scp the issued identity and no user config, agent or static key', async () => {
     const {calls, dir, tempRoot} = await certRun()
     const remote = calls.map(call => call.cmd).filter(isSshChild)

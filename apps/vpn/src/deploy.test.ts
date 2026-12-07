@@ -1962,12 +1962,12 @@ describe('deploy: CA trust reconcile', () => {
 
 // ─── Certificate run ──────────────────────────────────────────────────────────
 
-async function certDeploy(sshCertDir?: string): Promise<SpawnCall[]> {
+async function certDeploy(sshCertDir?: string, env: Record<string, string> = BASE_ENV): Promise<SpawnCall[]> {
   const calls: SpawnCall[] = []
   const {dir, peersJsonPath} = makeTempPeersDir([])
   try {
     await deploy({
-      env: BASE_ENV,
+      env,
       spawn: makeMockSpawn(calls, zeroPeerResults()),
       peersJsonPath,
       ...(sshCertDir === undefined ? {} : {sshCertDir}),
@@ -1979,6 +1979,17 @@ async function certDeploy(sshCertDir?: string): Promise<SpawnCall[]> {
 }
 
 describe('deploy: a certificate run', () => {
+  it('needs neither a static key nor an agent: the issued certificate is the SSH context', async () => {
+    const cert = makeCertDir()
+    try {
+      const calls = await certDeploy(cert.dir, {PATH: '/usr/bin:/bin', HOME: '/root', VPN_HOST: '1.2.3.4'})
+      expect(calls.map(call => call.cmd).filter(isSshChild).length).toBeGreaterThan(5)
+    } finally {
+      cert.cleanup()
+    }
+    expect(() => validateEnv({PATH: '/usr/bin:/bin', HOME: '/root', VPN_HOST: '1.2.3.4'})).toThrow(/SSH_AUTH_SOCK/)
+  })
+
   it('gives every ssh the issued identity and no user config, agent or static key', async () => {
     const cert = makeCertDir()
     try {

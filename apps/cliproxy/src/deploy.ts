@@ -20,7 +20,12 @@ import {computeEligibility, parseSettings, parseSnapshot} from '@marcusrbrown/in
 import snapshotJson from '@marcusrbrown/infra-shared/opencode-go/privacy-snapshot.json'
 import settingsJson from '@marcusrbrown/infra-shared/opencode-go/settings.json'
 import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
-import {SSH_CERT_DIR_ENV, sshIdentityArgs, useCertPolicy} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
+import {
+  certModeActive,
+  SSH_CERT_DIR_ENV,
+  sshIdentityArgs,
+  useCertPolicy,
+} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 
 const DEFAULT_REMOTE_USER = process.env.REMOTE_USER ?? 'root'
 const REMOTE_DIR = '/opt/cliproxy'
@@ -29,7 +34,8 @@ export interface DeployEnv {
   readonly [key: string]: string
   PATH: string
   HOME: string
-  SSH_AUTH_SOCK: string
+  // SSH_AUTH_SOCK is present for a static run and absent in a certificate run, which carries its identity in the
+  // issued key and certificate.
   CLIPROXY_DOMAIN: string
   CLIPROXY_MANAGEMENT_KEY: string
   /** The OpenCode Go API key written into the proxy's `opencode-go` upstream entry. Never reaches ssh/scp. */
@@ -100,7 +106,8 @@ function getDeployEnv(): DeployEnv {
     throw new Error('HOME is required for deploy')
   }
 
-  if (!sshAuthSock) {
+  // A certificate run carries its identity in the issued key and certificate: it needs no agent.
+  if (!certModeActive() && !sshAuthSock) {
     throw new Error('SSH_AUTH_SOCK is required for deploy. Start ssh-agent and load your key first.')
   }
 
@@ -111,7 +118,7 @@ function getDeployEnv(): DeployEnv {
   return {
     PATH: path,
     HOME: home,
-    SSH_AUTH_SOCK: sshAuthSock,
+    ...(sshAuthSock ? {SSH_AUTH_SOCK: sshAuthSock} : {}),
     CLIPROXY_DOMAIN: host,
     CLIPROXY_MANAGEMENT_KEY: process.env.CLIPROXY_MANAGEMENT_KEY ?? '',
     CLIPROXY_OPENCODE_GO_KEY: process.env.CLIPROXY_OPENCODE_GO_KEY ?? '',

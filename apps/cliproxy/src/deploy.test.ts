@@ -2244,7 +2244,7 @@ describe('deploy: CA trust reconcile', () => {
   })
 })
 
-async function runCertDeploy(sshCertDir?: string) {
+async function runCertDeploy(sshCertDir?: string, options: {fromProcessEnv?: boolean} = {}) {
   const configPath = join(tmpDir, 'config.yaml')
   const composePath = join(tmpDir, 'docker-compose.yaml')
   const caddyPath = join(tmpDir, 'Caddyfile')
@@ -2254,7 +2254,7 @@ async function runCertDeploy(sshCertDir?: string) {
   const {spawnFn, calls} = makeConfigProbeSpawn({stdout: 'EXISTS\n', exitCode: 0})
   await deploy({
     files: {compose: composePath, config: configPath, caddy: caddyPath},
-    env: makeDeployEnv(),
+    ...(options.fromProcessEnv === true ? {} : {env: makeDeployEnv()}),
     fetch: makeSimpleFetch(),
     spawn: spawnFn,
     tempRoot: tmpDir,
@@ -2264,6 +2264,22 @@ async function runCertDeploy(sshCertDir?: string) {
 }
 
 describe('deploy: a certificate run', () => {
+  test('reads its environment from the process and needs neither a static key nor an agent', async () => {
+    const cert = makeCertDir()
+    const saved = {...process.env}
+    try {
+      delete process.env.SSH_AUTH_SOCK
+      Object.assign(process.env, {...makeDeployEnv(), PATH: '/usr/bin:/bin', HOME: '/root'})
+      delete process.env.SSH_AUTH_SOCK
+      const calls = await runCertDeploy(cert.dir, {fromProcessEnv: true})
+      expect(calls.length).toBeGreaterThan(3)
+    } finally {
+      for (const name of Object.keys(process.env)) if (!(name in saved)) delete process.env[name]
+      Object.assign(process.env, saved)
+      cert.cleanup()
+    }
+  })
+
   test('gives every ssh and scp the issued identity and no user config, agent or static key', async () => {
     const cert = makeCertDir()
     try {

@@ -13227,11 +13227,11 @@ describe('main: CA trust reconcile', () => {
 
 // ─── Certificate run ──────────────────────────────────────────────────────────
 
-async function runCertMain(sshCertDir?: string): Promise<string[][]> {
+async function runCertMain(sshCertDir?: string, env: Record<string, string> = makeEnv()): Promise<string[][]> {
   const {main} = await import('./deploy')
   const {spawnFn, calls} = makeSpawnMock()
   await main({
-    env: makeEnv(),
+    env,
     args: [],
     fetch: makeDiscordFetch([{name: 'ping'}]),
     sleep: async () => {},
@@ -13242,6 +13242,19 @@ async function runCertMain(sshCertDir?: string): Promise<string[][]> {
 }
 
 describe('main: a certificate run', () => {
+  test('needs neither a static key nor an agent: the issued certificate is the SSH context', async () => {
+    const cert = makeCertDir()
+    try {
+      const env = makeEnv()
+      delete (env as Record<string, string>).SSH_AUTH_SOCK
+      delete (env as Record<string, string>).GATEWAY_SSH_KEY
+      const calls = (await runCertMain(cert.dir, env)).filter(isSshChild)
+      expect(calls.length).toBeGreaterThan(5)
+    } finally {
+      cert.cleanup()
+    }
+  })
+
   let upstreamPath: string
   let originalUpstream: string | undefined
 

@@ -103,8 +103,9 @@ function makeRecordingSpawn(pruneExitCode = 0) {
 // Tests
 // ---------------------------------------------------------------------------
 
-async function runCertDeploy(sshCertDir?: string): Promise<string[][]> {
+async function runCertDeploy(sshCertDir?: string, options: {withoutAgent?: boolean} = {}): Promise<string[][]> {
   setValidEnv()
+  if (options.withoutAgent === true) delete process.env.SSH_AUTH_SOCK
   const calls: string[][] = []
   const mockSpawn = (cmd: string[], _opts: unknown) => {
     calls.push(cmd)
@@ -731,6 +732,19 @@ describe('deploy (broker)', () => {
   })
 
   describe('deploy — a certificate run', () => {
+    it('needs neither a static key nor an agent: the issued certificate is the SSH context', async () => {
+      const cert = makeCertDir()
+      try {
+        const calls = await runCertDeploy(cert.dir, {withoutAgent: true})
+        expect(calls.length).toBeGreaterThan(5)
+      } finally {
+        cert.cleanup()
+      }
+      setValidEnv()
+      delete process.env.SSH_AUTH_SOCK
+      expect(() => getDeployEnv()).toThrow(/SSH_AUTH_SOCK/)
+    })
+
     it('gives every ssh and scp the issued identity, no user config, agent or static key, and a private control socket', async () => {
       const cert = makeCertDir()
       try {

@@ -7,7 +7,12 @@ import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 import {DeleteObjectCommand, PutObjectCommand, S3Client, type S3ClientConfig} from '@aws-sdk/client-s3'
 import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
-import {SSH_CERT_DIR_ENV, sshIdentityArgs, useCertPolicy} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
+import {
+  certModeActive,
+  SSH_CERT_DIR_ENV,
+  sshIdentityArgs,
+  useCertPolicy,
+} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 
 import {validateGatewayHost} from './host'
 
@@ -288,7 +293,8 @@ export function validateRequiredEnv(env: Record<string, string>): string[] {
     }
   }
 
-  if (env.CI === 'true' && !env.GATEWAY_SSH_KEY?.trim()) {
+  // A certificate run carries its identity in the issued key and certificate: it needs no static key.
+  if (env.CI === 'true' && !certModeActive() && !env.GATEWAY_SSH_KEY?.trim()) {
     missing.push('GATEWAY_SSH_KEY')
   }
 
@@ -2673,7 +2679,8 @@ async function runMain(opts: MainOpts): Promise<void> {
 
   // Phase 1: Validate env
   // SSH_AUTH_SOCK check in local mode (not CI)
-  if (env.CI !== 'true' && !env.SSH_AUTH_SOCK) {
+  // A certificate run carries its identity in the issued key and certificate: it needs no agent.
+  if (env.CI !== 'true' && !certModeActive() && !env.SSH_AUTH_SOCK) {
     throw new Error('SSH_AUTH_SOCK is required in local mode. Start ssh-agent and load your key first.')
   }
 

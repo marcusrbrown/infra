@@ -7147,6 +7147,20 @@ describe('CA trust reconcile', () => {
 })
 
 describe('a certificate run', () => {
+  it('needs neither a static key nor an agent: the issued certificate is the SSH context', async () => {
+    const cert = makeCertDir()
+    try {
+      const host = new FakeHost()
+      const env = baseEnv({TRACES_SSH_KEY: undefined, SSH_AUTH_SOCK: undefined})
+      await deploy({env, deps: testDeps(host).deps, sshCertDir: cert.dir})
+      expect(host.calls.map(call => call.argv).filter(isSshChild).length).toBeGreaterThan(10)
+    } finally {
+      cert.cleanup()
+    }
+    // The same environment on the static path is still refused.
+    expect(() => readInputs(baseEnv({TRACES_SSH_KEY: undefined, SSH_AUTH_SOCK: undefined}))).toThrow('SSH context')
+  })
+
   it('gives every ssh, the close of the shared connection included, the issued identity and no user config, agent or static key', async () => {
     const cert = makeCertDir()
     try {

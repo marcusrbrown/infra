@@ -4,7 +4,12 @@ import {chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
-import {SSH_CERT_DIR_ENV, sshIdentityArgs, useCertPolicy} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
+import {
+  certModeActive,
+  SSH_CERT_DIR_ENV,
+  sshIdentityArgs,
+  useCertPolicy,
+} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 import {parsePeersJson, readPeers, renderServerConfig, type Peer} from '@marcusrbrown/infra/vpn/peers'
 import {validateVpnHost} from './host'
 
@@ -98,7 +103,8 @@ export function validateEnv(env: Record<string, string>): ValidatedEnv {
   }
 
   // SSH context: local mode needs SSH_AUTH_SOCK; CI mode needs VPN_SSH_KEY
-  if (!env.SSH_AUTH_SOCK && !env.VPN_SSH_KEY) {
+  // A certificate run carries its identity in the issued key and certificate: it needs neither an agent nor a static key.
+  if (!certModeActive() && !env.SSH_AUTH_SOCK && !env.VPN_SSH_KEY) {
     throw new Error('SSH context is required: set SSH_AUTH_SOCK (local mode) or VPN_SSH_KEY (CI mode)')
   }
 

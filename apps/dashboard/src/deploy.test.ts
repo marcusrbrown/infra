@@ -3072,6 +3072,18 @@ describe('CA trust reconcile: a hung host, and the shipped marker', () => {
 // ─── Certificate run ──────────────────────────────────────────────────────────
 
 describe('a certificate run', () => {
+  it('needs neither a static key nor an agent: the issued certificate is the SSH context', async () => {
+    const cert = makeCertDir()
+    try {
+      const {spawnFn, calls} = makeFakeSpawn(makeHappyPathResponses())
+      await deploy({...baseOpts, env: {...VALID_ENV, SSH_AUTH_SOCK: ''}, spawn: spawnFn, sshCertDir: cert.dir})
+      expect(calls.map(call => call.cmd).filter(isSshChild).length).toBeGreaterThan(0)
+    } finally {
+      cert.cleanup()
+    }
+    expect(() => validateEnv({...VALID_ENV, SSH_AUTH_SOCK: ''})).toThrow(/SSH_AUTH_SOCK|DASHBOARD_SSH_KEY/)
+  })
+
   it('gives the transaction and the trust reconcile the issued identity, no user config, agent or static key', async () => {
     const cert = makeCertDir()
     try {

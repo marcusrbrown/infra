@@ -45,7 +45,8 @@ export interface DeployEnv {
   readonly [key: string]: string
   PATH: string
   HOME: string
-  SSH_AUTH_SOCK: string
+  // SSH_AUTH_SOCK is present for a static run and absent in a certificate run, which carries its identity in the
+  // issued key and certificate.
   BROKER_HOST: string
   CLIPROXY_MANAGEMENT_URL: string
   CLIPROXY_MANAGEMENT_KEY: string
@@ -92,13 +93,15 @@ export function getDeployEnv(): DeployEnv {
 
   if (!path) throw new Error('PATH is required for deploy')
   if (!home) throw new Error('HOME is required for deploy')
-  if (!sshAuthSock) throw new Error('SSH_AUTH_SOCK is required for deploy. Start ssh-agent and load your key first.')
+  // A certificate run carries its identity in the issued key and certificate: it needs no agent.
+  if (!certModeActive() && !sshAuthSock)
+    throw new Error('SSH_AUTH_SOCK is required for deploy. Start ssh-agent and load your key first.')
   if (!brokerHost) throw new Error('BROKER_HOST is required for deploy.')
 
   return {
     PATH: path,
     HOME: home,
-    SSH_AUTH_SOCK: sshAuthSock,
+    ...(sshAuthSock ? {SSH_AUTH_SOCK: sshAuthSock} : {}),
     BROKER_HOST: brokerHost,
     CLIPROXY_MANAGEMENT_URL: process.env.CLIPROXY_MANAGEMENT_URL ?? 'https://cliproxy.fro.bot',
     CLIPROXY_MANAGEMENT_KEY: process.env.CLIPROXY_MANAGEMENT_KEY ?? '',

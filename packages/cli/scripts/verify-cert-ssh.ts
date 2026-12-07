@@ -429,7 +429,7 @@ export interface ParsedArgs {
   flags: string[]
 }
 
-const FLAGS = new Set(['plan'])
+const FLAGS = new Set(['plan', 'supersede-pending'])
 
 /** Options that may be given more than once. Their values join with commas, in order. */
 const REPEATABLE = new Set(['keep'])

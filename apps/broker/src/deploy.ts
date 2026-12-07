@@ -24,6 +24,7 @@
 import {existsSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
+import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
 
 import {validateBrokerHost} from './host'
 
@@ -61,6 +62,11 @@ export interface DeployDeps {
   fetch?: FetchFn
   /** Bun.spawn implementation — defaults to Bun.spawn. */
   spawn?: typeof Bun.spawn
+  /**
+   * Keeps the host's CA trust current once the deploy is done (see `ssh-ca-reconcile.ts`). Absent: trust is left alone.
+   * The entry point passes it; a test that calls `deploy()` does not touch the network.
+   */
+  caTrust?: CaTrustDeployOption
 }
 
 // ---------------------------------------------------------------------------
@@ -461,10 +467,27 @@ export async function deploy(deps: DeployDeps = {}): Promise<void> {
 
   // Post-deploy health check.
   await healthCheck(env, deps)
+
+  // Last, so a trust problem never keeps the broker from shipping; it still fails the run. Same control socket as
+  // every other call.
+  if (deps.caTrust) {
+    const spawnFn = deps.spawn ?? Bun.spawn
+    await ensureCaTrust({
+      hostType: 'broker',
+      mode: 'reconcile',
+      fetch: deps.caTrust.fetch,
+      log: message => console.warn(message),
+      run: (command, stdin) =>
+        collectRun(
+          spawnFn(sshCommand(host, command, controlPath), {env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe'}),
+          stdin,
+        ),
+    })
+  }
 }
 
 if (import.meta.main) {
-  deploy().catch((error: unknown) => {
+  deploy({caTrust: {fetch: (url, init) => globalThis.fetch(url, init)}}).catch((error: unknown) => {
     console.error(error)
     process.exit(1)
   })

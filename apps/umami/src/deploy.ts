@@ -4,6 +4,8 @@ import {chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
+import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
+
 import {validateUmamiHost} from './host'
 
 // ─── Umami API endpoint constants ─────────────────────────────────────────────
@@ -80,6 +82,11 @@ export interface DeployOpts {
   probeAttempts?: number
   /** Interval between probe attempts in ms (default: 10_000). */
   probeIntervalMs?: number
+  /**
+   * Keeps the host's CA trust current once the deploy is done (see `ssh-ca-reconcile.ts`). Absent: trust is left alone.
+   * The entry point passes it; a test that calls `deploy()` does not touch the network.
+   */
+  caTrust?: CaTrustDeployOption
 }
 
 // ─── Exported helpers ─────────────────────────────────────────────────────────
@@ -1205,6 +1212,26 @@ export async function deploy(opts: DeployOpts = {}): Promise<void> {
       )
     }
 
+    // Last, so a trust problem never keeps the app from shipping; it still fails the run.
+    if (opts.caTrust) {
+      await ensureCaTrust({
+        hostType: 'umami',
+        mode: 'reconcile',
+        fetch: opts.caTrust.fetch,
+        log: message => console.warn(message),
+        run: (command, stdin) =>
+          collectRun(
+            spawnFn(sshCommand(host, command, keyPath, controlPath), {
+              env: deployEnv,
+              stdout: 'pipe',
+              stderr: 'pipe',
+              stdin: 'pipe',
+            }),
+            stdin,
+          ),
+      })
+    }
+
     console.warn('\u001B[1;32m✓\u001B[0m Deploy complete.')
   } finally {
     // Clean up the tmp dir regardless of success or failure
@@ -1217,7 +1244,7 @@ export async function deploy(opts: DeployOpts = {}): Promise<void> {
 // ─── Entry point ─────────────────────────────────────────────────────────────
 
 if (import.meta.main) {
-  deploy().catch((error: unknown) => {
+  deploy({caTrust: {fetch: (url, init) => globalThis.fetch(url, init)}}).catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : error)
     process.exit(1)
   })

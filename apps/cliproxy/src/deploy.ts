@@ -19,6 +19,7 @@ import {
 import {computeEligibility, parseSettings, parseSnapshot} from '@marcusrbrown/infra-shared/opencode-go/eligibility'
 import snapshotJson from '@marcusrbrown/infra-shared/opencode-go/privacy-snapshot.json'
 import settingsJson from '@marcusrbrown/infra-shared/opencode-go/settings.json'
+import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
 
 const DEFAULT_REMOTE_USER = process.env.REMOTE_USER ?? 'root'
 const REMOTE_DIR = '/opt/cliproxy'
@@ -62,6 +63,11 @@ export interface DeployOptions {
   /** Parent directory for the SSH control socket; defaults to os.tmpdir(). */
   tempRoot?: string
   opencodeGo?: OpenCodeGoOptions
+  /**
+   * Keeps the host's CA trust current once the deploy is done (see `ssh-ca-reconcile.ts`). Absent: trust is left alone.
+   * The entry point passes it; a test that calls `deploy()` does not touch the network.
+   */
+  caTrust?: CaTrustDeployOption
 }
 
 function resolveDeployFiles(): DeployFiles {
@@ -1014,6 +1020,27 @@ export async function deploy(opts: DeployOptions = {}): Promise<void> {
     await applyOpenCodeGoStep(env, goPlan, fetchImpl, opts.opencodeGo?.sleep)
 
     await healthCheck(env, fetchImpl)
+
+    // Last, so a trust problem never keeps the proxy from shipping; it still fails the run. Same control socket as
+    // every other call, so the droplet's connection limit is not touched.
+    if (opts.caTrust) {
+      await ensureCaTrust({
+        hostType: 'cliproxy',
+        mode: 'reconcile',
+        fetch: opts.caTrust.fetch,
+        log: message => console.warn(message),
+        run: (command, stdin) =>
+          collectRun(
+            spawnFn(sshCommand(host, command, controlPath), {
+              env: childEnv,
+              stdin: 'pipe',
+              stdout: 'pipe',
+              stderr: 'pipe',
+            }),
+            stdin,
+          ),
+      })
+    }
   } finally {
     if (tmpDir) {
       rmSync(tmpDir, {recursive: true, force: true})
@@ -1022,7 +1049,7 @@ export async function deploy(opts: DeployOptions = {}): Promise<void> {
 }
 
 if (import.meta.main) {
-  deploy().catch((error: unknown) => {
+  deploy({caTrust: {fetch: (url, init) => globalThis.fetch(url, init)}}).catch((error: unknown) => {
     console.error(error)
     process.exit(1)
   })

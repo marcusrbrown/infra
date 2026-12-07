@@ -672,3 +672,83 @@ describe('deploy: secrets', () => {
     }
   })
 })
+
+async function deployWithTrust(answers: string[], caFetch?: (url: string) => Promise<Response>) {
+  const h = harness({states: ['unsealed', 'unsealed']})
+  const queue = [...answers]
+  const trust: Call[] = []
+  const base = h.deps.run
+  if (base === undefined) throw new Error('harness gives a runner')
+  const wrapped: Runner = async (argv, options) => {
+    if (argv.at(-1) === 'sh -s') {
+      trust.push({script: 'sh -s', argv, stdin: options?.stdin})
+      return ok(queue.shift() ?? '')
+    }
+    return base(argv, options)
+  }
+  const fetched: string[] = []
+  const caTrust =
+    caFetch === undefined
+      ? undefined
+      : {
+          fetch: async (url: string) => {
+            fetched.push(url)
+            return caFetch(url)
+          },
+        }
+  const outcome = await deploy({
+    env: ENV,
+    deps: {...h.deps, run: wrapped},
+    ...(caTrust === undefined ? {} : {caTrust}),
+  }).then(
+    result => ({result, error: undefined}),
+    (error: unknown) => ({result: undefined, error}),
+  )
+  return {trust, fetched, h, ...outcome}
+}
+
+describe('deploy: CA trust reconcile', () => {
+  const CA_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl vault-ssh-ca'
+
+  it('leaves the host alone unless the deploy is given the option', async () => {
+    const {trust, error} = await deployWithTrust([])
+    expect(error).toBeUndefined()
+    expect(trust).toHaveLength(0)
+  })
+
+  it('reads the key from the store being deployed, and for a host that trusts the CA runs the script last as root', async () => {
+    const {trust, fetched, h, error} = await deployWithTrust(
+      ['INFRA_CA_PRESENT\n', 'INFRA_CA_TRUST_UNCHANGED\n'],
+      async () => new Response(CA_KEY),
+    )
+    expect(error).toBeUndefined()
+    expect(fetched).toEqual(['https://vault.example.test/v1/ssh/public_key'])
+    expect(trust).toHaveLength(2)
+    expect(trust[1]?.argv).toContain('root@vault.example.test')
+    expect(trust[1]?.stdin).toContain('TrustedUserCAKeys')
+    expect(trust[1]?.stdin).not.toMatch(/authorized_keys/)
+    expect(h.logs.join('\n')).toContain('UNCHANGED')
+    // After the public-route check, so after the store is known to answer.
+    expect(h.fetched.at(-1)).toContain('/v1/sys/seal-status')
+  })
+
+  it('skips a host that does not trust the CA yet', async () => {
+    const {trust, error} = await deployWithTrust(['INFRA_CA_ABSENT\n'], async () => new Response(CA_KEY))
+    expect(error).toBeUndefined()
+    expect(trust).toHaveLength(1)
+  })
+
+  it('never stops a deploy because the store gave no key (a sealed store, for one)', async () => {
+    const {trust, error} = await deployWithTrust([], async () => new Response('', {status: 503}))
+    expect(error).toBeUndefined()
+    expect(trust).toHaveLength(0)
+  })
+
+  it('fails the run when the script reports a failure', async () => {
+    const {error} = await deployWithTrust(
+      ['INFRA_CA_PRESENT\n', 'INFRA_SSHD_INVALID\n'],
+      async () => new Response(CA_KEY),
+    )
+    expect(error instanceof Error ? error.message : '').toContain('CA trust (vault) failed')
+  })
+})

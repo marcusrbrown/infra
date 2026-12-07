@@ -39,10 +39,10 @@ import type {MaterializedIdentity} from '@marcusrbrown/infra-shared/server/dropl
 import type {EnvLike, StackSecrets} from './inputs'
 import type {ControlDir, RemoteExec, Runner} from './remote'
 import type {StoreState} from './stack'
-
 import {existsSync} from 'node:fs'
 import {resolve} from 'node:path'
 import {materializeIdentityFile} from '@marcusrbrown/infra-shared/server/droplet-helpers'
+import {ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
 
 import {validateVaultHost} from './host'
 import {readStackSecrets} from './inputs'
@@ -246,7 +246,18 @@ async function readStateGuardingEdge(exec: RemoteExec, log: DeployDeps['log']): 
  * Deploys the store stack. Inputs are validated before any SSH argv exists; then the shared connection and the steps in
  * the file header run in order.
  */
-export async function deploy(options: {env?: EnvLike; deps?: Partial<DeployDeps>} = {}): Promise<DeployResult> {
+export async function deploy(
+  options: {
+    env?: EnvLike
+    deps?: Partial<DeployDeps>
+    /**
+     * Keeps the host's CA trust current once the deploy is done (see `ssh-ca-reconcile.ts`). Absent: trust is left alone.
+     * The entry point passes it; a test that calls `deploy()` does not touch the network. The key is read from this
+     * store's own public endpoint, which answers only while the store is unsealed: a sealed store skips the step.
+     */
+    caTrust?: CaTrustDeployOption
+  } = {},
+): Promise<DeployResult> {
   const env = options.env ?? process.env
   const inputs = readInputs(env)
   const deps: DeployDeps = {...defaultDeps(env), ...options.deps}
@@ -321,6 +332,31 @@ echo VAULT_PRUNED`,
 
   if (result.edgeStarted) await checkPublicRoute(inputs.host, deps)
 
+  // Last, so a trust problem never keeps the store from deploying; it still fails the run. It uses a connection of its
+  // own because the deploy's one is closed by now, and it never touches `authorized_keys`: the CI deploy key and the
+  // kit key keep working through every run.
+  if (options.caTrust) {
+    const caTrust = options.caTrust
+    await withRemote(
+      deps,
+      {privateKey: inputs.sshKey, remoteUser: REMOTE_USER, knownHostsFile: deps.knownHostsFile},
+      inputs.host,
+      async exec => {
+        await ensureCaTrust({
+          hostType: 'vault',
+          mode: 'reconcile',
+          fetch: caTrust.fetch,
+          url: `https://${inputs.host}/v1/ssh/public_key`,
+          log,
+          run: async (command, stdin) => {
+            const answer = await exec(command, stdin)
+            return {exitCode: answer.exitCode, stdout: answer.stdout}
+          },
+        })
+      },
+    )
+  }
+
   if (result.openbaoConfigPending) {
     log(
       'openbao.hcl on the host is newer than the running OpenBao, and is not applied: OpenBao was not restarted, because a restart seals the store. It takes effect at the next restart; unseal afterwards with `infra vault unseal`. This warning repeats until then.',
@@ -335,7 +371,7 @@ echo VAULT_PRUNED`,
 }
 
 if (import.meta.main) {
-  deploy().catch((error: unknown) => {
+  deploy({caTrust: {fetch: (url, init) => globalThis.fetch(url, init)}}).catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : error)
     process.exit(1)
   })

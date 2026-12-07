@@ -2885,3 +2885,70 @@ describe('docker compose up: --wait-timeout 120', () => {
     expect(command).toContain('docker compose up -d --no-build --force-recreate --wait --wait-timeout 120 caddy')
   })
 })
+
+// ─── CA trust reconcile ───────────────────────────────────────────────────────
+
+const CA_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl vault-ssh-ca'
+const caFetch = async (): Promise<Response> => new Response(CA_KEY)
+const trustCalls = (calls: SpawnCall[]): SpawnCall[] => calls.filter(call => call.cmd.at(-1) === 'sh -s')
+const baseOpts = {
+  env: VALID_ENV,
+  resolve: resolvesOk,
+  fetch: fetchHealthzOk,
+  probeAttempts: 1,
+  probeIntervalMs: 0,
+  sleep: async () => {},
+}
+
+describe('CA trust reconcile', () => {
+  it('leaves the host alone unless the deploy is given the option', async () => {
+    const {spawnFn, calls} = makeFakeSpawn(makeHappyPathResponses())
+    await deploy({...baseOpts, spawn: spawnFn})
+    expect(trustCalls(calls)).toHaveLength(0)
+  })
+
+  it('for a host that trusts the CA, runs the trust script last, as root, and prints UNCHANGED', async () => {
+    const {spawnFn, calls} = makeFakeSpawn([
+      ...makeHappyPathResponses(),
+      makeSpawnResult('INFRA_CA_PRESENT\n'),
+      makeSpawnResult('INFRA_CA_TRUST_UNCHANGED\n'),
+    ])
+    const warnings: string[] = []
+    const original = console.warn
+    console.warn = (...args: unknown[]) => warnings.push(args.join(' '))
+    try {
+      await deploy({...baseOpts, spawn: spawnFn, caTrust: {fetch: caFetch}})
+    } finally {
+      console.warn = original
+    }
+    const trust = trustCalls(calls)
+    expect(trust).toHaveLength(2)
+    expect(trust[1]?.cmd).toContain('root@dashboard.fro.bot')
+    expect(trust[1]?.cmd).toContain('StrictHostKeyChecking=yes')
+    expect(trust[1]?.stdinData).toContain('TrustedUserCAKeys')
+    expect(trust[1]?.stdinData).not.toMatch(/authorized_keys/)
+    expect(calls.at(-1)).toBe(trust[1])
+    expect(warnings.join('\n')).toContain('UNCHANGED')
+  })
+
+  it('skips a host that does not trust the CA yet, after one probe', async () => {
+    const {spawnFn, calls} = makeFakeSpawn([...makeHappyPathResponses(), makeSpawnResult('INFRA_CA_ABSENT\n')])
+    await deploy({...baseOpts, spawn: spawnFn, caTrust: {fetch: caFetch}})
+    expect(trustCalls(calls)).toHaveLength(1)
+  })
+
+  it('never stops a deploy because the store gave no key', async () => {
+    const {spawnFn, calls} = makeFakeSpawn(makeHappyPathResponses())
+    await deploy({...baseOpts, spawn: spawnFn, caTrust: {fetch: async () => new Response('', {status: 503})}})
+    expect(trustCalls(calls)).toHaveLength(0)
+  })
+
+  it('fails the deploy when the script reports a failure', async () => {
+    const {spawnFn} = makeFakeSpawn([
+      ...makeHappyPathResponses(),
+      makeSpawnResult('INFRA_CA_PRESENT\n'),
+      makeSpawnResult('INFRA_SSHD_INVALID\n', '', 1),
+    ])
+    await expect(deploy({...baseOpts, spawn: spawnFn, caTrust: {fetch: caFetch}})).rejects.toThrow('sshd-invalid')
+  })
+})

@@ -7063,3 +7063,68 @@ describe.skipIf(!CAN_LOCK)('the step lock, run for real against a scratch direct
     }
   })
 })
+
+describe('CA trust reconcile', () => {
+  const CA_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl vault-ssh-ca'
+  const caFetch = async (): Promise<Response> => new Response(CA_KEY)
+
+  async function withTrust(answers: string[], caTrust?: {fetch: typeof caFetch}) {
+    const host = new FakeHost()
+    const t = testDeps(host)
+    const queue = [...answers]
+    const trust: {argv: readonly string[]; stdin: string | undefined}[] = []
+    const base = t.deps.run
+    if (base === undefined) throw new Error('testDeps gives a runner')
+    const run: DeployDeps['run'] = async (argv, options) => {
+      if (argv.at(-1) === 'sh -s') {
+        trust.push({argv, stdin: options?.stdin})
+        return {exitCode: 0, stdout: queue.shift() ?? '', stderr: ''}
+      }
+      return base(argv, options)
+    }
+    const outcome = await deploy({
+      env: baseEnv(),
+      deps: {...t.deps, run},
+      ...(caTrust === undefined ? {} : {caTrust}),
+    }).then(
+      result => ({result, error: undefined}),
+      (error: unknown) => ({result: undefined, error}),
+    )
+    return {trust, logs: t.logs, ...outcome}
+  }
+
+  it('leaves the host alone unless the deploy is given the option', async () => {
+    const {trust, result} = await withTrust([])
+    expect(result?.ingest).toBe('open')
+    expect(trust).toHaveLength(0)
+  })
+
+  it('for a host that trusts the CA, runs the trust script after the route is final, as root, and prints UNCHANGED', async () => {
+    const {trust, logs, result} = await withTrust(['INFRA_CA_PRESENT\n', 'INFRA_CA_TRUST_UNCHANGED\n'], {
+      fetch: caFetch,
+    })
+    expect(result?.ingest).toBe('open')
+    expect(trust).toHaveLength(2)
+    expect(trust[1]?.argv).toContain(`root@${baseEnv().TRACES_HOST}`)
+    expect(trust[1]?.stdin).toContain('TrustedUserCAKeys')
+    expect(trust[1]?.stdin).not.toMatch(/authorized_keys/)
+    expect(logs.join('\n')).toContain('UNCHANGED')
+  })
+
+  it('skips a host that does not trust the CA yet', async () => {
+    const {trust, result} = await withTrust(['INFRA_CA_ABSENT\n'], {fetch: caFetch})
+    expect(result?.ingest).toBe('open')
+    expect(trust).toHaveLength(1)
+  })
+
+  it('never stops a deploy because the store gave no key', async () => {
+    const {trust, result} = await withTrust([], {fetch: async () => new Response('', {status: 503})})
+    expect(result?.ingest).toBe('open')
+    expect(trust).toHaveLength(0)
+  })
+
+  it('fails the run when the script reports a failure, with the route already final', async () => {
+    const {error} = await withTrust(['INFRA_CA_PRESENT\n', 'INFRA_SSHD_INVALID\n'], {fetch: caFetch})
+    expect(error instanceof Error ? error.message : '').toContain('CA trust (traces) failed')
+  })
+})

@@ -3,7 +3,7 @@
 import {chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
-
+import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
 import {parsePeersJson, readPeers, renderServerConfig, type Peer} from '@marcusrbrown/infra/vpn/peers'
 import {validateVpnHost} from './host'
 
@@ -51,6 +51,11 @@ export interface DeployOpts {
   forceServerKey?: boolean
   /** When true, skip the wipe guard (allow deploying 0 peers even if live box has peers). */
   allowEmptyRoster?: boolean
+  /**
+   * Keeps the host's CA trust current once the deploy is done (see `ssh-ca-reconcile.ts`). Absent: trust is left alone.
+   * The entry point passes it; a test that calls `deploy()` does not touch the network.
+   */
+  caTrust?: CaTrustDeployOption
 }
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -845,6 +850,29 @@ export async function deploy(opts: DeployOpts = {}): Promise<void> {
     // Phase 10: Health gate — wg show wg0 (freshness, not just systemctl is-active)
     await healthGate(host, peerCount, deployEnv, spawnFn, keyPath, controlPath)
 
+    // Last, so a trust problem never keeps the box from serving; it still fails the run. The login is `ubuntu`, so the
+    // script runs through sudo, and the operator principal lands in ubuntu's principals file.
+    if (opts.caTrust) {
+      await ensureCaTrust({
+        hostType: 'vpn',
+        loginUser: DEFAULT_REMOTE_USER,
+        sudo: true,
+        mode: 'reconcile',
+        fetch: opts.caTrust.fetch,
+        log: message => console.warn(message),
+        run: (command, stdin) =>
+          collectRun(
+            spawnFn(sshCommand(host, command, keyPath, controlPath), {
+              env: deployEnv,
+              stdout: 'pipe',
+              stderr: 'pipe',
+              stdin: 'pipe',
+            }),
+            stdin,
+          ),
+      })
+    }
+
     console.warn('\u001B[1;32m✓\u001B[0m Deploy complete.')
   } finally {
     // Clean up the tmp dir regardless of success or failure
@@ -862,7 +890,7 @@ export async function deploy(opts: DeployOpts = {}): Promise<void> {
 
 if (import.meta.main) {
   const forceServerKey = process.argv.includes('--force-server-key')
-  deploy({forceServerKey}).catch((error: unknown) => {
+  deploy({forceServerKey, caTrust: {fetch: (url, init) => globalThis.fetch(url, init)}}).catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : error)
     process.exit(1)
   })

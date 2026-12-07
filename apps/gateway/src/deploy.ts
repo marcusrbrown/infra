@@ -5,8 +5,8 @@ import {randomUUID} from 'node:crypto'
 import {chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
-
 import {DeleteObjectCommand, PutObjectCommand, S3Client, type S3ClientConfig} from '@aws-sdk/client-s3'
+import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
 
 import {validateGatewayHost} from './host'
 
@@ -85,6 +85,11 @@ export interface MainOpts {
    * Defaults to a real S3Client built from AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY/S3_REGION.
    */
   s3Client?: S3TaggedWriteProbeClient
+  /**
+   * Keeps the host's CA trust current once the deploy is done (see `ssh-ca-reconcile.ts`). Absent: trust is left alone.
+   * The entry point passes it; a test that calls `main()` does not touch the network.
+   */
+  caTrust?: CaTrustDeployOption
 }
 
 export interface DeployArgs {
@@ -3746,6 +3751,27 @@ SCRIPT`
 
     console.warn(`\u001B[1;32m✓\u001B[0m Registered commands: ${commands.join(', ')}`)
 
+    // Last, so a trust problem never keeps the gateway from shipping; it still fails the run. The gateway status script
+    // needs the workspace probe, which `ensureCaTrust` supplies for this host type.
+    if (opts.caTrust) {
+      await ensureCaTrust({
+        hostType: 'gateway',
+        mode: 'reconcile',
+        fetch: opts.caTrust.fetch,
+        log: message => console.warn(message),
+        run: (command, stdin) =>
+          collectRun(
+            spawnFn(sshCommand(host, command, keyPath, controlPath), {
+              env: deployEnv,
+              stdout: 'pipe',
+              stderr: 'pipe',
+              stdin: 'pipe',
+            }),
+            stdin,
+          ),
+      })
+    }
+
     console.warn('\u001B[1;32m✓\u001B[0m Deploy complete.')
   } finally {
     // Clean up both tmp directories regardless of success or failure.
@@ -3761,7 +3787,7 @@ SCRIPT`
 // ─── Entry point ─────────────────────────────────────────────────────────────
 
 if (import.meta.main) {
-  main().catch((error: unknown) => {
+  main({caTrust: {fetch: (url, init) => globalThis.fetch(url, init)}}).catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : error)
     process.exit(1)
   })

@@ -4,8 +4,10 @@ import {chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
+import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
+
 import {validateDashboardHost} from './host'
-import {runRemoteTransaction, type RemoteDeployPayload} from './remote-deploy'
+import {buildPlainSshCommand, runRemoteTransaction, type RemoteDeployPayload} from './remote-deploy'
 
 const HEALTH_PATH = '/api/healthz'
 
@@ -47,6 +49,11 @@ export interface DeployEnv {
 export interface DeployOpts {
   env?: Record<string, string>
   spawn?: SpawnFn
+  /**
+   * Keeps the host's CA trust current once the deploy is done (see `ssh-ca-reconcile.ts`). Absent: trust is left alone.
+   * The entry point passes it; a test that calls `deploy()` does not touch the network.
+   */
+  caTrust?: CaTrustDeployOption
   /** Injectable DNS resolver — throws if host doesn't resolve. */
   resolve?: (host: string) => Promise<void>
   fetch?: (url: string, init?: RequestInit) => Promise<Response>
@@ -883,6 +890,26 @@ export async function deploy(opts: DeployOpts = {}): Promise<void> {
       console.warn(`\u001B[1;32m✓\u001B[0m Updated local compose pin: ${localComposePath}`)
     }
 
+    // Last, so a trust problem never keeps the app from shipping; it still fails the run.
+    if (opts.caTrust) {
+      await ensureCaTrust({
+        hostType: 'dashboard',
+        mode: 'reconcile',
+        fetch: opts.caTrust.fetch,
+        log: message => console.warn(message),
+        run: (command, stdin) =>
+          collectRun(
+            spawnFn(buildPlainSshCommand({host, keyPath, command}), {
+              env: deployEnv,
+              stdout: 'pipe',
+              stderr: 'pipe',
+              stdin: 'pipe',
+            }),
+            stdin,
+          ),
+      })
+    }
+
     console.warn('\u001B[1;32m✓\u001B[0m Deploy complete.')
   } finally {
     // Clean up CI key material regardless of success or failure.
@@ -901,6 +928,7 @@ if (import.meta.main) {
     // Pass the committed compose path explicitly so the versioned deploy writes
     // the updated pin back for the workflow's audit PR step.
     localComposePath: join(import.meta.dir, '..', 'docker-compose.yaml'),
+    caTrust: {fetch: (url, init) => globalThis.fetch(url, init)},
   }).catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : error)
     process.exit(1)

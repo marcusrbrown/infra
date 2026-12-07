@@ -1776,6 +1776,84 @@ describe('retention deployment integration', () => {
   })
 })
 
+// ─── CA trust reconcile ───────────────────────────────────────────────────────
+
+const CA_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl vault-ssh-ca'
+const caFetch = async (): Promise<Response> => new Response(CA_KEY)
+
+/** Answers the trust probe and script (`sh -s`); everything else gets the default fake. */
+function trustSpawn(answers: string[]) {
+  const queue = [...answers]
+  return makeFakeSpawn([], cmd => (cmd.at(-1) === 'sh -s' ? makeSpawnResult(queue.shift() ?? '', '', 0) : undefined))
+}
+
+describe('CA trust reconcile', () => {
+  const trustCalls = (calls: SpawnCall[]): SpawnCall[] => calls.filter(call => call.cmd.at(-1) === 'sh -s')
+
+  it('leaves the host alone unless the deploy is given the option', async () => {
+    const {spawnFn, calls} = trustSpawn([])
+    await deploy({env: VALID_ENV, spawn: spawnFn, resolve: resolvesOk, fetch: fetchHeartbeatOk})
+    expect(trustCalls(calls)).toHaveLength(0)
+  })
+
+  it('for a host that trusts the CA, runs the trust script last, over the deploy connection, and prints UNCHANGED', async () => {
+    const {spawnFn, calls} = trustSpawn(['INFRA_CA_PRESENT\n', 'INFRA_CA_TRUST_UNCHANGED\n'])
+    const warnings: string[] = []
+    const original = console.warn
+    console.warn = (...args: unknown[]) => warnings.push(args.join(' '))
+    try {
+      await deploy({
+        env: VALID_ENV,
+        spawn: spawnFn,
+        resolve: resolvesOk,
+        fetch: fetchHeartbeatOk,
+        caTrust: {fetch: caFetch},
+      })
+    } finally {
+      console.warn = original
+    }
+    const trust = trustCalls(calls)
+    expect(trust).toHaveLength(2)
+    expect(trust[1]?.stdinData).toContain('TrustedUserCAKeys')
+    expect(trust[1]?.stdinData).not.toMatch(/authorized_keys/)
+    expect(trust[1]?.cmd).toContain('root@metrics.fro.bot')
+    expect(trust[1]?.cmd.join(' ')).toContain('ControlPath=')
+    expect(calls.at(-1)).toBe(trust[1])
+    expect(warnings.join('\n')).toContain('UNCHANGED')
+  })
+
+  it('skips a host that does not trust the CA yet, after one probe', async () => {
+    const {spawnFn, calls} = trustSpawn(['INFRA_CA_ABSENT\n'])
+    await deploy({
+      env: VALID_ENV,
+      spawn: spawnFn,
+      resolve: resolvesOk,
+      fetch: fetchHeartbeatOk,
+      caTrust: {fetch: caFetch},
+    })
+    expect(trustCalls(calls)).toHaveLength(1)
+  })
+
+  it('never stops a deploy because the store gave no key, and makes no extra connection', async () => {
+    const {spawnFn, calls} = trustSpawn([])
+    await deploy({
+      env: VALID_ENV,
+      spawn: spawnFn,
+      resolve: resolvesOk,
+      fetch: fetchHeartbeatOk,
+      caTrust: {fetch: async () => new Response('', {status: 503})},
+    })
+    expect(trustCalls(calls)).toHaveLength(0)
+  })
+
+  it('fails the deploy, after the app is up, when the script reports a failure', async () => {
+    const {spawnFn} = trustSpawn(['INFRA_CA_PRESENT\n', 'INFRA_SSHD_INVALID\n'])
+    await expect(
+      deploy({env: VALID_ENV, spawn: spawnFn, resolve: resolvesOk, fetch: fetchHeartbeatOk, caTrust: {fetch: caFetch}}),
+    ).rejects.toThrow('CA trust (umami) failed')
+  })
+})
+
 function commandGraph(calls: SpawnCall[]): string {
   return calls.map(call => call.cmd.join(' ')).join('\n')
 }

@@ -1878,3 +1878,63 @@ describe('deploy: memory hardening', () => {
     })
   })
 })
+
+// ─── CA trust reconcile ───────────────────────────────────────────────────────
+
+const CA_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl vault-ssh-ca'
+const caFetch = async (): Promise<Response> => new Response(CA_KEY)
+
+async function deployWithTrust(trustResults: MockResult[], caTrust?: {fetch: typeof caFetch}) {
+  const calls: SpawnCall[] = []
+  const {dir, peersJsonPath} = makeTempPeersDir([])
+  try {
+    await deploy({
+      env: BASE_ENV,
+      spawn: makeMockSpawn(calls, [...zeroPeerResults(), ...trustResults]),
+      peersJsonPath,
+      ...(caTrust === undefined ? {} : {caTrust}),
+    })
+  } finally {
+    rmSync(dir, {recursive: true, force: true})
+  }
+  return calls
+}
+
+describe('deploy: CA trust reconcile', () => {
+  const trustCalls = (calls: SpawnCall[]): SpawnCall[] => calls.filter(call => call.cmd.at(-1)?.endsWith('sh -s'))
+
+  it('leaves the box alone unless the deploy is given the option', async () => {
+    expect(trustCalls(await deployWithTrust([]))).toHaveLength(0)
+  })
+
+  it('for a box that trusts the CA, runs the trust script last as ubuntu through sudo, with ubuntu in the principals', async () => {
+    const calls = await deployWithTrust([{stdout: 'INFRA_CA_PRESENT\n'}, {stdout: 'INFRA_CA_TRUST_UNCHANGED\n'}], {
+      fetch: caFetch,
+    })
+    const trust = trustCalls(calls)
+    expect(trust).toHaveLength(2)
+    expect(trust[0]?.cmd.at(-1)).toBe('sh -s')
+    expect(trust[1]?.cmd.at(-1)).toBe('sudo -n sh -s')
+    expect(trust[1]?.cmd).toContain('ubuntu@1.2.3.4')
+    expect(trust[1]?.stdin).toContain('"$principals/ubuntu"')
+    expect(trust[1]?.stdin).not.toMatch(/authorized_keys/)
+    expect(calls.at(-1)).toBe(trust[1])
+  })
+
+  it('skips a box that does not trust the CA yet', async () => {
+    expect(trustCalls(await deployWithTrust([{stdout: 'INFRA_CA_ABSENT\n'}], {fetch: caFetch}))).toHaveLength(1)
+  })
+
+  it('never stops a deploy because the store gave no key', async () => {
+    const calls = await deployWithTrust([], {fetch: async () => new Response('', {status: 503})})
+    expect(trustCalls(calls)).toHaveLength(0)
+  })
+
+  it('fails the deploy when the script reports a failure', async () => {
+    await expect(
+      deployWithTrust([{stdout: 'INFRA_CA_PRESENT\n'}, {stdout: 'INFRA_SSHD_INVALID\n', exitCode: 1}], {
+        fetch: caFetch,
+      }),
+    ).rejects.toThrow('sshd-invalid')
+  })
+})

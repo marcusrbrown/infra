@@ -799,6 +799,28 @@ export function buildRemoteSshCommand(options: RemoteSshCommandOptions): string[
   ]
 }
 
+/**
+ * One plain command on the host, as root: the same host-key and batch settings as the transaction. It carries the CA
+ * trust reconcile, which sends its script on stdin. One connection per call.
+ */
+export function buildPlainSshCommand(options: {host: string; keyPath?: string; command: string}): string[] {
+  if (!HOST_RE.test(options.host)) {
+    throw new Error('Invalid dashboard deploy host')
+  }
+  return [
+    'ssh',
+    ...(options.keyPath ? ['-i', options.keyPath, '-o', 'IdentitiesOnly=yes'] : []),
+    '-o',
+    'BatchMode=yes',
+    '-o',
+    `ConnectTimeout=${REMOTE_SSH_CONNECT_TIMEOUT_SECONDS}`,
+    '-o',
+    'StrictHostKeyChecking=yes',
+    `root@${options.host}`,
+    options.command,
+  ]
+}
+
 const settle = async <T>(promise: Promise<T>): Promise<{value?: T; error?: unknown}> => {
   try {
     return {value: await promise}

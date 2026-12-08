@@ -1,5 +1,3 @@
-import type {CertHostFlags} from './cert-hosts'
-
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
 import {getLocalDeployEnv as getBrokerEnv} from '../commands/broker/deploy'
@@ -17,7 +15,7 @@ import {
   vaultDeployAction,
   type DeployDeps as VaultDeps,
 } from '../commands/vault/deploy'
-import {CERT_HOSTS} from './cert-hosts'
+import {certHostsOn, NO_CERT_HOSTS} from './cert-hosts-fixture'
 
 const saved = {...process.env}
 beforeEach(() => {
@@ -61,8 +59,6 @@ describe('a certificate run needs neither an agent nor a static key', () => {
   })
 })
 
-const flagsOn = (app: 'vault' | 'traces'): CertHostFlags => ({...CERT_HOSTS, [app]: true})
-
 function vaultDeps(
   identity: {opened: string[]; env: Record<string, string>[]},
   base: Record<string, string>,
@@ -77,7 +73,7 @@ function vaultDeps(
     exists: () => true,
     repoRoot: () => '/repo',
     log: () => undefined,
-    identityFlags: flagsOn('vault'),
+    identityFlags: certHostsOn('vault'),
     openIdentity: async request => {
       identity.opened.push(request.app)
       return {
@@ -107,7 +103,7 @@ describe('the vault and traces actions in certificate mode', () => {
 
   it('vault: with the flag off, still refuses with no SSH context', async () => {
     const record = {opened: [] as string[], env: [] as Record<string, string>[]}
-    const deps = {...vaultDeps(record, {PATH: '/usr/bin:/bin', HOME: '/home/op'}), identityFlags: CERT_HOSTS}
+    const deps = {...vaultDeps(record, {PATH: '/usr/bin:/bin', HOME: '/home/op'}), identityFlags: NO_CERT_HOSTS}
     await expect(vaultDeployAction({local: true, dryRun: false}, deps)).rejects.toThrow('SSH context')
     expect(record.opened).toEqual([])
   })
@@ -125,7 +121,7 @@ describe('the vault and traces actions in certificate mode', () => {
       exists: () => true,
       repoRoot: () => '/repo',
       log: () => undefined,
-      identityFlags: flagsOn('traces'),
+      identityFlags: certHostsOn('traces'),
       openIdentity: async request => {
         opened.push(request.app)
         return {

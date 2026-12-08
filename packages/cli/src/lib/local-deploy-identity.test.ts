@@ -5,7 +5,8 @@ import {join} from 'node:path'
 import {certIdentityArgs, SSH_CERT_DIR_ENV} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
-import {CERT_APPS, CERT_HOSTS, certHostEnabled, type CertHostFlags} from './cert-hosts'
+import {CERT_APPS, certHostEnabled} from './cert-hosts'
+import {certHostsOn, NO_CERT_HOSTS} from './cert-hosts-fixture'
 import {
   localDeployUsesCertificate,
   openLocalDeployIdentity,
@@ -20,7 +21,7 @@ const ENV = {
   UMAMI_DOMAIN: 'h.example.test',
 }
 
-const on = (app: (typeof CERT_APPS)[number]): CertHostFlags => ({...CERT_HOSTS, [app]: true})
+const on = certHostsOn
 
 let sandbox = ''
 beforeEach(() => {
@@ -202,7 +203,7 @@ describe('the certificate serial a local deploy prints', () => {
     const events: string[] = []
     const identity = await openLocalDeployIdentity(
       {app: 'umami', command: 'umami deploy'},
-      deps(events, undefined, {flags: CERT_HOSTS}),
+      deps(events, undefined, {flags: NO_CERT_HOSTS}),
     )
     expect(identity.serial).toBeUndefined()
     expect(events.filter(event => event.startsWith('log:'))).toEqual([])
@@ -214,7 +215,7 @@ describe('openLocalDeployIdentity', () => {
     const events: string[] = []
     const identity = await openLocalDeployIdentity(
       {app: 'umami', command: 'umami deploy'},
-      deps(events, undefined, {flags: CERT_HOSTS}),
+      deps(events, undefined, {flags: NO_CERT_HOSTS}),
     )
     expect(identity.mode).toBe('static')
     expect(identity.apply(ENV)).toBe(ENV)
@@ -222,8 +223,7 @@ describe('openLocalDeployIdentity', () => {
     identity.cleanup()
   })
 
-  it('ships with every host on the static identity', () => {
-    expect(Object.values(CERT_HOSTS).every(flag => !flag)).toBe(true)
+  it('reads the repo flags by default, whichever hosts they turn on', () => {
     for (const app of CERT_APPS) expect(localDeployUsesCertificate(app)).toBe(certHostEnabled(app))
   })
 

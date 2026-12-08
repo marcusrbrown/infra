@@ -6,11 +6,11 @@ An expired certificate is refused, but while a static key stays authorized, ssh 
 
 ## The tool
 
-Everything operator-side is `packages/cli/scripts/cert-cutover.ts`. It is not in the published CLI, so it is never an MCP tool. Run every command from the checkout (the repository root), with the repo `.env` kept out:
+Everything operator-side is `packages/cli/scripts/cert-cutover.ts`. It is not in the published CLI, so it is never an MCP tool. Run every command from the checkout (the repository root), with the repo `.env` kept out. `C` and `I` are shell functions, not variables, because zsh does not split an unquoted `$C` into words; below, `$C` and `$I` mean those functions:
 
 ```sh
-C='bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts'
-I='bun --env-file=/dev/null packages/cli/src/cli.ts'   # the checkout's CLI, which carries the host flags and the pinned host keys
+C() { bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts "$@"; }
+I() { bun --env-file=/dev/null packages/cli/src/cli.ts "$@"; }   # the checkout's CLI, which carries the host flags and the pinned host keys
 A=umami   # gateway umami dashboard cliproxy broker traces vpn vault
 ```
 
@@ -100,7 +100,8 @@ Pass: the host confirmed the new public key, a login with the new key alone work
 
 1. Wait until the pending marker is more than 15 minutes old. `keys retire` and `rotate-deploy-key` both name the pending fingerprint; a run inside the window is refused with the seconds left. The wait is what makes this safe: after 15 minutes the interrupted rotation can no longer reach `gh secret set` (it checks its marker is under 10 minutes old, and `gh` is killed after 2).
 2. `$C rotate-deploy-key --app $A --supersede-pending --plan`, then without `--plan`. It replaces the marker with its own new fingerprint, appends its key, proves it, sets the secret and clears the marker. Both earlier keys (the old one and the interrupted rotation's) stay authorized. It prints `GitHub holds <new fingerprint>`: this run set it.
-3. `$C keys retire --app $A --keep SHA256:<the new fingerprint>`, plus the kit key on the vault host. That removes both unproven keys. Do not retire on the strength of a green CI run: it proves one key works, not which one GitHub holds.
+3. Run a CI deploy (`$I $A deploy`, then approve the Environment) and wait for it to pass. Both unproven keys are still authorized, so this proves the secret this run set works before anything is removed.
+4. `$C keys retire --app $A --keep SHA256:<the new fingerprint>`, plus the kit key on the vault host. That removes both unproven keys. Do not retire on the strength of a green CI run alone: it proves one key works, not which one GitHub holds; the fingerprint this run printed is the one GitHub holds.
 
 If a rotation that already looks finished reports FAIL at the end (its marker was superseded or cleared), treat it the same way: GitHub may hold its key or another one, so run `--supersede-pending` and retire only for the key that run prints.
 

@@ -21,7 +21,7 @@ export const CERT_HOSTS: CertHostFlags = {
   broker: false,
   traces: false,
   vpn: false,
-  vault: false,
+  vault: true,
 }
 
 export function certHostEnabled(app: CertApp, flags: CertHostFlags = CERT_HOSTS): boolean {

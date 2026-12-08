@@ -156,6 +156,28 @@ export const bunSpawn: SpawnFn = async (argv, options) => {
   }
 }
 
+/**
+ * True when the process is a `bun test` run. Bun sets `NODE_ENV=test` there, and the entry point is the test file; the
+ * check accepts either so a test that changes NODE_ENV (or an `.env` file that sets it) cannot switch the guard off.
+ */
+export function isBunTestRun(env: Record<string, string | undefined> = process.env, main: string = Bun.main): boolean {
+  return env.NODE_ENV === 'test' || /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(main)
+}
+
+/**
+ * The fail-safe: the real helper binary must never run from a test, because on macOS it raises a Touch ID prompt and
+ * reads the operator's Keychain. A test supplies a fake `spawn`, or builds the `test` variant (whose overrides stand
+ * in for the verdict and a temporary keychain, and which refuses to run without them). Anything else throws.
+ */
+function assertHelperMayRun(realSpawn: boolean, variant: HelperVariant): void {
+  if (realSpawn && variant === 'production' && isBunTestRun()) {
+    throw new Error(
+      'The Touch ID helper is not run under bun test: it would prompt the operator and read the real Keychain. ' +
+        'Inject a fake session store, a fake `spawn`, or a test-variant helper.',
+    )
+  }
+}
+
 // ── Build ─────────────────────────────────────────────────────────────────────
 
 export type HelperVariant = 'production' | 'test'
@@ -369,6 +391,7 @@ export function createTouchIdHelper(options: TouchIdHelperOptions = {}): TouchId
     args: readonly string[],
     stdin?: string,
   ): Promise<{ok: true; stdout: string} | {ok: false; failure: HelperFailure}> {
+    assertHelperMayRun(spawn === bunSpawn, variant)
     const built = await ensureBuilt()
     if (!built.ok) return built
 

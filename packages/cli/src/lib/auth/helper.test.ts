@@ -8,6 +8,7 @@ import {
   createTouchIdHelper,
   HELPER_EXIT,
   helperBuildKey,
+  isBunTestRun,
   isPresenceRefusal,
   needsLogin,
   resolveHelperSourcePath,
@@ -553,5 +554,35 @@ describe('the shipped Swift source', () => {
     expect(source).toContain('localizedFallbackTitle = ""')
     expect(source).not.toContain('deviceOwnerAuthentication,')
     expect(source).not.toContain('.deviceOwnerAuthentication)')
+  })
+})
+
+describe('the fail-safe against running the real helper under bun test', () => {
+  const verbs = {
+    store: (helper: ReturnType<typeof createTouchIdHelper>) => helper.store(TOKEN),
+    release: (helper: ReturnType<typeof createTouchIdHelper>) => helper.release('infra x'),
+    confirm: (helper: ReturnType<typeof createTouchIdHelper>) => helper.confirm('infra x'),
+    clear: (helper: ReturnType<typeof createTouchIdHelper>) => helper.clear(),
+  }
+
+  for (const [verb, call] of Object.entries(verbs)) {
+    it(`refuses ${verb} with the real spawn, builds nothing and starts nothing`, async () => {
+      const helper = createTouchIdHelper({platform: 'darwin', cacheRoot, readSource: () => SOURCE, env: {}})
+      await expect(call(helper)).rejects.toThrow('not run under bun test')
+      expect(readdirSync(cacheRoot)).toEqual([])
+    })
+  }
+
+  it('lets an injected spawn through, because it cannot reach the real helper', async () => {
+    const {helper} = newHelper(() => ({stdout: TOKEN}))
+    expect(await helper.release('infra x')).toEqual({ok: true, token: TOKEN})
+  })
+
+  it('detects a test run by NODE_ENV or by a test entry point, and not otherwise', () => {
+    expect(isBunTestRun({NODE_ENV: 'test'}, '/repo/dist/cli.js')).toBe(true)
+    expect(isBunTestRun({NODE_ENV: 'production'}, '/repo/src/foo.test.ts')).toBe(true)
+    expect(isBunTestRun({}, '/repo/src/foo.spec.mjs')).toBe(true)
+    expect(isBunTestRun({}, '/repo/dist/cli.js')).toBe(false)
+    expect(isBunTestRun({NODE_ENV: 'production'}, '/repo/src/cli.ts')).toBe(false)
   })
 })

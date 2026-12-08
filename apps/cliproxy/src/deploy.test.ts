@@ -4,6 +4,8 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import snapshotJson from '@marcusrbrown/infra-shared/opencode-go/privacy-snapshot.json'
 import {afterEach, beforeEach, describe, expect, mock, spyOn, test} from 'bun:test'
+
+import {expectCertArgv, expectMasterClosed, makeCertDir} from '../../../packages/shared/server/__fixtures__/cert-policy'
 import {
   applyOAuthModelAliasStep,
   applyOpenCodeGoStep,
@@ -360,7 +362,11 @@ function controlPathOf(command: string[]): string | undefined {
 }
 
 function expectSharedSocket(calls: string[][], tempRoot: string, expectedCount: number): void {
-  const remote = remoteCalls(calls)
+  // The deploy's own commands, then the one `ssh -O exit` that ends the master on the same socket.
+  const all = remoteCalls(calls)
+  expect(all.at(-1)?.slice(-3, -1)).toEqual(['-O', 'exit'])
+  expect(controlPathOf(all.at(-1) ?? [])).toBe(controlPathOf(all[0] ?? []))
+  const remote = all.slice(0, -1)
   expect(remote).toHaveLength(expectedCount)
 
   const socket = controlPathOf(remote[0] ?? [])
@@ -2149,5 +2155,172 @@ describe('deploy: OpenCode Go wiring', () => {
       }),
     ).rejects.toThrow(/applied but unverified/i)
     expect(fake.requests.filter(r => r.method === 'GET' && r.url.endsWith('/v0/management/config'))).toHaveLength(1)
+  })
+})
+
+describe('deploy: CA trust reconcile', () => {
+  const CA_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl vault-ssh-ca'
+  const caFetch = async (): Promise<Response> => new Response(CA_KEY)
+
+  async function run(answers: string[], caTrust?: {fetch: typeof caFetch}) {
+    const configPath = join(tmpDir, 'config.yaml')
+    const composePath = join(tmpDir, 'docker-compose.yaml')
+    const caddyPath = join(tmpDir, 'Caddyfile')
+    writeFileSync(configPath, EMPTY_ALIAS_YAML)
+    writeFileSync(composePath, '')
+    writeFileSync(caddyPath, '')
+    const queue = [...answers]
+    const calls: {command: string[]; stdin: string}[] = []
+    const spawnFn = mock((command: string[]) => {
+      const call = {command, stdin: ''}
+      calls.push(call)
+      const trust = command.at(-1) === 'sh -s'
+      return {
+        stdout: new Response(trust ? (queue.shift() ?? '') : command.at(-1)?.includes('test -f') ? 'EXISTS\n' : '')
+          .body,
+        stderr: new Response('').body,
+        stdin: {
+          write: (data: Uint8Array) => {
+            call.stdin += new TextDecoder().decode(data)
+          },
+          end: () => {},
+        },
+        exited: Promise.resolve(0),
+      }
+    }) as unknown as typeof Bun.spawn
+    await deploy({
+      files: {compose: composePath, config: configPath, caddy: caddyPath},
+      env: makeDeployEnv(),
+      fetch: makeSimpleFetch(),
+      spawn: spawnFn,
+      ...(caTrust === undefined ? {} : {caTrust}),
+    })
+    return calls
+  }
+  const trustCalls = <T extends {command: string[]}>(calls: T[]): T[] =>
+    calls.filter(call => call.command.at(-1) === 'sh -s')
+
+  test('leaves the host alone unless the deploy is given the option', async () => {
+    expect(trustCalls(await run([]))).toHaveLength(0)
+  })
+
+  test('for a host that trusts the CA, runs the trust script last over the shared control socket, and never touches authorized_keys', async () => {
+    const calls = await run(
+      [
+        'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+        'INFRA_CA_TRUST_UNCHANGED\n',
+      ],
+      {fetch: caFetch},
+    )
+    const trust = trustCalls(calls)
+    expect(trust).toHaveLength(2)
+    expect(trust[1]?.stdin).toContain('TrustedUserCAKeys')
+    expect(trust[1]?.stdin).not.toMatch(/authorized_keys/)
+    // The trust reconcile is the last step of the deploy; only the master's `-O exit` follows it.
+    expect(calls.at(-2)).toBe(trust[1])
+    expect(calls.at(-1)?.command).toContain('-O')
+    const sockets = new Set(calls.filter(call => call.command[0] === 'ssh').map(call => controlPathOf(call.command)))
+    expect(sockets.size).toBe(1)
+  })
+
+  test('skips a host that does not trust the CA yet', async () => {
+    expect(
+      trustCalls(
+        await run(['INFRA_CA_KEY_ABSENT\nINFRA_CA_DROPIN_ABSENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'], {
+          fetch: caFetch,
+        }),
+      ),
+    ).toHaveLength(1)
+  })
+
+  test('never stops a deploy because the store gave no key', async () => {
+    expect(trustCalls(await run([], {fetch: async () => new Response('', {status: 503})}))).toHaveLength(0)
+  })
+
+  test('fails the deploy when the script reports a failure', async () => {
+    await expect(
+      run(
+        [
+          'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+          'INFRA_SSHD_INVALID\n',
+        ],
+        {fetch: caFetch},
+      ),
+    ).rejects.toThrow('CA trust (cliproxy) failed')
+  })
+})
+
+async function runCertDeploy(sshCertDir?: string, options: {fromProcessEnv?: boolean} = {}) {
+  const configPath = join(tmpDir, 'config.yaml')
+  const composePath = join(tmpDir, 'docker-compose.yaml')
+  const caddyPath = join(tmpDir, 'Caddyfile')
+  writeFileSync(configPath, EMPTY_ALIAS_YAML)
+  writeFileSync(composePath, '')
+  writeFileSync(caddyPath, '')
+  const {spawnFn, calls} = makeConfigProbeSpawn({stdout: 'EXISTS\n', exitCode: 0})
+  await deploy({
+    files: {compose: composePath, config: configPath, caddy: caddyPath},
+    ...(options.fromProcessEnv === true ? {} : {env: makeDeployEnv()}),
+    fetch: makeSimpleFetch(),
+    spawn: spawnFn,
+    tempRoot: tmpDir,
+    ...(sshCertDir === undefined ? {} : {sshCertDir}),
+  })
+  return remoteCalls(calls)
+}
+
+describe('deploy: closing the shared master', () => {
+  test.each([true, false])(
+    'ends the master with ssh -O exit on the same socket, certificate run: %p',
+    async certificate => {
+      const cert = makeCertDir()
+      try {
+        const calls = await runCertDeploy(certificate ? cert.dir : undefined)
+        expectMasterClosed(calls, 'root', 'cliproxy.fro.bot')
+      } finally {
+        cert.cleanup()
+      }
+    },
+  )
+})
+
+describe('deploy: a certificate run', () => {
+  test('reads its environment from the process and needs neither a static key nor an agent', async () => {
+    const cert = makeCertDir()
+    const saved = {...process.env}
+    try {
+      delete process.env.SSH_AUTH_SOCK
+      Object.assign(process.env, {...makeDeployEnv(), PATH: '/usr/bin:/bin', HOME: '/root'})
+      delete process.env.SSH_AUTH_SOCK
+      const calls = await runCertDeploy(cert.dir, {fromProcessEnv: true})
+      expect(calls.length).toBeGreaterThan(3)
+    } finally {
+      for (const name of Object.keys(process.env)) if (!(name in saved)) delete process.env[name]
+      Object.assign(process.env, saved)
+      cert.cleanup()
+    }
+  })
+
+  test('gives every ssh and scp the issued identity and no user config, agent or static key', async () => {
+    const cert = makeCertDir()
+    try {
+      const calls = await runCertDeploy(cert.dir)
+      expect(calls.length).toBeGreaterThan(3)
+      expect(calls.some(argv => argv[0] === 'scp')).toBe(true)
+      for (const argv of calls) expectCertArgv(argv, cert.dir, tmpDir)
+    } finally {
+      cert.cleanup()
+    }
+  })
+
+  test('leaves the argv of a run with no certificate directory as it was', async () => {
+    for (const argv of await runCertDeploy()) {
+      expect(argv).not.toContain('-F')
+      expect(argv.join(' ')).not.toContain('IdentityAgent')
+    }
+  })
+
+  test('stops before any ssh when the certificate directory is unusable', async () => {
+    await expect(runCertDeploy('/nonexistent/x')).rejects.toThrow('INFRA_SSH_CERT_DIR')
   })
 })

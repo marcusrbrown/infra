@@ -1,9 +1,10 @@
-import {mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {dirname, join} from 'node:path'
 
 import {describe, expect, it} from 'bun:test'
 
+import {expectCertArgv, isSshChild, makeCertDir} from '../../../packages/shared/server/__fixtures__/cert-policy'
 import {
   assertRunningImageDigest,
   buildEnvFileContents,
@@ -2883,5 +2884,306 @@ describe('docker compose up: --wait-timeout 120', () => {
 
     const command = calls.find(c => c.cmd[0] === 'ssh')?.cmd.join(' ') ?? ''
     expect(command).toContain('docker compose up -d --no-build --force-recreate --wait --wait-timeout 120 caddy')
+  })
+})
+
+// ─── CA trust reconcile ───────────────────────────────────────────────────────
+
+const CA_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl vault-ssh-ca'
+const caFetch = async (): Promise<Response> => new Response(CA_KEY)
+const trustCalls = (calls: SpawnCall[]): SpawnCall[] => calls.filter(call => call.cmd.at(-1) === 'sh -s')
+const baseOpts = {
+  env: VALID_ENV,
+  resolve: resolvesOk,
+  fetch: fetchHealthzOk,
+  probeAttempts: 1,
+  probeIntervalMs: 0,
+  sleep: async () => {},
+}
+
+describe('CA trust reconcile', () => {
+  it('leaves the host alone unless the deploy is given the option', async () => {
+    const {spawnFn, calls} = makeFakeSpawn(makeHappyPathResponses())
+    await deploy({...baseOpts, spawn: spawnFn})
+    expect(trustCalls(calls)).toHaveLength(0)
+  })
+
+  it('for a host that trusts the CA, runs the trust script last, as root, and prints UNCHANGED', async () => {
+    const {spawnFn, calls} = makeFakeSpawn([
+      ...makeHappyPathResponses(),
+      makeSpawnResult('INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'),
+      makeSpawnResult('INFRA_CA_TRUST_UNCHANGED\n'),
+    ])
+    const warnings: string[] = []
+    const original = console.warn
+    console.warn = (...args: unknown[]) => warnings.push(args.join(' '))
+    try {
+      await deploy({...baseOpts, spawn: spawnFn, caTrust: {fetch: caFetch}})
+    } finally {
+      console.warn = original
+    }
+    const trust = trustCalls(calls)
+    expect(trust).toHaveLength(2)
+    expect(trust[1]?.cmd).toContain('root@dashboard.fro.bot')
+    expect(trust[1]?.cmd).toContain('StrictHostKeyChecking=yes')
+    expect(trust[1]?.stdinData).toContain('TrustedUserCAKeys')
+    expect(trust[1]?.stdinData).not.toMatch(/authorized_keys/)
+    expect(calls.at(-1)).toBe(trust[1])
+    expect(warnings.join('\n')).toContain('UNCHANGED')
+  })
+
+  it('skips a host that does not trust the CA yet, after one probe', async () => {
+    const {spawnFn, calls} = makeFakeSpawn([
+      ...makeHappyPathResponses(),
+      makeSpawnResult('INFRA_CA_KEY_ABSENT\nINFRA_CA_DROPIN_ABSENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'),
+    ])
+    await deploy({...baseOpts, spawn: spawnFn, caTrust: {fetch: caFetch}})
+    expect(trustCalls(calls)).toHaveLength(1)
+  })
+
+  it('never stops a deploy because the store gave no key', async () => {
+    const {spawnFn, calls} = makeFakeSpawn(makeHappyPathResponses())
+    await deploy({...baseOpts, spawn: spawnFn, caTrust: {fetch: async () => new Response('', {status: 503})}})
+    expect(trustCalls(calls)).toHaveLength(0)
+  })
+
+  it('fails the deploy when the script reports a failure', async () => {
+    const {spawnFn} = makeFakeSpawn([
+      ...makeHappyPathResponses(),
+      makeSpawnResult('INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'),
+      makeSpawnResult('INFRA_SSHD_INVALID\n', '', 1),
+    ])
+    await expect(deploy({...baseOpts, spawn: spawnFn, caTrust: {fetch: caFetch}})).rejects.toThrow('sshd-invalid')
+  })
+})
+
+/** A child that never exits until it is killed, as a connection that went quiet does. */
+function hungChild(): SpawnResult & {killed: string[]} {
+  const killed: string[] = []
+  let finish: (code: number) => void = () => undefined
+  const exited = new Promise<number>(done => {
+    finish = done
+  })
+  const empty = () =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.close()
+      },
+    })
+  return {
+    stdout: empty(),
+    stderr: empty(),
+    stdin: {write: () => undefined, end: () => undefined},
+    exited,
+    kill: signal => {
+      killed.push(signal)
+      finish(143)
+    },
+    killed,
+  }
+}
+
+describe('CA trust reconcile: a hung host, and the shipped marker', () => {
+  const installed = 'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'
+
+  const versioned = (dir: string, extra: Record<string, unknown> = {}) => ({
+    ...baseOpts,
+    version: '2026.06.47',
+    digest: RESOLVED_DIGEST,
+    localComposePath: join(dir, 'docker-compose.yaml'),
+    ...extra,
+  })
+
+  it('gives the reconcile ssh a liveness check, so a dead connection ends on its own', async () => {
+    const {spawnFn, calls} = makeFakeSpawn([
+      ...makeHappyPathResponses(),
+      makeSpawnResult(installed),
+      makeSpawnResult('INFRA_CA_TRUST_UNCHANGED\n'),
+    ])
+    await deploy({...baseOpts, spawn: spawnFn, caTrust: {fetch: caFetch}})
+    for (const call of trustCalls(calls)) {
+      expect(call.cmd).toContain('ServerAliveInterval=15')
+      expect(call.cmd).toContain('ServerAliveCountMax=3')
+    }
+  })
+
+  it('kills a reconcile that outlives its deadline, and fails the run with no hang', async () => {
+    const hung = hungChild()
+    const {spawnFn} = makeFakeSpawn(makeHappyPathResponses())
+    let reconcileStarted = false
+    const spawnWithHang: SpawnFn = (cmd, spawnOpts) => {
+      if (cmd.includes('sh -s') || cmd.at(-1) === 'sh -s') {
+        reconcileStarted = true
+        return hung
+      }
+      return spawnFn(cmd, spawnOpts)
+    }
+    await expect(
+      deploy({...baseOpts, spawn: spawnWithHang, caTrust: {fetch: caFetch}, reconcileDeadlineMs: 20}),
+    ).rejects.toThrow('did not say')
+    expect(reconcileStarted).toBe(true)
+    expect(hung.killed.length).toBeGreaterThan(0)
+  })
+
+  it('marks the deploy shipped after the audit pin is written, even when the reconcile then fails', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deploy-shipped-'))
+    const output = join(dir, 'github-output')
+    writeFileSync(output, '', 'utf8')
+    writeFileSync(join(dir, 'docker-compose.yaml'), 'committed\n', 'utf8')
+    try {
+      const {spawnFn} = makeFakeSpawn([
+        ...makeVersionedHappyPathResponses(),
+        makeSpawnResult(installed),
+        makeSpawnResult('INFRA_SSHD_INVALID\n', '', 1),
+      ])
+      await expect(
+        deploy({...versioned(dir, {githubOutput: output}), spawn: spawnFn, caTrust: {fetch: caFetch}}),
+      ).rejects.toThrow('sshd-invalid')
+      expect(readFileSync(output, 'utf8')).toBe('shipped=true\n')
+      // The pin the audit PR commits is already on disk when the marker says so.
+      expect(readFileSync(join(dir, 'docker-compose.yaml'), 'utf8')).not.toBe('committed\n')
+    } finally {
+      rmSync(dir, {recursive: true, force: true})
+    }
+  })
+
+  it('does not mark a deploy that failed before it shipped, or one with no version', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deploy-not-shipped-'))
+    const output = join(dir, 'github-output')
+    writeFileSync(output, '', 'utf8')
+    writeFileSync(join(dir, 'docker-compose.yaml'), 'committed\n', 'utf8')
+    try {
+      const failing = makeVersionedHappyPathResponses()
+      failing[1] = makeSpawnResult('stage=lock-contention\n', '', 75)
+      await expect(
+        deploy({...versioned(dir, {githubOutput: output}), spawn: makeFakeSpawn(failing).spawnFn}),
+      ).rejects.toThrow()
+      expect(readFileSync(output, 'utf8')).toBe('')
+
+      const {spawnFn} = makeFakeSpawn(makeHappyPathResponses())
+      await deploy({...baseOpts, githubOutput: output, spawn: spawnFn})
+      expect(readFileSync(output, 'utf8')).toBe('')
+    } finally {
+      rmSync(dir, {recursive: true, force: true})
+    }
+  })
+})
+
+// ─── Certificate run ──────────────────────────────────────────────────────────
+
+describe('a certificate run', () => {
+  it('needs neither a static key nor an agent: the issued certificate is the SSH context', async () => {
+    const cert = makeCertDir()
+    try {
+      const {spawnFn, calls} = makeFakeSpawn([makeSpawnResult(), ...makeHappyPathResponses()])
+      await deploy({...baseOpts, env: {...VALID_ENV, SSH_AUTH_SOCK: ''}, spawn: spawnFn, sshCertDir: cert.dir})
+      expect(calls.map(call => call.cmd).filter(isSshChild).length).toBeGreaterThan(0)
+    } finally {
+      cert.cleanup()
+    }
+    expect(() => validateEnv({...VALID_ENV, SSH_AUTH_SOCK: ''})).toThrow(/SSH_AUTH_SOCK|DASHBOARD_SSH_KEY/)
+  })
+
+  const trustResponses = () => [
+    makeSpawnResult('INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'),
+    makeSpawnResult('INFRA_CA_TRUST_UNCHANGED\n'),
+  ]
+
+  it('opens one private authenticated master first, and runs the transaction and the reconcile through it', async () => {
+    const cert = makeCertDir()
+    try {
+      // The master's own ssh answers first, then the deploy's commands.
+      const {spawnFn, calls} = makeFakeSpawn([makeSpawnResult(), ...makeHappyPathResponses(), ...trustResponses()])
+      await deploy({...baseOpts, spawn: spawnFn, caTrust: {fetch: caFetch}, sshCertDir: cert.dir})
+      const remote = calls.map(call => call.cmd).filter(isSshChild)
+      // The master, the transaction, the two reconcile calls, and the close.
+      expect(remote).toHaveLength(5)
+      const controlPaths = new Set(remote.map(argv => argv.find(arg => arg.startsWith('ControlPath='))))
+      expect(controlPaths.size).toBe(1)
+      const control = [...controlPaths][0]?.slice('ControlPath='.length) ?? ''
+      expect(control).not.toBe('')
+      expect(control).not.toBe('none')
+      for (const argv of remote) expectCertArgv(argv, cert.dir, dirname(dirname(control)))
+
+      const [open, ...rest] = remote
+      expect(open).toEqual(expect.arrayContaining(['ControlMaster=yes', 'ControlPersist=15m', '-N', '-f']))
+      expect(open?.at(-1)).toBe('root@dashboard.fro.bot')
+      for (const argv of rest.slice(0, -1)) {
+        expect(argv).toContain('ControlMaster=auto')
+        expect(argv).not.toContain('ControlMaster=yes')
+      }
+      // The close names the same socket and opens no connection of its own.
+      expect(rest.at(-1)).toEqual(expect.arrayContaining(['-O', 'exit']))
+      expect(rest.at(-1)?.at(-1)).toBe('root@dashboard.fro.bot')
+    } finally {
+      cert.cleanup()
+    }
+  })
+
+  it('opens the master before the first command that needs the host, in a 0700 directory removed afterwards', async () => {
+    const cert = makeCertDir()
+    try {
+      let controlDirectory = ''
+      let mode = 0
+      const {spawnFn, calls} = makeFakeSpawn([makeSpawnResult(), ...makeHappyPathResponses()])
+      const watching: SpawnFn = (cmd, spawnOptions) => {
+        const control = cmd.find(arg => arg.startsWith('ControlPath='))?.slice('ControlPath='.length)
+        if (control !== undefined && control !== 'none' && controlDirectory === '') {
+          controlDirectory = dirname(control)
+          mode = statSync(controlDirectory).mode & 0o777
+        }
+        return spawnFn(cmd, spawnOptions)
+      }
+      await deploy({...baseOpts, spawn: watching, sshCertDir: cert.dir})
+      const sshCall = calls.find(call => isSshChild(call.cmd))
+      expect(sshCall?.cmd).toContain('ControlMaster=yes')
+      expect(mode).toBe(0o700)
+      expect(existsSync(controlDirectory)).toBe(false)
+    } finally {
+      cert.cleanup()
+    }
+  })
+
+  it('stops with a clear message, and runs nothing else, when the master cannot authenticate', async () => {
+    const cert = makeCertDir()
+    try {
+      const {spawnFn, calls} = makeFakeSpawn([makeSpawnResult('', 'Permission denied (publickey).', 255)])
+      await expect(deploy({...baseOpts, spawn: spawnFn, sshCertDir: cert.dir})).rejects.toThrow(
+        'authenticated connection',
+      )
+      expect(calls.map(call => call.cmd).filter(isSshChild)).toHaveLength(1)
+    } finally {
+      cert.cleanup()
+    }
+  })
+
+  it('closes the master and removes its directory when the deploy fails', async () => {
+    const cert = makeCertDir()
+    try {
+      const {spawnFn, calls} = makeFakeSpawn([makeSpawnResult(), makeRemoteFailureResponse('lock-contention')])
+      await expect(deploy({...baseOpts, spawn: spawnFn, sshCertDir: cert.dir})).rejects.toThrow()
+      const remote = calls.map(call => call.cmd).filter(isSshChild)
+      expect(remote.at(-1)).toEqual(expect.arrayContaining(['-O', 'exit']))
+    } finally {
+      cert.cleanup()
+    }
+  })
+
+  it('leaves the argv of a run with no certificate directory as it was', async () => {
+    const {spawnFn, calls} = makeFakeSpawn(makeHappyPathResponses())
+    await deploy({...baseOpts, spawn: spawnFn})
+    for (const argv of calls.map(call => call.cmd).filter(isSshChild)) {
+      expect(argv).not.toContain('-F')
+      expect(argv.join(' ')).not.toContain('IdentityAgent')
+      expect(argv.join(' ')).not.toContain('ControlPath')
+    }
+  })
+
+  it('stops before any ssh when the certificate directory is unusable', async () => {
+    const {spawnFn, calls} = makeFakeSpawn(makeHappyPathResponses())
+    await expect(deploy({...baseOpts, spawn: spawnFn, sshCertDir: '/nonexistent/x'})).rejects.toThrow(
+      'INFRA_SSH_CERT_DIR',
+    )
+    expect(calls).toHaveLength(0)
   })
 })

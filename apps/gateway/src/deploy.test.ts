@@ -8,6 +8,12 @@ import {join} from 'node:path'
 import {DeleteObjectCommand, PutObjectCommand} from '@aws-sdk/client-s3'
 import {afterEach, beforeEach, describe, expect, mock, test} from 'bun:test'
 
+import {
+  expectCertArgv,
+  expectMasterClosed,
+  isSshChild,
+  makeCertDir,
+} from '../../../packages/shared/server/__fixtures__/cert-policy'
 import {WORKSPACE_MEMORY_LIMIT_BYTES} from './deploy'
 
 // ─── Test digest fixtures ─────────────────────────────────────────────────────
@@ -2021,7 +2027,8 @@ describe('SSH ControlMaster multiplexing', () => {
       spawn: spawnFn,
     })
 
-    const sshCalls = calls.filter(cmd => cmd[0] === 'ssh')
+    // The deploy's own commands share the master; the one `ssh -O exit` that ends it carries only the socket.
+    const sshCalls = calls.filter(cmd => cmd[0] === 'ssh' && !cmd.includes('-O'))
     expect(sshCalls.length).toBeGreaterThan(0)
 
     for (const cmd of sshCalls) {
@@ -2044,7 +2051,7 @@ describe('SSH ControlMaster multiplexing', () => {
       spawn: spawnFn,
     })
 
-    const sshCalls = calls.filter(cmd => cmd[0] === 'ssh')
+    const sshCalls = calls.filter(cmd => cmd[0] === 'ssh' && !cmd.includes('-O'))
     expect(sshCalls.length).toBeGreaterThan(0)
 
     for (const cmd of sshCalls) {
@@ -2067,7 +2074,7 @@ describe('SSH ControlMaster multiplexing', () => {
       spawn: spawnFn,
     })
 
-    const sshCalls = calls.filter(cmd => cmd[0] === 'ssh')
+    const sshCalls = calls.filter(cmd => cmd[0] === 'ssh' && !cmd.includes('-O'))
     expect(sshCalls.length).toBeGreaterThan(0)
 
     for (const cmd of sshCalls) {
@@ -2087,7 +2094,8 @@ describe('SSH ControlMaster multiplexing', () => {
       spawn: spawnFn,
     })
 
-    const sshCalls = calls.filter(cmd => cmd[0] === 'ssh')
+    // The deploy's own commands share the master; the one `ssh -O exit` that ends it carries only the socket.
+    const sshCalls = calls.filter(cmd => cmd[0] === 'ssh' && !cmd.includes('-O'))
     expect(sshCalls.length).toBeGreaterThan(0)
 
     for (const cmd of sshCalls) {
@@ -2108,7 +2116,7 @@ describe('SSH ControlMaster multiplexing', () => {
       spawn: spawnFn,
     })
 
-    const sshCalls = calls.filter(cmd => cmd[0] === 'ssh')
+    const sshCalls = calls.filter(cmd => cmd[0] === 'ssh' && !cmd.includes('-O'))
     expect(sshCalls.length).toBeGreaterThan(0)
 
     for (const cmd of sshCalls) {
@@ -13132,5 +13140,189 @@ describe('Phase 5d rendered-config gate — GATEWAY_OPERATOR_TRUSTED_PROXIES', (
     const script = await captureGateScript()
     const {exitCode} = runGate(script, '10.116.0.5,172.21.0.3')
     expect(exitCode).not.toBe(0)
+  })
+})
+
+// ─── CA trust reconcile ───────────────────────────────────────────────────────
+
+describe('main: CA trust reconcile', () => {
+  const CA_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl vault-ssh-ca'
+  const caFetch = async (): Promise<Response> => new Response(CA_KEY)
+
+  let upstreamPath: string
+  let originalUpstream: string | undefined
+
+  beforeEach(() => {
+    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
+    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
+    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
+  })
+
+  afterEach(() => {
+    if (originalUpstream !== undefined) writeFileSync(upstreamPath, originalUpstream)
+  })
+
+  async function run(answers: string[], caTrust?: {fetch: typeof caFetch}) {
+    const {main} = await import('./deploy')
+    const queue = [...answers]
+    const trust: {cmd: string[]; result: ReturnType<typeof makeSpawnResult>}[] = []
+    const {spawnFn, calls} = makeSpawnMock(cmd => {
+      if (cmd.at(-1) !== 'sh -s') return undefined
+      const result = makeSpawnResult({stdout: queue.shift() ?? '', captureStdin: true})
+      trust.push({cmd, result})
+      return result
+    })
+    await main({
+      env: makeEnv(),
+      args: [],
+      fetch: makeDiscordFetch([{name: 'ping'}]),
+      sleep: async () => {},
+      spawn: spawnFn,
+      ...(caTrust === undefined ? {} : {caTrust}),
+    })
+    return {calls, trust}
+  }
+
+  test('leaves the host alone unless the deploy is given the option', async () => {
+    expect((await run([])).trust).toHaveLength(0)
+  })
+
+  test('for a host that trusts the CA, runs the trust script last as root, with the workspace probe, and never touches authorized_keys', async () => {
+    const {calls, trust} = await run(
+      [
+        'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+        'INFRA_CA_TRUST_UNCHANGED\n',
+      ],
+      {fetch: caFetch},
+    )
+    expect(trust).toHaveLength(2)
+    expect(trust[1]?.cmd.some(arg => arg.startsWith('root@'))).toBe(true)
+    const script = (trust[1]?.result as {stdinData?: string}).stdinData ?? ''
+    expect(script).toContain('TrustedUserCAKeys')
+    expect(script).toContain('@@ws-id@@')
+    expect(script).not.toMatch(/authorized_keys/)
+    // The trust reconcile is the last step of the deploy; only the master's `-O exit` follows it.
+    expect(calls.at(-2)).toBe(trust[1]?.cmd)
+    expect(calls.at(-1)).toContain('-O')
+  })
+
+  test('skips a host that does not trust the CA yet', async () => {
+    expect(
+      (
+        await run(['INFRA_CA_KEY_ABSENT\nINFRA_CA_DROPIN_ABSENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'], {
+          fetch: caFetch,
+        })
+      ).trust,
+    ).toHaveLength(1)
+  })
+
+  test('never stops a deploy because the store gave no key', async () => {
+    const {trust} = await run([], {fetch: async () => new Response('', {status: 503})})
+    expect(trust).toHaveLength(0)
+  })
+
+  test('fails the deploy when the script reports a failure', async () => {
+    await expect(
+      run(
+        [
+          'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+          'INFRA_SSHD_INVALID\n',
+        ],
+        {fetch: caFetch},
+      ),
+    ).rejects.toThrow('CA trust (gateway) failed')
+  })
+})
+
+// ─── Certificate run ──────────────────────────────────────────────────────────
+
+async function runCertMain(sshCertDir?: string, env: Record<string, string> = makeEnv()): Promise<string[][]> {
+  const {main} = await import('./deploy')
+  const {spawnFn, calls} = makeSpawnMock()
+  await main({
+    env,
+    args: [],
+    fetch: makeDiscordFetch([{name: 'ping'}]),
+    sleep: async () => {},
+    spawn: spawnFn,
+    ...(sshCertDir === undefined ? {} : {sshCertDir}),
+  })
+  return calls
+}
+
+describe('main: closing the shared master', () => {
+  test.each([true, false])(
+    'ends the master with ssh -O exit on the same socket, certificate run: %p',
+    async certificate => {
+      const cert = makeCertDir()
+      try {
+        const calls = (await runCertMain(certificate ? cert.dir : undefined)).filter(isSshChild)
+        expectMasterClosed(calls, 'root', 'gateway.fro.bot')
+      } finally {
+        cert.cleanup()
+      }
+    },
+  )
+})
+
+describe('main: a certificate run', () => {
+  test('needs neither a static key nor an agent: the issued certificate is the SSH context', async () => {
+    const cert = makeCertDir()
+    try {
+      const env = makeEnv()
+      delete (env as Record<string, string>).SSH_AUTH_SOCK
+      delete (env as Record<string, string>).GATEWAY_SSH_KEY
+      const calls = (await runCertMain(cert.dir, env)).filter(isSshChild)
+      expect(calls.length).toBeGreaterThan(5)
+    } finally {
+      cert.cleanup()
+    }
+  })
+
+  let upstreamPath: string
+  let originalUpstream: string | undefined
+
+  beforeEach(() => {
+    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
+    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
+    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
+  })
+
+  afterEach(() => {
+    if (originalUpstream !== undefined) writeFileSync(upstreamPath, originalUpstream)
+  })
+
+  test('gives every ssh the issued identity and no user config, agent or static key', async () => {
+    const cert = makeCertDir()
+    try {
+      const calls = (await runCertMain(cert.dir)).filter(isSshChild)
+      expect(calls.length).toBeGreaterThan(5)
+      for (const argv of calls) expectCertArgv(argv, cert.dir, '/tmp')
+    } finally {
+      cert.cleanup()
+    }
+  })
+
+  test('leaves the argv of a run with no certificate directory as it was', async () => {
+    for (const argv of (await runCertMain()).filter(isSshChild)) {
+      expect(argv).not.toContain('-F')
+      expect(argv.join(' ')).not.toContain('IdentityAgent')
+    }
+  })
+
+  test('stops before any ssh when the certificate directory is unusable', async () => {
+    const {main} = await import('./deploy')
+    const {spawnFn, calls} = makeSpawnMock()
+    await expect(
+      main({
+        env: makeEnv(),
+        args: [],
+        fetch: makeDiscordFetch([]),
+        sleep: async () => {},
+        spawn: spawnFn,
+        sshCertDir: '/nonexistent/x',
+      }),
+    ).rejects.toThrow('INFRA_SSH_CERT_DIR')
+    expect(calls).toHaveLength(0)
   })
 })

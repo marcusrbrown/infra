@@ -19,6 +19,15 @@ import {
 import {computeEligibility, parseSettings, parseSnapshot} from '@marcusrbrown/infra-shared/opencode-go/eligibility'
 import snapshotJson from '@marcusrbrown/infra-shared/opencode-go/privacy-snapshot.json'
 import settingsJson from '@marcusrbrown/infra-shared/opencode-go/settings.json'
+import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
+import {
+  certControlPersist,
+  certModeActive,
+  SSH_CERT_DIR_ENV,
+  sshIdentityArgs,
+  useCertPolicy,
+} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
+import {closeControlMaster, trackSshUse} from '@marcusrbrown/infra-shared/server/ssh-control'
 
 const DEFAULT_REMOTE_USER = process.env.REMOTE_USER ?? 'root'
 const REMOTE_DIR = '/opt/cliproxy'
@@ -27,7 +36,8 @@ export interface DeployEnv {
   readonly [key: string]: string
   PATH: string
   HOME: string
-  SSH_AUTH_SOCK: string
+  // SSH_AUTH_SOCK is present for a static run and absent in a certificate run, which carries its identity in the
+  // issued key and certificate.
   CLIPROXY_DOMAIN: string
   CLIPROXY_MANAGEMENT_KEY: string
   /** The OpenCode Go API key written into the proxy's `opencode-go` upstream entry. Never reaches ssh/scp. */
@@ -62,6 +72,16 @@ export interface DeployOptions {
   /** Parent directory for the SSH control socket; defaults to os.tmpdir(). */
   tempRoot?: string
   opencodeGo?: OpenCodeGoOptions
+  /**
+   * Keeps the host's CA trust current once the deploy is done (see `ssh-ca-reconcile.ts`). Absent: trust is left alone.
+   * The entry point passes it; a test that calls `deploy()` does not touch the network.
+   */
+  caTrust?: CaTrustDeployOption
+  /**
+   * Directory with the issued key and certificate of a certificate run (`INFRA_SSH_CERT_DIR`). Absent: the static
+   * identity, as before.
+   */
+  sshCertDir?: string | undefined
 }
 
 function resolveDeployFiles(): DeployFiles {
@@ -88,7 +108,8 @@ function getDeployEnv(): DeployEnv {
     throw new Error('HOME is required for deploy')
   }
 
-  if (!sshAuthSock) {
+  // A certificate run carries its identity in the issued key and certificate: it needs no agent.
+  if (!certModeActive() && !sshAuthSock) {
     throw new Error('SSH_AUTH_SOCK is required for deploy. Start ssh-agent and load your key first.')
   }
 
@@ -99,7 +120,7 @@ function getDeployEnv(): DeployEnv {
   return {
     PATH: path,
     HOME: home,
-    SSH_AUTH_SOCK: sshAuthSock,
+    ...(sshAuthSock ? {SSH_AUTH_SOCK: sshAuthSock} : {}),
     CLIPROXY_DOMAIN: host,
     CLIPROXY_MANAGEMENT_KEY: process.env.CLIPROXY_MANAGEMENT_KEY ?? '',
     CLIPROXY_OPENCODE_GO_KEY: process.env.CLIPROXY_OPENCODE_GO_KEY ?? '',
@@ -166,12 +187,20 @@ async function runCommand(
 
 // Every ssh/scp call shares one control socket: the droplet's UFW rate-limits new SSH connections (6 per 30 s).
 function controlOptions(controlPath: string): string[] {
-  return ['-o', 'ControlMaster=auto', '-o', `ControlPath=${controlPath}`, '-o', 'ControlPersist=60s']
+  return [
+    '-o',
+    'ControlMaster=auto',
+    '-o',
+    `ControlPath=${controlPath}`,
+    '-o',
+    `ControlPersist=${certControlPersist('60s')}`,
+  ]
 }
 
 function sshCommand(host: string, command: string, controlPath: string): string[] {
   return [
     'ssh',
+    ...sshIdentityArgs(undefined),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -185,6 +214,7 @@ function sshCommand(host: string, command: string, controlPath: string): string[
 function scpCommand(host: string, source: string, destination: string, controlPath: string): string[] {
   return [
     'scp',
+    ...sshIdentityArgs(undefined),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -909,12 +939,24 @@ async function disableGoEntry(
 }
 
 export async function deploy(opts: DeployOptions = {}): Promise<void> {
+  const restoreCertPolicy = useCertPolicy(opts.sshCertDir ?? process.env[SSH_CERT_DIR_ENV])
+  try {
+    await runDeploy(opts)
+  } finally {
+    restoreCertPolicy()
+  }
+}
+
+async function runDeploy(opts: DeployOptions): Promise<void> {
   const env = opts.env ?? getDeployEnv()
   const files = validatePreconditions(opts.files, env)
   const host = env.CLIPROXY_DOMAIN
   const forceConfig = process.argv.includes('--force-config')
   const fetchImpl = opts.fetch ?? globalThis.fetch
-  const spawnFn = opts.spawn ?? Bun.spawn
+  const rawSpawn = opts.spawn ?? Bun.spawn
+  // Tells the closing step whether any ssh ran: a deploy that stopped before its first connection has no master to end.
+  const sshUse = trackSshUse(rawSpawn)
+  const spawnFn = sshUse.spawn
 
   // Validate management key before any SSH, upload, or container operation.
   await preflightManagementKeyCheck(env, files, fetchImpl)
@@ -924,11 +966,13 @@ export async function deploy(opts: DeployOptions = {}): Promise<void> {
   const childEnv = childProcessEnv(env)
 
   let tmpDir: string | undefined
+  let closePath: string | undefined
 
   try {
     // Control socket lives in a per-deploy temp dir; a short fixed name keeps the path under the unix socket limit.
     tmpDir = mkdtempSync(join(opts.tempRoot ?? tmpdir(), 'cliproxy-deploy-'))
     const controlPath = join(tmpDir, 'cm')
+    closePath = controlPath
 
     await runCommand(
       'Creating remote directories',
@@ -1014,7 +1058,39 @@ export async function deploy(opts: DeployOptions = {}): Promise<void> {
     await applyOpenCodeGoStep(env, goPlan, fetchImpl, opts.opencodeGo?.sleep)
 
     await healthCheck(env, fetchImpl)
+
+    // Last, so a trust problem never keeps the proxy from shipping; it still fails the run. Same control socket as
+    // every other call, so the droplet's connection limit is not touched.
+    if (opts.caTrust) {
+      await ensureCaTrust({
+        hostType: 'cliproxy',
+        mode: 'reconcile',
+        fetch: opts.caTrust.fetch,
+        log: message => console.warn(message),
+        run: (command, stdin) =>
+          collectRun(
+            spawnFn(sshCommand(host, command, controlPath), {
+              env: childEnv,
+              stdin: 'pipe',
+              stdout: 'pipe',
+              stderr: 'pipe',
+            }),
+            stdin,
+          ),
+      })
+    }
   } finally {
+    // End the shared master before its directory goes: removing the socket would leave it logged in until it idles out.
+    await closeControlMaster({
+      controlPath: sshUse.used() ? closePath : undefined,
+      user: DEFAULT_REMOTE_USER,
+      host,
+      identityArgs: sshIdentityArgs(undefined),
+      run: async argv => {
+        const proc = rawSpawn(argv, {env: childEnv, stdout: 'pipe', stderr: 'pipe'})
+        await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
+      },
+    })
     if (tmpDir) {
       rmSync(tmpDir, {recursive: true, force: true})
     }
@@ -1022,7 +1098,7 @@ export async function deploy(opts: DeployOptions = {}): Promise<void> {
 }
 
 if (import.meta.main) {
-  deploy().catch((error: unknown) => {
+  deploy({caTrust: {fetch: (url, init) => globalThis.fetch(url, init)}}).catch((error: unknown) => {
     console.error(error)
     process.exit(1)
   })

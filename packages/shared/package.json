@@ -5,6 +5,10 @@
   "type": "module",
   "exports": {
     "./server/droplet-helpers": "./server/droplet-helpers.ts",
+    "./server/gateway-workspace-probe": "./server/gateway-workspace-probe.ts",
+    "./server/ssh-ca-reconcile": "./server/ssh-ca-reconcile.ts",
+    "./server/ssh-cert-policy": "./server/ssh-cert-policy.ts",
+    "./server/ssh-control": "./server/ssh-control.ts",
     "./server/ssh-ca-trust": "./server/ssh-ca-trust.ts",
     "./server/status-script": "./server/status-script.ts",
     "./cliproxy/management": "./cliproxy/management.ts",

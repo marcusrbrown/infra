@@ -46,6 +46,7 @@ import {
   validateDoctl,
   waitForSsh,
 } from '@marcusrbrown/infra-shared/server/droplet-helpers'
+import {caTrustHandoff} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
 
 import {
   isSenderGroup,
@@ -1421,6 +1422,7 @@ export function printOperatorSetupMessage(args: {
   log(
     '\nCommit the updated .github/known_hosts and packages/cli/src/resources/known_hosts (byte-identical) before a CI deploy.',
   )
+  log(caTrustHandoff('traces'))
   log(
     'Reboot once with the volume detached and once attached, and confirm Docker is stopped and SSH works when it is detached.',
   )

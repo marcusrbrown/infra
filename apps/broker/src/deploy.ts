@@ -21,9 +21,18 @@
  * https://cliproxy.fro.bot directly.
  */
 
-import {existsSync} from 'node:fs'
+import {existsSync, mkdtempSync, rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
+import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
+import {
+  certControlPersist,
+  certModeActive,
+  SSH_CERT_DIR_ENV,
+  sshIdentityArgs,
+  useCertPolicy,
+} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
+import {closeControlMaster, trackSshUse} from '@marcusrbrown/infra-shared/server/ssh-control'
 
 import {validateBrokerHost} from './host'
 
@@ -38,7 +47,8 @@ export interface DeployEnv {
   readonly [key: string]: string
   PATH: string
   HOME: string
-  SSH_AUTH_SOCK: string
+  // SSH_AUTH_SOCK is present for a static run and absent in a certificate run, which carries its identity in the
+  // issued key and certificate.
   BROKER_HOST: string
   CLIPROXY_MANAGEMENT_URL: string
   CLIPROXY_MANAGEMENT_KEY: string
@@ -61,6 +71,16 @@ export interface DeployDeps {
   fetch?: FetchFn
   /** Bun.spawn implementation — defaults to Bun.spawn. */
   spawn?: typeof Bun.spawn
+  /**
+   * Keeps the host's CA trust current once the deploy is done (see `ssh-ca-reconcile.ts`). Absent: trust is left alone.
+   * The entry point passes it; a test that calls `deploy()` does not touch the network.
+   */
+  caTrust?: CaTrustDeployOption
+  /**
+   * Directory with the issued key and certificate of a certificate run (`INFRA_SSH_CERT_DIR`). Absent: the static
+   * identity, as before.
+   */
+  sshCertDir?: string | undefined
 }
 
 // ---------------------------------------------------------------------------
@@ -75,13 +95,15 @@ export function getDeployEnv(): DeployEnv {
 
   if (!path) throw new Error('PATH is required for deploy')
   if (!home) throw new Error('HOME is required for deploy')
-  if (!sshAuthSock) throw new Error('SSH_AUTH_SOCK is required for deploy. Start ssh-agent and load your key first.')
+  // A certificate run carries its identity in the issued key and certificate: it needs no agent.
+  if (!certModeActive() && !sshAuthSock)
+    throw new Error('SSH_AUTH_SOCK is required for deploy. Start ssh-agent and load your key first.')
   if (!brokerHost) throw new Error('BROKER_HOST is required for deploy.')
 
   return {
     PATH: path,
     HOME: home,
-    SSH_AUTH_SOCK: sshAuthSock,
+    ...(sshAuthSock ? {SSH_AUTH_SOCK: sshAuthSock} : {}),
     BROKER_HOST: brokerHost,
     CLIPROXY_MANAGEMENT_URL: process.env.CLIPROXY_MANAGEMENT_URL ?? 'https://cliproxy.fro.bot',
     CLIPROXY_MANAGEMENT_KEY: process.env.CLIPROXY_MANAGEMENT_KEY ?? '',
@@ -132,6 +154,7 @@ function validatePreconditions(): {compose: string; caddy: string; bundle: strin
 export function sshCommand(host: string, command: string, controlPath: string): string[] {
   return [
     'ssh',
+    ...sshIdentityArgs(undefined),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -141,7 +164,7 @@ export function sshCommand(host: string, command: string, controlPath: string): 
     '-o',
     'ControlMaster=auto',
     '-o',
-    'ControlPersist=60',
+    `ControlPersist=${certControlPersist('60')}`,
     `${DEFAULT_REMOTE_USER}@${host}`,
     command,
   ]
@@ -150,6 +173,7 @@ export function sshCommand(host: string, command: string, controlPath: string): 
 export function scpCommand(host: string, source: string, destination: string, controlPath: string): string[] {
   return [
     'scp',
+    ...sshIdentityArgs(undefined),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -387,6 +411,22 @@ export async function buildBundle(appRoot: string, deps: DeployDeps = {}): Promi
 // ---------------------------------------------------------------------------
 
 export async function deploy(deps: DeployDeps = {}): Promise<void> {
+  const restoreCertPolicy = useCertPolicy(deps.sshCertDir ?? process.env[SSH_CERT_DIR_ENV])
+  // A certificate run keeps its control socket in a directory of its own (0700), never in the shared temp directory.
+  const controlDir = certModeActive() ? mkdtempSync(join(tmpdir(), 'broker-deploy-')) : undefined
+  try {
+    await runDeploy(deps, controlDir === undefined ? undefined : join(controlDir, 'cm'))
+  } finally {
+    if (controlDir !== undefined) rmSync(controlDir, {recursive: true, force: true})
+    restoreCertPolicy()
+  }
+}
+
+async function runDeploy(callerDeps: DeployDeps, privateControlPath: string | undefined): Promise<void> {
+  // Tells the closing step whether any ssh ran: a deploy that stopped before its first connection has no master to end.
+  const rawSpawn = callerDeps.spawn ?? Bun.spawn
+  const sshUse = trackSshUse(rawSpawn)
+  const deps: DeployDeps = {...callerDeps, spawn: sshUse.spawn}
   const files = validatePreconditions()
   const env = getDeployEnv()
   const host = env.BROKER_HOST
@@ -396,75 +436,109 @@ export async function deploy(deps: DeployDeps = {}): Promise<void> {
   validateBrokerHost(host)
 
   // Generate a single ControlPath for all SSH/SCP calls in this deploy.
-  const controlPath = makeControlPath(host)
+  const controlPath = privateControlPath ?? makeControlPath(host)
 
-  // Preflight: verify management keys and cliproxy reachability BEFORE any compose change.
-  await preflightChecks(env, deps)
-
-  // Build the self-contained bundle BEFORE any remote mutation.
-  await buildBundle(appRoot, deps)
-
-  // Create remote directories.
-  await runCommand(
-    'Creating remote directories',
-    sshCommand(host, `mkdir -p ${REMOTE_DIR}/config ${REMOTE_DIR}/dist`, controlPath),
-    env,
-    deps,
-  )
-
-  // Upload compose, Caddyfile, and bundle.
-  await runCommand(
-    'Uploading docker-compose.yaml',
-    scpCommand(host, files.compose, `${REMOTE_DIR}/docker-compose.yaml`, controlPath),
-    env,
-    deps,
-  )
-  await runCommand(
-    'Uploading config/Caddyfile',
-    scpCommand(host, files.caddy, `${REMOTE_DIR}/config/Caddyfile`, controlPath),
-    env,
-    deps,
-  )
-  await runCommand(
-    'Uploading dist/main.js',
-    scpCommand(host, files.bundle, `${REMOTE_DIR}/dist/main.js`, controlPath),
-    env,
-    deps,
-  )
-
-  // Materialize secrets via stdin (never argv).
-  await writeRemoteEnvFile(host, env, controlPath, deps)
-
-  // Reclaim disk from unused images before pulling (best-effort; failure only warns).
   try {
+    // Preflight: verify management keys and cliproxy reachability BEFORE any compose change.
+    await preflightChecks(env, deps)
+
+    // Build the self-contained bundle BEFORE any remote mutation.
+    await buildBundle(appRoot, deps)
+
+    // Create remote directories.
     await runCommand(
-      'Pruning unused images (disk reclaim)',
-      sshCommand(host, 'docker image prune -af', controlPath),
+      'Creating remote directories',
+      sshCommand(host, `mkdir -p ${REMOTE_DIR}/config ${REMOTE_DIR}/dist`, controlPath),
       env,
       deps,
     )
-  } catch (error) {
-    console.warn('[deploy] Image prune failed (non-fatal, continuing):', error instanceof Error ? error.message : error)
-  }
 
-  // Pull and start the stack.
-  await runCommand(
-    'Updating Docker Compose stack',
-    sshCommand(
+    // Upload compose, Caddyfile, and bundle.
+    await runCommand(
+      'Uploading docker-compose.yaml',
+      scpCommand(host, files.compose, `${REMOTE_DIR}/docker-compose.yaml`, controlPath),
+      env,
+      deps,
+    )
+    await runCommand(
+      'Uploading config/Caddyfile',
+      scpCommand(host, files.caddy, `${REMOTE_DIR}/config/Caddyfile`, controlPath),
+      env,
+      deps,
+    )
+    await runCommand(
+      'Uploading dist/main.js',
+      scpCommand(host, files.bundle, `${REMOTE_DIR}/dist/main.js`, controlPath),
+      env,
+      deps,
+    )
+
+    // Materialize secrets via stdin (never argv).
+    await writeRemoteEnvFile(host, env, controlPath, deps)
+
+    // Reclaim disk from unused images before pulling (best-effort; failure only warns).
+    try {
+      await runCommand(
+        'Pruning unused images (disk reclaim)',
+        sshCommand(host, 'docker image prune -af', controlPath),
+        env,
+        deps,
+      )
+    } catch (error) {
+      console.warn(
+        '[deploy] Image prune failed (non-fatal, continuing):',
+        error instanceof Error ? error.message : error,
+      )
+    }
+
+    // Pull and start the stack.
+    await runCommand(
+      'Updating Docker Compose stack',
+      sshCommand(
+        host,
+        `cd ${REMOTE_DIR} && docker compose pull && docker compose up -d --force-recreate --wait --wait-timeout 90`,
+        controlPath,
+      ),
+      env,
+      deps,
+    )
+
+    // Post-deploy health check.
+    await healthCheck(env, deps)
+
+    // Last, so a trust problem never keeps the broker from shipping; it still fails the run. Same control socket as
+    // every other call.
+    if (deps.caTrust) {
+      const spawnFn = deps.spawn ?? Bun.spawn
+      await ensureCaTrust({
+        hostType: 'broker',
+        mode: 'reconcile',
+        fetch: deps.caTrust.fetch,
+        log: message => console.warn(message),
+        run: (command, stdin) =>
+          collectRun(
+            spawnFn(sshCommand(host, command, controlPath), {env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe'}),
+            stdin,
+          ),
+      })
+    }
+  } finally {
+    // End the shared master before the caller removes its directory: removing the socket would leave it logged in until it idles out.
+    await closeControlMaster({
+      controlPath: sshUse.used() ? controlPath : undefined,
+      user: DEFAULT_REMOTE_USER,
       host,
-      `cd ${REMOTE_DIR} && docker compose pull && docker compose up -d --force-recreate --wait --wait-timeout 90`,
-      controlPath,
-    ),
-    env,
-    deps,
-  )
-
-  // Post-deploy health check.
-  await healthCheck(env, deps)
+      identityArgs: sshIdentityArgs(undefined),
+      run: async argv => {
+        const proc = rawSpawn(argv, {env, stdout: 'pipe', stderr: 'pipe'})
+        await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
+      },
+    })
+  }
 }
 
 if (import.meta.main) {
-  deploy().catch((error: unknown) => {
+  deploy({caTrust: {fetch: (url, init) => globalThis.fetch(url, init)}}).catch((error: unknown) => {
     console.error(error)
     process.exit(1)
   })

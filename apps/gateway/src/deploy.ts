@@ -5,8 +5,16 @@ import {randomUUID} from 'node:crypto'
 import {chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
-
 import {DeleteObjectCommand, PutObjectCommand, S3Client, type S3ClientConfig} from '@aws-sdk/client-s3'
+import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
+import {
+  certControlPersist,
+  certModeActive,
+  SSH_CERT_DIR_ENV,
+  sshIdentityArgs,
+  useCertPolicy,
+} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
+import {closeControlMaster, trackSshUse} from '@marcusrbrown/infra-shared/server/ssh-control'
 
 import {validateGatewayHost} from './host'
 
@@ -60,6 +68,11 @@ export interface SpawnOpts {
 export type SpawnFn = (cmd: string[], opts: SpawnOpts) => SpawnResult
 
 export interface MainOpts {
+  /**
+   * Directory with the issued key and certificate of a certificate run (`INFRA_SSH_CERT_DIR`). Absent: the static
+   * identity, as before.
+   */
+  sshCertDir?: string | undefined
   env?: Record<string, string>
   args?: string[]
   fetch?: typeof globalThis.fetch
@@ -85,6 +98,11 @@ export interface MainOpts {
    * Defaults to a real S3Client built from AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY/S3_REGION.
    */
   s3Client?: S3TaggedWriteProbeClient
+  /**
+   * Keeps the host's CA trust current once the deploy is done (see `ssh-ca-reconcile.ts`). Absent: trust is left alone.
+   * The entry point passes it; a test that calls `main()` does not touch the network.
+   */
+  caTrust?: CaTrustDeployOption
 }
 
 export interface DeployArgs {
@@ -277,7 +295,8 @@ export function validateRequiredEnv(env: Record<string, string>): string[] {
     }
   }
 
-  if (env.CI === 'true' && !env.GATEWAY_SSH_KEY?.trim()) {
+  // A certificate run carries its identity in the issued key and certificate: it needs no static key.
+  if (env.CI === 'true' && !certModeActive() && !env.GATEWAY_SSH_KEY?.trim()) {
     missing.push('GATEWAY_SSH_KEY')
   }
 
@@ -2074,22 +2093,10 @@ export async function pollRegistration(opts: PollRegistrationOpts): Promise<{com
 
 // ─── SSH helpers ──────────────────────────────────────────────────────────────
 
-/**
- * Returns the SSH option flags for the given key path.
- * When keyPath is set (CI mode): uses -i <path> + IdentitiesOnly=yes exclusively.
- * When keyPath is undefined (local mode): no -i flags; relies on SSH_AUTH_SOCK.
- */
-function sshIdentityOptions(keyPath: string | undefined): string[] {
-  if (keyPath) {
-    return ['-i', keyPath, '-o', 'IdentitiesOnly=yes']
-  }
-  return []
-}
-
 function sshCommand(host: string, command: string, keyPath?: string, controlPath?: string): string[] {
   return [
     'ssh',
-    ...sshIdentityOptions(keyPath),
+    ...sshIdentityArgs(keyPath),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -2097,7 +2104,14 @@ function sshCommand(host: string, command: string, keyPath?: string, controlPath
     '-o',
     'StrictHostKeyChecking=yes',
     ...(controlPath
-      ? ['-o', `ControlMaster=auto`, '-o', `ControlPath=${controlPath}`, '-o', `ControlPersist=300`]
+      ? [
+          '-o',
+          `ControlMaster=auto`,
+          '-o',
+          `ControlPath=${controlPath}`,
+          '-o',
+          `ControlPersist=${certControlPersist('300')}`,
+        ]
       : []),
     `${DEFAULT_REMOTE_USER}@${host}`,
     command,
@@ -2649,11 +2663,23 @@ function parseOperatorContractVersion(body: string): string | undefined {
 }
 
 export async function main(opts: MainOpts = {}): Promise<void> {
+  const restoreCertPolicy = useCertPolicy(opts.sshCertDir ?? process.env[SSH_CERT_DIR_ENV])
+  try {
+    await runMain(opts)
+  } finally {
+    restoreCertPolicy()
+  }
+}
+
+async function runMain(opts: MainOpts): Promise<void> {
   const env = opts.env ?? (process.env as Record<string, string>)
   const args = opts.args ?? process.argv.slice(2)
   const fetchFn = opts.fetch ?? globalThis.fetch
   const sleepFn = opts.sleep ?? ((ms: number) => new Promise(r => setTimeout(r, ms)))
-  const spawnFn = opts.spawn ?? defaultSpawn
+  const rawSpawn = opts.spawn ?? defaultSpawn
+  // Tells the closing step whether any ssh ran: a deploy that stopped before its first connection has no master to end.
+  const sshUse = trackSshUse(rawSpawn)
+  const spawnFn = sshUse.spawn
   const tcpConnectFn = opts.tcpConnect ?? defaultTcpConnect
   const maxAttempts = opts.maxAttempts ?? 10
   const intervalMs = opts.intervalMs ?? 3000
@@ -2665,7 +2691,8 @@ export async function main(opts: MainOpts = {}): Promise<void> {
 
   // Phase 1: Validate env
   // SSH_AUTH_SOCK check in local mode (not CI)
-  if (env.CI !== 'true' && !env.SSH_AUTH_SOCK) {
+  // A certificate run carries its identity in the issued key and certificate: it needs no agent.
+  if (env.CI !== 'true' && !certModeActive() && !env.SSH_AUTH_SOCK) {
     throw new Error('SSH_AUTH_SOCK is required in local mode. Start ssh-agent and load your key first.')
   }
 
@@ -2931,6 +2958,7 @@ export async function main(opts: MainOpts = {}): Promise<void> {
   // bytes → ssh fails with "ControlPath too long". The private key file stays in the
   // secure os.tmpdir()-rooted dir (user-owned mode-700); only the socket moves to /tmp.
   let controlTmpDir: string | undefined
+  let closePath: string | undefined
 
   try {
     // Key dir: secure, user-owned, under os.tmpdir() (may be long on macOS — that's fine
@@ -2959,6 +2987,7 @@ export async function main(opts: MainOpts = {}): Promise<void> {
     // ControlPath socket lives inside controlTmpDir (short /tmp-rooted path).
     // %C expands to a hash of the connection tuple.
     const controlPath = join(controlTmpDir, 'cm-%C')
+    closePath = controlPath
 
     // Phase 4: Ensure droplet workspace
     await runCommand(
@@ -3746,8 +3775,40 @@ SCRIPT`
 
     console.warn(`\u001B[1;32m✓\u001B[0m Registered commands: ${commands.join(', ')}`)
 
+    // Last, so a trust problem never keeps the gateway from shipping; it still fails the run. The gateway status script
+    // needs the workspace probe, which `ensureCaTrust` supplies for this host type.
+    if (opts.caTrust) {
+      await ensureCaTrust({
+        hostType: 'gateway',
+        mode: 'reconcile',
+        fetch: opts.caTrust.fetch,
+        log: message => console.warn(message),
+        run: (command, stdin) =>
+          collectRun(
+            spawnFn(sshCommand(host, command, keyPath, controlPath), {
+              env: deployEnv,
+              stdout: 'pipe',
+              stderr: 'pipe',
+              stdin: 'pipe',
+            }),
+            stdin,
+          ),
+      })
+    }
+
     console.warn('\u001B[1;32m✓\u001B[0m Deploy complete.')
   } finally {
+    // End the shared master before its directory goes: removing the socket would leave it logged in until it idles out.
+    await closeControlMaster({
+      controlPath: sshUse.used() ? closePath : undefined,
+      user: DEFAULT_REMOTE_USER,
+      host,
+      identityArgs: sshIdentityArgs(keyPath),
+      run: async argv => {
+        const proc = rawSpawn(argv, {env: deployEnv, stdout: 'pipe', stderr: 'pipe'})
+        await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
+      },
+    })
     // Clean up both tmp directories regardless of success or failure.
     if (keyTmpDir) {
       rmSync(keyTmpDir, {recursive: true, force: true})
@@ -3761,7 +3822,7 @@ SCRIPT`
 // ─── Entry point ─────────────────────────────────────────────────────────────
 
 if (import.meta.main) {
-  main().catch((error: unknown) => {
+  main({caTrust: {fetch: (url, init) => globalThis.fetch(url, init)}}).catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : error)
     process.exit(1)
   })

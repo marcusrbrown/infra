@@ -1,7 +1,14 @@
-import {mkdirSync, mkdtempSync, rmSync} from 'node:fs'
+import {mkdirSync, mkdtempSync, readdirSync, rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {describe, expect, it} from 'bun:test'
 
+import {
+  expectCertArgv,
+  expectMasterClosed,
+  isSshChild,
+  makeCertDir,
+} from '../../../packages/shared/server/__fixtures__/cert-policy'
 import {
   buildEnvFileContents,
   computeDbPasswordFingerprint,
@@ -1773,6 +1780,197 @@ describe('retention deployment integration', () => {
     } finally {
       rmSync(tempParent, {recursive: true, force: true})
     }
+  })
+})
+
+// ─── CA trust reconcile ───────────────────────────────────────────────────────
+
+const CA_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl vault-ssh-ca'
+const caFetch = async (): Promise<Response> => new Response(CA_KEY)
+
+/** Answers the trust probe and script (`sh -s`); everything else gets the default fake. */
+function trustSpawn(answers: string[]) {
+  const queue = [...answers]
+  return makeFakeSpawn([], cmd => (cmd.at(-1) === 'sh -s' ? makeSpawnResult(queue.shift() ?? '', '', 0) : undefined))
+}
+
+describe('CA trust reconcile', () => {
+  const trustCalls = (calls: SpawnCall[]): SpawnCall[] => calls.filter(call => call.cmd.at(-1) === 'sh -s')
+
+  it('leaves the host alone unless the deploy is given the option', async () => {
+    const {spawnFn, calls} = trustSpawn([])
+    await deploy({env: VALID_ENV, spawn: spawnFn, resolve: resolvesOk, fetch: fetchHeartbeatOk})
+    expect(trustCalls(calls)).toHaveLength(0)
+  })
+
+  it('for a host that trusts the CA, runs the trust script last, over the deploy connection, and prints UNCHANGED', async () => {
+    const {spawnFn, calls} = trustSpawn([
+      'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+      'INFRA_CA_TRUST_UNCHANGED\n',
+    ])
+    const warnings: string[] = []
+    const original = console.warn
+    console.warn = (...args: unknown[]) => warnings.push(args.join(' '))
+    try {
+      await deploy({
+        env: VALID_ENV,
+        spawn: spawnFn,
+        resolve: resolvesOk,
+        fetch: fetchHeartbeatOk,
+        caTrust: {fetch: caFetch},
+      })
+    } finally {
+      console.warn = original
+    }
+    const trust = trustCalls(calls)
+    expect(trust).toHaveLength(2)
+    expect(trust[1]?.stdinData).toContain('TrustedUserCAKeys')
+    expect(trust[1]?.stdinData).not.toMatch(/authorized_keys/)
+    expect(trust[1]?.cmd).toContain('root@metrics.fro.bot')
+    expect(trust[1]?.cmd.join(' ')).toContain('ControlPath=')
+    // The trust reconcile is the last step of the deploy; only the master's `-O exit` follows it.
+    expect(calls.at(-2)).toBe(trust[1])
+    expect(calls.at(-1)?.cmd).toContain('-O')
+    expect(warnings.join('\n')).toContain('UNCHANGED')
+  })
+
+  it('skips a host that does not trust the CA yet, after one probe', async () => {
+    const {spawnFn, calls} = trustSpawn([
+      'INFRA_CA_KEY_ABSENT\nINFRA_CA_DROPIN_ABSENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+    ])
+    await deploy({
+      env: VALID_ENV,
+      spawn: spawnFn,
+      resolve: resolvesOk,
+      fetch: fetchHeartbeatOk,
+      caTrust: {fetch: caFetch},
+    })
+    expect(trustCalls(calls)).toHaveLength(1)
+  })
+
+  it('never stops a deploy because the store gave no key, and makes no extra connection', async () => {
+    const {spawnFn, calls} = trustSpawn([])
+    await deploy({
+      env: VALID_ENV,
+      spawn: spawnFn,
+      resolve: resolvesOk,
+      fetch: fetchHeartbeatOk,
+      caTrust: {fetch: async () => new Response('', {status: 503})},
+    })
+    expect(trustCalls(calls)).toHaveLength(0)
+  })
+
+  it('fails the deploy, after the app is up, when the script reports a failure', async () => {
+    const {spawnFn} = trustSpawn([
+      'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+      'INFRA_SSHD_INVALID\n',
+    ])
+    await expect(
+      deploy({env: VALID_ENV, spawn: spawnFn, resolve: resolvesOk, fetch: fetchHeartbeatOk, caTrust: {fetch: caFetch}}),
+    ).rejects.toThrow('CA trust (umami) failed')
+  })
+})
+
+// ─── Certificate run ──────────────────────────────────────────────────────────
+
+async function certRun(
+  env: Record<string, string> = {...VALID_ENV, SSH_AUTH_SOCK: '/tmp/ssh-agent.sock'},
+): Promise<{calls: SpawnCall[]; dir: string; tempRoot: string}> {
+  const cert = makeCertDir()
+  const tempRoot = mkdtempSync(join(tmpdir(), 'umami-cert-test-'))
+  const {spawnFn, calls} = makeFakeSpawn([])
+  try {
+    await deploy({
+      env,
+      spawn: spawnFn,
+      resolve: resolvesOk,
+      fetch: fetchHeartbeatOk,
+      tempRoot,
+      sshCertDir: cert.dir,
+    })
+    return {calls, dir: cert.dir, tempRoot}
+  } finally {
+    cert.cleanup()
+  }
+}
+
+describe('closing the shared master', () => {
+  const closed = async (certificate: boolean) => {
+    if (certificate) return (await certRun()).calls
+    const {spawnFn, calls} = makeFakeSpawn([])
+    const tempRoot = mkdtempSync(join(tmpdir(), 'umami-close-test-'))
+    try {
+      await deploy({env: VALID_ENV, spawn: spawnFn, resolve: resolvesOk, fetch: fetchHeartbeatOk, tempRoot})
+    } finally {
+      rmSync(tempRoot, {recursive: true, force: true})
+    }
+    return calls
+  }
+
+  it.each([true, false])(
+    'ends the master with ssh -O exit on the same socket, certificate run: %p',
+    async certificate => {
+      const calls = await closed(certificate)
+      expectMasterClosed(
+        calls.map(call => call.cmd),
+        'root',
+        'metrics.fro.bot',
+      )
+    },
+  )
+
+  it('still closes it, and removes the directory, when the deploy fails', async () => {
+    const {spawnFn, calls} = makeFakeSpawn([makeSpawnResult('', 'boom', 1)])
+    const tempRoot = mkdtempSync(join(tmpdir(), 'umami-close-test-'))
+    try {
+      await expect(
+        deploy({env: VALID_ENV, spawn: spawnFn, resolve: resolvesOk, fetch: fetchHeartbeatOk, tempRoot}),
+      ).rejects.toThrow()
+      expect(calls.at(-1)?.cmd).toContain('-O')
+      expect(readdirSync(tempRoot)).toEqual([])
+    } finally {
+      rmSync(tempRoot, {recursive: true, force: true})
+    }
+  })
+})
+
+describe('a certificate run', () => {
+  it('needs neither a static key nor an agent: the issued certificate is the SSH context', async () => {
+    const {calls} = await certRun({...VALID_ENV, SSH_AUTH_SOCK: ''})
+    expect(calls.some(call => call.cmd[0] === 'ssh')).toBe(true)
+    // And the same environment on the static path is still refused.
+    expect(() => validateEnv({...VALID_ENV, SSH_AUTH_SOCK: ''})).toThrow(/SSH_AUTH_SOCK|UMAMI_SSH_KEY/)
+  })
+
+  it('gives every ssh and scp the issued identity and no user config, agent or static key', async () => {
+    const {calls, dir, tempRoot} = await certRun()
+    const remote = calls.map(call => call.cmd).filter(isSshChild)
+    expect(remote.length).toBeGreaterThan(5)
+    expect(remote.some(argv => argv[0] === 'scp')).toBe(true)
+    for (const argv of remote) expectCertArgv(argv, dir, tempRoot)
+  })
+
+  it('leaves the argv of a run with no certificate directory exactly as it was', async () => {
+    const {spawnFn, calls} = makeFakeSpawn([])
+    await deploy({env: VALID_ENV, spawn: spawnFn, resolve: resolvesOk, fetch: fetchHeartbeatOk})
+    for (const argv of calls.map(call => call.cmd).filter(isSshChild)) {
+      expect(argv).not.toContain('-F')
+      expect(argv.join(' ')).not.toContain('IdentityAgent')
+    }
+  })
+
+  it('stops before any ssh when the certificate directory is unusable', async () => {
+    const {spawnFn, calls} = makeFakeSpawn([])
+    await expect(
+      deploy({
+        env: VALID_ENV,
+        spawn: spawnFn,
+        resolve: resolvesOk,
+        fetch: fetchHeartbeatOk,
+        sshCertDir: '/nonexistent/x',
+      }),
+    ).rejects.toThrow('INFRA_SSH_CERT_DIR')
+    expect(calls).toHaveLength(0)
   })
 })
 

@@ -5,6 +5,12 @@ import {tmpdir} from 'node:os'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
 import {
+  expectCertArgv,
+  expectMasterClosed,
+  isSshChild,
+  makeCertDir,
+} from '../../../packages/shared/server/__fixtures__/cert-policy'
+import {
   buildBundle,
   deploy,
   getDeployEnv,
@@ -101,6 +107,28 @@ function makeRecordingSpawn(pruneExitCode = 0) {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+async function runCertDeploy(sshCertDir?: string, options: {withoutAgent?: boolean} = {}): Promise<string[][]> {
+  setValidEnv()
+  if (options.withoutAgent === true) delete process.env.SSH_AUTH_SOCK
+  const calls: string[][] = []
+  const mockSpawn = (cmd: string[], _opts: unknown) => {
+    calls.push(cmd)
+    return {
+      stdin: {write: () => {}, end: () => {}},
+      stdout: emptyStream(),
+      stderr: emptyStream(),
+      exited: Promise.resolve(0),
+    }
+  }
+  const mockFetch: FetchFn = async () => new Response(JSON.stringify([]), {status: 200})
+  await deploy({
+    fetch: mockFetch,
+    spawn: mockSpawn as unknown as typeof Bun.spawn,
+    ...(sshCertDir === undefined ? {} : {sshCertDir}),
+  })
+  return calls.filter(isSshChild)
+}
 
 describe('deploy (broker)', () => {
   beforeEach(() => {
@@ -620,6 +648,152 @@ describe('deploy (broker)', () => {
       expect(composeUpCommand).toContain(
         'docker compose pull && docker compose up -d --force-recreate --wait --wait-timeout 90',
       )
+    })
+  })
+
+  describe('deploy — CA trust reconcile', () => {
+    const CA_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl vault-ssh-ca'
+    const caFetch = async (): Promise<Response> => new Response(CA_KEY)
+
+    async function run(answers: string[], caTrust?: {fetch: typeof caFetch}) {
+      setValidEnv()
+      const queue = [...answers]
+      const calls: {cmd: string[]; stdin: string}[] = []
+      const mockSpawn = (cmd: string[], _opts: unknown) => {
+        const call = {cmd, stdin: ''}
+        calls.push(call)
+        const trust = cmd.at(-1) === 'sh -s'
+        const text = trust ? (queue.shift() ?? '') : ''
+        return {
+          stdin: {
+            write: (data: string | Uint8Array) => {
+              call.stdin += typeof data === 'string' ? data : new TextDecoder().decode(data)
+            },
+            end: () => {},
+          },
+          stdout: new Response(text).body,
+          stderr: emptyStream(),
+          exited: Promise.resolve(0),
+        }
+      }
+      const mockFetch: FetchFn = async () => new Response(JSON.stringify([]), {status: 200})
+      await deploy({
+        fetch: mockFetch,
+        spawn: mockSpawn as unknown as typeof Bun.spawn,
+        ...(caTrust === undefined ? {} : {caTrust}),
+      })
+      return calls
+    }
+    const trustCalls = <T extends {cmd: string[]}>(calls: T[]): T[] => calls.filter(call => call.cmd.at(-1) === 'sh -s')
+
+    it('leaves the host alone unless the deploy is given the option', async () => {
+      expect(trustCalls(await run([]))).toHaveLength(0)
+    })
+
+    it('for a host that trusts the CA, runs the trust script last over the shared control socket', async () => {
+      const calls = await run(
+        [
+          'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+          'INFRA_CA_TRUST_UNCHANGED\n',
+        ],
+        {fetch: caFetch},
+      )
+      const trust = trustCalls(calls)
+      expect(trust).toHaveLength(2)
+      expect(trust[1]?.stdin).toContain('TrustedUserCAKeys')
+      expect(trust[1]?.stdin).not.toMatch(/authorized_keys/)
+      // The trust reconcile is the last step of the deploy; only the master's `-O exit` follows it.
+      expect(calls.at(-2)).toBe(trust[1])
+      expect(calls.at(-1)?.cmd).toContain('-O')
+      const sockets = new Set(
+        calls.filter(call => call.cmd[0] === 'ssh').map(call => call.cmd.find(arg => arg.startsWith('ControlPath='))),
+      )
+      expect(sockets.size).toBe(1)
+    })
+
+    it('skips a host that does not trust the CA yet', async () => {
+      expect(
+        trustCalls(
+          await run(['INFRA_CA_KEY_ABSENT\nINFRA_CA_DROPIN_ABSENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'], {
+            fetch: caFetch,
+          }),
+        ),
+      ).toHaveLength(1)
+    })
+
+    it('never stops a deploy because the store gave no key', async () => {
+      expect(trustCalls(await run([], {fetch: async () => new Response('', {status: 503})}))).toHaveLength(0)
+    })
+
+    it('fails the deploy when the script reports a failure', async () => {
+      await expect(
+        run(
+          [
+            'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+            'INFRA_SSHD_INVALID\n',
+          ],
+          {fetch: caFetch},
+        ),
+      ).rejects.toThrow('CA trust (broker) failed')
+    })
+  })
+
+  describe('deploy — closing the shared master', () => {
+    it.each([true, false])(
+      'ends the master with ssh -O exit on the same socket, certificate run: %p',
+      async certificate => {
+        const cert = makeCertDir()
+        try {
+          const calls = await runCertDeploy(certificate ? cert.dir : undefined)
+          expectMasterClosed(calls, 'root', 'broker.fro.bot')
+        } finally {
+          cert.cleanup()
+        }
+      },
+    )
+  })
+
+  describe('deploy — a certificate run', () => {
+    it('needs neither a static key nor an agent: the issued certificate is the SSH context', async () => {
+      const cert = makeCertDir()
+      try {
+        const calls = await runCertDeploy(cert.dir, {withoutAgent: true})
+        expect(calls.length).toBeGreaterThan(5)
+      } finally {
+        cert.cleanup()
+      }
+      setValidEnv()
+      delete process.env.SSH_AUTH_SOCK
+      expect(() => getDeployEnv()).toThrow(/SSH_AUTH_SOCK/)
+    })
+
+    it('gives every ssh and scp the issued identity, no user config, agent or static key, and a private control socket', async () => {
+      const cert = makeCertDir()
+      try {
+        const calls = await runCertDeploy(cert.dir)
+        expect(calls.length).toBeGreaterThan(5)
+        expect(calls.some(argv => argv[0] === 'scp')).toBe(true)
+        for (const argv of calls) {
+          expectCertArgv(argv, cert.dir)
+          const control = argv.find(arg => arg.startsWith('ControlPath='))
+          // Under a directory made for this run (`broker-deploy-XXXX/cm`), not a file in the shared temp directory.
+          expect(control).toMatch(/^ControlPath=.*\/broker-deploy-[^/]+\/cm$/)
+        }
+      } finally {
+        cert.cleanup()
+      }
+    })
+
+    it('leaves the argv of a run with no certificate directory as it was', async () => {
+      for (const argv of await runCertDeploy()) {
+        expect(argv).not.toContain('-F')
+        expect(argv.join(' ')).not.toContain('IdentityAgent')
+        expect(argv.find(arg => arg.startsWith('ControlPath='))).toMatch(/broker-deploy-[^/]+\.sock$/)
+      }
+    })
+
+    it('stops before any ssh when the certificate directory is unusable', async () => {
+      await expect(runCertDeploy('/nonexistent/x')).rejects.toThrow('INFRA_SSH_CERT_DIR')
     })
   })
 

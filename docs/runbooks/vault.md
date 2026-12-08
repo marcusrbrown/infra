@@ -430,6 +430,23 @@ Three cases when the phone is gone:
 
 3. **No usable seed at all** (phone lost and the kit seed unreadable). Recover a root token from the unseal share ([Root recovery](#root-recovery-from-the-unseal-share)), run `vault configure --root --reenrol`, log in with the new seed, then have the recovered root token revoke itself (`vault configure --revoke-root`, which requires a 403 on a follow-up request).
 
+## Per-host cutover checklist
+
+Every host `infra` connects to, this one included, moves from a workstation static key to certificates signed by this store's SSH CA. The full sequence, the tool and the recorded checks for every host are in [cert-ssh-cutover.md](cert-ssh-cutover.md). Do the vault host first: the CA lives here, and the other hosts' trust needs this store unsealed (the CA public key endpoint answers only while it is).
+
+The vault host trusts its own CA like every other host. Its kit key stays in `authorized_keys` as the break-glass path, and only the CI deploy key rotates. Afterwards the kit key and the CI deploy key are the only static keys on this host; every other host keeps only its CI deploy key. None is on the workstation.
+
+1. [ ] Before: the store is unsealed, `$I login` and `$I auth status-token issue` are done, and a CI deploy has passed since the last change (`$I vault status`).
+2. [ ] Install trust beside the existing keys: `$C install-trust --app vault --plan`, then without `--plan`. Pass: the second run says UNCHANGED. The kit key and the CI deploy key still work.
+3. [ ] `$C verify --app vault`. Pass: an operator login, a status login that runs only the status script, no pty and no forwarding, and `sshd -T` reports the status account's settings. Then flip `CERT_HOSTS.vault` to `true` in `packages/cli/src/lib/cert-hosts.ts` in a PR.
+4. [ ] Rotate the CI deploy key: `$C rotate-deploy-key --app vault`. It sets the `vault` Environment secret `VAULT_SSH_KEY`. The new public key sits beside the old one.
+5. [ ] Prove both paths, local first: `$I vault deploy --local`, then `$C logins --app vault --serial N`, with the serial that deploy printed (a login of that certificate and no static key), then `$I vault deploy` (approve the Environment). Each deploy ends with `CA trust (vault): UNCHANGED`.
+6. [ ] Retire the static keys: `$C keys list --app vault`, then `$C keys retire --app vault --keep SHA256:<new CI key>,SHA256:<kit key>`. The kit key's fingerprint is `ssh-keygen -lf` of its public key in the offline kit. Delete the workstation copies of everything dropped.
+7. [ ] `$C static-refused --app vault` (before deleting the workstation copies, with their keys loaded in the agent), delete the dropped workstation keys, then `$C expired --app vault`, then one more CI deploy and one `--local` deploy.
+8. [ ] Vault only: `$I auth reads <accessor>` finds a known read over an operator-certificate session, and the kit key still logs in as root (`ssh-add <kit-key-file>`, then the helper at the top of this runbook).
+
+`$C` is `bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts` and `$I` is `bun --env-file=/dev/null packages/cli/src/cli.ts`, both run from the checkout (never `bunx`). Record each check in the table in `cert-ssh-cutover.md`. If the certificate path breaks after step 6, the kit key is the way in; `authorized_keys.retired-<time>` beside `authorized_keys` holds the file as it was.
+
 ## CA rotation
 
 The store signs host SSH certificates with one CA key. Rotate it when the CA key may be exposed. Signing is stopped first, so no new certificate is issued while the hosts change over.
@@ -446,7 +463,7 @@ The store signs host SSH certificates with one CA key. Rotate it when the CA key
 
    Keep the shell free of history for the first line (`unset HISTFILE`).
 
-3. Install the new public key on every host (`/etc/ssh/infra-ca.pub`). The host side is the CA-trust installer in `packages/shared/server/ssh-ca-trust.ts`, the one the per-host cutover runs. Put the new key beside the old one until every host has it, then remove the old line. A certificate signed by the old CA expires within 5 minutes 30 seconds.
+3. Install the new public key on every host (`/etc/ssh/infra-ca.pub`). The host side is the CA-trust installer in `packages/shared/server/ssh-ca-trust.ts`, the one the per-host cutover runs: `cert-cutover.ts install-trust --app <app>` writes the store's current key as the only line of that file, so a certificate signed by the old CA stops working on that host at once. To keep both, put the new key beside the old one by hand until every host has it, then remove the old line. A certificate signed by the old CA expires within 5 minutes 30 seconds.
 4. Retire the root token (`vault configure --revoke-root`). Verify a certificate login on one host, then on the rest.
 
 Hosts that still accept a static key keep working throughout; that is the rollback.

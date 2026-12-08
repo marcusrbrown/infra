@@ -3,7 +3,15 @@
 import {chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
-
+import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
+import {
+  certControlPersist,
+  certModeActive,
+  SSH_CERT_DIR_ENV,
+  sshIdentityArgs,
+  useCertPolicy,
+} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
+import {closeControlMaster, trackSshUse} from '@marcusrbrown/infra-shared/server/ssh-control'
 import {parsePeersJson, readPeers, renderServerConfig, type Peer} from '@marcusrbrown/infra/vpn/peers'
 import {validateVpnHost} from './host'
 
@@ -43,6 +51,11 @@ export interface ValidatedEnv {
 }
 
 export interface DeployOpts {
+  /**
+   * Directory with the issued key and certificate of a certificate run (`INFRA_SSH_CERT_DIR`). Absent: the static
+   * identity, as before.
+   */
+  sshCertDir?: string | undefined
   env?: Record<string, string>
   spawn?: SpawnFn
   /** Override the path to peers.json (for testing). */
@@ -51,6 +64,11 @@ export interface DeployOpts {
   forceServerKey?: boolean
   /** When true, skip the wipe guard (allow deploying 0 peers even if live box has peers). */
   allowEmptyRoster?: boolean
+  /**
+   * Keeps the host's CA trust current once the deploy is done (see `ssh-ca-reconcile.ts`). Absent: trust is left alone.
+   * The entry point passes it; a test that calls `deploy()` does not touch the network.
+   */
+  caTrust?: CaTrustDeployOption
 }
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -87,7 +105,8 @@ export function validateEnv(env: Record<string, string>): ValidatedEnv {
   }
 
   // SSH context: local mode needs SSH_AUTH_SOCK; CI mode needs VPN_SSH_KEY
-  if (!env.SSH_AUTH_SOCK && !env.VPN_SSH_KEY) {
+  // A certificate run carries its identity in the issued key and certificate: it needs neither an agent nor a static key.
+  if (!certModeActive() && !env.SSH_AUTH_SOCK && !env.VPN_SSH_KEY) {
     throw new Error('SSH context is required: set SSH_AUTH_SOCK (local mode) or VPN_SSH_KEY (CI mode)')
   }
 
@@ -111,17 +130,10 @@ export function validateEnv(env: Record<string, string>): ValidatedEnv {
 
 // ─── SSH helpers ──────────────────────────────────────────────────────────────
 
-function sshIdentityOptions(keyPath: string | undefined): string[] {
-  if (keyPath) {
-    return ['-i', keyPath, '-o', 'IdentitiesOnly=yes']
-  }
-  return []
-}
-
 function sshCommand(host: string, command: string, keyPath?: string, controlPath?: string): string[] {
   return [
     'ssh',
-    ...sshIdentityOptions(keyPath),
+    ...sshIdentityArgs(keyPath),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -129,7 +141,14 @@ function sshCommand(host: string, command: string, keyPath?: string, controlPath
     '-o',
     'StrictHostKeyChecking=yes',
     ...(controlPath
-      ? ['-o', 'ControlMaster=auto', '-o', `ControlPath=${controlPath}`, '-o', 'ControlPersist=300']
+      ? [
+          '-o',
+          'ControlMaster=auto',
+          '-o',
+          `ControlPath=${controlPath}`,
+          '-o',
+          `ControlPersist=${certControlPersist('300')}`,
+        ]
       : []),
     `${DEFAULT_REMOTE_USER}@${host}`,
     command,
@@ -654,8 +673,20 @@ async function healthGate(
  *  10. Health gate: wg show wg0 (interface up + expected peer count)
  */
 export async function deploy(opts: DeployOpts = {}): Promise<void> {
+  const restoreCertPolicy = useCertPolicy(opts.sshCertDir ?? process.env[SSH_CERT_DIR_ENV])
+  try {
+    await runDeploy(opts)
+  } finally {
+    restoreCertPolicy()
+  }
+}
+
+async function runDeploy(opts: DeployOpts): Promise<void> {
   const env = opts.env ?? (process.env as Record<string, string>)
-  const spawnFn = opts.spawn ?? defaultSpawn
+  const rawSpawn = opts.spawn ?? defaultSpawn
+  // Tells the closing step whether any ssh ran: a deploy that stopped before its first connection has no master to end.
+  const sshUse = trackSshUse(rawSpawn)
+  const spawnFn = sshUse.spawn
   const forceServerKey = opts.forceServerKey ?? false
   const peersJsonPath = opts.peersJsonPath ?? resolve(import.meta.dir, '..', 'config', 'peers.json')
 
@@ -708,6 +739,7 @@ export async function deploy(opts: DeployOpts = {}): Promise<void> {
   // Phase 2: Materialize SSH key (CI mode only)
   let keyPath: string | undefined
   let tmpDir: string | undefined
+  let closePath: string | undefined
 
   try {
     // Always create a tmpdir — used for ControlPath socket in both CI and local mode.
@@ -725,6 +757,7 @@ export async function deploy(opts: DeployOpts = {}): Promise<void> {
 
     // ControlPath socket lives inside tmpDir
     const controlPath = join(tmpDir, 'cm-%r@%h:%p')
+    closePath = controlPath
 
     // Wipe guard: if the incoming roster has 0 peers, query the live box peer count before
     // applying config. If the live box has peers and we're about to deploy 0, abort — this
@@ -845,8 +878,42 @@ export async function deploy(opts: DeployOpts = {}): Promise<void> {
     // Phase 10: Health gate — wg show wg0 (freshness, not just systemctl is-active)
     await healthGate(host, peerCount, deployEnv, spawnFn, keyPath, controlPath)
 
+    // Last, so a trust problem never keeps the box from serving; it still fails the run. The login is `ubuntu`, so the
+    // script runs through sudo, and the operator principal lands in ubuntu's principals file.
+    if (opts.caTrust) {
+      await ensureCaTrust({
+        hostType: 'vpn',
+        loginUser: DEFAULT_REMOTE_USER,
+        sudo: true,
+        mode: 'reconcile',
+        fetch: opts.caTrust.fetch,
+        log: message => console.warn(message),
+        run: (command, stdin) =>
+          collectRun(
+            spawnFn(sshCommand(host, command, keyPath, controlPath), {
+              env: deployEnv,
+              stdout: 'pipe',
+              stderr: 'pipe',
+              stdin: 'pipe',
+            }),
+            stdin,
+          ),
+      })
+    }
+
     console.warn('\u001B[1;32m✓\u001B[0m Deploy complete.')
   } finally {
+    // End the shared master before its directory goes: removing the socket would leave it logged in until it idles out.
+    await closeControlMaster({
+      controlPath: sshUse.used() ? closePath : undefined,
+      user: DEFAULT_REMOTE_USER,
+      host,
+      identityArgs: sshIdentityArgs(keyPath),
+      run: async argv => {
+        const proc = rawSpawn(argv, {env: deployEnv, stdout: 'pipe', stderr: 'pipe'})
+        await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
+      },
+    })
     // Clean up the tmp dir regardless of success or failure
     if (tmpDir) {
       try {
@@ -862,7 +929,7 @@ export async function deploy(opts: DeployOpts = {}): Promise<void> {
 
 if (import.meta.main) {
   const forceServerKey = process.argv.includes('--force-server-key')
-  deploy({forceServerKey}).catch((error: unknown) => {
+  deploy({forceServerKey, caTrust: {fetch: (url, init) => globalThis.fetch(url, init)}}).catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : error)
     process.exit(1)
   })

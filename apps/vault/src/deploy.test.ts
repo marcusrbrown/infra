@@ -5,6 +5,7 @@ import type {StoreState} from './stack'
 
 import {describe, expect, it} from 'bun:test'
 
+import {expectCertArgv, isSshChild, makeCertDir} from '../../../packages/shared/server/__fixtures__/cert-policy'
 import {createSpawnRunner, deploy, readInputs, sshChildEnv, VAULT_DEPLOY_SECRETS, VAULT_DEPLOY_VARS} from './deploy'
 
 const GITHUB_SECRET = 'github-secret-value-0000000000000000'
@@ -670,5 +671,165 @@ describe('deploy: secrets', () => {
       expect(JSON.stringify(h.calls.map(call => call.argv)), secret).not.toContain(secret)
       expect(h.logs.join('\n'), secret).not.toContain(secret)
     }
+  })
+})
+
+async function deployWithTrust(answers: string[], caFetch?: (url: string) => Promise<Response>) {
+  const h = harness({states: ['unsealed', 'unsealed']})
+  const queue = [...answers]
+  const trust: Call[] = []
+  const base = h.deps.run
+  if (base === undefined) throw new Error('harness gives a runner')
+  const all: (readonly string[])[] = []
+  const timeline: string[] = []
+  const wrapped: Runner = async (argv, options) => {
+    all.push(argv)
+    if (argv.at(-1) === 'sh -s') {
+      timeline.push('trust')
+      trust.push({script: 'sh -s', argv, stdin: options?.stdin})
+      return ok(queue.shift() ?? '')
+    }
+    return base(argv, options)
+  }
+  const baseFetch = h.deps.fetch
+  if (baseFetch === undefined) throw new Error('harness gives a fetch')
+  const timedFetch: typeof baseFetch = async (url, init) => {
+    if (String(url).includes('/v1/sys/seal-status')) timeline.push('route')
+    return baseFetch(url, init)
+  }
+  const fetched: string[] = []
+  const caTrust =
+    caFetch === undefined
+      ? undefined
+      : {
+          fetch: async (url: string) => {
+            fetched.push(url)
+            return caFetch(url)
+          },
+        }
+  const outcome = await deploy({
+    env: ENV,
+    deps: {...h.deps, run: wrapped, fetch: timedFetch},
+    ...(caTrust === undefined ? {} : {caTrust}),
+  }).then(
+    result => ({result, error: undefined}),
+    (error: unknown) => ({result: undefined, error}),
+  )
+  return {trust, fetched, h, all, timeline, ...outcome}
+}
+
+describe('deploy: CA trust reconcile', () => {
+  const CA_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl vault-ssh-ca'
+
+  it('leaves the host alone unless the deploy is given the option', async () => {
+    const {trust, error} = await deployWithTrust([])
+    expect(error).toBeUndefined()
+    expect(trust).toHaveLength(0)
+  })
+
+  it('reads the key from the store being deployed, and for a host that trusts the CA runs the script last as root', async () => {
+    const {trust, fetched, h, error} = await deployWithTrust(
+      [
+        'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+        'INFRA_CA_TRUST_UNCHANGED\n',
+      ],
+      async () => new Response(CA_KEY),
+    )
+    expect(error).toBeUndefined()
+    expect(fetched).toEqual(['https://vault.example.test/v1/ssh/public_key'])
+    expect(trust).toHaveLength(2)
+    expect(trust[1]?.argv).toContain('root@vault.example.test')
+    expect(trust[1]?.stdin).toContain('TrustedUserCAKeys')
+    expect(trust[1]?.stdin).not.toMatch(/authorized_keys/)
+    expect(h.logs.join('\n')).toContain('UNCHANGED')
+    // After the public-route check, so after the store is known to answer.
+    expect(h.fetched.at(-1)).toContain('/v1/sys/seal-status')
+  })
+
+  it('reuses the deploy session and its control socket for the reconcile, after the public-route check', async () => {
+    const {trust, h, all, timeline, error} = await deployWithTrust(
+      [
+        'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+        'INFRA_CA_TRUST_UNCHANGED\n',
+      ],
+      async () => new Response(CA_KEY),
+    )
+    expect(error).toBeUndefined()
+    // One control directory, one identity: the reconcile opened no second session.
+    expect(h.events.filter(event => event === 'control-cleanup')).toHaveLength(1)
+    const sockets = new Set(all.map(argv => argv.find(arg => arg.startsWith('ControlPath='))))
+    expect(sockets.size).toBe(1)
+    expect(trust).toHaveLength(2)
+    // The route answers before trust is touched.
+    expect(timeline.indexOf('route')).toBeGreaterThanOrEqual(0)
+    expect(timeline.indexOf('route')).toBeLessThan(timeline.indexOf('trust'))
+  })
+
+  it('skips a host that does not trust the CA yet', async () => {
+    const {trust, error} = await deployWithTrust(
+      ['INFRA_CA_KEY_ABSENT\nINFRA_CA_DROPIN_ABSENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'],
+      async () => new Response(CA_KEY),
+    )
+    expect(error).toBeUndefined()
+    expect(trust).toHaveLength(1)
+  })
+
+  it('never stops a deploy because the store gave no key (a sealed store, for one)', async () => {
+    const {trust, error} = await deployWithTrust([], async () => new Response('', {status: 503}))
+    expect(error).toBeUndefined()
+    expect(trust).toHaveLength(0)
+  })
+
+  it('fails the run when the script reports a failure', async () => {
+    const {error} = await deployWithTrust(
+      [
+        'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+        'INFRA_SSHD_INVALID\n',
+      ],
+      async () => new Response(CA_KEY),
+    )
+    expect(error instanceof Error ? error.message : '').toContain('CA trust (vault) failed')
+  })
+})
+
+describe('deploy: a certificate run', () => {
+  const sshArgvs = (calls: readonly Call[]): (readonly string[])[] => calls.map(call => call.argv).filter(isSshChild)
+
+  it('gives every ssh, the close of the shared connection included, the issued identity and no user config, agent or static key', async () => {
+    const cert = makeCertDir()
+    try {
+      const h = harness()
+      await deploy({env: {...ENV, SSH_AUTH_SOCK: ''}, deps: h.deps, sshCertDir: cert.dir})
+      const argvs = sshArgvs(h.calls)
+      expect(argvs.length).toBeGreaterThan(8)
+      for (const argv of argvs) expectCertArgv(argv, cert.dir, '/tmp/vt-cm-test')
+    } finally {
+      cert.cleanup()
+    }
+  })
+
+  it('needs no agent and no static key: the certificate is the SSH context', async () => {
+    const cert = makeCertDir()
+    try {
+      const {SSH_AUTH_SOCK: _agent, ...withoutAgent} = ENV
+      await expect(deploy({env: withoutAgent, deps: harness().deps, sshCertDir: cert.dir})).resolves.toBeDefined()
+    } finally {
+      cert.cleanup()
+    }
+  })
+
+  it('leaves the argv of a run with no certificate directory as it was', async () => {
+    const h = harness()
+    await deploy({env: ENV, deps: h.deps})
+    for (const argv of sshArgvs(h.calls)) {
+      expect(argv).not.toContain('-F')
+      expect(argv.join(' ')).not.toContain('IdentityAgent')
+    }
+  })
+
+  it('stops before any ssh when the certificate directory is unusable', async () => {
+    const h = harness()
+    await expect(deploy({env: ENV, deps: h.deps, sshCertDir: '/nonexistent/x'})).rejects.toThrow('INFRA_SSH_CERT_DIR')
+    expect(h.calls).toHaveLength(0)
   })
 })

@@ -39,6 +39,7 @@ import {
   ssh,
   waitForSsh,
 } from '@marcusrbrown/infra-shared/server/droplet-helpers'
+import {caTrustHandoff} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -547,6 +548,7 @@ export async function performProvisioning(deps: ProvisionDeps): Promise<void> {
   resolvedPrintIp(staticIp)
   console.log('\nSeed this IP as VPN_HOST in your .env and the vpn GitHub Environment before the first deploy.')
   console.log('Commit the updated .github/known_hosts before triggering a CI deploy.')
+  console.log(caTrustHandoff('vpn'))
 }
 
 // ---------------------------------------------------------------------------

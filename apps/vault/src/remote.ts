@@ -14,10 +14,10 @@
 // The same shape lives in apps/traces/server/provision.ts. This is the second copy; extract a shared module on the third.
 
 import type {MaterializedIdentity} from '@marcusrbrown/infra-shared/server/droplet-helpers'
-
 import {chmodSync, mkdtempSync, rmSync} from 'node:fs'
 import {join} from 'node:path'
 import {SSH_CONTROL_PERSIST} from '@marcusrbrown/infra-shared/server/droplet-helpers'
+import {certControlPersist, sshIdentityArgs} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 
 export interface RunResult {
   exitCode: number
@@ -75,7 +75,7 @@ function assertSshHost(host: string): void {
  */
 function baseSshArgs(target: SshTarget): string[] {
   return [
-    ...(target.identityFile === undefined ? [] : ['-i', target.identityFile, '-o', 'IdentitiesOnly=yes']),
+    ...sshIdentityArgs(target.identityFile),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -90,7 +90,7 @@ function baseSshArgs(target: SshTarget): string[] {
     '-o',
     `ControlPath=${target.controlPath}`,
     '-o',
-    `ControlPersist=${SSH_CONTROL_PERSIST}`,
+    `ControlPersist=${certControlPersist(SSH_CONTROL_PERSIST)}`,
   ]
 }
 

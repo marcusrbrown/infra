@@ -39,10 +39,11 @@ import type {MaterializedIdentity} from '@marcusrbrown/infra-shared/server/dropl
 import type {EnvLike, StackSecrets} from './inputs'
 import type {ControlDir, RemoteExec, Runner} from './remote'
 import type {StoreState} from './stack'
-
 import {existsSync} from 'node:fs'
 import {resolve} from 'node:path'
 import {materializeIdentityFile} from '@marcusrbrown/infra-shared/server/droplet-helpers'
+import {ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
+import {certModeActive, SSH_CERT_DIR_ENV, useCertPolicy} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 
 import {validateVaultHost} from './host'
 import {readStackSecrets} from './inputs'
@@ -91,7 +92,7 @@ function read(env: EnvLike, name: DeployInputName): string {
 }
 
 /** Read and validate every input. Throws, naming the input and never its value, before any SSH argv exists. */
-export function readInputs(env: EnvLike): DeployInputs {
+export function readInputs(env: EnvLike, options: {certificate?: boolean} = {}): DeployInputs {
   let host: string
   try {
     host = validateVaultHost(read(env, 'VAULT_HOST'))
@@ -101,7 +102,8 @@ export function readInputs(env: EnvLike): DeployInputs {
   }
 
   const sshKey = read(env, 'VAULT_SSH_KEY')
-  if (sshKey === '' && (env.SSH_AUTH_SOCK ?? '') === '') {
+  // A certificate run carries its identity in the issued key and certificate: it needs neither an agent nor a static key.
+  if (options.certificate !== true && sshKey === '' && (env.SSH_AUTH_SOCK ?? '') === '') {
     throw new Error('SSH context is required: set VAULT_SSH_KEY (CI) or run with SSH_AUTH_SOCK set (local)')
   }
 
@@ -246,9 +248,34 @@ async function readStateGuardingEdge(exec: RemoteExec, log: DeployDeps['log']): 
  * Deploys the store stack. Inputs are validated before any SSH argv exists; then the shared connection and the steps in
  * the file header run in order.
  */
-export async function deploy(options: {env?: EnvLike; deps?: Partial<DeployDeps>} = {}): Promise<DeployResult> {
+export interface DeployOptions {
+  env?: EnvLike
+  deps?: Partial<DeployDeps>
+  /**
+   * Keeps the host's CA trust current once the deploy is done (see `ssh-ca-reconcile.ts`). Absent: trust is left alone.
+   * The entry point passes it; a test that calls `deploy()` does not touch the network. The key is read from this
+   * store's own public endpoint, which answers only while the store is unsealed: a sealed store skips the step.
+   */
+  caTrust?: CaTrustDeployOption
+  /**
+   * Directory with the issued key and certificate of a certificate run (`INFRA_SSH_CERT_DIR`). Absent: the static
+   * identity, as before.
+   */
+  sshCertDir?: string | undefined
+}
+
+export async function deploy(options: DeployOptions = {}): Promise<DeployResult> {
+  const restoreCertPolicy = useCertPolicy(options.sshCertDir ?? process.env[SSH_CERT_DIR_ENV])
+  try {
+    return await runDeploy(options, certModeActive())
+  } finally {
+    restoreCertPolicy()
+  }
+}
+
+async function runDeploy(options: DeployOptions, certificate: boolean): Promise<DeployResult> {
   const env = options.env ?? process.env
-  const inputs = readInputs(env)
+  const inputs = readInputs(env, {certificate})
   const deps: DeployDeps = {...defaultDeps(env), ...options.deps}
   const {log} = deps
 
@@ -315,11 +342,28 @@ echo VAULT_PRUNED`,
           'The store reports uninitialised after Caddy started. The edge was stopped and nothing publishes 443. Do not reopen it until the store is understood: check the volume and the data directories.',
         )
       }
-      return {state, edgeStarted, openbaoConfigPending} satisfies DeployResult
+      const outcome = {state, edgeStarted, openbaoConfigPending} satisfies DeployResult
+
+      // The public route answers before trust is touched. Trust goes last, so a trust problem never keeps the store from
+      // deploying (it still fails the run), and it uses this session and its control socket: no second connection. It
+      // never touches `authorized_keys`, so the CI deploy key and the kit key keep working through every run.
+      if (edgeStarted) await checkPublicRoute(inputs.host, deps)
+      if (options.caTrust) {
+        await ensureCaTrust({
+          hostType: 'vault',
+          mode: 'reconcile',
+          fetch: options.caTrust.fetch,
+          url: `https://${inputs.host}/v1/ssh/public_key`,
+          log,
+          run: async (command, stdin) => {
+            const answer = await exec(command, stdin)
+            return {exitCode: answer.exitCode, stdout: answer.stdout}
+          },
+        })
+      }
+      return outcome
     },
   )
-
-  if (result.edgeStarted) await checkPublicRoute(inputs.host, deps)
 
   if (result.openbaoConfigPending) {
     log(
@@ -335,7 +379,7 @@ echo VAULT_PRUNED`,
 }
 
 if (import.meta.main) {
-  deploy().catch((error: unknown) => {
+  deploy({caTrust: {fetch: (url, init) => globalThis.fetch(url, init)}}).catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : error)
     process.exit(1)
   })

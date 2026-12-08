@@ -5,6 +5,13 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
 import {describe, expect, it} from 'bun:test'
+
+import {
+  expectCertArgv,
+  expectMasterClosed,
+  isSshChild,
+  makeCertDir,
+} from '../../../packages/shared/server/__fixtures__/cert-policy'
 import {deploy, validateEnv} from './deploy'
 
 // ─── Mock helpers ─────────────────────────────────────────────────────────────
@@ -1876,5 +1883,166 @@ describe('deploy: memory hardening', () => {
         expect(result.stdout).not.toContain('FWUPD_MASKED')
       }
     })
+  })
+})
+
+// ─── CA trust reconcile ───────────────────────────────────────────────────────
+
+const CA_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl vault-ssh-ca'
+const caFetch = async (): Promise<Response> => new Response(CA_KEY)
+
+async function deployWithTrust(trustResults: MockResult[], caTrust?: {fetch: typeof caFetch}) {
+  const calls: SpawnCall[] = []
+  const {dir, peersJsonPath} = makeTempPeersDir([])
+  try {
+    await deploy({
+      env: BASE_ENV,
+      spawn: makeMockSpawn(calls, [...zeroPeerResults(), ...trustResults]),
+      peersJsonPath,
+      ...(caTrust === undefined ? {} : {caTrust}),
+    })
+  } finally {
+    rmSync(dir, {recursive: true, force: true})
+  }
+  return calls
+}
+
+describe('deploy: CA trust reconcile', () => {
+  const trustCalls = (calls: SpawnCall[]): SpawnCall[] => calls.filter(call => call.cmd.at(-1)?.endsWith('sh -s'))
+
+  it('leaves the box alone unless the deploy is given the option', async () => {
+    expect(trustCalls(await deployWithTrust([]))).toHaveLength(0)
+  })
+
+  it('for a box that trusts the CA, runs the trust script last as ubuntu through sudo, with ubuntu in the principals', async () => {
+    const calls = await deployWithTrust(
+      [
+        {stdout: 'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'},
+        {stdout: 'INFRA_CA_TRUST_UNCHANGED\n'},
+      ],
+      {
+        fetch: caFetch,
+      },
+    )
+    const trust = trustCalls(calls)
+    expect(trust).toHaveLength(2)
+    expect(trust[0]?.cmd.at(-1)).toBe('sh -s')
+    expect(trust[1]?.cmd.at(-1)).toBe('sudo -n sh -s')
+    expect(trust[1]?.cmd).toContain('ubuntu@1.2.3.4')
+    expect(trust[1]?.stdin).toContain('"$principals/ubuntu"')
+    expect(trust[1]?.stdin).not.toMatch(/authorized_keys/)
+    // The trust reconcile is the last step of the deploy; only the master's `-O exit` follows it.
+    expect(calls.at(-2)).toBe(trust[1])
+    expect(calls.at(-1)?.cmd).toContain('-O')
+  })
+
+  it('skips a box that does not trust the CA yet', async () => {
+    expect(
+      trustCalls(
+        await deployWithTrust(
+          [{stdout: 'INFRA_CA_KEY_ABSENT\nINFRA_CA_DROPIN_ABSENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'}],
+          {fetch: caFetch},
+        ),
+      ),
+    ).toHaveLength(1)
+  })
+
+  it('never stops a deploy because the store gave no key', async () => {
+    const calls = await deployWithTrust([], {fetch: async () => new Response('', {status: 503})})
+    expect(trustCalls(calls)).toHaveLength(0)
+  })
+
+  it('fails the deploy when the script reports a failure', async () => {
+    await expect(
+      deployWithTrust(
+        [
+          {stdout: 'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n'},
+          {stdout: 'INFRA_SSHD_INVALID\n', exitCode: 1},
+        ],
+        {
+          fetch: caFetch,
+        },
+      ),
+    ).rejects.toThrow('sshd-invalid')
+  })
+})
+
+// ─── Certificate run ──────────────────────────────────────────────────────────
+
+async function certDeploy(sshCertDir?: string, env: Record<string, string> = BASE_ENV): Promise<SpawnCall[]> {
+  const calls: SpawnCall[] = []
+  const {dir, peersJsonPath} = makeTempPeersDir([])
+  try {
+    await deploy({
+      env,
+      spawn: makeMockSpawn(calls, zeroPeerResults()),
+      peersJsonPath,
+      ...(sshCertDir === undefined ? {} : {sshCertDir}),
+    })
+  } finally {
+    rmSync(dir, {recursive: true, force: true})
+  }
+  return calls
+}
+
+describe('deploy: closing the shared master', () => {
+  it.each([true, false])(
+    'ends the master with ssh -O exit on the same socket, certificate run: %p',
+    async certificate => {
+      const cert = makeCertDir()
+      try {
+        const calls = await certDeploy(certificate ? cert.dir : undefined)
+        expectMasterClosed(
+          calls.map(call => call.cmd),
+          'ubuntu',
+          '1.2.3.4',
+        )
+      } finally {
+        cert.cleanup()
+      }
+    },
+  )
+})
+
+describe('deploy: a certificate run', () => {
+  it('needs neither a static key nor an agent: the issued certificate is the SSH context', async () => {
+    const cert = makeCertDir()
+    try {
+      const calls = await certDeploy(cert.dir, {PATH: '/usr/bin:/bin', HOME: '/root', VPN_HOST: '1.2.3.4'})
+      expect(calls.map(call => call.cmd).filter(isSshChild).length).toBeGreaterThan(5)
+    } finally {
+      cert.cleanup()
+    }
+    expect(() => validateEnv({PATH: '/usr/bin:/bin', HOME: '/root', VPN_HOST: '1.2.3.4'})).toThrow(/SSH_AUTH_SOCK/)
+  })
+
+  it('gives every ssh the issued identity and no user config, agent or static key', async () => {
+    const cert = makeCertDir()
+    try {
+      const calls = (await certDeploy(cert.dir)).map(call => call.cmd).filter(isSshChild)
+      expect(calls.length).toBeGreaterThan(5)
+      for (const argv of calls) expectCertArgv(argv, cert.dir, tmpdir())
+    } finally {
+      cert.cleanup()
+    }
+  })
+
+  it('leaves the argv of a run with no certificate directory as it was', async () => {
+    for (const argv of (await certDeploy()).map(call => call.cmd).filter(isSshChild)) {
+      expect(argv).not.toContain('-F')
+    }
+  })
+
+  it('stops before any ssh when the certificate directory is unusable', async () => {
+    const calls: SpawnCall[] = []
+    const {dir, peersJsonPath} = makeTempPeersDir([])
+    try {
+      await expect(
+        deploy({env: BASE_ENV, spawn: makeMockSpawn(calls, []), peersJsonPath, sshCertDir: '/nonexistent/x'}),
+      ).rejects.toThrow('INFRA_SSH_CERT_DIR')
+      expect(calls).toHaveLength(0)
+    } finally {
+      rmSync(dir, {recursive: true, force: true})
+    }
   })
 })

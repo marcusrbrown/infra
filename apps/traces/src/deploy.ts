@@ -63,6 +63,14 @@ import {existsSync, mkdtempSync, readdirSync, rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 import {materializeIdentityFile} from '@marcusrbrown/infra-shared/server/droplet-helpers'
+import {ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
+import {
+  certControlPersist,
+  certModeActive,
+  SSH_CERT_DIR_ENV,
+  sshIdentityArgs,
+  useCertPolicy,
+} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 
 import {bashCommand, checkTracesStorage, shellQuote} from '../server/provision'
 import {
@@ -265,7 +273,8 @@ export function readInputs(env: EnvLike): DeployInputs {
   if (!EMAIL.test(email)) throw new Error('TRACES_LANGFUSE_USER_EMAIL must be a plain email address')
 
   const sshKey = read(env, 'TRACES_SSH_KEY')
-  if (sshKey === '' && (env.SSH_AUTH_SOCK ?? '') === '') {
+  // A certificate run carries its identity in the issued key and certificate: it needs neither an agent nor a static key.
+  if (!certModeActive() && sshKey === '' && (env.SSH_AUTH_SOCK ?? '') === '') {
     throw new Error('SSH context is required: set TRACES_SSH_KEY (CI) or run with SSH_AUTH_SOCK set (local)')
   }
 
@@ -2447,7 +2456,7 @@ const REMOTE_USER = 'root'
 
 function baseSshArgs(target: SshTarget): string[] {
   return [
-    ...(target.identityFile === undefined ? [] : ['-i', target.identityFile, '-o', 'IdentitiesOnly=yes']),
+    ...sshIdentityArgs(target.identityFile),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -2462,7 +2471,7 @@ function baseSshArgs(target: SshTarget): string[] {
     '-o',
     `ControlPath=${target.controlPath}`,
     '-o',
-    'ControlPersist=120s',
+    `ControlPersist=${certControlPersist('120s')}`,
   ]
 }
 
@@ -3577,6 +3586,17 @@ async function runDeploy(inputs: DeployInputs, rawExec: RemoteExec, deps: Deploy
 export interface DeployOptions {
   env?: EnvLike
   deps?: Partial<DeployDeps>
+  /**
+   * Keeps the host's CA trust current once the deploy is done (see `ssh-ca-reconcile.ts`). Absent: trust is left alone.
+   * The entry point passes it; a test that calls `deploy()` does not touch the network. Trust never touches the ingest
+   * route, so it runs after the route is final, and a failure here fails the run without moving the route.
+   */
+  caTrust?: CaTrustDeployOption
+  /**
+   * Directory with the issued key and certificate of a certificate run (`INFRA_SSH_CERT_DIR`). Absent: the static
+   * identity, as before.
+   */
+  sshCertDir?: string | undefined
 }
 
 /**
@@ -3584,6 +3604,15 @@ export interface DeployOptions {
  * storage check and the steps in the file header run in order.
  */
 export async function deploy(options: DeployOptions = {}): Promise<DeployResult> {
+  const restoreCertPolicy = useCertPolicy(options.sshCertDir ?? process.env[SSH_CERT_DIR_ENV])
+  try {
+    return await runTracesDeploy(options)
+  } finally {
+    restoreCertPolicy()
+  }
+}
+
+async function runTracesDeploy(options: DeployOptions): Promise<DeployResult> {
   const env = options.env ?? process.env
   const inputs = readInputs(env)
   const deps: DeployDeps = {...defaultDeps(env), ...options.deps}
@@ -3602,7 +3631,21 @@ export async function deploy(options: DeployOptions = {}): Promise<DeployResult>
     knownHostsFile: deps.knownHostsFile,
   }
   try {
-    return await performDeploy(inputs, createDeployExec(deps.run, target), deps)
+    const exec = createDeployExec(deps.run, target)
+    const result = await performDeploy(inputs, exec, deps)
+    if (options.caTrust) {
+      await ensureCaTrust({
+        hostType: 'traces',
+        mode: 'reconcile',
+        fetch: options.caTrust.fetch,
+        log: deps.log,
+        run: async (command, stdin) => {
+          const answer = await exec(command, stdin)
+          return {exitCode: answer.exitCode, stdout: answer.stdout}
+        },
+      })
+    }
+    return result
   } finally {
     try {
       await deps.run(closeMasterArgv(target))
@@ -3615,7 +3658,7 @@ export async function deploy(options: DeployOptions = {}): Promise<DeployResult>
 }
 
 if (import.meta.main) {
-  deploy().catch((error: unknown) => {
+  deploy({caTrust: {fetch: (url, init) => globalThis.fetch(url, init)}}).catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : error)
     process.exit(1)
   })

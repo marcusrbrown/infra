@@ -223,7 +223,7 @@ See origin. In short: 78 keys live in one `.env` that Bun loads into every Bun p
 - Sign-in path: OpenBao OIDC plus co-located Dex, confirmed by the operator.
 - Unseal model: one Shamir share, manual unseal through `infra vault unseal`.
 - Touch ID mechanism: a locally built, ad-hoc signed Swift helper that owns a legacy-keychain item. The proof of concept verified it.
-- `infra mcp` status token: delivered by `infra auth status-token issue --consumer mcp` to a 0600 file under `~/.config/infra/`. Status commands the MCP server runs read that file when a host's certificate flag is on. Rotation issues the new token, verifies it, then revokes the old one.
+- `infra mcp` status token: `infra mcp` uses the same default status token as the CLI (consumer `workstation`, issued by `infra auth status-token issue`) in a 0600 file under `~/.config/infra/`, because the MCP server runs the same code with the environment its launcher gives it. There is no `mcp` consumer and no status-only MCP mode (removed in #2249). Status commands the MCP server runs read that file when a host's certificate flag is on. Rotation issues the new token, verifies it, then revokes the old one.
 - CLIProxyAPI checks under the status tier: reported as `unknown`.
 - OIDC claim binding for Dex's nested federated claims: `user_claim: /federated_claims/user_id` with `user_claim_json_pointer: true`, and `bound_claims` keyed by JSON pointer on `connector_id` and `user_id`, with the `federated:id` scope. Verified against a real token in Unit 2.
 - Login MFA flow: the callback returns an MFA requirement, then the CLI calls `sys/mfa/validate`. OpenBao 2.7.3 also accepts the `X-Vault-MFA` header.

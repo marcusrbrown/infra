@@ -107,6 +107,10 @@ export interface CaTrustOptions {
 
 const CA_KEY_LINE =
   /^(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z\d+/]{40,}={0,2}(?: [\u0020-\u007E]{1,128})?$/
+/** True when `text` is one OpenSSH public key line. */
+export function isCaKeyLine(text: string): boolean {
+  return CA_KEY_LINE.test(text)
+}
 const LOGIN_USER = /^[a-z_][a-z\d_-]{0,31}$/
 const PREFIX = /^(?:\/[\w.+-]+)*$/
 const OWNER = /^[a-z_][\w-]{0,31}:[a-z_][\w-]{0,31}$/

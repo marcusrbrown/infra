@@ -3,6 +3,7 @@ import type {goke} from 'goke'
 import {z} from 'zod'
 
 import {getAppLocalDeployCommand, type LocalDeployCommand} from '../../lib/local-deploy'
+import {localDeployUsesCertificate, openLocalDeployIdentity} from '../../lib/local-deploy-identity'
 
 declare const process: {
   env: Record<string, string | undefined>
@@ -93,7 +94,7 @@ export const DASHBOARD_LOCAL_DEPLOY_ENV = [
   'GATEWAY_VPC_IP',
 ] as const
 
-export function getDashboardDeployEnv(): Record<string, string> {
+export function getDashboardDeployEnv(options: {certificate?: boolean} = {}): Record<string, string> {
   const path = process.env.PATH
   const home = process.env.HOME
   const sshAuthSock = process.env.SSH_AUTH_SOCK
@@ -107,7 +108,8 @@ export function getDashboardDeployEnv(): Record<string, string> {
     throw new Error('HOME is required for local deploy')
   }
 
-  if (!sshAuthSock && !sshKey) {
+  // A certificate run carries its own identity: it needs neither an agent nor a static key.
+  if (options.certificate !== true && !sshAuthSock && !sshKey) {
     throw new Error(
       'Local deploy needs an SSH context: set SSH_AUTH_SOCK (ssh-agent) or DASHBOARD_SSH_KEY (key from env).',
     )
@@ -212,18 +214,24 @@ export function registerDashboardDeploy(cli: CliInstance): void {
           return
         }
 
-        const env = getDashboardDeployEnv()
+        const certificate = localDeployUsesCertificate('dashboard')
+        const env = getDashboardDeployEnv({certificate})
 
-        const child = Bun.spawn(command, {
-          cwd,
-          env,
-          stdout: 'inherit',
-          stderr: 'inherit',
-        })
+        const identity = await openLocalDeployIdentity({app: 'dashboard', command: 'dashboard deploy'})
+        try {
+          const child = Bun.spawn(command, {
+            cwd,
+            env: identity.apply(env),
+            stdout: 'inherit',
+            stderr: 'inherit',
+          })
 
-        const exitCode = await child.exited
-        if (exitCode !== 0) {
-          throw new Error(`Local deploy failed with exit code ${exitCode}`)
+          const exitCode = await child.exited
+          if (exitCode !== 0) {
+            throw new Error(`Local deploy failed with exit code ${exitCode}`)
+          }
+        } finally {
+          identity.cleanup()
         }
 
         return

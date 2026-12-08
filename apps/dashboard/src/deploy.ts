@@ -1,11 +1,21 @@
 #!/usr/bin/env bun
 
-import {chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {appendFileSync, chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
+import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
+import {certModeActive, SSH_CERT_DIR_ENV, useCertPolicy} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
+
 import {validateDashboardHost} from './host'
-import {runRemoteTransaction, type RemoteDeployPayload} from './remote-deploy'
+import {
+  buildCertMasterCommand,
+  buildCertMasterExitCommand,
+  buildPlainSshCommand,
+  runRemoteTransaction,
+  useCertControlPath,
+  type RemoteDeployPayload,
+} from './remote-deploy'
 
 const HEALTH_PATH = '/api/healthz'
 
@@ -47,6 +57,24 @@ export interface DeployEnv {
 export interface DeployOpts {
   env?: Record<string, string>
   spawn?: SpawnFn
+  /**
+   * Keeps the host's CA trust current once the deploy is done (see `ssh-ca-reconcile.ts`). Absent: trust is left alone.
+   * The entry point passes it; a test that calls `deploy()` does not touch the network.
+   */
+  caTrust?: CaTrustDeployOption
+  /** How long the trust reconcile's ssh may run before it is killed. Default 120 seconds. */
+  reconcileDeadlineMs?: number
+  /**
+   * The file a workflow reads step outputs from (`GITHUB_OUTPUT`); the entry point passes it, a test that calls `deploy()`
+   * does not. The deploy appends `shipped=true` once the version is
+   * live and its audit pin is written, so the audit steps can run even when a later step fails.
+   */
+  githubOutput?: string | undefined
+  /**
+   * Directory with the issued key and certificate of a certificate run (`INFRA_SSH_CERT_DIR`). Absent: the static
+   * identity, as before.
+   */
+  sshCertDir?: string | undefined
   /** Injectable DNS resolver — throws if host doesn't resolve. */
   resolve?: (host: string) => Promise<void>
   fetch?: (url: string, init?: RequestInit) => Promise<Response>
@@ -333,7 +361,8 @@ export function validateEnv(env: Record<string, string>): ValidatedEnv {
   }
 
   // SSH context: local mode needs SSH_AUTH_SOCK; CI mode needs DASHBOARD_SSH_KEY
-  if (!env.SSH_AUTH_SOCK && !env.DASHBOARD_SSH_KEY) {
+  // A certificate run carries its identity in the issued key and certificate: it needs neither an agent nor a static key.
+  if (!certModeActive() && !env.SSH_AUTH_SOCK && !env.DASHBOARD_SSH_KEY) {
     throw new Error('SSH context is required: set SSH_AUTH_SOCK (local mode) or DASHBOARD_SSH_KEY (CI mode)')
   }
 
@@ -623,6 +652,15 @@ async function resolveImageDigest(version: string, spawnFn: SpawnFn, deployEnv: 
  * 9. Run advisory operator/public probes and versioned local audit write-back after unlock.
  */
 export async function deploy(opts: DeployOpts = {}): Promise<void> {
+  const restoreCertPolicy = useCertPolicy(opts.sshCertDir ?? process.env[SSH_CERT_DIR_ENV])
+  try {
+    await runDeploy(opts)
+  } finally {
+    restoreCertPolicy()
+  }
+}
+
+async function runDeploy(opts: DeployOpts): Promise<void> {
   const env = opts.env ?? (process.env as Record<string, string>)
   const spawnFn = opts.spawn ?? defaultSpawn
   const resolveFn = opts.resolve ?? defaultResolve
@@ -674,6 +712,8 @@ export async function deploy(opts: DeployOpts = {}): Promise<void> {
   // Local mode: keyPath stays undefined; SSH_AUTH_SOCK is forwarded via deployEnv.
   let keyPath: string | undefined
   let keyTmpDir: string | undefined
+  let certMaster: {dir: string; controlPath: string; open: boolean} | undefined
+  let restoreControlPath: (() => void) | undefined
 
   try {
     if (env.DASHBOARD_SSH_KEY) {
@@ -683,6 +723,31 @@ export async function deploy(opts: DeployOpts = {}): Promise<void> {
       writeFileSync(keyPath, keyContent, {mode: 0o600})
       // Defensive chmod in case umask narrowed the initial mode
       chmodSync(keyPath, 0o600)
+    }
+
+    // A certificate lasts 5 minutes and the transaction can run 16: log in once, here, and let every later command (the
+    // transaction, the trust reconcile) share that connection. It is closed in the `finally` below.
+    if (certModeActive()) {
+      // Short and /tmp-rooted: a unix socket path is limited to about 104 bytes, and $TMPDIR on macOS is long.
+      const dir = mkdtempSync(join('/tmp', 'dash-ctl-'))
+      chmodSync(dir, 0o700)
+      certMaster = {dir, controlPath: join(dir, 'c'), open: false}
+      restoreControlPath = useCertControlPath(certMaster.controlPath)
+      const opened = spawnFn(buildCertMasterCommand({host, keyPath, controlPath: certMaster.controlPath}), {
+        env: deployEnv,
+        stdout: 'pipe',
+        stderr: 'pipe',
+      })
+      const exitCode = await opened.exited
+      // The master keeps running in the background; only its launcher's streams are done with.
+      const detail = exitCode === 0 ? '' : (await new Response(opened.stderr).text()).trim().slice(0, 200)
+      await Promise.allSettled([opened.stdout.cancel(), opened.stderr.cancel()])
+      certMaster.open = exitCode === 0
+      if (exitCode !== 0) {
+        throw new Error(
+          `Could not open the authenticated connection with the operator certificate (ssh exit ${exitCode})${detail === '' ? '' : `: ${detail}`}. Nothing was changed.`,
+        )
+      }
     }
 
     // Phase 3: Determine image digest and compose content locally.
@@ -881,10 +946,59 @@ export async function deploy(opts: DeployOpts = {}): Promise<void> {
     if (version && localComposePath !== undefined) {
       writeFileSync(localComposePath, composeContentForRemote, 'utf8')
       console.warn(`\u001B[1;32m✓\u001B[0m Updated local compose pin: ${localComposePath}`)
+      // The version is live and the audit pin is on disk: say so before anything that can still fail (the trust
+      // reconcile below), so the workflow still opens the audit PR and the job still fails.
+      if (opts.githubOutput !== undefined && opts.githubOutput !== '') {
+        appendFileSync(opts.githubOutput, 'shipped=true\n')
+      }
+    }
+
+    // Last, so a trust problem never keeps the app from shipping; it still fails the run.
+    if (opts.caTrust) {
+      await ensureCaTrust({
+        hostType: 'dashboard',
+        mode: 'reconcile',
+        fetch: opts.caTrust.fetch,
+        log: message => console.warn(message),
+        // A connection that goes quiet must not hold the job: the child is killed at the deadline, and the reconcile then
+        // reports that the host did not answer.
+        run: async (command, stdin) => {
+          const child = spawnFn(buildPlainSshCommand({host, keyPath, command}), {
+            env: deployEnv,
+            stdout: 'pipe',
+            stderr: 'pipe',
+            stdin: 'pipe',
+          })
+          const deadline = setTimeout(() => child.kill('SIGKILL'), opts.reconcileDeadlineMs ?? 120_000)
+          try {
+            return await collectRun(child, stdin)
+          } finally {
+            clearTimeout(deadline)
+          }
+        },
+      })
     }
 
     console.warn('\u001B[1;32m✓\u001B[0m Deploy complete.')
   } finally {
+    if (certMaster !== undefined) {
+      // Close the master through its own socket, whatever happened, then remove the directory that held it.
+      if (certMaster.open) {
+        try {
+          const closing = spawnFn(buildCertMasterExitCommand({host, keyPath, controlPath: certMaster.controlPath}), {
+            env: deployEnv,
+            stdout: 'pipe',
+            stderr: 'pipe',
+          })
+          await closing.exited
+          await Promise.allSettled([closing.stdout.cancel(), closing.stderr.cancel()])
+        } catch {
+          // The master also exits on its own after its ControlPersist idle time.
+        }
+      }
+      rmSync(certMaster.dir, {recursive: true, force: true})
+    }
+    restoreControlPath?.()
     // Clean up CI key material regardless of success or failure.
     if (keyTmpDir) {
       rmSync(keyTmpDir, {recursive: true, force: true})
@@ -901,6 +1015,8 @@ if (import.meta.main) {
     // Pass the committed compose path explicitly so the versioned deploy writes
     // the updated pin back for the workflow's audit PR step.
     localComposePath: join(import.meta.dir, '..', 'docker-compose.yaml'),
+    caTrust: {fetch: (url, init) => globalThis.fetch(url, init)},
+    githubOutput: process.env.GITHUB_OUTPUT,
   }).catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : error)
     process.exit(1)

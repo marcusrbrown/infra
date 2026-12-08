@@ -3,6 +3,7 @@ import type {goke} from 'goke'
 import {z} from 'zod'
 
 import {getAppLocalDeployCommand, type LocalDeployCommand} from '../../lib/local-deploy'
+import {localDeployUsesCertificate, openLocalDeployIdentity} from '../../lib/local-deploy-identity'
 
 declare const process: {
   env: Record<string, string | undefined>
@@ -17,7 +18,7 @@ type CliInstance = ReturnType<typeof goke>
 
 // ─── Env helpers ─────────────────────────────────────────────────────────────
 
-export function getGatewayDeployEnv(): Record<string, string> {
+export function getGatewayDeployEnv(options: {certificate?: boolean} = {}): Record<string, string> {
   const path = process.env.PATH
   const home = process.env.HOME
   const sshAuthSock = process.env.SSH_AUTH_SOCK
@@ -30,14 +31,15 @@ export function getGatewayDeployEnv(): Record<string, string> {
     throw new Error('HOME is required for local deploy')
   }
 
-  if (!sshAuthSock) {
+  // A certificate run carries its own identity: it needs neither an agent nor a static key.
+  if (options.certificate !== true && !sshAuthSock) {
     throw new Error('SSH_AUTH_SOCK is required for local deploy. Start ssh-agent and load your deploy key first.')
   }
 
   return {
     PATH: path,
     HOME: home,
-    SSH_AUTH_SOCK: sshAuthSock,
+    ...(sshAuthSock ? {SSH_AUTH_SOCK: sshAuthSock} : {}),
     GATEWAY_HOST: process.env.GATEWAY_HOST ?? '',
     DISCORD_TOKEN: process.env.DISCORD_TOKEN ?? '',
     DISCORD_APPLICATION_ID: process.env.DISCORD_APPLICATION_ID ?? '',
@@ -141,18 +143,24 @@ export function registerGatewayDeploy(cli: CliInstance): void {
           return
         }
 
-        const env = getGatewayDeployEnv()
+        const certificate = localDeployUsesCertificate('gateway')
+        const env = getGatewayDeployEnv({certificate})
 
-        const child = Bun.spawn(command, {
-          cwd,
-          env,
-          stdout: 'inherit',
-          stderr: 'inherit',
-        })
+        const identity = await openLocalDeployIdentity({app: 'gateway', command: 'gateway deploy'})
+        try {
+          const child = Bun.spawn(command, {
+            cwd,
+            env: identity.apply(env),
+            stdout: 'inherit',
+            stderr: 'inherit',
+          })
 
-        const exitCode = await child.exited
-        if (exitCode !== 0) {
-          throw new Error(`Local deploy failed with exit code ${exitCode}`)
+          const exitCode = await child.exited
+          if (exitCode !== 0) {
+            throw new Error(`Local deploy failed with exit code ${exitCode}`)
+          }
+        } finally {
+          identity.cleanup()
         }
 
         return

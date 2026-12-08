@@ -16,7 +16,8 @@ import {describeReply, openSession} from '../../lib/vault/client'
  * vault host cut over to certificate trust.
  *
  * A search is COMPLETE only when it can show it covered the token's whole life: every audit file readable, the oldest
- * record at or before the token's creation, and no restore of the store after that creation. Anything else is PARTIAL,
+ * record at or before the token's creation, no rotated file missing from the weekly sequence since then, and no restore
+ * of the store after that creation. Anything else is PARTIAL,
  * and a PARTIAL search never reports "none": it says to rotate everything the token's policies could read.
  */
 
@@ -103,6 +104,98 @@ export function readablePaths(policy: string): {read: string[]; sign: string[]} 
     if (path.startsWith('ssh/sign/') && granted.includes('update')) sign.push(path)
   }
   return {read, sign}
+}
+
+// ─── Rotation sequence ────────────────────────────────────────────────────────
+
+/**
+ * The host rotates the audit log weekly with `dateext` (`hardeningFiles` in `apps/vault/server/provision.ts`; a test pins
+ * both words), so rotated files are named `audit.log-YYYYMMDD` for the day they rotated and are about 7 days apart.
+ * More than this many days between two rotated files means one between them is missing. One day of slack covers a
+ * rotation that ran late.
+ */
+export const MAX_ROTATION_GAP_DAYS = 8
+
+/**
+ * The active log begins at the rotation that wrote the newest rotated file, so its first record falls on that file's
+ * date. A rotated file that is lost leaves the active log starting about a week after the newest one that remains,
+ * which `MAX_ROTATION_GAP_DAYS` lets through, so this boundary is checked on its own. One day covers a first record
+ * that arrives after midnight, and one more the difference between the host's time zone and UTC.
+ */
+export const ACTIVE_LOG_START_TOLERANCE_DAYS = 2
+
+const DAY_MS = 86_400_000
+const ROTATED_NAME = /^audit\.log-(\d{4})(\d{2})(\d{2})$/
+
+/** The rotation date a name carries, as midnight UTC, or `undefined` for a name that is not a valid rotation. */
+function rotationDate(name: string): number | undefined {
+  const match = ROTATED_NAME.exec(name)
+  if (match === null) return undefined
+  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])]
+  const time = Date.UTC(year, month - 1, day)
+  const date = new Date(time)
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+    ? time
+    : undefined
+}
+
+const isoDay = (time: number): string => new Date(time).toISOString().slice(0, 10)
+
+/**
+ * Reasons the files do not form an unbroken weekly sequence. A gap that ended before the token was created is no
+ * concern: no record of the token's life can have fallen in it. A rotated file whose name is not a rotation has no
+ * place in the sequence, so the sequence cannot be shown whole.
+ */
+function sequenceReasons(files: AuditFile[], created: number | undefined): string[] {
+  const reasons: string[] = []
+  const rotated: number[] = []
+  let activeStart: number | undefined
+  for (const file of files) {
+    if (file.name === 'audit.log') {
+      if (file.first !== null) activeStart = file.first
+      continue
+    }
+    const date = rotationDate(file.name)
+    if (date === undefined) {
+      reasons.push(
+        `the audit file ${file.name} is not named like a weekly rotation, so its place in the sequence is unknown`,
+      )
+    } else {
+      rotated.push(date)
+    }
+  }
+  rotated.sort((a, b) => a - b)
+  const before = (time: number): boolean => created !== undefined && time <= created
+
+  // Between rotated files: a week apart, with a day of slack.
+  for (let index = 1; index < rotated.length; index += 1) {
+    const [earlier, later] = [rotated[index - 1] ?? 0, rotated[index] ?? 0]
+    if ((later - earlier) / DAY_MS <= MAX_ROTATION_GAP_DAYS || before(later)) continue
+    reasons.push(
+      `a rotated audit file is missing between ${isoDay(earlier)} and ${isoDay(later)} (logrotate rotates weekly)`,
+    )
+  }
+
+  // The active log against the newest rotated file: it starts at that rotation, not a week after it.
+  const newest = rotated.at(-1)
+  // With rotated files, the active log holds everything after the newest one. When it is missing, or its first record
+  // cannot be read, that span is unknown, however far back the archives reach.
+  if (rotated.length > 0 && activeStart === undefined) {
+    reasons.push(
+      'the active audit log is missing or its first record has no readable time, so what was written after the newest rotated file cannot be checked',
+    )
+  }
+  if (
+    newest !== undefined &&
+    activeStart !== undefined &&
+    (activeStart - newest) / DAY_MS > ACTIVE_LOG_START_TOLERANCE_DAYS &&
+    !before(activeStart)
+  ) {
+    reasons.push(
+      `a rotated audit file is missing between ${isoDay(newest)} and ${isoDay(activeStart)} (the active log starts after the newest rotated file, not at its rotation)`,
+    )
+  }
+  return reasons
 }
 
 // ─── Remote output ────────────────────────────────────────────────────────────
@@ -309,6 +402,7 @@ export async function runReads(options: ReadsOptions, deps: ReadsDeps = {}): Pro
   } else if (earliest === undefined || earliest > created) {
     reasons.push('the oldest audit record is later than the token was created: older rotated files are missing')
   }
+  reasons.push(...sequenceReasons(parsed.files, created))
   if (parsed.unparsed > 0) {
     reasons.push(
       `${parsed.unparsed} matching audit ${parsed.unparsed === 1 ? 'record' : 'records'} could not be parsed`,

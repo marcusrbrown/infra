@@ -501,7 +501,12 @@ export function registerStatusToken(cli: ReturnType<typeof goke>): void {
       'auth status-token issue',
       `Issue a read-only status token for a consumer and write it to ~/.config/infra/status-token-<consumer>.json (0600). It lives ${STATUS_TOKEN_DAYS} days, is not renewable, and survives the end of your session. It records the vault that issued it, and is refused when VAULT_HOST resolves to another one. It is never printed. Needs the operator session (Touch ID). With --replace: issue, prove, write, then revoke the old token. A file from another vault (or with no recorded vault) is refused, with nothing sent.`,
     )
-    .option('--consumer [name]', z.string().describe(`Who reads the token: workstation (default) or mcp. Lower-case.`))
+    .option(
+      '--consumer [name]',
+      z
+        .string()
+        .describe(`Who reads the token, as a lower-case name. Default workstation; infra mcp reads the same file.`),
+    )
     .option('--replace', 'Rotate an existing token file: the old token is revoked only after the new one is proven.')
     .example('infra auth status-token issue')
     .example('infra auth status-token issue --consumer mcp --replace')

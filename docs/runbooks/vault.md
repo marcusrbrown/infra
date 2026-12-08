@@ -263,7 +263,7 @@ Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's
 
      Use a browser with secure DNS (DNS over HTTPS) off, so it reads the hosts file. Check: `curl -fsS https://vault.fro.bot/v1/sys/seal-status` returns the store's JSON with no certificate warning.
 
-   - While the entry is in place, `vault.fro.bot` no longer leads to the droplet, so SSH to the vault host goes by IP (`VAULT_ADDR_IP`, and `--address` on `vault snapshot-token`). A command that connects to the vault host by name (`infra auth reads`) cannot run until the entry is removed.
+   - While the entry is in place, `vault.fro.bot` no longer leads to the droplet, so SSH to the vault host goes by IP (`VAULT_ADDR_IP`, `--address` on `vault snapshot-token`, and `--host` on `C install-trust`). A command that connects to the vault host by name (`infra auth reads`) cannot run until the entry is removed.
 
    `infra login`, `infra vault unseal`, `infra vault status`, `infra vault configure` and the other store commands all work through this path. Remove the hosts entry and stop the forward in step 6, after every check passes and before 443 opens.
 
@@ -292,7 +292,19 @@ Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's
 
    It revokes the token (`auth/token/revoke-self`) and requires a 403 on a follow-up request with the same token before it says "revoked". Revoke-all cannot do this: its accessor sweep skips the caller, and revoking the `auth/oidc` prefix does not cover a root token.
 
-6. **Revoke everything minted before the restore, verify, then open 443.**
+6. **Put the replacement droplet on certificate trust, revoke everything minted before the restore, verify, then open 443.**
+
+   The new droplet trusts no CA: the trust lives in `/etc/ssh` on the host's own disk, which the data volume does not carry, and the deploy reconcile leaves a host without trust alone. With the vault host's flag on, `vault snapshot-token --address` signs an operator certificate that this host refuses, and loading the kit key into the agent does not change that, because the command presents the certificate and nothing else. So install trust first, over the kit key, while 443 is still closed:
+
+   ```bash
+   ssh-add <kit-key-file>                                                 # the kit key, in the agent
+   C install-trust --app vault --host <droplet-ip> --static --plan       # read what it will do
+   C install-trust --app vault --host <droplet-ip> --static
+   ```
+
+   `C` is the shell function defined in [cert-ssh-cutover.md](cert-ssh-cutover.md#the-tool) (`bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts "$@"`, run from the checkout). `--static` forces the pinned static path whatever the host's flag says: the agent's kit key, the repo's `.github/known_hosts`, `StrictHostKeyChecking=yes` and `HostKeyAlias=vault.fro.bot` (the host is given by address). The run prints that it used the static path. It still fetches the CA public key from `https://vault.fro.bot/v1/ssh/public_key`, so it needs the store unsealed (step 4) and `vault.fro.bot` leading to the forward (the hosts entry and the ssh forward from step 3): port 443 is closed at the firewall, and the fetch goes through them with TLS validated by Caddy's restored certificate. The restored store signs with the CA it held when the snapshot was taken, which is the one the other hosts trust unless the CA was rotated since: if it was, finish the [CA rotation](#ca-rotation) host by host. Pass: `PASS the host trusts the CA (installed over the static path), and a second run changes nothing`. The kit key stays in `authorized_keys`; nothing else is touched. If it prints that the store gave no CA key, the store is still sealed or the forward is not up: fix that, do not continue.
+
+   Then:
 
    ```bash
    infra auth revoke-all
@@ -300,7 +312,7 @@ Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's
    infra vault snapshot-token --address <droplet-ip>
    ```
 
-   Revoke-all ends every token, status tokens and the host snapshot token included, and your own session last; the fresh login is what reissues the snapshot token, and the snapshot it runs writes a new marker. Every check below passes while the access path (the hosts entry and the forward) is still in place. In this order:
+   Revoke-all ends every token, status tokens and the host snapshot token included, and your own session last; the fresh login is what reissues the snapshot token (over a certificate, now that the host trusts the CA), and the snapshot it runs writes a new marker. Every check below passes while the access path (the hosts entry and the forward) is still in place. In this order:
 
    1. A TOTP login works (the login above).
    2. Signing works: run an operator-tier command on a host that is cut over to certificate trust (its flag in `packages/cli/src/lib/cert-hosts.ts` is on), other than the vault host: for example `bun --env-file=/dev/null packages/cli/src/cli.ts gateway logs --tail 1` for the gateway. It signs an operator certificate and asks for Touch ID. `gateway status` does not count: it uses the status tier, which signs with a different role. The log line it prints can carry sensitive content, so clear the terminal afterwards. The store is reached through the forward, and the other host's name is not affected by the hosts entry. `infra auth reads <accessor>` connects to the vault host by name, so it cannot run here: do not use it for this check. While no host's flag is on, signing is not exercised by this restore: record that, and do not count it as passed.
@@ -463,8 +475,23 @@ The store signs host SSH certificates with one CA key. Rotate it when the CA key
 
    Keep the shell free of history for the first line (`unset HISTFILE`).
 
-3. Install the new public key on every host (`/etc/ssh/infra-ca.pub`). The host side is the CA-trust installer in `packages/shared/server/ssh-ca-trust.ts`, the one the per-host cutover runs: `cert-cutover.ts install-trust --app <app>` writes the store's current key as the only line of that file, so a certificate signed by the old CA stops working on that host at once. To keep both, put the new key beside the old one by hand until every host has it, then remove the old line. A certificate signed by the old CA expires within 5 minutes 30 seconds.
-4. Retire the root token (`vault configure --revoke-root`). Verify a certificate login on one host, then on the rest.
+3. Install the new public key on every host (`/etc/ssh/infra-ca.pub`), without a certificate: every host trusts only the OLD CA, so a certificate signed by the new one is refused everywhere, and `install-trust` without `--static` (which follows the host's flag) would sign with the new CA and be refused too. The host side is the CA-trust installer in `packages/shared/server/ssh-ca-trust.ts`. `C` and `I` are the shell functions in [cert-ssh-cutover.md](cert-ssh-cutover.md#the-tool), run from the checkout.
+
+   - **The vault host** (the store is up, so the CA key is fetched by name): load the kit key, install over it, then prove a fresh certificate under the new CA. A new login comes first, because step 1 ended every session:
+
+     ```bash
+     ssh-add <kit-key-file>
+     C install-trust --app vault --static
+     I login
+     C verify --app vault
+     ```
+
+   - **Every other host that is on certificates** has no static key on the workstation (its cutover retired them), so reach it the way CI does: its deploy runs the same installer in reconcile mode over the injected CI deploy key, which writes the store's current CA key. `I <app> deploy` (approve the Environment; it ships `main` as usual), then `C verify --app <app>` once `I login` is done. A host whose workstation static key still works can take `C install-trust --app <app> --static` instead.
+   - **A host not yet cut over** takes `C install-trust --app <app>` as usual: its flag is off, so the run is static anyway.
+
+   What happens to the old CA's certificates: `install-trust` and every deploy reconcile write the store's current key as the **only** line of `/etc/ssh/infra-ca.pub`. There is no overlap. From the moment a host takes the new key it refuses every certificate the old CA signed; the old CA is gone from the store after step 2, so none can be issued, and one issued before expires within 5 minutes 30 seconds. Until a host takes the new key it refuses every new certificate: its flag-on commands (`status`, `logs`, `--local` deploys) fail during that window, and the static routes above are how you reach it. Keeping both keys by hand (the new line beside the old one) works only until the next `install-trust` or deploy on that host, which rewrites the file with the current key alone.
+
+4. Retire the root token (`vault configure --revoke-root`). Verify a certificate login on every host with `C verify --app <app>` (the vault host's was step 3), one at a time.
 
 Hosts that still accept a static key keep working throughout; that is the rollback.
 

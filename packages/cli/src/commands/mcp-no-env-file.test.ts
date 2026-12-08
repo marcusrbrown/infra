@@ -23,6 +23,8 @@ import {MCP_ALLOWLIST} from './mcp'
 
 const CLI = resolve(import.meta.dir, '../cli.ts')
 const PRELOAD = resolve(import.meta.dir, '__fixtures__/mcp-no-network-preload.ts')
+// The test run's own preload: every certificate flag off, so the server never opens a store session whatever ships on.
+const CERT_HOSTS_OFF_PRELOAD = resolve(import.meta.dir, '../test-preload.ts')
 const DECOY_KEY = 'decoy-key-from-dotenv-must-not-load'
 
 let sandbox: string
@@ -66,9 +68,10 @@ beforeAll(async () => {
 
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: ['--no-env-file', 'run', '--preload', PRELOAD, CLI, 'mcp'],
+    args: ['--no-env-file', 'run', '--preload', CERT_HOSTS_OFF_PRELOAD, '--preload', PRELOAD, CLI, 'mcp'],
     cwd,
-    env: {PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home, INFRA_TEST_FETCH_LOG: fetchLog},
+    // NODE_ENV=test keeps the Touch ID helper's fail-safe on in the child, which has no other way to know.
+    env: {PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home, NODE_ENV: 'test', INFRA_TEST_FETCH_LOG: fetchLog},
     stderr: 'pipe',
   })
   client = new Client({name: 'test-client-no-env', version: '1.0.0'}, {capabilities: {}})

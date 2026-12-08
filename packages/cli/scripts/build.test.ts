@@ -95,12 +95,19 @@ describe('known_hosts asset', () => {
   it('resolves the asset when the built CLI runs from a foreign working directory', async () => {
     const foreignCwd = join(tmpdir(), `infra-cli-built-${Date.now()}`)
     mkdirSync(foreignCwd, {recursive: true})
+    // An empty HOME: the built CLI carries the shipped certificate flags, and a host with its flag on reads the status
+    // token under HOME. With none there it stops before any network, SSH or Keychain use, whatever the flags say.
+    const home = join(foreignCwd, 'home')
+    mkdirSync(home, {recursive: true})
 
     try {
       const proc = Bun.spawn([process.execPath, join(distDir, 'cli.js'), 'gateway', 'status'], {
         cwd: foreignCwd,
         env: {
           ...process.env,
+          HOME: home,
+          // Keeps the Touch ID helper's fail-safe on in the child.
+          NODE_ENV: 'test',
           GATEWAY_HOST: 'localhost',
           NO_COLOR: '1',
         },
@@ -116,7 +123,9 @@ describe('known_hosts asset', () => {
       expect(`${stdout}\n${stderr}`).not.toContain(
         'Pinned SSH known_hosts file not found; reinstall @marcusrbrown/infra or run from the repo checkout',
       )
-      expect(`${stdout}\n${stderr}`).toContain('SSH command failed')
+      // A host on the static path reaches ssh and fails there. A host whose certificate flag is on stops earlier, for
+      // want of a status token: the asset is only read on the static path, so that outcome says nothing against it.
+      expect(`${stdout}\n${stderr}`).toMatch(/SSH command failed|No status token for workstation/)
       expect(exitCode).not.toBe(127)
     } finally {
       rmSync(foreignCwd, {recursive: true, force: true})

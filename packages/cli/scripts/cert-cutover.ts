@@ -16,6 +16,11 @@
  *   install-trust      Step 1. Fetches the CA public key from the store's public endpoint and runs the `ssh-ca-trust` script
  *                      on the host, twice. The second run must report UNCHANGED. Static keys stay authorized. Connects with
  *                      the host's current access (the agent while its flag is off; a certificate once it is on).
+ *                      `--static` forces the pinned static path whatever the flag says: the ssh-agent or ssh config of this
+ *                      workstation (where the kit key is loaded), the repo's known_hosts and StrictHostKeyChecking=yes, and
+ *                      `HostKeyAlias=<the app's configured name>` when `--host` is an address. For a host that does not trust the
+ *                      store's current CA, which refuses a certificate: a replacement droplet in a restore, or a host after a CA
+ *                      rotation. Only install-trust takes it, and only this script: the published CLI has no such flag.
  *   verify             Step 2. An operator certificate logs in; a status certificate runs only the status script and is
  *                      refused a pty and every forwarding; sshd reports the status account's settings. Needs the flag's
  *                      session (Touch ID once). Paced under the host's `ufw limit 22/tcp`.
@@ -51,7 +56,7 @@ import {
   type RemoteRun,
 } from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
 
-import {CERT_APPS, CERT_HOSTS, loginUserFor, type CertApp} from '../src/lib/cert-hosts'
+import {CERT_APPS, CERT_HOSTS, loginUserFor, type CertApp, type CertHostFlags} from '../src/lib/cert-hosts'
 import {buildKnownHostsArgs, resolveKnownHostsPath} from '../src/lib/known-hosts'
 import {NO_MULTIPLEX_ARGS, openSshAccess, type SshAccess, type SshAccessOutcome} from '../src/lib/ssh-identity'
 import {
@@ -431,8 +436,10 @@ export interface CutoverDeps {
   env?: Record<string, string | undefined>
   /** Runs a process. Default: `Bun.spawn`. */
   exec?: Exec
-  /** Opens the SSH identity. Default: `openSshAccess` with the repo flags, or a certificate when forced. */
+  /** Opens the SSH identity. Default: `openSshAccess` with the repo flags, a certificate when forced, or static when forced. */
   open?: (request: OpenRequest) => Promise<SshAccessOutcome>
+  /** The per-host certificate flags the default opener reads. Default: the shipped `CERT_HOSTS`. */
+  flags?: CertHostFlags
   fetch?: FetchLike
   /** The pinned host-key arguments. Default: the repo's known_hosts. */
   pinArgs?: () => string[]
@@ -479,22 +486,42 @@ export interface OpenRequest {
   command: string
   /** A certificate whatever the host's flag says. */
   forceCertificate: boolean
+  /** The pinned static path whatever the host's flag says: the operator's agent or ssh config, never a certificate. */
+  forceStatic: boolean
 }
 
-async function defaultOpen(request: OpenRequest): Promise<SshAccessOutcome> {
-  const flags = request.forceCertificate ? {...CERT_HOSTS, [request.app]: true} : CERT_HOSTS
-  return openSshAccess({app: request.app, tier: request.tier, command: request.command, target: request.app}, {flags})
+async function defaultOpen(
+  request: OpenRequest,
+  base: CertHostFlags,
+  env: Record<string, string | undefined> | undefined,
+): Promise<SshAccessOutcome> {
+  const flags = request.forceStatic
+    ? {...base, [request.app]: false}
+    : request.forceCertificate
+      ? {...base, [request.app]: true}
+      : base
+  return openSshAccess(
+    {app: request.app, tier: request.tier, command: request.command, target: request.app},
+    {flags, ...(env === undefined ? {} : {env})},
+  )
+}
+
+/** The opener a run uses: the injected one, or the real one with the run's flags and environment. */
+function openerFor(deps: CutoverDeps): (request: OpenRequest) => Promise<SshAccessOutcome> {
+  return deps.open ?? (request => defaultOpen(request, deps.flags ?? CERT_HOSTS, deps.env))
 }
 
 interface Session {
   access: SshAccess
   host: string
+  /** The name ssh checks the host's keys under, when the host was given by address on the static path. */
+  hostKeyAlias?: string
   /** The ssh argv for one remote command on this host. */
   argv: (remote: string) => string[]
   run: (remote: string, stdin?: string) => Promise<RunResult>
 }
 
-function sshArgvFor(access: SshAccess, host: string, pins: string[], remote: string): string[] {
+function sshArgvFor(access: SshAccess, host: string, pins: string[], remote: string, hostKeyAlias?: string): string[] {
   return [
     'ssh',
     '-o',
@@ -504,6 +531,8 @@ function sshArgvFor(access: SshAccess, host: string, pins: string[], remote: str
     '-o',
     'ConnectTimeout=10',
     ...pins,
+    // The pinned name for a host reached by address: the repo's known_hosts holds the name's keys.
+    ...(hostKeyAlias === undefined ? [] : ['-o', `HostKeyAlias=${hostKeyAlias}`]),
     ...access.args,
     // A certificate connection already carries these; a static one gets them here, so no step rides a master.
     ...(access.mode === 'certificate' ? [] : NO_MULTIPLEX_ARGS),
@@ -512,33 +541,73 @@ function sshArgvFor(access: SshAccess, host: string, pins: string[], remote: str
   ]
 }
 
+const IPV4 = /^\d{1,3}(?:\.\d{1,3}){3}$/
+
+/**
+ * The name whose host keys the repo's known_hosts pins, for a host given by address: the app's configured host when that
+ * is a name. `undefined` when `host` is not an address, or the app has no name to pin by (the VPN box is pinned by its
+ * address, and a missing name leaves ssh's strict check to refuse the unknown key).
+ */
+export function hostKeyAliasFor(
+  app: CertApp,
+  host: string,
+  env: Record<string, string | undefined>,
+): string | undefined {
+  if (!IPV4.test(host)) return undefined
+  let configured: string
+  try {
+    configured = resolveHost(app, undefined, env)
+  } catch {
+    return undefined
+  }
+  return IPV4.test(configured) ? undefined : configured
+}
+
+interface SessionOptions {
+  command: string
+  forceCertificate: boolean
+  /** The pinned static path, never a certificate (install-trust --static only). */
+  forceStatic?: boolean
+}
+
 async function withSession<T>(
   app: CertApp,
   host: string,
-  options: {command: string; forceCertificate: boolean},
+  options: SessionOptions,
   deps: CutoverDeps,
   body: (session: Session) => Promise<T>,
 ): Promise<T> {
-  const opened = await (deps.open ?? defaultOpen)({
+  const forceStatic = options.forceStatic === true
+  if (forceStatic && options.forceCertificate) throw new Error('A session cannot be both static and a certificate.')
+  const request: OpenRequest = {
     app,
     tier: 'operator',
     command: options.command,
     forceCertificate: options.forceCertificate,
-  })
+    forceStatic,
+  }
+  const opened = await openerFor(deps)(request)
   if (!opened.ok) throw new Error(opened.message)
   const {access} = opened
   if (options.forceCertificate && access.mode !== 'certificate') {
     access.cleanup()
     throw new Error('No certificate was signed (is GITHUB_ACTIONS set?). Nothing was run.')
   }
+  if (forceStatic && access.mode !== 'static') {
+    // A static run never presents a certificate: if the opener handed one over, nothing is sent.
+    access.cleanup()
+    throw new Error('A static run was handed a certificate. Nothing was run.')
+  }
   try {
     const pins = (deps.pinArgs ?? (() => buildKnownHostsArgs()))()
     const exec = deps.exec ?? defaultExec
+    const alias = forceStatic ? hostKeyAliasFor(app, host, deps.env ?? process.env) : undefined
     return await body({
       access,
       host,
-      argv: remote => sshArgvFor(access, host, pins, remote),
-      run: (remote, stdin) => exec(sshArgvFor(access, host, pins, remote), {stdin, env: access.env}),
+      ...(alias === undefined ? {} : {hostKeyAlias: alias}),
+      argv: remote => sshArgvFor(access, host, pins, remote, alias),
+      run: (remote, stdin) => exec(sshArgvFor(access, host, pins, remote, alias), {stdin, env: access.env}),
     })
   } finally {
     access.cleanup()
@@ -549,18 +618,30 @@ const needsSudo = (app: CertApp): boolean => loginUserFor(app) !== 'root'
 
 // ─── install-trust ────────────────────────────────────────────────────────────
 
+/**
+ * `static: true` is for a host that does not trust the store's current CA (a replacement droplet in a restore, or any host
+ * after a CA rotation): a certificate from the store would be refused there, so the run uses the pinned static path, the
+ * operator's ssh-agent or ssh config where the kit key is loaded, whatever the host's flag says.
+ */
 export async function installTrust(
   app: CertApp,
   host: string,
   deps: CutoverDeps,
   print: (line: string) => void,
+  options: {static?: boolean} = {},
 ): Promise<boolean> {
+  const forceStatic = options.static === true
   return withSession(
     app,
     host,
-    {command: 'cert-cutover install-trust', forceCertificate: false},
+    {command: 'cert-cutover install-trust', forceCertificate: false, forceStatic},
     deps,
     async session => {
+      if (forceStatic) {
+        print(
+          `This run used the static path, not a certificate: the ssh-agent or ssh config of this workstation (${session.access.user}@${host}), the repo's pinned host keys and StrictHostKeyChecking=yes${session.hostKeyAlias === undefined ? '' : `, host keys checked under the name ${session.hostKeyAlias}`}.`,
+        )
+      }
       const run: RemoteRun = async (command, stdin) => {
         const result = await session.run(command, stdin)
         return {exitCode: result.exitCode, stdout: result.stdout}
@@ -576,7 +657,11 @@ export async function installTrust(
       }
       const first: CaTrustResult = await ensureCaTrust(options)
       if (first.status === 'skipped') {
-        print('Nothing was installed: the store gave no CA key. Check `infra vault status`.')
+        print(
+          forceStatic
+            ? 'Nothing was installed: the store gave no CA key. The store must be unsealed and reachable as https://vault.fro.bot (in a restore: the ssh forward and the hosts entry from the Restore runbook must be up). Check `infra vault status`.'
+            : 'Nothing was installed: the store gave no CA key. Check `infra vault status`.',
+        )
         return false
       }
       const second = await ensureCaTrust(options)
@@ -584,7 +669,9 @@ export async function installTrust(
         print(`The second run reported ${second.status}, not UNCHANGED: the host is not stable. Do not continue.`)
         return false
       }
-      print('PASS the host trusts the CA, and a second run changes nothing.')
+      print(
+        `PASS the host trusts the CA${forceStatic ? ' (installed over the static path)' : ''}, and a second run changes nothing.`,
+      )
       return true
     },
   )
@@ -1144,19 +1231,21 @@ export async function verifyHost(
   if (options.plan === true)
     return runSteps(stepsFor(placeholder, placeholder, '<fingerprint of the signed key>'), runner, print, pace)
 
-  const operator = await (deps.open ?? defaultOpen)({
+  const operator = await openerFor(deps)({
     app,
     tier: 'operator',
     command: 'cert-cutover verify',
     forceCertificate: true,
+    forceStatic: false,
   })
   if (!operator.ok) throw new Error(operator.message)
   try {
-    const status = await (deps.open ?? defaultOpen)({
+    const status = await openerFor(deps)({
       app,
       tier: 'status',
       command: 'cert-cutover verify',
       forceCertificate: true,
+      forceStatic: false,
     })
     if (!status.ok) throw new Error(status.message)
     try {
@@ -1219,11 +1308,12 @@ export async function checkExpired(
     print(`(waits ${wait} seconds between the two steps)`)
     return runSteps([planned.before, planned.after], runner, print, {plan: true})
   }
-  const opened = await (deps.open ?? defaultOpen)({
+  const opened = await openerFor(deps)({
     app,
     tier: 'operator',
     command: 'cert-cutover expired',
     forceCertificate: true,
+    forceStatic: false,
   })
   if (!opened.ok) throw new Error(opened.message)
   try {
@@ -1268,6 +1358,10 @@ export async function main(
   if (!(COMMANDS as readonly string[]).includes(first))
     throw new Error(`Commands: ${COMMANDS.join(', ')}. See the header of this file.`)
 
+  if (flags.includes('static') && first !== 'install-trust') {
+    throw new Error('--static applies to install-trust only: every other command needs a certificate or the repo flag.')
+  }
+
   const minutes = options.minutes === undefined ? 10 : Number(options.minutes)
   if (first === 'logins') {
     renderLoginsScript(minutes)
@@ -1280,6 +1374,12 @@ export async function main(
     print(`PLAN ${first}${keysSub === '' ? '' : ` ${keysSub}`} on ${app} (${host}): runs nothing.`)
     if (first === 'install-trust') {
       print('  local:  GET https://vault.fro.bot/v1/ssh/public_key (public, no token)')
+      if (flags.includes('static')) {
+        const alias = hostKeyAliasFor(app, host, env)
+        print(
+          `  note:   --static uses the static path, not a certificate: the ssh-agent (SSH_AUTH_SOCK) or ssh config of this workstation, the repo's pinned host keys, StrictHostKeyChecking=yes${alias === undefined ? '' : `, -o HostKeyAlias=${alias}`}`,
+        )
+      }
       print(`  remote: ${needsSudo(app) ? 'sudo -n sh -s' : 'sh -s'}  (stdin: the ssh-ca-trust script, run twice)`)
     } else if (first === 'rotate-deploy-key') {
       print('  local:  ssh-keygen -q -t ed25519 -N "" -f <0700 temp dir>/id')
@@ -1311,7 +1411,7 @@ export async function main(
 
   switch (first) {
     case 'install-trust': {
-      return installTrust(app, host, deps, print)
+      return installTrust(app, host, deps, print, {static: flags.includes('static')})
     }
     case 'verify': {
       return verifyHost(app, host, deps, print, {plan, pauseMs})

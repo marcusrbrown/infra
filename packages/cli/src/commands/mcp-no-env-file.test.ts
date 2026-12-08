@@ -6,6 +6,7 @@ import {Client} from '@modelcontextprotocol/sdk/client'
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js'
 import {afterAll, beforeAll, describe, expect, test} from 'bun:test'
 
+import {UNDER_BUN_TEST_ENV} from '../lib/auth/helper'
 import {MCP_ALLOWLIST} from './mcp'
 
 /**
@@ -70,8 +71,13 @@ beforeAll(async () => {
     command: process.execPath,
     args: ['--no-env-file', 'run', '--preload', CERT_HOSTS_OFF_PRELOAD, '--preload', PRELOAD, CLI, 'mcp'],
     cwd,
-    // NODE_ENV=test keeps the Touch ID helper's fail-safe on in the child, which has no other way to know.
-    env: {PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home, NODE_ENV: 'test', INFRA_TEST_FETCH_LOG: fetchLog},
+    // The marker keeps the Touch ID helper's fail-safe on in the child, which has no other way to know.
+    env: {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      HOME: home,
+      [UNDER_BUN_TEST_ENV]: '1',
+      INFRA_TEST_FETCH_LOG: fetchLog,
+    },
     stderr: 'pipe',
   })
   client = new Client({name: 'test-client-no-env', version: '1.0.0'}, {capabilities: {}})

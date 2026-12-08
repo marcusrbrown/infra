@@ -13,6 +13,7 @@ import {
   needsLogin,
   resolveHelperSourcePath,
   TEST_HOOKS_FLAG,
+  UNDER_BUN_TEST_ENV,
 } from './helper'
 
 // The helper never runs for real here: every process goes through an injected spawn.
@@ -578,11 +579,24 @@ describe('the fail-safe against running the real helper under bun test', () => {
     expect(await helper.release('infra x')).toEqual({ok: true, token: TOKEN})
   })
 
-  it('detects a test run by NODE_ENV or by a test entry point, and not otherwise', () => {
-    expect(isBunTestRun({NODE_ENV: 'test'}, '/repo/dist/cli.js')).toBe(true)
+  it('detects a test run by the marker or by a test entry point, and not otherwise', () => {
+    expect(isBunTestRun({[UNDER_BUN_TEST_ENV]: '1'}, '/repo/dist/cli.js')).toBe(true)
+    expect(isBunTestRun({[UNDER_BUN_TEST_ENV]: '1', NODE_ENV: 'production'}, '/repo/src/cli.ts')).toBe(true)
     expect(isBunTestRun({NODE_ENV: 'production'}, '/repo/src/foo.test.ts')).toBe(true)
     expect(isBunTestRun({}, '/repo/src/foo.spec.mjs')).toBe(true)
     expect(isBunTestRun({}, '/repo/dist/cli.js')).toBe(false)
     expect(isBunTestRun({NODE_ENV: 'production'}, '/repo/src/cli.ts')).toBe(false)
+  })
+
+  it('does not take NODE_ENV=test for a test run: a real CLI entry with it and no marker is not one', () => {
+    expect(isBunTestRun({NODE_ENV: 'test'}, '/repo/dist/cli.js')).toBe(false)
+    expect(isBunTestRun({NODE_ENV: 'test'}, '/repo/packages/cli/src/cli.ts')).toBe(false)
+    // Only the exact marker value counts, so a stray variable cannot switch the real CLI off.
+    expect(isBunTestRun({[UNDER_BUN_TEST_ENV]: ''}, '/repo/dist/cli.js')).toBe(false)
+    expect(isBunTestRun({[UNDER_BUN_TEST_ENV]: '0'}, '/repo/dist/cli.js')).toBe(false)
+  })
+
+  it('has the preload set the marker for this process, so test children inherit it', () => {
+    expect(process.env[UNDER_BUN_TEST_ENV]).toBe('1')
   })
 })

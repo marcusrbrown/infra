@@ -79,7 +79,7 @@ The default (static) path hid every test that read the shipped flags, so no revi
 
 ## Prevention
 
-- Before a switch whose "on" path reaches real credentials, biometrics, the network or SSH ships, run the full suite with it every way: all off, all on, and the next host alone on. If the result changes, a test is reading the shipped default.
+- Before a switch whose "on" path reaches real credentials, biometrics, the network or SSH ships, run the full suite with it every way: all off, all on, and the next host alone on. If the result changes, a test is reading the shipped default. With the preload in place this shows the results do not depend on the shipped values; it does not show that every caller injects its flags, because the preload resets them all to false.
 - Guard the real side effect where it starts, keyed on a marker the test harness sets, never on `NODE_ENV` or `CI`. The guard throws before any build or spawn and lets injected fakes through.
 - Register a test preload in every bunfig a test entry point can resolve: the root and each package with its own `test` script. Bun does not inherit the root bunfig for a package-local run.
 - Spawn a built binary from a test with an allow-listed env (PATH with stubs first, an empty HOME, the marker), never `...process.env`.

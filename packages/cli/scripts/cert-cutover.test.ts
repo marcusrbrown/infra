@@ -5,6 +5,7 @@ import {join} from 'node:path'
 
 import {afterEach, beforeEach, describe, expect, it, setDefaultTimeout} from 'bun:test'
 
+import {certHostsOn, NO_CERT_HOSTS} from '../src/lib/cert-hosts-fixture'
 import {
   checkExpired,
   checkLogins,
@@ -883,6 +884,205 @@ describe('install-trust', () => {
   it('fails closed on a host that answers nothing recognisable', async () => {
     const h = harness({answers: () => ({exitCode: 255, stdout: ''})})
     await expect(installTrust('umami', 'h.example.test', h.deps, h.print)).rejects.toThrow('inconclusive')
+  })
+})
+
+describe('install-trust --static: a host that does not trust the current CA', () => {
+  const SEQUENCE = ['INFRA_CA_TRUST_APPLIED\n', 'INFRA_CA_TRUST_UNCHANGED\n']
+  const AGENT = '/x/agent'
+  const staticEnv = {PATH: '/usr/bin:/bin', HOME: '/tmp', SSH_AUTH_SOCK: AGENT}
+  const sequence = () => {
+    const answers = [...SEQUENCE]
+    return () => ({exitCode: 0, stdout: answers.shift() ?? ''})
+  }
+  const IP = '203.0.113.9'
+
+  it('takes the pinned static path even with the host flag on, through the real access opener', async () => {
+    const h = harness({answers: sequence()})
+    // No injected `open`: the default opener runs, with the vault flag on and the agent in the environment.
+    const deps: CutoverDeps = {...h.deps, open: undefined, flags: certHostsOn('vault'), env: staticEnv}
+    expect(await installTrust('vault', IP, deps, h.print, {static: true})).toBe(true)
+    expect(h.calls).toHaveLength(2)
+    for (const call of h.calls) {
+      // The operator's agent carries the kit key; no certificate or key file is named, and the user's ssh config is not
+      // read, so a `CertificateFile` or `IdentityFile` in it is never offered.
+      expect(call.env.SSH_AUTH_SOCK).toBe(AGENT)
+      expect(call.argv).not.toContain('-i')
+      const noConfig = call.argv.indexOf('-F')
+      expect(call.argv.slice(noConfig, noConfig + 2)).toEqual(['-F', '/dev/null'])
+      expect(call.argv.some(arg => arg.startsWith('CertificateFile='))).toBe(false)
+      expect(call.argv).toContain('StrictHostKeyChecking=yes')
+      expect(call.argv).toContain('UserKnownHostsFile=/repo/known_hosts')
+      expect(call.argv).toContain('HostKeyAlias=vault.fro.bot')
+      expect(call.argv).toContain('ControlMaster=no')
+      expect(call.argv).toContain('ControlPath=none')
+      expect(call.argv.at(-2)).toBe(`root@${IP}`)
+      expect(call.stdin).toContain('TrustedUserCAKeys')
+    }
+    const text = h.printed.join('\n')
+    expect(text).toContain('static path')
+    expect(text).toContain('not a certificate')
+    // It says exactly what is offered: the agent's keys and ssh's default identity files, and no user config.
+    expect(text).toContain("ssh-agent's keys")
+    expect(text).toContain('default identity files')
+    expect(text).toContain('-F /dev/null')
+  })
+
+  it('puts -F /dev/null in every --static argv, however the host is named, and in no other run', async () => {
+    const argvOf = async (host: string, options: {static: boolean}) => {
+      const h = harness({mode: 'static', answers: sequence()})
+      await installTrust('vault', host, {...h.deps, env: staticEnv}, h.print, options)
+      return h.calls.map(call => call.argv)
+    }
+    for (const host of [IP, 'vault.fro.bot']) {
+      for (const argv of await argvOf(host, {static: true})) {
+        const at = argv.indexOf('-F')
+        expect(argv.slice(at, at + 2)).toEqual(['-F', '/dev/null'])
+        // The pins still apply.
+        expect(argv).toContain('StrictHostKeyChecking=yes')
+        expect(argv).toContain('UserKnownHostsFile=/repo/known_hosts')
+      }
+    }
+    // Without --static the run is whatever the opener gave: nothing is added.
+    for (const argv of await argvOf(IP, {static: false})) expect(argv).not.toContain('-F')
+  })
+
+  it('asks the opener for a forced static identity, and without --static does not', async () => {
+    const run = async (args: string[]) => {
+      const h = harness({mode: 'static', answers: sequence()})
+      await main(['install-trust', '--app', 'vault', '--host', IP, ...args], h.deps, h.print)
+      return h
+    }
+    expect((await run(['--static'])).opens).toEqual([
+      {
+        app: 'vault',
+        tier: 'operator',
+        command: 'cert-cutover install-trust',
+        forceCertificate: false,
+        forceStatic: true,
+      },
+    ])
+    expect((await run([])).opens[0]?.forceStatic).toBe(false)
+  })
+
+  it('sets HostKeyAlias to the pinned name only when --host is an address and the app has a name', async () => {
+    const aliasFor = async (app: 'vault' | 'vpn' | 'gateway', host: string, env: Record<string, string>) => {
+      const h = harness({mode: 'static', user: app === 'vpn' ? 'ubuntu' : 'root', answers: sequence()})
+      await installTrust(app, host, {...h.deps, env: {...staticEnv, ...env}}, h.print, {static: true})
+      return h.calls[0]?.argv.find(arg => arg.startsWith('HostKeyAlias='))
+    }
+    // The store's own name is the default.
+    expect(await aliasFor('vault', IP, {})).toBe('HostKeyAlias=vault.fro.bot')
+    // A configured name wins over the default.
+    expect(await aliasFor('vault', IP, {VAULT_HOST: 'store.example.test'})).toBe('HostKeyAlias=store.example.test')
+    // A name needs no alias.
+    expect(await aliasFor('vault', 'vault.fro.bot', {})).toBeUndefined()
+    // A host pinned by its address (the VPN box) needs none, and neither does one with no configured name.
+    expect(await aliasFor('vpn', IP, {VPN_HOST: IP})).toBeUndefined()
+    expect(await aliasFor('gateway', IP, {})).toBeUndefined()
+  })
+
+  it('installs trust on a host that trusts only the OLD CA, where the certificate path is refused', async () => {
+    // The host refuses any login that presents a certificate (it is signed by the new CA) and accepts the agent's key.
+    const build = () => {
+      const answers = [...SEQUENCE]
+      const h = harness({
+        answers: argv =>
+          argv.some(arg => arg.startsWith('CertificateFile='))
+            ? {exitCode: 255, stdout: ''}
+            : {exitCode: 0, stdout: answers.shift() ?? ''},
+      })
+      // The opener follows the request: a certificate unless the run forces the static path.
+      h.deps.open = async request => {
+        h.opens.push(request)
+        return {
+          ok: true,
+          access: request.forceStatic ? staticAccess() : certificateAccess(join(sandbox, 'cert')),
+        } satisfies SshAccessOutcome
+      }
+      return h
+    }
+
+    const cert = build()
+    await expect(installTrust('vault', IP, cert.deps, cert.print)).rejects.toThrow('inconclusive')
+
+    const forced = build()
+    expect(await installTrust('vault', IP, forced.deps, forced.print, {static: true})).toBe(true)
+    expect(forced.calls).toHaveLength(2)
+    expect(forced.printed.join('\n')).toContain('PASS')
+    // The store's current key is the only line the script writes as the CA file.
+    expect(forced.calls[0]?.stdin).toContain(CA_KEY)
+  })
+
+  it('refuses a forced static run that was handed a certificate, and runs nothing', async () => {
+    const h = harness({mode: 'certificate', answers: sequence()})
+    await expect(installTrust('vault', IP, h.deps, h.print, {static: true})).rejects.toThrow('static')
+    expect(h.calls).toHaveLength(0)
+    expect(cleanups.count).toBe(1)
+  })
+
+  it('fetches the CA key from the store by name on 443, which the restore forward and hosts entry serve, with no redirect', async () => {
+    const urls: string[] = []
+    const inits: (RequestInit | undefined)[] = []
+    const h = harness({
+      mode: 'static',
+      answers: sequence(),
+      fetch: async (url, init) => {
+        urls.push(url)
+        inits.push(init)
+        return new Response(CA_KEY)
+      },
+    })
+    await installTrust('vault', IP, h.deps, h.print, {static: true})
+    expect(urls[0]).toBe('https://vault.fro.bot/v1/ssh/public_key')
+    expect(inits[0]?.redirect).toBe('manual')
+  })
+
+  it('stops, changes nothing and says what the restore needs when the store gives no key', async () => {
+    const h = harness({mode: 'static', fetch: async () => new Response('', {status: 503})})
+    expect(await installTrust('vault', IP, h.deps, h.print, {static: true})).toBe(false)
+    expect(h.calls).toHaveLength(0)
+    const text = h.printed.join('\n')
+    expect(text).toContain('unsealed')
+    expect(text).toContain('hosts entry')
+  })
+
+  it('is only for install-trust: every other command refuses it', async () => {
+    for (const command of ['verify', 'rotate-deploy-key', 'static-refused', 'expired']) {
+      const h = harness()
+      await expect(main([command, '--app', 'vault', '--static'], h.deps, h.print)).rejects.toThrow('--static')
+      expect(h.calls).toHaveLength(0)
+      expect(h.opens).toHaveLength(0)
+    }
+  })
+
+  it('--plan says it uses the static path and what it offers, and runs and opens nothing', async () => {
+    const h = harness()
+    expect(await main(['install-trust', '--app', 'vault', '--host', IP, '--static', '--plan'], h.deps, h.print)).toBe(
+      true,
+    )
+    expect(h.calls).toHaveLength(0)
+    expect(h.opens).toHaveLength(0)
+    const text = h.printed.join('\n')
+    expect(text).toContain('static path')
+    expect(text).toContain('SSH_AUTH_SOCK')
+    expect(text).toContain('-F /dev/null')
+    expect(text).toContain('HostKeyAlias=vault.fro.bot')
+    expect(text).toContain('https://vault.fro.bot/v1/ssh/public_key')
+  })
+
+  it('--plan without --static says the certificate path is used', async () => {
+    const h = harness()
+    await main(['install-trust', '--app', 'vault', '--host', IP, '--plan'], h.deps, h.print)
+    expect(h.printed.join('\n')).not.toContain('static path')
+  })
+
+  it('without the flag a vault run keeps the shipped behaviour: the opener decides', async () => {
+    // The default opener with every flag off is the static path as it always was; no alias is added to a named host.
+    const h = harness({answers: sequence()})
+    const deps: CutoverDeps = {...h.deps, open: undefined, flags: NO_CERT_HOSTS, env: staticEnv}
+    expect(await installTrust('vault', 'vault.fro.bot', deps, h.print)).toBe(true)
+    expect(h.calls[0]?.argv.some(arg => arg.startsWith('HostKeyAlias='))).toBe(false)
   })
 })
 

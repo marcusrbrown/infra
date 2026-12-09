@@ -4,10 +4,14 @@ import {describe, expect, it} from 'bun:test'
 import {CERT_APPS, CERT_HOSTS, certHostEnabled, loginUserFor, statusHostTypeFor} from './cert-hosts'
 
 describe('CERT_HOSTS', () => {
-  // Unit 9 flips one host at a time, as part of that host's cutover. Until then nothing uses a certificate: a flag that
-  // is on before its host trusts the CA locks the status and operator commands out of that host.
-  it('ships every host off', () => {
-    for (const app of CERT_APPS) expect(CERT_HOSTS[app], `${app} must ship off`).toBe(false)
+  // Unit 9 flips one host at a time, as part of that host's cutover, so no test pins which flags ship on: that is the
+  // runbook's call, and tests start from every flag off (see `test-preload.ts`).
+  it('has a boolean for every host', () => {
+    for (const app of CERT_APPS) expect(typeof CERT_HOSTS[app], `${app} must be a boolean`).toBe('boolean')
+  })
+
+  it('starts every test with every host off, so the suite does not depend on which hosts have been cut over', () => {
+    for (const app of CERT_APPS) expect(CERT_HOSTS[app], `${app} must start off`).toBe(false)
   })
 
   it('has one flag for each host type the status scripts cover, and no other', () => {

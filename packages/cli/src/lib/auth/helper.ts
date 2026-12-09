@@ -156,6 +156,35 @@ export const bunSpawn: SpawnFn = async (argv, options) => {
   }
 }
 
+/**
+ * The marker a test run carries. The test preload (`src/test-preload.ts`) sets it to `1`, and a test child process
+ * inherits it. It is deliberately not `NODE_ENV`: a real CLI run with `NODE_ENV=test` in its environment is still a real
+ * CLI run and must reach the helper.
+ */
+export const UNDER_BUN_TEST_ENV = 'INFRA_UNDER_BUN_TEST'
+
+/**
+ * True when the process is a `bun test` run: the preload's marker is set, or the entry point is a test file (which holds
+ * even in a run that skipped the preload). Neither can be true of the real CLI.
+ */
+export function isBunTestRun(env: Record<string, string | undefined> = process.env, main: string = Bun.main): boolean {
+  return env[UNDER_BUN_TEST_ENV] === '1' || /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(main)
+}
+
+/**
+ * The fail-safe: the real helper binary must never run from a test, because on macOS it raises a Touch ID prompt and
+ * reads the operator's Keychain. A test supplies a fake `spawn`, or builds the `test` variant (whose overrides stand
+ * in for the verdict and a temporary keychain, and which refuses to run without them). Anything else throws.
+ */
+function assertHelperMayRun(realSpawn: boolean, variant: HelperVariant): void {
+  if (realSpawn && variant === 'production' && isBunTestRun()) {
+    throw new Error(
+      'The Touch ID helper is not run under bun test: it would prompt the operator and read the real Keychain. ' +
+        'Inject a fake session store, a fake `spawn`, or a test-variant helper.',
+    )
+  }
+}
+
 // ── Build ─────────────────────────────────────────────────────────────────────
 
 export type HelperVariant = 'production' | 'test'
@@ -369,6 +398,7 @@ export function createTouchIdHelper(options: TouchIdHelperOptions = {}): TouchId
     args: readonly string[],
     stdin?: string,
   ): Promise<{ok: true; stdout: string} | {ok: false; failure: HelperFailure}> {
+    assertHelperMayRun(spawn === bunSpawn, variant)
     const built = await ensureBuilt()
     if (!built.ok) return built
 

@@ -2,6 +2,7 @@ import type {DeployDeps} from './deploy'
 
 import {describe, expect, it} from 'bun:test'
 
+import {NO_CERT_HOSTS} from '../../lib/cert-hosts-fixture'
 import {RELEASE_INPUT_NAME, runStubDeploy, SENTINEL_NAME} from '../../lib/local-deploy-fixture'
 import {
   getLocalDeployCommand,
@@ -11,6 +12,14 @@ import {
   VAULT_LOCAL_DEPLOY_ENV,
   vaultDeployAction,
 } from './deploy'
+
+// Never the shipped flags, and never the real session: with the vault flag on, a default `openIdentity` would reach the
+// Touch ID helper. These tests pass whatever `CERT_HOSTS` says and with no preload.
+const STATIC_IDENTITY: NonNullable<DeployDeps['openIdentity']> = async () => ({
+  mode: 'static',
+  apply: env => env,
+  cleanup: () => undefined,
+})
 
 const ROOT = '/work/infra'
 const SCRIPT = `${ROOT}/apps/vault/src/deploy.ts`
@@ -38,6 +47,8 @@ function makeDeps(
     log: line => {
       lines.push(line)
     },
+    identityFlags: NO_CERT_HOSTS,
+    openIdentity: STATIC_IDENTITY,
     ...overrides,
   }
   return {deps, spawned, lines}

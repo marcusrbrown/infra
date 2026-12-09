@@ -6,11 +6,11 @@ An expired certificate is refused, but while a static key stays authorized, ssh 
 
 ## The tool
 
-Everything operator-side is `packages/cli/scripts/cert-cutover.ts`. It is not in the published CLI, so it is never an MCP tool. Run every command from the checkout (the repository root), with the repo `.env` kept out:
+Everything operator-side is `packages/cli/scripts/cert-cutover.ts`. It is not in the published CLI, so it is never an MCP tool. Run every command from the checkout (the repository root), with the repo `.env` kept out. `C` and `I` are shell functions, not variables, because zsh does not split an unquoted `$C` into words; the commands below call them as `C` and `I`, with no `$`. Define them in the shell you run the cutover from:
 
 ```sh
-C='bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts'
-I='bun --env-file=/dev/null packages/cli/src/cli.ts'   # the checkout's CLI, which carries the host flags and the pinned host keys
+C() { bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts "$@"; }
+I() { bun --env-file=/dev/null packages/cli/src/cli.ts "$@"; }   # the checkout's CLI, which carries the host flags and the pinned host keys
 A=umami   # gateway umami dashboard cliproxy broker traces vpn vault
 ```
 
@@ -20,7 +20,7 @@ Every command takes `--app $A`, takes `--host H` (default: the app's host variab
 
 | Command | Step | What it does |
 | --- | --- | --- |
-| `install-trust` | 1 | Fetches the CA public key from the store's public endpoint (`/v1/ssh/public_key`, no token) and runs the `ssh-ca-trust` script on the host twice. The second run must say UNCHANGED. Static keys stay authorized. |
+| `install-trust` | 1 | Fetches the CA public key from the store's public endpoint (`/v1/ssh/public_key`, no token) and runs the `ssh-ca-trust` script on the host twice. The second run must say UNCHANGED. Static keys stay authorized. `--static` forces the pinned static path (`ssh -F /dev/null`: the ssh-agent's keys and ssh's default identity files, no user ssh config; the repo's known_hosts, `StrictHostKeyChecking=yes`, and `HostKeyAlias=<the app's name>` when `--host` is an address) whatever the host's flag says; see [A host that does not trust the current CA](#a-host-that-does-not-trust-the-current-ca). |
 | `verify` | 2 | A certificate logs in as the host login user, and the host's own sshd journal shows that exact key logging in as `ED25519-CERT`. A status certificate runs only the status script, gets no pty and no forwarding, and `sshd -T` reports the status account's settings. Steps are paced under the host's `ufw limit 22/tcp`. |
 | `rotate-deploy-key [--supersede-pending]` | 3 | New ed25519 key in a 0700 temp directory. One locked host step writes a rotation marker (the new fingerprint and the host's time) and appends the public half to `authorized_keys` beside the old key; a login with the new key alone; a host check under the lock that the marker is still this rotation's and under 10 minutes old; `gh secret set <APP>_SSH_KEY --env <app>` with the private key on stdin (killed after 2 minutes or at the deadline); one more locked step that clears the marker only if it is still this rotation's. |
 | `keys list` | 5 | The login user's `authorized_keys` fingerprints. |
@@ -30,6 +30,17 @@ Every command takes `--app $A`, takes `--host H` (default: the app's host variab
 | `expired` | 5 | A certificate works, then, after its 5 minutes are up, is refused. |
 
 What the scripts send to the host, all of it: the `ssh-ca-trust` script on stdin to `sh -s` (`sudo -n sh -s` on the VPN box); `sh -c '<fixed script>'` for `keys list`, `keys retire` and the key append, with the keep fingerprints, the new public key or the new fingerprint on stdin; `echo INFRA_..._OK` for logins; `journalctl` for the sshd journal (`sudo -n` on the VPN box), read-only; `status`; the checks `verify-cert-ssh.ts` documents. No secret is in an argv. Every remote answer needs exit 0 and a recognised sentinel; anything else is a failure, never a pass.
+
+## A host that does not trust the current CA
+
+Once a host's flag is on, `install-trust` signs a certificate from the store, and a host that does not trust the store's current CA refuses it. Two cases:
+
+- **A replacement host** (the vault droplet in a restore) trusts no CA: the trust is on the host's own disk, and a deploy leaves an untrusted host alone.
+- **Every host after a CA rotation** trusts only the old CA.
+
+`C install-trust --app $A --host <ip-or-name> --static` installs trust over the static path whatever the flag says: `ssh -F /dev/null`, so no user ssh config is read and what is offered is the ssh-agent's keys (where the kit key is loaded) plus ssh's default identity files, never a certificate; the repo's `known_hosts`, `StrictHostKeyChecking=yes`, and `HostKeyAlias=<the app's name>` when `--host` is an address. It still fetches the CA public key from `https://vault.fro.bot/v1/ssh/public_key`, so the store must be unsealed and `vault.fro.bot` must lead to it (in a restore, through the ssh forward and the hosts entry). It prints that it used the static path, runs the script twice and passes only when the second run changes nothing. Only `install-trust` takes it, and only this script: the published CLI has no such option.
+
+Only the vault host keeps a static key on the workstation (the kit key). Every other host's static keys were retired at its step 5, so after a CA rotation reach it with its CI deploy (`I $A deploy`), whose reconcile writes the store's current key, then `C verify --app $A`. The old CA's certificates stop working on a host the moment it takes the new key: the file holds the current key alone, with no overlap. The step-by-step procedures are in [vault.md](vault.md) (Restore step 6, CA rotation step 3).
 
 ## What cannot lock you out
 
@@ -60,16 +71,16 @@ Record the date and result of each check in the table at the end.
 
 ### Step 0: before you start
 
-- `$I vault status` reports the store reachable and unsealed (the public key endpoint answers only while it is unsealed).
-- `$I login` and `$I auth status-token issue` are done.
-- The host works over its current access: `$I $A status`.
+- `I vault status` reports the store reachable and unsealed (the public key endpoint answers only while it is unsealed).
+- `I login` and `I auth status-token issue` are done.
+- The host works over its current access: `I $A status`.
 - A CI deploy has passed since the last change to this host.
 
 ### Step 1: install trust beside the existing keys
 
 ```sh
-$C install-trust --app $A --plan
-$C install-trust --app $A
+C install-trust --app $A --plan
+C install-trust --app $A
 ```
 
 Pass: `PASS the host trusts the CA, and a second run changes nothing.` The static keys still work.
@@ -77,8 +88,8 @@ Pass: `PASS the host trusts the CA, and a second run changes nothing.` The stati
 ### Step 2: verify, then flip the flag
 
 ```sh
-$C verify --app $A --plan
-$C verify --app $A
+C verify --app $A --plan
+C verify --app $A
 ```
 
 Pass: every step prints `PASS`. `verify` forces certificates for itself whatever the host's flag says. One step reads the host's sshd journal for an `ED25519-CERT` login of the exact key it signed: that line is the host's own record of how the login authenticated.
@@ -88,8 +99,8 @@ Then flip the flag in a PR: set the host's entry in `CERT_HOSTS` in `packages/cl
 ### Step 3: rotate the CI deploy key
 
 ```sh
-$C rotate-deploy-key --app $A --plan
-$C rotate-deploy-key --app $A
+C rotate-deploy-key --app $A --plan
+C rotate-deploy-key --app $A
 ```
 
 Pass: the host confirmed the new public key, a login with the new key alone worked, and `gh secret set` succeeded. The output ends with the new key's fingerprint; keep it for step 5. If `gh` fails or times out, GitHub may hold the new key or the old one, so do not rerun the command or retire anything: both keys are authorized and the rotation marker stays, which makes `keys retire` refuse. Follow the supersede procedure below (wait 15 minutes, `rotate-deploy-key --supersede-pending`, then `keys retire --keep` the key that run prints). The old key is not touched.
@@ -99,8 +110,9 @@ Pass: the host confirmed the new public key, a login with the new key alone work
 **A rotation that stops part way leaves the marker, and `keys retire` refuses until a fresh rotation settles it.** Nobody has to work out which key GitHub holds. The private key of a dead rotation is gone, and `gh secret set` may or may not have run, so the answer is not knowable from the host. Replace it with a rotation that sets the secret itself:
 
 1. Wait until the pending marker is more than 15 minutes old. `keys retire` and `rotate-deploy-key` both name the pending fingerprint; a run inside the window is refused with the seconds left. The wait is what makes this safe: after 15 minutes the interrupted rotation can no longer reach `gh secret set` (it checks its marker is under 10 minutes old, and `gh` is killed after 2).
-2. `$C rotate-deploy-key --app $A --supersede-pending --plan`, then without `--plan`. It replaces the marker with its own new fingerprint, appends its key, proves it, sets the secret and clears the marker. Both earlier keys (the old one and the interrupted rotation's) stay authorized. It prints `GitHub holds <new fingerprint>`: this run set it.
-3. `$C keys retire --app $A --keep SHA256:<the new fingerprint>`, plus the kit key on the vault host. That removes both unproven keys. Do not retire on the strength of a green CI run: it proves one key works, not which one GitHub holds.
+2. `C rotate-deploy-key --app $A --supersede-pending --plan`, then without `--plan`. It replaces the marker with its own new fingerprint, appends its key, proves it, sets the secret and clears the marker. Both earlier keys (the old one and the interrupted rotation's) stay authorized. It prints `GitHub holds <new fingerprint>`: this run set it.
+3. Run a CI deploy (`I $A deploy`, then approve the Environment) and wait for it to pass. Both unproven keys are still authorized, so this proves the secret this run set works before anything is removed.
+4. `C keys retire --app $A --keep SHA256:<the new fingerprint>`, plus the kit key on the vault host. That removes both unproven keys. Do not retire on the strength of a green CI run alone: it proves one key works, not which one GitHub holds; the fingerprint this run printed is the one GitHub holds.
 
 If a rotation that already looks finished reports FAIL at the end (its marker was superseded or cleared), treat it the same way: GitHub may hold its key or another one, so run `--supersede-pending` and retire only for the key that run prints.
 
@@ -108,30 +120,30 @@ A busy lock at any step means another retire or rotation is running: wait for it
 
 ### Step 4: prove both deploy paths
 
-- Local first: `$I $A deploy --local` (Touch ID). Pass: its log ends with `CA trust (<app>): UNCHANGED`, with the flag on.
+- Local first: `I $A deploy --local` (Touch ID). Pass: its log ends with `CA trust (<app>): UNCHANGED`, with the flag on.
 - The deploy prints one line first: `Operator certificate for this run: serial N, key ID ...`, with the exact `logins` command to run. Write N down. The serial is not secret.
-- Proof it authenticated with that certificate, from the host's own journal, right after it and inside 10 minutes: `$C logins --app $A --serial N`. Pass: a `certificate` login with that serial is listed and no `STATIC KEY` login. A CI deploy in the window would log in with a static key and fail the check, so run this before the next bullet.
-- Then CI: `$I $A deploy`, then approve the Environment in GitHub. Pass: the run is green and its log ends with `CA trust (<app>): UNCHANGED`.
+- Proof it authenticated with that certificate, from the host's own journal, right after it and inside 10 minutes: `C logins --app $A --serial N`. Pass: a `certificate` login with that serial is listed and no `STATIC KEY` login. A CI deploy in the window would log in with a static key and fail the check, so run this before the next bullet.
+- Then CI: `I $A deploy`, then approve the Environment in GitHub. Pass: the run is green and its log ends with `CA trust (<app>): UNCHANGED`.
 
 Do not go on until all three pass. They are the proof that the new key and the certificate path each work before the old key goes.
 
 ### Step 5: retire the static keys
 
 ```sh
-$C keys list --app $A
+C keys list --app $A
 ```
 
 Name what to keep by fingerprint: the new CI deploy key from step 3, and on the vault host also the kit key (`ssh-keygen -lf` the kit's public key). Everything else is dropped: the old CI key, the workstation's keys and the key the provider injected at create.
 
 ```sh
-$C keys retire --app $A --keep SHA256:<ci-key>             # vault: --keep SHA256:<ci-key>,SHA256:<kit-key>
-$C keys list --app $A                                       # exactly the keep set
+C keys retire --app $A --keep SHA256:<ci-key>             # vault: --keep SHA256:<ci-key>,SHA256:<kit-key>
+C keys list --app $A                                       # exactly the keep set
 ```
 
 Now, with the workstation copies of the keys still in place, prove the host refuses them:
 
 ```sh
-$C static-refused --app $A
+C static-refused --app $A
 ```
 
 Pass: `static-refused` offers the workstation's own ssh-agent, ssh config and default identity files (it prints what it offered), and the host answers `Permission denied (publickey)`. Load the keys you are about to delete into the agent first: an empty agent proves little, and the tool says when there is none. A login that succeeds fails the check, and so does any other answer, because the host may not have been reached.
@@ -139,7 +151,7 @@ Pass: `static-refused` offers the workstation's own ssh-agent, ssh config and de
 Only then delete the workstation copies of the dropped keys: the files under `~/.ssh`, and any agent or password-manager entries. Then:
 
 ```sh
-$C expired --app $A
+C expired --app $A
 ```
 
 Pass: a certificate logs in while valid and is refused about 5 minutes later, and ssh does not fall back to a workstation key. `expired` waits about 5 minutes.
@@ -152,7 +164,7 @@ Finish with one more CI deploy and one `--local` deploy.
 
 - Order: the CA must exist (`vault configure` ran) and the store must be unsealed. A deploy reads the key from the store it deploys, so `vault deploy` reconciles trust once the host has it.
 - Keep set at step 5: the new CI key and the kit key. The kit key is the break-glass path; do not retire it.
-- Recorded check, vault only: `$I auth reads <accessor>` finds a known read over an operator-certificate session, and the kit key still logs in (`ssh -i <kit key> root@<vault host> true` from the offline kit).
+- Recorded check, vault only: `I auth reads <accessor>` finds a known read over an operator-certificate session, and the kit key still logs in (`ssh -i <kit key> root@<vault host> true` from the offline kit).
 
 ### vpn
 

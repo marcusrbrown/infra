@@ -13,12 +13,22 @@
  * Running the build as a subprocess sidesteps this entirely.
  */
 
-import {existsSync, mkdirSync, rmSync, statSync} from 'node:fs'
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 import {afterAll, beforeAll, describe, expect, it} from 'bun:test'
 
-import {resolveHelperSourcePath} from '../src/lib/auth/helper'
+import {resolveHelperSourcePath, UNDER_BUN_TEST_ENV} from '../src/lib/auth/helper'
 
 // ── Paths ─────────────────────────────────────────────────────────────────────
 
@@ -92,17 +102,46 @@ describe('known_hosts asset', () => {
     }
   })
 
-  it('resolves the asset when the built CLI runs from a foreign working directory', async () => {
-    const foreignCwd = join(tmpdir(), `infra-cli-built-${Date.now()}`)
-    mkdirSync(foreignCwd, {recursive: true})
+  // The built CLI carries the shipped CERT_HOSTS, and a host whose flag is on never reads the pinned file until a session
+  // exists, so the shipped build proves nothing about the asset once a flag flips. The test therefore runs a copy of
+  // `dist/` whose flag literal is set all-false (the static path, which reads the pins first and then runs `ssh`), with a
+  // stub `ssh` that records its arguments. Nothing else in the bundle changes: the asset path, its hashed name and the
+  // resolver are the shipped ones. The copy sits beside `dist/` so the external dependencies still resolve and the
+  // walk-up from the bundle finds the same (absent) checkout layout as the real one.
+  it('resolves the packaged known_hosts asset when the built CLI runs from a foreign working directory', async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), 'infra-cli-built-'))
+    const staticDist = join(pkgDir, `dist-static-flags-${process.pid}`)
+    const home = join(sandbox, 'home')
+    const stubDir = join(sandbox, 'bin')
+    const sshLog = join(sandbox, 'ssh-argv.log')
+    const cwd = join(sandbox, 'elsewhere')
+    for (const dir of [home, stubDir, cwd]) mkdirSync(dir, {recursive: true})
 
     try {
-      const proc = Bun.spawn([process.execPath, join(distDir, 'cli.js'), 'gateway', 'status'], {
-        cwd: foreignCwd,
+      cpSync(distDir, staticDist, {recursive: true})
+      const bundlePath = join(staticDist, 'cli.js')
+      const bundle = readFileSync(bundlePath, 'utf8')
+      const literal = /var CERT_HOSTS = \{[^}]*\};/
+      expect(bundle.match(new RegExp(literal.source, 'g')), 'the bundle holds one CERT_HOSTS literal').toHaveLength(1)
+      const allOff = bundle.replace(literal, match => match.replaceAll(': true', ': false'))
+      expect(allOff).not.toMatch(/var CERT_HOSTS = \{[^}]*: true/)
+      writeFileSync(bundlePath, allOff)
+
+      // `ssh` as the static path runs it: record the arguments, then fail like an unreachable host.
+      const stub = join(stubDir, 'ssh')
+      writeFileSync(stub, `#!/bin/sh\nfor arg in "$@"; do printf '%s\\n' "$arg" >> '${sshLog}'; done\nexit 255\n`)
+      chmodSync(stub, 0o755)
+
+      const proc = Bun.spawn([process.execPath, bundlePath, 'gateway', 'status'], {
+        cwd,
+        // Minimal on purpose: no ambient credentials, tokens or agent. The marker keeps the Touch ID helper's fail-safe
+        // on in the child.
         env: {
-          ...process.env,
-          GATEWAY_HOST: 'localhost',
+          PATH: `${stubDir}:/usr/bin:/bin`,
+          HOME: home,
+          [UNDER_BUN_TEST_ENV]: '1',
           NO_COLOR: '1',
+          GATEWAY_HOST: 'localhost',
         },
         stdout: 'pipe',
         stderr: 'pipe',
@@ -112,14 +151,28 @@ describe('known_hosts asset', () => {
         new Response(proc.stderr).text(),
         proc.exited,
       ])
+      const output = `${stdout}\n${stderr}`
 
-      expect(`${stdout}\n${stderr}`).not.toContain(
+      expect(output).not.toContain(
         'Pinned SSH known_hosts file not found; reinstall @marcusrbrown/infra or run from the repo checkout',
       )
-      expect(`${stdout}\n${stderr}`).toContain('SSH command failed')
+      expect(output).toContain('SSH command failed')
       expect(exitCode).not.toBe(127)
+
+      // The evidence: ssh was handed the packaged asset, from inside the copy of dist/, with host keys enforced.
+      const argv = readFileSync(sshLog, 'utf8').split('\n')
+      expect(argv).toContain('StrictHostKeyChecking=yes')
+      const pinned = argv.find(arg => arg.startsWith('UserKnownHostsFile='))
+      expect(pinned, 'ssh was given a UserKnownHostsFile').toBeDefined()
+      const pinnedPath = (pinned ?? '').slice('UserKnownHostsFile='.length)
+      expect(pinnedPath.startsWith(`${staticDist}/known_hosts`)).toBe(true)
+      expect(existsSync(pinnedPath)).toBe(true)
+      const packaged = new Uint8Array(readFileSync(pinnedPath))
+      expect(packaged.length).toBeGreaterThan(0)
+      expect(packaged).toEqual(new Uint8Array(readFileSync(join(srcDir, 'resources', 'known_hosts'))))
     } finally {
-      rmSync(foreignCwd, {recursive: true, force: true})
+      rmSync(staticDist, {recursive: true, force: true})
+      rmSync(sandbox, {recursive: true, force: true})
     }
   }, 60_000)
 })

@@ -4,7 +4,7 @@ import {homedir} from 'node:os'
 
 import {resolveVaultOrigin} from '../../commands/vault/host'
 import {isPresenceRefusal, needsLogin} from '../auth/helper'
-import {sharedSessionStore} from '../auth/session-store'
+import {SESSION_CHANGED, sharedSessionStore} from '../auth/session-store'
 import {checkOrigin} from './origin'
 import {
   DEFAULT_CONSUMER,
@@ -198,10 +198,12 @@ const renewals = new WeakMap<SessionStore, {generation: number; renewal: Promise
 
 function renewOnce(
   store: SessionStore,
-  token: SessionToken,
+  session: {token: SessionToken; generation: number},
   renew: () => Promise<{renewal: Renewal; refused: boolean}>,
 ): Promise<Renewal> {
-  const generation = store.generation()
+  // The generation that issued this token, handed back with it by `release`. Never read from the store here: a `save` can
+  // finish between the release and this call, and the store's generation would then belong to the replacement.
+  const {token, generation} = session
   const earlier = renewals.get(store)
   if (earlier?.generation === generation) return earlier.renewal
   const renewal = renew().then(({renewal: result, refused}) => {
@@ -257,12 +259,17 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
       }
       return {ok: false, reason: 'helper', message: `${failure.message} Nothing was sent.`}
     }
+    // A `save`, `clear` or refusal can end the session between the release and here. Nothing has been sent yet, so a token
+    // that belongs to a past session is dropped now: not renewed, not used, and not filed under the new session's memo.
+    if (released.generation !== store.generation()) {
+      return {ok: false, reason: 'helper', message: `${SESSION_CHANGED.message} Nothing was sent.`}
+    }
     const bound = checkOrigin(released.origin, origin, {kind: 'session'})
     if (!bound.ok) return {ok: false, reason: 'origin-mismatch', message: bound.message}
     const renewal: Renewal =
       request.renew === false
         ? {state: 'skipped'}
-        : await renewOnce(store, released.token, () =>
+        : await renewOnce(store, released, () =>
             renewSession(
               createTransport({
                 origin,

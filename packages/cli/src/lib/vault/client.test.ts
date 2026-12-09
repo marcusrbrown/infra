@@ -1,8 +1,9 @@
+import type {SessionStore} from '../auth/session-store'
 import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
+import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 import {createSessionStore} from '../auth/session-store'
 import {
   FAKE_ORIGIN,
@@ -693,6 +694,82 @@ describe('openSession: one Touch ID prompt per process', () => {
     )
     await stored(opened).api('GET', 'kv/data/config/hosts')
     expect(session.invalidated).toEqual([SESSION_TOKEN_TEXT])
+  })
+
+  describe('a session that changes between the release and the renewal', () => {
+    const OLD = 'hvs.the-session-before-the-save'
+    const NEW = 'hvs.the-session-after-the-save'
+
+    /** A store that lets a `save` finish after `release` has answered and before `openSession` goes on: the gap. */
+    function savingInTheGap(real: SessionStore) {
+      const gap = {armed: false}
+      const store: SessionStore = {
+        ...real,
+        async release(request) {
+          const outcome = await real.release(request)
+          if (gap.armed) {
+            gap.armed = false
+            await real.save(sessionToken(NEW), FAKE_ORIGIN)
+          }
+          return outcome
+        },
+      }
+      return {store, gap}
+    }
+
+    it('sends nothing with the old token and fails session-changed; the next open renews the new token on its own', async () => {
+      const store = fakeStore({})
+      const {helper, releases} = fakeTouchIdHelper({
+        releases: [
+          {ok: true, token: fakeEnvelope(OLD)},
+          {ok: true, token: fakeEnvelope(NEW)},
+        ],
+      })
+      const {store: session, gap} = savingInTheGap(createSessionStore(helper))
+      const deps = {env, fetch: store.fetch, session, home, now: () => NOW}
+
+      // Warm: the first open prompts, renews and keeps the old token.
+      expect(stored(await openSession({tier: 'operator', command: 'a'}, deps)).token).toBe(OLD)
+      expect(store.renewals.map(call => call.token)).toEqual([OLD])
+
+      // A save completes after the kept session was handed back and before the open goes on.
+      gap.armed = true
+      const interrupted = await openSession({tier: 'operator', command: 'b'}, deps)
+      expect(interrupted.ok).toBe(false)
+      expect(!interrupted.ok && interrupted.reason).toBe('helper')
+      expect(!interrupted.ok && interrupted.message).toContain('Run the command again')
+      expect(!interrupted.ok && interrupted.message).toContain('Nothing was sent')
+      // Not one request, and no renewal, went out with the old token.
+      expect(store.calls).toEqual([])
+      expect(store.renewals.map(call => call.token)).toEqual([OLD])
+      expect(releases).toHaveLength(1)
+
+      // The next open prompts for the replacement and renews it, with nothing carried over from the old token.
+      const next = stored(await openSession({tier: 'operator', command: 'c'}, deps))
+      expect(next.token).toBe(NEW)
+      expect(next.renewal).toEqual({state: 'renewed', seconds: 3600})
+      expect(store.renewals.map(call => call.token)).toEqual([OLD, NEW])
+      expect(releases).toHaveLength(2)
+    })
+
+    it('does not file the new token under the old token renewal when the very first open is interrupted', async () => {
+      const store = fakeStore({})
+      const {helper} = fakeTouchIdHelper({
+        releases: [
+          {ok: true, token: fakeEnvelope(OLD)},
+          {ok: true, token: fakeEnvelope(NEW)},
+        ],
+      })
+      const {store: session, gap} = savingInTheGap(createSessionStore(helper))
+      const deps = {env, fetch: store.fetch, session, home, now: () => NOW}
+      gap.armed = true
+      const interrupted = await openSession({tier: 'operator', command: 'a'}, deps)
+      expect(!interrupted.ok && interrupted.reason).toBe('helper')
+      expect(store.renewals).toEqual([])
+      expect(store.calls).toEqual([])
+      stored(await openSession({tier: 'operator', command: 'b'}, deps))
+      expect(store.renewals.map(call => call.token)).toEqual([NEW])
+    })
   })
 
   describe('the renewal', () => {

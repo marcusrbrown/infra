@@ -146,7 +146,7 @@ describe('release', () => {
   it('returns the token only after the helper released it, and passes the reason', async () => {
     const {helper, calls} = fakeHelper()
     const outcome = await createSessionStore(helper).release({command: 'gateway deploy', target: 'gateway'})
-    expect(outcome).toEqual({ok: true, token: SESSION_TOKEN, origin: ORIGIN})
+    expect(outcome).toEqual({ok: true, token: SESSION_TOKEN, origin: ORIGIN, generation: 0})
     expect(calls).toEqual([{verb: 'release', arg: 'run infra gateway deploy on gateway'}])
   })
 
@@ -216,7 +216,7 @@ describe('release', () => {
     expect(calls.map(c => c.verb)).toEqual(['release'])
     expect(calls[0]?.arg).toBe('run infra a on x')
     expect(second).toEqual(first)
-    expect(second).toEqual({ok: true, token: SESSION_TOKEN, origin: ORIGIN})
+    expect(second).toEqual({ok: true, token: SESSION_TOKEN, origin: ORIGIN, generation: 0})
   })
 
   it('shares one prompt between releases that start together', async () => {
@@ -404,10 +404,43 @@ describe('release', () => {
         const pending = store.release({command: 'a'})
         await change(store)
         answer(0, {ok: true, token: ENVELOPE})
-        expect(await pending).toEqual({ok: true, token: SESSION_TOKEN, origin: ORIGIN})
-        expect(await store.release({command: 'a'})).toEqual({ok: true, token: SESSION_TOKEN, origin: ORIGIN})
+        expect(await pending).toEqual({ok: true, token: SESSION_TOKEN, origin: ORIGIN, generation: 0})
+        expect(await store.release({command: 'a'})).toEqual({
+          ok: true,
+          token: SESSION_TOKEN,
+          origin: ORIGIN,
+          generation: 0,
+        })
       },
     )
+  })
+
+  describe('the generation a release carries', () => {
+    it('is the generation that issued the token, for the prompt and for every later release of it', async () => {
+      const {helper} = fakeHelper()
+      const store = createSessionStore(helper)
+      const first = await store.release({command: 'a'})
+      const again = await store.release({command: 'a'})
+      expect(first.ok && first.generation).toBe(store.generation())
+      expect(again.ok && again.generation).toBe(store.generation())
+    })
+
+    it('moves with the session: a release after a clear carries the newer generation', async () => {
+      const {helper} = fakeHelper()
+      const store = createSessionStore(helper)
+      const before = await store.release({command: 'a'})
+      await store.clear()
+      const after = await store.release({command: 'a'})
+      expect(before.ok && after.ok && after.generation).toBe(before.ok ? before.generation + 1 : -1)
+    })
+
+    it('is the one the release started under, so a caller can see the session has since changed', async () => {
+      const {helper} = fakeHelper()
+      const store = createSessionStore(helper)
+      const kept = await store.release({command: 'a'})
+      await store.save(SESSION_TOKEN, ORIGIN)
+      expect(kept.ok && kept.generation !== store.generation()).toBe(true)
+    })
   })
 
   describe('generation', () => {
@@ -480,6 +513,7 @@ describe('save and clear', () => {
       ok: true,
       token: SESSION_TOKEN,
       origin: ORIGIN,
+      generation: 0,
     })
   })
 

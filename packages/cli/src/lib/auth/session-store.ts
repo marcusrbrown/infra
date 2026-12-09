@@ -103,14 +103,20 @@ function parseEnvelope(raw: string): {token: SessionToken; origin: string} | und
   return token === undefined ? undefined : {token, origin: parsed.data.origin}
 }
 
-const CHANGED: HelperFailure = {
+/** What a caller is told when the session it was handed ended before it could use it. */
+export const SESSION_CHANGED: HelperFailure = {
   kind: 'session-changed',
   message:
     'The operator session was replaced or cleared while Touch ID was pending, so the session it released was not used. Run the command again.',
 }
 
+/**
+ * `generation` is the store's generation when the session the token belongs to was released. A caller compares it with
+ * `generation()` before it sends anything: if they differ, a `save`, `clear` or refusal ended that session between the
+ * release and now, and the token is not to be used.
+ */
 export type SessionReleaseOutcome =
-  {ok: true; token: SessionToken; origin: string} | {ok: false; failure: HelperFailure}
+  {ok: true; token: SessionToken; origin: string; generation: number} | {ok: false; failure: HelperFailure}
 
 export interface SessionStore {
   /**
@@ -145,7 +151,7 @@ export interface SessionStore {
 export function createSessionStore(helper: TouchIdHelper = createTouchIdHelper()): SessionStore {
   // The one session this store has released, or the release in flight. Lives and dies with the store: the next process
   // builds its own and starts empty.
-  let kept: {token: SessionToken; origin: string} | undefined
+  let kept: {token: SessionToken; origin: string; generation: number} | undefined
   let pending: Promise<SessionReleaseOutcome> | undefined
   // Advances every time the session in the Keychain or in `kept` ends, so a release that was already running can tell
   // that what it reads is no longer the session. It detaches `pending` too: later callers start their own release.
@@ -186,9 +192,9 @@ export function createSessionStore(helper: TouchIdHelper = createTouchIdHelper()
         // The session it read was cleared or replaced while Touch ID was pending. It is neither kept nor handed to the
         // callers that were waiting on it: the token may already be revoked (a logout) or superseded (a login), and a
         // caller that used it would send a dead or unintended credential. They are told to run again, which prompts.
-        if (generation !== started) return {ok: false, failure: CHANGED}
-        kept = session
-        return {ok: true, ...session}
+        if (generation !== started) return {ok: false, failure: SESSION_CHANGED}
+        kept = {...session, generation: started}
+        return {ok: true, ...kept}
       })()
       pending = attempt
       try {

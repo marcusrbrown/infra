@@ -128,7 +128,9 @@ export function fakeSessionStore(options: FakeSessionOptions = {}) {
       calls.push('release')
       reasons.push(`${request.command}${request.target === undefined ? '' : ` on ${request.target}`}`)
       const outcome = options.release ?? {ok: true as const, token: sessionToken()}
-      return outcome.ok ? {ok: true as const, token: outcome.token, origin: outcome.origin ?? FAKE_ORIGIN} : outcome
+      return outcome.ok
+        ? {ok: true as const, token: outcome.token, origin: outcome.origin ?? FAKE_ORIGIN, generation}
+        : outcome
     },
     async confirm(request) {
       calls.push('confirm')

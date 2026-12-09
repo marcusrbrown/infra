@@ -1,4 +1,4 @@
-import type {SessionStore} from '../auth/session-store'
+import type {SessionStore, SessionToken} from '../auth/session-store'
 
 import {homedir} from 'node:os'
 
@@ -167,26 +167,52 @@ const STATUS_TOKEN_GUIDANCE =
 
 /**
  * Slides the session: the first release of a token in a process is followed by `auth/token/renew-self`, which resets the
- * token's remaining lifetime to its TTL, capped by its maximum (8 hours from login). Later sessions in the same process
- * reuse that result (`renewals`), so a command that opens several sessions renews once: a second renewal moments later
- * would slide nothing. Renewal keeps the token string, so the Keychain item is not rewritten. It is best effort by
- * design: a refused or unreachable renewal never stops the command, because a token that is still valid works as it is,
- * and one that has expired is refused by the command's own request, with `infra login` guidance. Renewing on every
- * first release (not only below half the TTL) costs no lookup request and has no threshold to tune.
+ * token's remaining lifetime to its TTL, capped by its maximum (8 hours from login). Renewal keeps the token string, so
+ * the Keychain item is not rewritten. It is best effort by design: a refused or unreachable renewal never stops the
+ * command, because a token that is still valid works as it is, and one that has expired is refused by the command's own
+ * request, with `infra login` guidance. Renewing on every first release (not only below half the TTL) costs no lookup
+ * request and has no threshold to tune. `refused` is a 403 from renew-self itself: the store no longer accepts the token.
  */
-async function renewSession(transport: Transport, token: string): Promise<Renewal> {
+async function renewSession(transport: Transport, token: string): Promise<{renewal: Renewal; refused: boolean}> {
   const reply = await transport('POST', 'auth/token/renew-self', {token})
-  if (reply.kind !== 'reply' || reply.status !== 200) return {state: 'failed'}
+  if (reply.kind !== 'reply' || reply.status !== 200) {
+    return {renewal: {state: 'failed'}, refused: reply.kind === 'reply' && reply.status === 403}
+  }
   const seconds = (reply.body as {auth?: {lease_duration?: unknown}} | null)?.auth?.lease_duration
-  return typeof seconds === 'number' && seconds > 0 ? {state: 'renewed', seconds} : {state: 'failed'}
+  return {
+    renewal: typeof seconds === 'number' && seconds > 0 ? {state: 'renewed', seconds} : {state: 'failed'},
+    refused: false,
+  }
 }
 
 /**
- * The renewal each store's kept token already had in this process. Keyed by the store object, so a store built for one
- * test or one process never shares it, and by the token, so a session that replaced the kept one renews again. Memory
- * only, like the session it describes.
+ * The renewal of each store's kept session, for the generation of the store that renewed it. Only a success stays: a
+ * failure (a 5xx, an unreachable store, a refusal) is handed to the opens that were already waiting on it and then
+ * dropped, so the next open tries again with no new prompt. A run of several sessions in one command renews once, because
+ * a second renewal moments later would slide nothing. The entry holds a number and a result, never the token: when the
+ * store's generation moves (logout, `clear`, a new `save`, a refused token) the entry no longer matches and is replaced,
+ * so a later release of the same token string cannot reuse it. Keyed by the store object, so a store built for one test
+ * or one process never shares it. Memory only, like the session it describes.
  */
-const renewals = new WeakMap<SessionStore, {token: string; renewal: Renewal}>()
+const renewals = new WeakMap<SessionStore, {generation: number; renewal: Promise<Renewal>}>()
+
+function renewOnce(
+  store: SessionStore,
+  token: SessionToken,
+  renew: () => Promise<{renewal: Renewal; refused: boolean}>,
+): Promise<Renewal> {
+  const generation = store.generation()
+  const earlier = renewals.get(store)
+  if (earlier?.generation === generation) return earlier.renewal
+  const renewal = renew().then(({renewal: result, refused}) => {
+    // The store says this token is dead: end the kept session, as a 403 on the command's own request does.
+    if (refused) store.invalidate(token)
+    if (result.state !== 'renewed' && renewals.get(store)?.renewal === renewal) renewals.delete(store)
+    return result
+  })
+  renewals.set(store, {generation, renewal})
+  return renewal
+}
 
 /**
  * The vault this run would talk to: `VAULT_HOST` resolved to an origin, `undefined` when it does not resolve (the session
@@ -233,21 +259,19 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
     }
     const bound = checkOrigin(released.origin, origin, {kind: 'session'})
     if (!bound.ok) return {ok: false, reason: 'origin-mismatch', message: bound.message}
-    const earlier = renewals.get(store)
     const renewal: Renewal =
       request.renew === false
         ? {state: 'skipped'}
-        : earlier?.token === released.token
-          ? earlier.renewal
-          : await renewSession(
+        : await renewOnce(store, released.token, () =>
+            renewSession(
               createTransport({
                 origin,
                 fetch: deps.fetch,
                 timeoutMs: Math.min(deps.timeoutMs ?? RENEW_TIMEOUT_MS, RENEW_TIMEOUT_MS),
               }),
               released.token,
-            )
-    if (request.renew !== false) renewals.set(store, {token: released.token, renewal})
+            ),
+          )
     const warning =
       renewal.state === 'renewed' && renewal.seconds <= NEARLY_OVER_SECONDS
         ? `The operator session ends in about ${Math.max(1, Math.round(renewal.seconds / 60))} minutes: it has reached its maximum lifetime and cannot be extended. Run \`infra login\` again.`
@@ -265,7 +289,6 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
           const reply = await bind(released.token)(method, path, body)
           if (reply.kind === 'reply' && reply.status === 403) {
             store.invalidate(released.token)
-            renewals.delete(store)
           }
           return reply
         },

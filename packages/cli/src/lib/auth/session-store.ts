@@ -103,6 +103,12 @@ function parseEnvelope(raw: string): {token: SessionToken; origin: string} | und
   return token === undefined ? undefined : {token, origin: parsed.data.origin}
 }
 
+const CHANGED: HelperFailure = {
+  kind: 'session-changed',
+  message:
+    'The operator session was replaced or cleared while Touch ID was pending, so the session it released was not used. Run the command again.',
+}
+
 export type SessionReleaseOutcome =
   {ok: true; token: SessionToken; origin: string} | {ok: false; failure: HelperFailure}
 
@@ -124,6 +130,12 @@ export interface SessionStore {
    * Touch ID again. It never prompts by itself, and another token leaves the kept session alone.
    */
   invalidate: (token: SessionToken) => void
+  /**
+   * Names the session in this store's memory. It advances when a kept session ends (`invalidate` of its token) and when
+   * a `save` or `clear` succeeds, and never otherwise. Whatever a caller remembers about a session (the client's
+   * renewal) is good only for the generation it saw, so it needs no copy of the token to know it is stale.
+   */
+  generation: () => number
   /** Touch ID only. Releases nothing. */
   confirm: (request: PresenceRequest) => Promise<ConfirmOutcome>
   /** Deletes this helper build's stored session. Safe to repeat. */
@@ -135,9 +147,14 @@ export function createSessionStore(helper: TouchIdHelper = createTouchIdHelper()
   // builds its own and starts empty.
   let kept: {token: SessionToken; origin: string} | undefined
   let pending: Promise<SessionReleaseOutcome> | undefined
+  // Advances every time the session in the Keychain or in `kept` ends, so a release that was already running can tell
+  // that what it reads is no longer the session. It detaches `pending` too: later callers start their own release.
+  let generation = 0
 
-  const forget = (): void => {
+  const end = (): void => {
+    generation += 1
     kept = undefined
+    pending = undefined
   }
 
   return {
@@ -151,7 +168,7 @@ export function createSessionStore(helper: TouchIdHelper = createTouchIdHelper()
       }
       const stored = await helper.store(envelope)
       // The Keychain item is now another session. A failed write leaves the old item, and the kept copy with it.
-      if (stored.ok) forget()
+      if (stored.ok) end()
       return stored
     },
     async release(request) {
@@ -159,12 +176,17 @@ export function createSessionStore(helper: TouchIdHelper = createTouchIdHelper()
       const reason = presenceReason(request)
       if (kept !== undefined) return {ok: true, ...kept}
       if (pending !== undefined) return pending
+      const started = generation
       const attempt = (async (): Promise<SessionReleaseOutcome> => {
         const outcome = await helper.release(reason)
         if (!outcome.ok) return outcome
         // Never echo what came back.
         const session = parseEnvelope(outcome.token)
         if (session === undefined) return {ok: false, failure: UNUSABLE}
+        // The session it read was cleared or replaced while Touch ID was pending. It is neither kept nor handed to the
+        // callers that were waiting on it: the token may already be revoked (a logout) or superseded (a login), and a
+        // caller that used it would send a dead or unintended credential. They are told to run again, which prompts.
+        if (generation !== started) return {ok: false, failure: CHANGED}
         kept = session
         return {ok: true, ...session}
       })()
@@ -176,14 +198,15 @@ export function createSessionStore(helper: TouchIdHelper = createTouchIdHelper()
       }
     },
     invalidate(token) {
-      if (kept?.token === token) forget()
+      if (kept?.token === token) end()
     },
+    generation: () => generation,
     async confirm(request) {
       return helper.confirm(presenceReason(request))
     },
     async clear() {
       const cleared = await helper.clear()
-      if (cleared.ok) forget()
+      if (cleared.ok) end()
       return cleared
     },
   }
@@ -200,4 +223,12 @@ let shared: SessionStore | undefined
 export function sharedSessionStore(): SessionStore {
   shared ??= createSessionStore()
   return shared
+}
+
+/**
+ * For tests: drops the shared store, and with it the session it kept. Given a helper, the shared store is built over it,
+ * so a test can run the default wiring over a fake `spawn` at the helper's process boundary. Nothing in the CLI calls it.
+ */
+export function resetSharedSessionStore(helper?: TouchIdHelper): void {
+  shared = helper === undefined ? undefined : createSessionStore(helper)
 }

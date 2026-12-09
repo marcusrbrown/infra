@@ -112,6 +112,7 @@ export function fakeSessionStore(options: FakeSessionOptions = {}) {
   const savedOrigins: string[] = []
   const reasons: string[] = []
   const invalidated: string[] = []
+  let generation = 0
   const store: SessionStore = {
     async save(token, origin) {
       calls.push('save')
@@ -119,6 +120,7 @@ export function fakeSessionStore(options: FakeSessionOptions = {}) {
       if (outcome.ok) {
         saved.push(token)
         savedOrigins.push(origin)
+        generation += 1
       }
       return outcome
     },
@@ -135,10 +137,14 @@ export function fakeSessionStore(options: FakeSessionOptions = {}) {
     },
     invalidate(token) {
       invalidated.push(token)
+      generation += 1
     },
+    generation: () => generation,
     async clear() {
       calls.push('clear')
-      return options.clear ?? {ok: true as const}
+      const outcome = options.clear ?? {ok: true as const}
+      if (outcome.ok) generation += 1
+      return outcome
     },
   }
   return {store, calls, saved, savedOrigins, reasons, invalidated}

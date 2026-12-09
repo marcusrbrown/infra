@@ -18,7 +18,8 @@ import {join, resolve} from 'node:path'
 
 /**
  * Why a verb did not do its job. The first group are the helper's own refusals and each maps to one exit code. The
- * second group never reached the helper or left it in an unexpected state.
+ * second group never reached the helper or left it in an unexpected state. `session-changed` is the session store's own:
+ * a release that finished after the session it released was cleared or replaced.
  */
 export type HelperFailureKind =
   | 'denied'
@@ -29,6 +30,7 @@ export type HelperFailureKind =
   | 'no-session'
   | 'not-trusted'
   | 'session-unusable'
+  | 'session-changed'
   | 'keychain-error'
   | 'usage'
   | 'helper-error'
@@ -101,6 +103,8 @@ const KIND_MESSAGE: Readonly<Record<HelperFailureKind, string>> = {
   'not-trusted': 'The stored session belongs to another build of the Touch ID helper. Run `infra login`.',
   'session-unusable':
     'The stored session is not in the format this CLI reads (it predates recorded origins, or it is damaged), so it was not used. Run `infra login`.',
+  'session-changed':
+    'The operator session was replaced or cleared while Touch ID was pending, so the session it released was not used. Run the command again.',
   'keychain-error': 'The Keychain refused the request.',
   usage: 'The Touch ID helper rejected its arguments.',
   'helper-error': 'The Touch ID helper failed.',

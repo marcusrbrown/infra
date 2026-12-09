@@ -694,4 +694,118 @@ describe('openSession: one Touch ID prompt per process', () => {
     await stored(opened).api('GET', 'kv/data/config/hosts')
     expect(session.invalidated).toEqual([SESSION_TOKEN_TEXT])
   })
+
+  describe('the renewal', () => {
+    const renewed = (seconds = 3600) => ({status: 200, body: {auth: {lease_duration: seconds, renewable: true}}})
+
+    it.each([
+      ['a 503', () => ({status: 503})],
+      ['an unreachable store', null],
+    ] as const)('is tried again by a later open after %s, with no new prompt', async (_name, failure) => {
+      const store = fakeStore({})
+      let attempts = 0
+      const fetch: typeof store.fetch = async (url, init) => {
+        attempts += 1
+        if (attempts > 1) return store.fetch(url, init)
+        if (failure === null) throw new Error('connection refused')
+        return new Response(null, {status: failure().status})
+      }
+      const {helper, releases} = fakeTouchIdHelper()
+      const session = createSessionStore(helper)
+      const openWith = () => openSession({tier: 'operator', command: 'a'}, {env, fetch, session, home, now: () => NOW})
+      expect(stored(await openWith()).renewal).toEqual({state: 'failed'})
+      expect(stored(await openWith()).renewal).toEqual({state: 'renewed', seconds: 3600})
+      // Once it has worked, it is not asked again.
+      expect(stored(await openWith()).renewal).toEqual({state: 'renewed', seconds: 3600})
+      expect(attempts).toBe(2)
+      expect(releases).toHaveLength(1)
+    })
+
+    it('is asked once when opens run together', async () => {
+      const store = fakeStore({'POST auth/token/renew-self': renewed()})
+      const {helper, releases} = fakeTouchIdHelper()
+      const session = createSessionStore(helper)
+      const outcomes = await Promise.all([open(store, session, 'a'), open(store, session, 'b')])
+      expect(outcomes.map(outcome => stored(outcome).renewal)).toEqual([
+        {state: 'renewed', seconds: 3600},
+        {state: 'renewed', seconds: 3600},
+      ])
+      expect(store.renewals).toHaveLength(1)
+      expect(releases).toHaveLength(1)
+    })
+
+    it('gives a failure to opens that were waiting on it, and the next open tries again', async () => {
+      const store = fakeStore({'POST auth/token/renew-self': {status: 503}})
+      const {helper} = fakeTouchIdHelper()
+      const session = createSessionStore(helper)
+      const outcomes = await Promise.all([open(store, session, 'a'), open(store, session, 'b')])
+      expect(outcomes.map(outcome => stored(outcome).renewal)).toEqual([{state: 'failed'}, {state: 'failed'}])
+      expect(store.renewals).toHaveLength(1)
+      await open(store, session, 'c')
+      expect(store.renewals).toHaveLength(2)
+    })
+
+    it('drops the kept session when the renewal itself gets a 403, so the next open prompts again', async () => {
+      const store = fakeStore({'POST auth/token/renew-self': {status: 403, body: {errors: ['permission denied']}}})
+      const {helper, releases} = fakeTouchIdHelper()
+      const session = createSessionStore(helper)
+      const first = stored(await open(store, session))
+      // The command still gets its own answer from the store, which is what reports the expired session.
+      expect(first.renewal).toEqual({state: 'failed'})
+      expect(releases).toHaveLength(1)
+      stored(await open(store, session))
+      expect(releases).toHaveLength(2)
+      expect(store.renewals).toHaveLength(2)
+    })
+
+    it('tells the store which token a 403 from the renewal refused', async () => {
+      const store = fakeStore({'POST auth/token/renew-self': {status: 403}})
+      const session = fakeSessionStore()
+      await openSession(
+        {tier: 'operator', command: 'a'},
+        {env, fetch: store.fetch, session: session.store, home, now: () => NOW},
+      )
+      expect(session.invalidated).toEqual([SESSION_TOKEN_TEXT])
+    })
+
+    it('does not carry over to a new session of the same token: after a clear the next open renews again', async () => {
+      const store = fakeStore({'POST auth/token/renew-self': renewed()})
+      const {helper, releases} = fakeTouchIdHelper()
+      const session = createSessionStore(helper)
+      await open(store, session)
+      await open(store, session)
+      expect(store.renewals).toHaveLength(1)
+      // The logout path: the Keychain item is cleared, and the same token string could come back (a restore, a fake).
+      await session.clear()
+      stored(await open(store, session))
+      expect(releases).toHaveLength(2)
+      expect(store.renewals).toHaveLength(2)
+    })
+
+    it('does not carry over after a save of a new session either', async () => {
+      const store = fakeStore({'POST auth/token/renew-self': renewed()})
+      const {helper, releases} = fakeTouchIdHelper()
+      const session = createSessionStore(helper)
+      await open(store, session)
+      await session.save(sessionToken(), FAKE_ORIGIN)
+      await open(store, session)
+      expect(releases).toHaveLength(2)
+      expect(store.renewals).toHaveLength(2)
+    })
+
+    it('renews a session that was kept after a request with renewal off', async () => {
+      const store = fakeStore({'POST auth/token/renew-self': renewed()})
+      const {helper} = fakeTouchIdHelper()
+      const session = createSessionStore(helper)
+      const env2 = {env, fetch: store.fetch, session, home, now: () => NOW}
+      expect(stored(await openSession({tier: 'operator', command: 'a', renew: false}, env2)).renewal).toEqual({
+        state: 'skipped',
+      })
+      expect(stored(await openSession({tier: 'operator', command: 'a'}, env2)).renewal).toEqual({
+        state: 'renewed',
+        seconds: 3600,
+      })
+      expect(store.renewals).toHaveLength(1)
+    })
+  })
 })

@@ -117,6 +117,31 @@ describe('presenceReason', () => {
   })
 })
 
+/** A helper whose releases wait until the test resolves them, so a clear or a save can finish in between. */
+function deferredHelper(storeReply: ConfirmOutcome = {ok: true}, clearReply: ConfirmOutcome = {ok: true}) {
+  const waiting: ((outcome: ReleaseOutcome) => void)[] = []
+  const reasons: string[] = []
+  const helper: TouchIdHelper = {
+    async ensureBuilt() {
+      return {ok: true, path: '/fake/helper', built: false}
+    },
+    async store() {
+      return storeReply
+    },
+    release(reason) {
+      reasons.push(reason)
+      return new Promise<ReleaseOutcome>(resolve => waiting.push(resolve))
+    },
+    async confirm() {
+      return {ok: true}
+    },
+    async clear() {
+      return clearReply
+    },
+  }
+  return {helper, reasons, answer: (index: number, outcome: ReleaseOutcome) => waiting[index]?.(outcome)}
+}
+
 describe('release', () => {
   it('returns the token only after the helper released it, and passes the reason', async () => {
     const {helper, calls} = fakeHelper()
@@ -295,6 +320,120 @@ describe('release', () => {
     expect(JSON.stringify(process.env)).toBe(before)
     const source = readFileSync(join(import.meta.dir, 'session-store.ts'), 'utf8')
     expect(source).not.toMatch(/node:fs|node:os|Bun\.(write|file)|writeFile|appendFile|process\.env|\.env\b/)
+  })
+
+  describe('a release still running when the session changes', () => {
+    const NEW_TOKEN = 'hvs.the-session-after-the-change'
+    const NEW_ENVELOPE = `{"v":1,"origin":"${ORIGIN}","token":"${NEW_TOKEN}"}`
+
+    const changes = {
+      clear: (store: ReturnType<typeof createSessionStore>) => store.clear(),
+      save: (store: ReturnType<typeof createSessionStore>) => store.save(mustParse(NEW_TOKEN), ORIGIN),
+    }
+
+    it.each(['clear', 'save'] as const)(
+      'does not bring back the old session after a %s: the late release fails and the next one prompts again',
+      async change => {
+        const {helper, reasons, answer} = deferredHelper()
+        const store = createSessionStore(helper)
+        const late = store.release({command: 'a'})
+        await changes[change](store)
+        answer(0, {ok: true, token: ENVELOPE})
+        const outcome = await late
+        // The late caller is refused, not handed a token for a session that was cleared or replaced.
+        expect(outcome.ok).toBe(false)
+        expect(!outcome.ok && outcome.failure.kind).toBe('session-changed')
+        expect(JSON.stringify(outcome)).not.toContain(RAW_TOKEN)
+        const next = store.release({command: 'a'})
+        answer(1, {ok: true, token: NEW_ENVELOPE})
+        expect(await next).toMatchObject({ok: true, token: NEW_TOKEN})
+        expect(reasons).toHaveLength(2)
+        // The new session is the one kept.
+        expect(await store.release({command: 'a'})).toMatchObject({ok: true, token: NEW_TOKEN})
+        expect(reasons).toHaveLength(2)
+      },
+    )
+
+    it.each(['clear', 'save'] as const)(
+      'does not let a release that starts after a %s join the one in flight',
+      async change => {
+        const {helper, reasons, answer} = deferredHelper()
+        const store = createSessionStore(helper)
+        const late = store.release({command: 'a'})
+        await changes[change](store)
+        const fresh = store.release({command: 'a'})
+        expect(reasons).toHaveLength(2)
+        answer(0, {ok: true, token: ENVELOPE})
+        answer(1, {ok: true, token: NEW_ENVELOPE})
+        expect((await late).ok).toBe(false)
+        expect(await fresh).toMatchObject({ok: true, token: NEW_TOKEN})
+        expect(await store.release({command: 'a'})).toMatchObject({ok: true, token: NEW_TOKEN})
+      },
+    )
+
+    it('refuses every caller that had joined the release in flight, after one prompt', async () => {
+      const {helper, reasons, answer} = deferredHelper()
+      const store = createSessionStore(helper)
+      const both = [store.release({command: 'a'}), store.release({command: 'b'})]
+      await store.clear()
+      answer(0, {ok: true, token: ENVELOPE})
+      const outcomes = await Promise.all(both)
+      expect(reasons).toHaveLength(1)
+      expect(outcomes.map(outcome => !outcome.ok && outcome.failure.kind)).toEqual([
+        'session-changed',
+        'session-changed',
+      ])
+    })
+
+    it.each([
+      ['a clear', (store: ReturnType<typeof createSessionStore>) => store.clear(), refusal('keychain-error'), 'clear'],
+      [
+        'a save',
+        (store: ReturnType<typeof createSessionStore>) => store.save(SESSION_TOKEN, ORIGIN),
+        refusal('keychain-error'),
+        'store',
+      ],
+    ] as const)(
+      'keeps the release when %s fails: the Keychain item is as it was',
+      async (_name, change, reply, verb) => {
+        const {helper, answer} = deferredHelper(
+          verb === 'store' ? reply : {ok: true},
+          verb === 'clear' ? reply : {ok: true},
+        )
+        const store = createSessionStore(helper)
+        const pending = store.release({command: 'a'})
+        await change(store)
+        answer(0, {ok: true, token: ENVELOPE})
+        expect(await pending).toEqual({ok: true, token: SESSION_TOKEN, origin: ORIGIN})
+        expect(await store.release({command: 'a'})).toEqual({ok: true, token: SESSION_TOKEN, origin: ORIGIN})
+      },
+    )
+  })
+
+  describe('generation', () => {
+    it('advances when the kept session ends and only then', async () => {
+      const {helper} = fakeHelper()
+      const store = createSessionStore(helper)
+      const start = store.generation()
+      await store.release({command: 'a'})
+      expect(store.generation()).toBe(start)
+      store.invalidate(mustParse('hvs.some-other-token'))
+      expect(store.generation()).toBe(start)
+      store.invalidate(SESSION_TOKEN)
+      expect(store.generation()).toBe(start + 1)
+      await store.save(SESSION_TOKEN, ORIGIN)
+      expect(store.generation()).toBe(start + 2)
+      await store.clear()
+      expect(store.generation()).toBe(start + 3)
+    })
+
+    it('does not advance when a save or a clear fails', async () => {
+      const {helper} = fakeHelper({store: refusal('keychain-error')})
+      const store = createSessionStore(helper)
+      const start = store.generation()
+      await store.save(SESSION_TOKEN, ORIGIN)
+      expect(store.generation()).toBe(start)
+    })
   })
 
   it('hands out one shared store for the process', () => {

@@ -3,10 +3,13 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
+import {createSessionStore} from '../auth/session-store'
 import {
   FAKE_ORIGIN,
+  fakeEnvelope,
   fakeSessionStore,
   fakeStore,
+  fakeTouchIdHelper,
   forbiddenFetch,
   refusal,
   SESSION_TOKEN_TEXT,
@@ -578,5 +581,117 @@ describe('describeReply', () => {
     const text = describeReply({kind: 'reply', status: 500, body: {errors: ['secret-looking-text']}}, 'operator', 'x')
     expect(text).toContain('HTTP 500')
     expect(text).not.toContain('secret-looking-text')
+  })
+})
+
+describe('openSession: one Touch ID prompt per process', () => {
+  const env = {VAULT_HOST: 'vault.example.test'}
+  const open = (store: ReturnType<typeof fakeStore>, session: ReturnType<typeof createSessionStore>, command = 'a') =>
+    openSession({tier: 'operator', command}, {env, fetch: store.fetch, session, home, now: () => NOW})
+  const stored = (outcome: Awaited<ReturnType<typeof open>>) => {
+    if (!outcome.ok || outcome.session.kind !== 'store') throw new Error('expected a store session')
+    return outcome.session
+  }
+
+  it('prompts once for several sessions in one process, and renews the session once', async () => {
+    const store = fakeStore({
+      'POST auth/token/renew-self': {status: 200, body: {auth: {lease_duration: 240, renewable: true}}},
+    })
+    const {helper, releases} = fakeTouchIdHelper()
+    const session = createSessionStore(helper)
+    const opened = [
+      stored(await open(store, session, 'cert-cutover a')),
+      stored(await open(store, session, 'cert-cutover b')),
+      stored(await open(store, session, 'cert-cutover c')),
+    ]
+    expect(releases).toEqual(['run infra cert-cutover a'])
+    expect(store.renewals).toHaveLength(1)
+    // Each later session carries what the one renewal found, the near-max warning included.
+    for (const later of opened) {
+      expect(later.renewal).toEqual({state: 'renewed', seconds: 240})
+      expect(later.token).toBe(SESSION_TOKEN_TEXT)
+      expect(later.warning).toContain('4 minutes')
+    }
+  })
+
+  it('still compares the cached origin with the vault VAULT_HOST resolves to on every open', async () => {
+    const {helper, releases} = fakeTouchIdHelper()
+    const session = createSessionStore(helper)
+    const store = fakeStore({})
+    expect((await open(store, session)).ok).toBe(true)
+    const elsewhere = await openSession(
+      {tier: 'operator', command: 'a'},
+      {env: {VAULT_HOST: 'other.example.test'}, fetch: store.fetch, session, home, now: () => NOW},
+    )
+    expect(elsewhere.ok).toBe(false)
+    expect(!elsewhere.ok && elsewhere.reason).toBe('origin-mismatch')
+    expect(releases).toHaveLength(1)
+  })
+
+  it('prompts again for a process of its own', async () => {
+    const store = fakeStore({})
+    const {helper, releases} = fakeTouchIdHelper()
+    await open(store, createSessionStore(helper))
+    await open(store, createSessionStore(helper))
+    expect(releases).toHaveLength(2)
+  })
+
+  it('does not cache a refused Touch ID: the next session asks again', async () => {
+    const store = fakeStore({})
+    const {helper, releases} = fakeTouchIdHelper({
+      releases: [refusal('cancelled'), {ok: true, token: fakeEnvelope()}],
+    })
+    const session = createSessionStore(helper)
+    const refused = await open(store, session)
+    expect(!refused.ok && refused.reason).toBe('presence')
+    expect((await open(store, session)).ok).toBe(true)
+    expect((await open(store, session)).ok).toBe(true)
+    expect(releases).toHaveLength(2)
+  })
+
+  it('on a 403 from the store, returns it, drops the cached session and does not prompt on its own', async () => {
+    const store = fakeStore({'GET kv/data/config/hosts': {status: 403, body: {errors: ['permission denied']}}})
+    const {helper, releases} = fakeTouchIdHelper()
+    const session = createSessionStore(helper)
+    const first = stored(await open(store, session))
+    const reply = await first.api('GET', 'kv/data/config/hosts')
+    expect(reply).toEqual({kind: 'reply', status: 403, body: {errors: ['permission denied']}})
+    // The refusal is the caller's to report: nothing re-prompts or retries by itself.
+    expect(releases).toHaveLength(1)
+    expect(store.calls.filter(call => call.path === 'kv/data/config/hosts')).toHaveLength(1)
+    // The next open starts over: one new prompt, and a new renewal.
+    stored(await open(store, session))
+    expect(releases).toHaveLength(2)
+    expect(store.renewals).toHaveLength(2)
+  })
+
+  it('keeps the session after a 403 for another token, such as one just issued and being proven', async () => {
+    const store = fakeStore({'GET kv/data/config/hosts': {status: 403}})
+    const {helper, releases} = fakeTouchIdHelper()
+    const session = createSessionStore(helper)
+    const first = stored(await open(store, session))
+    await first.bind('hvs.some-new-token')('GET', 'kv/data/config/hosts')
+    stored(await open(store, session))
+    expect(releases).toHaveLength(1)
+  })
+
+  it('keeps the session after any other refusal', async () => {
+    const store = fakeStore({'GET kv/data/config/hosts': {status: 500}})
+    const {helper, releases} = fakeTouchIdHelper()
+    const session = createSessionStore(helper)
+    await stored(await open(store, session)).api('GET', 'kv/data/config/hosts')
+    stored(await open(store, session))
+    expect(releases).toHaveLength(1)
+  })
+
+  it('tells the store which token was refused', async () => {
+    const store = fakeStore({'GET kv/data/config/hosts': {status: 403}})
+    const session = fakeSessionStore()
+    const opened = await openSession(
+      {tier: 'operator', command: 'a'},
+      {env, fetch: store.fetch, session: session.store, home, now: () => NOW},
+    )
+    await stored(opened).api('GET', 'kv/data/config/hosts')
+    expect(session.invalidated).toEqual([SESSION_TOKEN_TEXT])
   })
 })

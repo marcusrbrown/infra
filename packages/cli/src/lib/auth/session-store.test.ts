@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs'
 import {join, relative, resolve} from 'node:path'
 import {describe, expect, it} from 'bun:test'
 import {needsLogin} from './helper'
-import {createSessionStore, parseSessionToken, presenceReason} from './session-store'
+import {createSessionStore, parseSessionToken, presenceReason, sharedSessionStore} from './session-store'
 
 const RAW_TOKEN = 'hvs.CAESIExampleTokenValueNotReal'
 const ORIGIN = 'https://vault.fro.bot'
@@ -183,12 +183,122 @@ describe('release', () => {
     expect(JSON.stringify(outcome)).not.toContain(RAW_TOKEN)
   })
 
-  it('keeps no copy: every release asks the helper again', async () => {
+  it('asks the helper once per store: later releases return the same session without a prompt', async () => {
+    const {helper, calls} = fakeHelper()
+    const store = createSessionStore(helper)
+    const first = await store.release({command: 'a', target: 'x'})
+    const second = await store.release({command: 'b', target: 'y'})
+    expect(calls.map(c => c.verb)).toEqual(['release'])
+    expect(calls[0]?.arg).toBe('run infra a on x')
+    expect(second).toEqual(first)
+    expect(second).toEqual({ok: true, token: SESSION_TOKEN, origin: ORIGIN})
+  })
+
+  it('shares one prompt between releases that start together', async () => {
+    const {helper, calls} = fakeHelper()
+    const store = createSessionStore(helper)
+    const outcomes = await Promise.all([store.release({command: 'a'}), store.release({command: 'b'})])
+    expect(calls.map(c => c.verb)).toEqual(['release'])
+    expect(outcomes.every(outcome => outcome.ok)).toBe(true)
+  })
+
+  it('does not share a session between store instances: each one stands for its own process and prompts', async () => {
+    const {helper, calls} = fakeHelper()
+    await createSessionStore(helper).release({command: 'a'})
+    await createSessionStore(helper).release({command: 'a'})
+    expect(calls.map(c => c.verb)).toEqual(['release', 'release'])
+  })
+
+  it.each([
+    'denied',
+    'cancelled',
+    'no-biometry',
+    'no-gui-session',
+    'screen-locked',
+    'no-session',
+    'not-trusted',
+  ] as const)(
+    'does not cache a %s refusal: the next release asks again, and a success after it is then cached',
+    async kind => {
+      const calls: string[] = []
+      const replies: ReleaseOutcome[] = [refusal(kind), {ok: true, token: ENVELOPE}]
+      const {helper} = fakeHelper()
+      const counting: TouchIdHelper = {
+        ...helper,
+        async release(reason) {
+          calls.push(reason)
+          return replies.shift() ?? {ok: true, token: ENVELOPE}
+        },
+      }
+      const store = createSessionStore(counting)
+      const refused = await store.release({command: 'a'})
+      expect(refused.ok).toBe(false)
+      expect((await store.release({command: 'a'})).ok).toBe(true)
+      expect((await store.release({command: 'a'})).ok).toBe(true)
+      expect(calls).toHaveLength(2)
+    },
+  )
+
+  it('does not cache a stored item it cannot read', async () => {
+    const {helper, calls} = fakeHelper({release: {ok: true, token: 'not json at all'}})
+    const store = createSessionStore(helper)
+    expect((await store.release({command: 'a'})).ok).toBe(false)
+    expect((await store.release({command: 'a'})).ok).toBe(false)
+    expect(calls.map(c => c.verb)).toEqual(['release', 'release'])
+  })
+
+  it('forgets the session when the caller says the store refused it, so the next release asks again', async () => {
     const {helper, calls} = fakeHelper()
     const store = createSessionStore(helper)
     await store.release({command: 'a'})
-    await store.release({command: 'b'})
+    store.invalidate(SESSION_TOKEN)
+    await store.release({command: 'a'})
+    await store.release({command: 'a'})
     expect(calls.map(c => c.verb)).toEqual(['release', 'release'])
+  })
+
+  it('keeps the session when the refused token is another one', async () => {
+    const {helper, calls} = fakeHelper()
+    const store = createSessionStore(helper)
+    await store.release({command: 'a'})
+    store.invalidate(mustParse('hvs.some-other-token'))
+    await store.release({command: 'a'})
+    expect(calls.map(c => c.verb)).toEqual(['release'])
+  })
+
+  it('forgets the session when a new one is saved or the item is cleared', async () => {
+    const {helper, calls} = fakeHelper()
+    const store = createSessionStore(helper)
+    await store.release({command: 'a'})
+    await store.save(SESSION_TOKEN, ORIGIN)
+    await store.release({command: 'a'})
+    await store.clear()
+    await store.release({command: 'a'})
+    expect(calls.map(c => c.verb)).toEqual(['release', 'store', 'release', 'clear', 'release'])
+  })
+
+  it('does not forget the session when a save or a clear fails: the Keychain item is as it was', async () => {
+    const {helper, calls} = fakeHelper({store: refusal('keychain-error')})
+    const store = createSessionStore(helper)
+    await store.release({command: 'a'})
+    await store.save(SESSION_TOKEN, ORIGIN)
+    await store.release({command: 'a'})
+    expect(calls.map(c => c.verb)).toEqual(['release', 'store'])
+  })
+
+  it('keeps the session in memory only: no file is opened and the environment is not changed', async () => {
+    const before = JSON.stringify(process.env)
+    const {helper} = fakeHelper()
+    const store = createSessionStore(helper)
+    await store.release({command: 'a'})
+    await store.release({command: 'a'})
+    expect(JSON.stringify(process.env)).toBe(before)
+    const source = readFileSync(join(import.meta.dir, 'session-store.ts'), 'utf8')
+    expect(source).not.toMatch(/node:fs|node:os|Bun\.(write|file)|writeFile|appendFile|process\.env|\.env\b/)
+  })
+
+  it('hands out one shared store for the process', () => {
+    expect(sharedSessionStore()).toBe(sharedSessionStore())
   })
 
   it('does not call the helper when the command is blank', async () => {

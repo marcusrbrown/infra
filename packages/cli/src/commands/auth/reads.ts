@@ -4,7 +4,7 @@ import type {ClientDeps, VaultApi} from '../../lib/vault/client'
 
 import {z} from 'zod'
 
-import {createSessionStore} from '../../lib/auth/session-store'
+import {sharedSessionStore} from '../../lib/auth/session-store'
 import {describeReply, openSession} from '../../lib/vault/client'
 
 /**
@@ -327,7 +327,7 @@ export async function runReads(options: ReadsOptions, deps: ReadsDeps = {}): Pro
 
   const opened = await openSession(
     {tier: 'operator', command: 'auth reads', target: options.accessor},
-    {...deps, session: deps.session ?? createSessionStore()},
+    {...deps, session: deps.session ?? sharedSessionStore()},
   )
   if (!opened.ok) return {ok: false, message: opened.message}
   if (opened.session.kind !== 'store') {

@@ -1,11 +1,13 @@
-import type {SshAccess, SshAccessOutcome} from '../src/lib/ssh-identity'
+import type {KeygenFn, SshAccess, SshAccessOutcome} from '../src/lib/ssh-identity'
 import {existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
 import {afterEach, beforeEach, describe, expect, it, setDefaultTimeout} from 'bun:test'
 
+import {createSessionStore} from '../src/lib/auth/session-store'
 import {certHostsOn, NO_CERT_HOSTS} from '../src/lib/cert-hosts-fixture'
+import {fakeStore, fakeTouchIdHelper} from '../src/lib/vault/__fixtures__/fakes'
 import {
   checkExpired,
   checkLogins,
@@ -803,6 +805,8 @@ function harness(
     user?: string
     answers?: (argv: string[], stdin: string | undefined) => {exitCode: number; stdout?: string; stderr?: string}
     fetch?: CutoverDeps['fetch']
+    /** Leave `open` unset, so the run goes through `openSshAccess` and a test injects the session through `access`. */
+    realOpen?: boolean
   } = {},
 ) {
   const calls: Recorded[] = []
@@ -821,14 +825,18 @@ function harness(
   const deps: CutoverDeps = {
     env: {PATH: '/usr/bin:/bin', HOME: '/tmp'},
     exec,
-    open: async request => {
-      opens.push(request)
-      const access =
-        (options.mode ?? 'certificate') === 'certificate'
-          ? certificateAccess(join(sandbox, 'cert'), options.user)
-          : staticAccess(options.user)
-      return {ok: true, access} satisfies SshAccessOutcome
-    },
+    ...(options.realOpen === true
+      ? {}
+      : {
+          open: async (request: OpenRequest) => {
+            opens.push(request)
+            const access =
+              (options.mode ?? 'certificate') === 'certificate'
+                ? certificateAccess(join(sandbox, 'cert'), options.user)
+                : staticAccess(options.user)
+            return {ok: true, access} satisfies SshAccessOutcome
+          },
+        }),
     pinArgs: () => ['-o', 'UserKnownHostsFile=/repo/known_hosts'],
     knownHostsFile: () => '/repo/known_hosts',
     fetch: options.fetch ?? (async () => new Response(CA_KEY)),
@@ -1273,6 +1281,35 @@ describe('rotate-deploy-key', () => {
     expect(check?.stdin).toBe(owner)
     expect(complete?.stdin).toBe(owner)
     expect(h.printed.join('\n')).toContain('PASS')
+  })
+
+  it('asks for Touch ID once for the whole rotation, however many certificate sessions it opens', async () => {
+    const h = harness({mode: 'static', realOpen: true, answers: answers()})
+    const store = fakeStore({
+      'POST ssh/sign/operator': {status: 200, body: {data: {signed_key: 'ssh-ed25519-cert-v01@openssh.com AAAA'}}},
+    })
+    const {helper, releases} = fakeTouchIdHelper()
+    const keygen: KeygenFn = async path => {
+      writeFileSync(path, 'fake private key\n', {mode: 0o600})
+      writeFileSync(
+        `${path}.pub`,
+        'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl infra-operator\n',
+      )
+      return {ok: true}
+    }
+    const env = {PATH: '/usr/bin:/bin', HOME: '/tmp', VAULT_HOST: 'vault.example.test'}
+    const deps: CutoverDeps = {
+      ...h.deps,
+      env,
+      flags: certHostsOn('umami'),
+      access: {root: sandbox, keygen, client: {env, fetch: store.fetch, session: createSessionStore(helper)}},
+    }
+    expect(await rotateDeployKey('umami', 'h.example.test', {repo: REPO}, deps, h.print)).toBe(true)
+    // begin, check and complete each opened a certificate session; the new-key login is the key itself, not a session.
+    expect(steps(h.calls)).toEqual(['begin', 'login', 'check', 'gh', 'complete'])
+    expect(store.calls.filter(call => call.path === 'ssh/sign/operator')).toHaveLength(3)
+    expect(releases).toEqual(['run infra cert-cutover rotate-deploy-key on umami'])
+    expect(store.renewals).toHaveLength(1)
   })
 
   it('bounds how long gh may take, so a live rotation cannot publish after its marker could be superseded', async () => {

@@ -1,4 +1,4 @@
-import type {HelperFailure, HelperFailureKind} from '../../auth/helper'
+import type {HelperFailure, HelperFailureKind, ReleaseOutcome, TouchIdHelper} from '../../auth/helper'
 import type {SessionStore, SessionToken} from '../../auth/session-store'
 import type {FetchFn} from '../client'
 
@@ -111,6 +111,7 @@ export function fakeSessionStore(options: FakeSessionOptions = {}) {
   const saved: string[] = []
   const savedOrigins: string[] = []
   const reasons: string[] = []
+  const invalidated: string[] = []
   const store: SessionStore = {
     async save(token, origin) {
       calls.push('save')
@@ -132,10 +133,52 @@ export function fakeSessionStore(options: FakeSessionOptions = {}) {
       reasons.push(request.command)
       return options.confirm ?? {ok: true as const}
     },
+    invalidate(token) {
+      invalidated.push(token)
+    },
     async clear() {
       calls.push('clear')
       return options.clear ?? {ok: true as const}
     },
   }
-  return {store, calls, saved, savedOrigins, reasons}
+  return {store, calls, saved, savedOrigins, reasons, invalidated}
+}
+
+export interface FakeHelperOptions {
+  /** The replies to successive releases. The last one repeats. Default: the fake session, issued by `FAKE_ORIGIN`. */
+  releases?: ReleaseOutcome[]
+}
+
+/** The Keychain value for a session: the versioned envelope the helper stores and releases. */
+export function fakeEnvelope(token: string = SESSION_TOKEN_TEXT, origin: string = FAKE_ORIGIN): string {
+  return JSON.stringify({v: 1, origin, token})
+}
+
+/**
+ * A Touch ID helper that records every prompt. Nothing here reaches the Keychain or the real helper, which refuses to run
+ * under `bun test`. `releases` counts the Touch ID prompts a command would have shown.
+ */
+export function fakeTouchIdHelper(options: FakeHelperOptions = {}) {
+  const releases: string[] = []
+  const replies = [...(options.releases ?? [{ok: true as const, token: fakeEnvelope()}])]
+  const helper: TouchIdHelper = {
+    async ensureBuilt() {
+      return {ok: true, path: '/fake/helper', built: false}
+    },
+    async store() {
+      return {ok: true}
+    },
+    async release(reason) {
+      releases.push(reason)
+      const reply = replies.length > 1 ? replies.shift() : replies[0]
+      return reply ?? {ok: true, token: fakeEnvelope()}
+    },
+    async confirm() {
+      return {ok: true}
+    },
+    async clear() {
+      return {ok: true}
+    },
+  }
+  return {helper, releases}
 }

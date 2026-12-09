@@ -64,6 +64,7 @@ import {
   NO_USER_CONFIG_ARGS,
   openSshAccess,
   type SshAccess,
+  type SshAccessDeps,
   type SshAccessOutcome,
 } from '../src/lib/ssh-identity'
 import {
@@ -447,6 +448,8 @@ export interface CutoverDeps {
   open?: (request: OpenRequest) => Promise<SshAccessOutcome>
   /** The per-host certificate flags the default opener reads. Default: the shipped `CERT_HOSTS`. */
   flags?: CertHostFlags
+  /** Passed to `openSshAccess` by the default opener, so a test can fake the session store, the store and the key maker. */
+  access?: SshAccessDeps
   fetch?: FetchLike
   /** The pinned host-key arguments. Default: the repo's known_hosts. */
   pinArgs?: () => string[]
@@ -501,6 +504,7 @@ async function defaultOpen(
   request: OpenRequest,
   base: CertHostFlags,
   env: Record<string, string | undefined> | undefined,
+  access: SshAccessDeps | undefined,
 ): Promise<SshAccessOutcome> {
   const flags = request.forceStatic
     ? {...base, [request.app]: false}
@@ -509,13 +513,13 @@ async function defaultOpen(
       : base
   return openSshAccess(
     {app: request.app, tier: request.tier, command: request.command, target: request.app},
-    {flags, ...(env === undefined ? {} : {env})},
+    {...access, flags, ...(env === undefined ? {} : {env})},
   )
 }
 
 /** The opener a run uses: the injected one, or the real one with the run's flags and environment. */
 function openerFor(deps: CutoverDeps): (request: OpenRequest) => Promise<SshAccessOutcome> {
-  return deps.open ?? (request => defaultOpen(request, deps.flags ?? CERT_HOSTS, deps.env))
+  return deps.open ?? (request => defaultOpen(request, deps.flags ?? CERT_HOSTS, deps.env, deps.access))
 }
 
 interface Session {

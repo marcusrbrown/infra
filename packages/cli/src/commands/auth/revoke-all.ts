@@ -2,7 +2,7 @@ import type {goke} from 'goke'
 import type {ActionCtx} from '../../lib/action-ctx'
 import type {ClientDeps, VaultApi} from '../../lib/vault/client'
 
-import {createSessionStore} from '../../lib/auth/session-store'
+import {sharedSessionStore} from '../../lib/auth/session-store'
 import {revokeAccessor} from '../../lib/vault/accessors'
 import {describeReply, openSession} from '../../lib/vault/client'
 
@@ -31,7 +31,7 @@ function accessorsOf(body: unknown): string[] | undefined {
 }
 
 export async function runRevokeAll(deps: RevokeAllDeps = {}): Promise<RevokeAllResult> {
-  const store = deps.session ?? createSessionStore()
+  const store = deps.session ?? sharedSessionStore()
   const opened = await openSession(
     {tier: 'operator', command: 'auth revoke-all', renew: false},
     {...deps, session: store},

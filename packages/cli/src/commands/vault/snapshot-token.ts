@@ -5,7 +5,7 @@ import type {ClientDeps} from '../../lib/vault/client'
 
 import {z} from 'zod'
 
-import {createSessionStore} from '../../lib/auth/session-store'
+import {sharedSessionStore} from '../../lib/auth/session-store'
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {openSshAccess} from '../../lib/ssh-identity'
 import {revokeAccessor} from '../../lib/vault/accessors'
@@ -266,7 +266,7 @@ export async function runSnapshotToken(
 
   const opened = await openSession(
     {tier: 'operator', command: 'vault snapshot-token', target: host},
-    {...deps, env, session: deps.session ?? createSessionStore()},
+    {...deps, env, session: deps.session ?? sharedSessionStore()},
   )
   if (!opened.ok) return {ok: false, message: opened.message}
   if (opened.session.kind !== 'store') {

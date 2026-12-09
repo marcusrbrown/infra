@@ -3,7 +3,7 @@
   "source": {
     "repo": "anomalyco/opencode",
     "path": "services/site/src/docs/content/console/go.mdx",
-    "commit": "959af890d6747e78116ff36bd78b7ccd040549e5"
+    "commit": "4ef2688827b8dc7baa22cdd4e9120390526eac51"
   },
   "models": {
     "beam-contributor": {
@@ -68,12 +68,6 @@
     },
     "grok-4.7": {
       "zeroRetention": false,
-      "trainsOnData": false,
-      "regionGated": false,
-      "agreementExpiry": null
-    },
-    "hy3": {
-      "zeroRetention": true,
       "trainsOnData": false,
       "regionGated": false,
       "agreementExpiry": null
@@ -189,7 +183,7 @@
     "subq-savant-1.4-free": {
       "zeroRetention": false,
       "trainsOnData": false,
-      "regionGated": false,
+      "regionGated": true,
       "agreementExpiry": null
     }
   }

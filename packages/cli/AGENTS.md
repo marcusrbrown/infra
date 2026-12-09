@@ -65,6 +65,13 @@ src/commands/
 │   │   └── systematic-version-check.ts → per-repository check against the Systematic the pinned agent loads
 │   ├── workflow-verify.ts → effective workflow/environment contract verifier
 │   └── setup-core/   → shared setup implementation used by agent and cliproxy
+├── auth/
+│   ├── index.ts      → registerAuthCommands(cli)
+│   ├── login.ts      → registerLogin(cli)
+│   ├── logout.ts     → registerLogout(cli)
+│   ├── revoke-all.ts → registerRevokeAll(cli)
+│   ├── status-token.ts → registerStatusToken(cli)
+│   └── reads.ts      → registerReads(cli)
 ├── broker/
 │   ├── index.ts      → registerBrokerCommands(cli)
 │   ├── status.ts     → registerBrokerStatus(cli)
@@ -98,6 +105,13 @@ src/commands/
 │   ├── status.ts     → registerUmamiStatus(cli)
 │   ├── deploy.ts     → registerUmamiDeploy(cli)
 │   └── logs.ts       → registerUmamiLogs(cli)
+├── vault/
+│   ├── index.ts      → registerVaultCommands(cli)
+│   ├── status.ts     → registerVaultStatus(cli)
+│   ├── deploy.ts     → registerVaultDeploy(cli)
+│   ├── unseal.ts     → registerVaultUnseal(cli)
+│   ├── configure.ts  → registerVaultConfigure(cli)
+│   └── snapshot-token.ts → registerVaultSnapshotToken(cli)
 ├── vpn/
 │   ├── index.ts      → registerVpnCommands(cli)
 │   ├── status.ts     → registerVpnStatus(cli)

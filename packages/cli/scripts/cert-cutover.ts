@@ -16,8 +16,9 @@
  *   install-trust      Step 1. Fetches the CA public key from the store's public endpoint and runs the `ssh-ca-trust` script
  *                      on the host, twice. The second run must report UNCHANGED. Static keys stay authorized. Connects with
  *                      the host's current access (the agent while its flag is off; a certificate once it is on).
- *                      `--static` forces the pinned static path whatever the flag says: the ssh-agent or ssh config of this
- *                      workstation (where the kit key is loaded), the repo's known_hosts and StrictHostKeyChecking=yes, and
+ *                      `--static` forces the pinned static path whatever the flag says: `ssh -F /dev/null` (no user ssh config),
+ *                      so the identities are the ssh-agent's keys (where the kit key is loaded) and ssh's default identity
+ *                      files; the repo's known_hosts and StrictHostKeyChecking=yes, and
  *                      `HostKeyAlias=<the app's configured name>` when `--host` is an address. For a host that does not trust the
  *                      store's current CA, which refuses a certificate: a replacement droplet in a restore, or a host after a CA
  *                      rotation. Only install-trust takes it, and only this script: the published CLI has no such flag.
@@ -58,7 +59,13 @@ import {
 
 import {CERT_APPS, CERT_HOSTS, loginUserFor, type CertApp, type CertHostFlags} from '../src/lib/cert-hosts'
 import {buildKnownHostsArgs, resolveKnownHostsPath} from '../src/lib/known-hosts'
-import {NO_MULTIPLEX_ARGS, openSshAccess, type SshAccess, type SshAccessOutcome} from '../src/lib/ssh-identity'
+import {
+  NO_MULTIPLEX_ARGS,
+  NO_USER_CONFIG_ARGS,
+  openSshAccess,
+  type SshAccess,
+  type SshAccessOutcome,
+} from '../src/lib/ssh-identity'
 import {
   certIdentity,
   parseArgs,
@@ -521,9 +528,19 @@ interface Session {
   run: (remote: string, stdin?: string) => Promise<RunResult>
 }
 
-function sshArgvFor(access: SshAccess, host: string, pins: string[], remote: string, hostKeyAlias?: string): string[] {
+function sshArgvFor(
+  access: SshAccess,
+  host: string,
+  pins: string[],
+  remote: string,
+  staticRun?: {hostKeyAlias: string | undefined},
+): string[] {
+  const hostKeyAlias = staticRun?.hostKeyAlias
   return [
     'ssh',
+    // A forced static run reads none of the user's ssh config: a `CertificateFile` or `IdentityFile` in it is never
+    // offered, and what is left is the agent's keys and ssh's default identity files.
+    ...(staticRun === undefined ? [] : NO_USER_CONFIG_ARGS),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -602,12 +619,13 @@ async function withSession<T>(
     const pins = (deps.pinArgs ?? (() => buildKnownHostsArgs()))()
     const exec = deps.exec ?? defaultExec
     const alias = forceStatic ? hostKeyAliasFor(app, host, deps.env ?? process.env) : undefined
+    const staticRun = forceStatic ? {hostKeyAlias: alias} : undefined
     return await body({
       access,
       host,
       ...(alias === undefined ? {} : {hostKeyAlias: alias}),
-      argv: remote => sshArgvFor(access, host, pins, remote, alias),
-      run: (remote, stdin) => exec(sshArgvFor(access, host, pins, remote, alias), {stdin, env: access.env}),
+      argv: remote => sshArgvFor(access, host, pins, remote, staticRun),
+      run: (remote, stdin) => exec(sshArgvFor(access, host, pins, remote, staticRun), {stdin, env: access.env}),
     })
   } finally {
     access.cleanup()
@@ -639,7 +657,7 @@ export async function installTrust(
     async session => {
       if (forceStatic) {
         print(
-          `This run used the static path, not a certificate: the ssh-agent or ssh config of this workstation (${session.access.user}@${host}), the repo's pinned host keys and StrictHostKeyChecking=yes${session.hostKeyAlias === undefined ? '' : `, host keys checked under the name ${session.hostKeyAlias}`}.`,
+          `This run used the static path, not a certificate, as ${session.access.user}@${host}. Offered: this workstation's ssh-agent's keys (SSH_AUTH_SOCK, where the kit key is loaded) and ssh's default identity files (~/.ssh/id_*), with -F /dev/null so no user ssh config is read. Host keys: the repo's pinned known_hosts, StrictHostKeyChecking=yes${session.hostKeyAlias === undefined ? '' : `, checked under the name ${session.hostKeyAlias}`}.`,
         )
       }
       const run: RemoteRun = async (command, stdin) => {
@@ -1377,7 +1395,7 @@ export async function main(
       if (flags.includes('static')) {
         const alias = hostKeyAliasFor(app, host, env)
         print(
-          `  note:   --static uses the static path, not a certificate: the ssh-agent (SSH_AUTH_SOCK) or ssh config of this workstation, the repo's pinned host keys, StrictHostKeyChecking=yes${alias === undefined ? '' : `, -o HostKeyAlias=${alias}`}`,
+          `  note:   --static uses the static path, not a certificate: ssh -F /dev/null (no user ssh config), offering the ssh-agent's keys (SSH_AUTH_SOCK) and ssh's default identity files; the repo's pinned known_hosts, StrictHostKeyChecking=yes${alias === undefined ? '' : `, -o HostKeyAlias=${alias}`}`,
         )
       }
       print(`  remote: ${needsSudo(app) ? 'sudo -n sh -s' : 'sh -s'}  (stdin: the ssh-ca-trust script, run twice)`)

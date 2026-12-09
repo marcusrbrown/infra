@@ -904,10 +904,12 @@ describe('install-trust --static: a host that does not trust the current CA', ()
     expect(await installTrust('vault', IP, deps, h.print, {static: true})).toBe(true)
     expect(h.calls).toHaveLength(2)
     for (const call of h.calls) {
-      // The operator's agent carries the kit key; no certificate, key file or config override is offered.
+      // The operator's agent carries the kit key; no certificate or key file is named, and the user's ssh config is not
+      // read, so a `CertificateFile` or `IdentityFile` in it is never offered.
       expect(call.env.SSH_AUTH_SOCK).toBe(AGENT)
       expect(call.argv).not.toContain('-i')
-      expect(call.argv).not.toContain('-F')
+      const noConfig = call.argv.indexOf('-F')
+      expect(call.argv.slice(noConfig, noConfig + 2)).toEqual(['-F', '/dev/null'])
       expect(call.argv.some(arg => arg.startsWith('CertificateFile='))).toBe(false)
       expect(call.argv).toContain('StrictHostKeyChecking=yes')
       expect(call.argv).toContain('UserKnownHostsFile=/repo/known_hosts')
@@ -920,6 +922,29 @@ describe('install-trust --static: a host that does not trust the current CA', ()
     const text = h.printed.join('\n')
     expect(text).toContain('static path')
     expect(text).toContain('not a certificate')
+    // It says exactly what is offered: the agent's keys and ssh's default identity files, and no user config.
+    expect(text).toContain("ssh-agent's keys")
+    expect(text).toContain('default identity files')
+    expect(text).toContain('-F /dev/null')
+  })
+
+  it('puts -F /dev/null in every --static argv, however the host is named, and in no other run', async () => {
+    const argvOf = async (host: string, options: {static: boolean}) => {
+      const h = harness({mode: 'static', answers: sequence()})
+      await installTrust('vault', host, {...h.deps, env: staticEnv}, h.print, options)
+      return h.calls.map(call => call.argv)
+    }
+    for (const host of [IP, 'vault.fro.bot']) {
+      for (const argv of await argvOf(host, {static: true})) {
+        const at = argv.indexOf('-F')
+        expect(argv.slice(at, at + 2)).toEqual(['-F', '/dev/null'])
+        // The pins still apply.
+        expect(argv).toContain('StrictHostKeyChecking=yes')
+        expect(argv).toContain('UserKnownHostsFile=/repo/known_hosts')
+      }
+    }
+    // Without --static the run is whatever the opener gave: nothing is added.
+    for (const argv of await argvOf(IP, {static: false})) expect(argv).not.toContain('-F')
   })
 
   it('asks the opener for a forced static identity, and without --static does not', async () => {
@@ -1041,6 +1066,7 @@ describe('install-trust --static: a host that does not trust the current CA', ()
     const text = h.printed.join('\n')
     expect(text).toContain('static path')
     expect(text).toContain('SSH_AUTH_SOCK')
+    expect(text).toContain('-F /dev/null')
     expect(text).toContain('HostKeyAlias=vault.fro.bot')
     expect(text).toContain('https://vault.fro.bot/v1/ssh/public_key')
   })

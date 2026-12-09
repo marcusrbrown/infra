@@ -52,7 +52,7 @@ Only the vault host keeps a static key on the workstation (the kit key). Every o
 
 ## Who does what
 
-- **Marcus, in his own terminal**: `infra login` (Touch ID, GitHub, the authenticator code) and `infra auth status-token issue`; any command that prompts for Touch ID (`verify`, `logins`, `expired`, `keys retire`, and `--local` deploys with the flag on); the GitHub Environment approval of a CI deploy; deleting the workstation copies of the old keys.
+- **Marcus, in his own terminal**: `infra login` (Touch ID, GitHub, the authenticator code) and `infra auth status-token issue`; any command that prompts for Touch ID (`verify`, `logins`, `expired`, `keys retire`, and `--local` deploys with the flag on), which is one prompt per command, however many certificate sessions it opens (`rotate-deploy-key` opens three and prompts once); the next command prompts again; the GitHub Environment approval of a CI deploy; deleting the workstation copies of the old keys.
 - **The orchestrator**: provisioning, DNS, `doctl`, `ssh`, generating CI deploy keys and `gh secret set`, `install-trust`, `keys list` and `static-refused`, and the flag-flip PR.
 - No secret value is ever pasted into a chat or an agent session.
 

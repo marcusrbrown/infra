@@ -7,7 +7,7 @@ import {homedir} from 'node:os'
 import {dirname, join} from 'node:path'
 import {z} from 'zod'
 
-import {createSessionStore} from '../../lib/auth/session-store'
+import {sharedSessionStore} from '../../lib/auth/session-store'
 import {isInvalidAccessor, revokeAccessor, revokeConfirmed} from '../../lib/vault/accessors'
 import {describeReply, destinationOrigin, openSession} from '../../lib/vault/client'
 import {HOSTS_PATH, KV_MOUNT} from '../../lib/vault/secrets'
@@ -70,7 +70,7 @@ async function operatorSession(
 ): Promise<{ok: true; session: StoreSession} | Failure> {
   const opened = await openSession(
     {tier: 'operator', command, ...(target === undefined ? {} : {target})},
-    {...deps, session: deps.session ?? createSessionStore()},
+    {...deps, session: deps.session ?? sharedSessionStore()},
   )
   if (!opened.ok) return {ok: false, message: opened.message}
   if (opened.session.kind !== 'store') {

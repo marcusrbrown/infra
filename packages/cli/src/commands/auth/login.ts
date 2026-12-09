@@ -4,7 +4,7 @@ import type {SessionStore} from '../../lib/auth/session-store'
 import type {FetchFn, Transport} from '../../lib/vault/client'
 import type {CallbackListener, ListenerOptions} from './callback-listener'
 
-import {createSessionStore, parseSessionToken} from '../../lib/auth/session-store'
+import {parseSessionToken, sharedSessionStore} from '../../lib/auth/session-store'
 import {promptHidden} from '../../lib/prompt-hidden'
 import {createTransport, describeReply} from '../../lib/vault/client'
 import {getOpenerCommand} from '../keeweb/open'
@@ -173,7 +173,7 @@ export async function runLogin(deps: LoginDeps = {}): Promise<LoginResult> {
     }
   }
 
-  const store = deps.session ?? createSessionStore()
+  const store = deps.session ?? sharedSessionStore()
   const confirmed = await store.confirm({command: 'login'})
   if (!confirmed.ok) return {ok: false, message: `${confirmed.failure.message} Nothing was sent.`}
 

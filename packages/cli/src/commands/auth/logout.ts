@@ -3,7 +3,7 @@ import type {ActionCtx} from '../../lib/action-ctx'
 import type {SessionStore} from '../../lib/auth/session-store'
 import type {FetchFn} from '../../lib/vault/client'
 
-import {createSessionStore} from '../../lib/auth/session-store'
+import {sharedSessionStore} from '../../lib/auth/session-store'
 import {createTransport} from '../../lib/vault/client'
 import {checkOrigin} from '../../lib/vault/origin'
 import {resolveVaultOrigin} from '../vault/host'
@@ -45,7 +45,7 @@ export async function runLogout(deps: LogoutDeps = {}): Promise<LogoutResult> {
   if (env.GITHUB_ACTIONS === 'true') {
     return {ok: true, remote: 'no-session', cleared: false, message: 'No operator session exists in GitHub Actions.'}
   }
-  const store = deps.session ?? createSessionStore()
+  const store = deps.session ?? sharedSessionStore()
 
   let remote: RemoteRevocation
   let remoteDetail = ''

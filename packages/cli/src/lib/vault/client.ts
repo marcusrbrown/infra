@@ -1,10 +1,10 @@
-import type {SessionStore} from '../auth/session-store'
+import type {SessionStore, SessionToken} from '../auth/session-store'
 
 import {homedir} from 'node:os'
 
 import {resolveVaultOrigin} from '../../commands/vault/host'
 import {isPresenceRefusal, needsLogin} from '../auth/helper'
-import {createSessionStore} from '../auth/session-store'
+import {SESSION_CHANGED, sharedSessionStore} from '../auth/session-store'
 import {checkOrigin} from './origin'
 import {
   DEFAULT_CONSUMER,
@@ -21,7 +21,8 @@ import {
  *
  * Credential per command:
  * - status tier: the status token file. No prompt, no helper.
- * - operator tier: the Keychain session, released by the Touch ID helper for this one command.
+ * - operator tier: the Keychain session, released by the Touch ID helper. One process asks once: the session store keeps
+ *   what it released in memory, so every later session in the same command reuses it (see `session-store.ts`).
  * - GitHub Actions (`GITHUB_ACTIONS=true`): neither. The caller uses the env Actions injected, and this module makes no
  *   helper call and no store request.
  *
@@ -30,7 +31,8 @@ import {
  * Both credentials record the origin of the vault that issued them. Before anything is sent the recorded origin is
  * compared with the vault `VAULT_HOST` resolves to, and a mismatch stops the command with nothing sent: a token is a
  * bearer secret for one vault, and sending it to another is a leak. (The Touch ID prompt for an operator session has
- * already happened by then: the origin is inside the Keychain item the prompt releases.)
+ * already happened by then: the origin is inside the Keychain item the prompt releases. A session kept from an earlier open in
+ * the same process is compared again on every open.)
  */
 
 declare const process: {
@@ -164,17 +166,54 @@ const STATUS_TOKEN_GUIDANCE =
   'Run `infra login`, then `infra auth status-token issue` to create one. Status commands need no prompt once it exists.'
 
 /**
- * Slides the session: every release is followed by `auth/token/renew-self`, which resets the token's remaining lifetime
- * to its TTL, capped by its maximum (8 hours from login). Renewal keeps the token string, so the Keychain item is not
- * rewritten. It is best effort by design: a refused or unreachable renewal never stops the command, because a token that
- * is still valid works as it is, and one that has expired is refused by the command's own request, with `infra login`
- * guidance. Renewing on every release (not only below half the TTL) costs no lookup request and has no threshold to tune.
+ * Slides the session: the first release of a token in a process is followed by `auth/token/renew-self`, which resets the
+ * token's remaining lifetime to its TTL, capped by its maximum (8 hours from login). Renewal keeps the token string, so
+ * the Keychain item is not rewritten. It is best effort by design: a refused or unreachable renewal never stops the
+ * command, because a token that is still valid works as it is, and one that has expired is refused by the command's own
+ * request, with `infra login` guidance. Renewing on every first release (not only below half the TTL) costs no lookup
+ * request and has no threshold to tune. `refused` is a 403 from renew-self itself: the store no longer accepts the token.
  */
-async function renewSession(transport: Transport, token: string): Promise<Renewal> {
+async function renewSession(transport: Transport, token: string): Promise<{renewal: Renewal; refused: boolean}> {
   const reply = await transport('POST', 'auth/token/renew-self', {token})
-  if (reply.kind !== 'reply' || reply.status !== 200) return {state: 'failed'}
+  if (reply.kind !== 'reply' || reply.status !== 200) {
+    return {renewal: {state: 'failed'}, refused: reply.kind === 'reply' && reply.status === 403}
+  }
   const seconds = (reply.body as {auth?: {lease_duration?: unknown}} | null)?.auth?.lease_duration
-  return typeof seconds === 'number' && seconds > 0 ? {state: 'renewed', seconds} : {state: 'failed'}
+  return {
+    renewal: typeof seconds === 'number' && seconds > 0 ? {state: 'renewed', seconds} : {state: 'failed'},
+    refused: false,
+  }
+}
+
+/**
+ * The renewal of each store's kept session, for the generation of the store that renewed it. Only a success stays: a
+ * failure (a 5xx, an unreachable store, a refusal) is handed to the opens that were already waiting on it and then
+ * dropped, so the next open tries again with no new prompt. A run of several sessions in one command renews once, because
+ * a second renewal moments later would slide nothing. The entry holds a number and a result, never the token: when the
+ * store's generation moves (logout, `clear`, a new `save`, a refused token) the entry no longer matches and is replaced,
+ * so a later release of the same token string cannot reuse it. Keyed by the store object, so a store built for one test
+ * or one process never shares it. Memory only, like the session it describes.
+ */
+const renewals = new WeakMap<SessionStore, {generation: number; renewal: Promise<Renewal>}>()
+
+function renewOnce(
+  store: SessionStore,
+  session: {token: SessionToken; generation: number},
+  renew: () => Promise<{renewal: Renewal; refused: boolean}>,
+): Promise<Renewal> {
+  // The generation that issued this token, handed back with it by `release`. Never read from the store here: a `save` can
+  // finish between the release and this call, and the store's generation would then belong to the replacement.
+  const {token, generation} = session
+  const earlier = renewals.get(store)
+  if (earlier?.generation === generation) return earlier.renewal
+  const renewal = renew().then(({renewal: result, refused}) => {
+    // The store says this token is dead: end the kept session, as a 403 on the command's own request does.
+    if (refused) store.invalidate(token)
+    if (result.state !== 'renewed' && renewals.get(store)?.renewal === renewal) renewals.delete(store)
+    return result
+  })
+  renewals.set(store, {generation, renewal})
+  return renewal
 }
 
 /**
@@ -207,7 +246,7 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
       transport(method, path, {token, body})
 
   if (request.tier === 'operator') {
-    const store = deps.session ?? createSessionStore()
+    const store = deps.session ?? sharedSessionStore()
     const released = await store.release({
       command: request.command,
       ...(request.target === undefined ? {} : {target: request.target}),
@@ -220,18 +259,25 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
       }
       return {ok: false, reason: 'helper', message: `${failure.message} Nothing was sent.`}
     }
+    // A `save`, `clear` or refusal can end the session between the release and here. Nothing has been sent yet, so a token
+    // that belongs to a past session is dropped now: not renewed, not used, and not filed under the new session's memo.
+    if (released.generation !== store.generation()) {
+      return {ok: false, reason: 'helper', message: `${SESSION_CHANGED.message} Nothing was sent.`}
+    }
     const bound = checkOrigin(released.origin, origin, {kind: 'session'})
     if (!bound.ok) return {ok: false, reason: 'origin-mismatch', message: bound.message}
-    const renewal =
+    const renewal: Renewal =
       request.renew === false
-        ? ({state: 'skipped'} as const)
-        : await renewSession(
-            createTransport({
-              origin,
-              fetch: deps.fetch,
-              timeoutMs: Math.min(deps.timeoutMs ?? RENEW_TIMEOUT_MS, RENEW_TIMEOUT_MS),
-            }),
-            released.token,
+        ? {state: 'skipped'}
+        : await renewOnce(store, released, () =>
+            renewSession(
+              createTransport({
+                origin,
+                fetch: deps.fetch,
+                timeoutMs: Math.min(deps.timeoutMs ?? RENEW_TIMEOUT_MS, RENEW_TIMEOUT_MS),
+              }),
+              released.token,
+            ),
           )
     const warning =
       renewal.state === 'renewed' && renewal.seconds <= NEARLY_OVER_SECONDS
@@ -244,7 +290,15 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
         tier: 'operator',
         origin,
         token: released.token,
-        api: bind(released.token),
+        // A refusal of the released token means the store no longer accepts it, so the kept copy goes. The reply is
+        // returned as it came: the caller reports it, and nothing here retries or asks Touch ID again.
+        api: async (method, path, body) => {
+          const reply = await bind(released.token)(method, path, body)
+          if (reply.kind === 'reply' && reply.status === 403) {
+            store.invalidate(released.token)
+          }
+          return reply
+        },
         bind,
         renewal,
         ...(warning === undefined ? {} : {warning}),

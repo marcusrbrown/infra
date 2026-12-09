@@ -1,4 +1,4 @@
-import type {HelperFailure, HelperFailureKind} from '../../auth/helper'
+import type {HelperFailure, HelperFailureKind, ReleaseOutcome, TouchIdHelper} from '../../auth/helper'
 import type {SessionStore, SessionToken} from '../../auth/session-store'
 import type {FetchFn} from '../client'
 
@@ -111,6 +111,8 @@ export function fakeSessionStore(options: FakeSessionOptions = {}) {
   const saved: string[] = []
   const savedOrigins: string[] = []
   const reasons: string[] = []
+  const invalidated: string[] = []
+  let generation = 0
   const store: SessionStore = {
     async save(token, origin) {
       calls.push('save')
@@ -118,6 +120,7 @@ export function fakeSessionStore(options: FakeSessionOptions = {}) {
       if (outcome.ok) {
         saved.push(token)
         savedOrigins.push(origin)
+        generation += 1
       }
       return outcome
     },
@@ -125,17 +128,65 @@ export function fakeSessionStore(options: FakeSessionOptions = {}) {
       calls.push('release')
       reasons.push(`${request.command}${request.target === undefined ? '' : ` on ${request.target}`}`)
       const outcome = options.release ?? {ok: true as const, token: sessionToken()}
-      return outcome.ok ? {ok: true as const, token: outcome.token, origin: outcome.origin ?? FAKE_ORIGIN} : outcome
+      return outcome.ok
+        ? {ok: true as const, token: outcome.token, origin: outcome.origin ?? FAKE_ORIGIN, generation}
+        : outcome
     },
     async confirm(request) {
       calls.push('confirm')
       reasons.push(request.command)
       return options.confirm ?? {ok: true as const}
     },
+    invalidate(token) {
+      invalidated.push(token)
+      generation += 1
+    },
+    generation: () => generation,
     async clear() {
       calls.push('clear')
-      return options.clear ?? {ok: true as const}
+      const outcome = options.clear ?? {ok: true as const}
+      if (outcome.ok) generation += 1
+      return outcome
     },
   }
-  return {store, calls, saved, savedOrigins, reasons}
+  return {store, calls, saved, savedOrigins, reasons, invalidated}
+}
+
+export interface FakeHelperOptions {
+  /** The replies to successive releases. The last one repeats. Default: the fake session, issued by `FAKE_ORIGIN`. */
+  releases?: ReleaseOutcome[]
+}
+
+/** The Keychain value for a session: the versioned envelope the helper stores and releases. */
+export function fakeEnvelope(token: string = SESSION_TOKEN_TEXT, origin: string = FAKE_ORIGIN): string {
+  return JSON.stringify({v: 1, origin, token})
+}
+
+/**
+ * A Touch ID helper that records every prompt. Nothing here reaches the Keychain or the real helper, which refuses to run
+ * under `bun test`. `releases` counts the Touch ID prompts a command would have shown.
+ */
+export function fakeTouchIdHelper(options: FakeHelperOptions = {}) {
+  const releases: string[] = []
+  const replies = [...(options.releases ?? [{ok: true as const, token: fakeEnvelope()}])]
+  const helper: TouchIdHelper = {
+    async ensureBuilt() {
+      return {ok: true, path: '/fake/helper', built: false}
+    },
+    async store() {
+      return {ok: true}
+    },
+    async release(reason) {
+      releases.push(reason)
+      const reply = replies.length > 1 ? replies.shift() : replies[0]
+      return reply ?? {ok: true, token: fakeEnvelope()}
+    },
+    async confirm() {
+      return {ok: true}
+    },
+    async clear() {
+      return {ok: true}
+    },
+  }
+  return {helper, releases}
 }

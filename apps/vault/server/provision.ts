@@ -73,9 +73,13 @@ import {
 } from '../src/host'
 import {
   readDataVolumeName,
+  readDropletName,
+  readFirewallName,
   readRestoreUuid,
   readStackSecrets,
   validateDataVolumeName,
+  validateDropletName,
+  validateFirewallName,
   validateRestoreUuid,
   validateStackSecrets,
 } from '../src/inputs'
@@ -324,30 +328,27 @@ export interface DropletExistenceState {
 }
 
 /** Non-mutating state probe for agents/CI. Only lists droplets. */
-export async function checkDropletExistence(run: Runner): Promise<DropletExistenceState> {
+export async function checkDropletExistence(run: Runner, name = VAULT_DROPLET_NAME): Promise<DropletExistenceState> {
   const names = nonEmptyLines(await doctl(run, ['compute', 'droplet', 'list', '--format', 'Name', '--no-header']))
-  return {name: VAULT_DROPLET_NAME, exists: names.includes(VAULT_DROPLET_NAME)}
+  return {name, exists: names.includes(name)}
 }
 
-async function getDropletId(run: Runner): Promise<string> {
-  const id = await doctl(run, ['compute', 'droplet', 'get', VAULT_DROPLET_NAME, '--format', 'ID', '--no-header'])
+async function getDropletId(run: Runner, name: string): Promise<string> {
+  const id = await doctl(run, ['compute', 'droplet', 'get', name, '--format', 'ID', '--no-header'])
   if (!/^\d+$/.test(id)) {
-    throw new Error(`Could not resolve the droplet ID for "${VAULT_DROPLET_NAME}"`)
+    throw new Error(`Could not resolve the droplet ID for "${name}"`)
   }
   return id
 }
 
-async function getDropletIp(run: Runner, deps: Pick<ProvisionDeps, 'sleep'>, attempts = 20): Promise<string> {
+async function getDropletIp(
+  run: Runner,
+  deps: Pick<ProvisionDeps, 'sleep'>,
+  name: string,
+  attempts = 20,
+): Promise<string> {
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    const ip = await doctl(run, [
-      'compute',
-      'droplet',
-      'get',
-      VAULT_DROPLET_NAME,
-      '--format',
-      'PublicIPv4',
-      '--no-header',
-    ])
+    const ip = await doctl(run, ['compute', 'droplet', 'get', name, '--format', 'PublicIPv4', '--no-header'])
     if (ip) return ip
     await deps.sleep(5000)
   }
@@ -515,12 +516,12 @@ export function rulePortsCover(rule: FirewallRule, port: number): boolean {
 
 const admitsIngress = (rules: FirewallRule[]): boolean => rules.some(rule => rulePortsCover(rule, INGRESS_PORT))
 
-async function findFirewallId(run: Runner): Promise<string | undefined> {
+async function findFirewallId(run: Runner, name: string): Promise<string | undefined> {
   for (const line of nonEmptyLines(
     await doctl(run, ['compute', 'firewall', 'list', '--format', 'ID,Name', '--no-header']),
   )) {
-    const [id, ...name] = line.split(/\s+/)
-    if (id && name.join(' ') === VAULT_FIREWALL_NAME) return id
+    const [id, ...fields] = line.split(/\s+/)
+    if (id && fields.join(' ') === name) return id
   }
   return undefined
 }
@@ -541,13 +542,18 @@ async function readInboundRules(run: Runner, firewallId: string): Promise<Firewa
  * Creates the firewall with port 22 only and attaches it, or attaches the existing one. An existing firewall's rules
  * are left as they are here: `closeIngress` and `openIngress` are the only steps that change port 443.
  */
-export async function ensureFirewall(run: Runner, dropletId: string, log: ProvisionDeps['log']): Promise<string> {
-  const existing = await findFirewallId(run)
+export async function ensureFirewall(
+  run: Runner,
+  dropletId: string,
+  log: ProvisionDeps['log'],
+  name = VAULT_FIREWALL_NAME,
+): Promise<string> {
+  const existing = await findFirewallId(run, name)
   if (existing) {
     if (!(await listAttachedFirewallIds(run, dropletId)).includes(existing)) {
       await doctl(run, ['compute', 'firewall', 'add-droplets', existing, '--droplet-ids', dropletId])
     }
-    log(`Cloud firewall ${VAULT_FIREWALL_NAME} already exists; rules left as they are`)
+    log(`Cloud firewall ${name} already exists; rules left as they are`)
     return existing
   }
 
@@ -556,7 +562,7 @@ export async function ensureFirewall(run: Runner, dropletId: string, log: Provis
     'firewall',
     'create',
     '--name',
-    VAULT_FIREWALL_NAME,
+    name,
     '--inbound-rules',
     FIREWALL_INBOUND_RULES.join(' '),
     '--outbound-rules',
@@ -564,8 +570,8 @@ export async function ensureFirewall(run: Runner, dropletId: string, log: Provis
     '--droplet-ids',
     dropletId,
   ])
-  const created = await findFirewallId(run)
-  if (!created) throw new Error(`Firewall ${VAULT_FIREWALL_NAME} not found after creation`)
+  const created = await findFirewallId(run, name)
+  if (!created) throw new Error(`Firewall ${name} not found after creation`)
   return created
 }
 
@@ -582,11 +588,16 @@ async function ingressAdmitted(run: Runner, dropletId: string): Promise<boolean>
  * `vault-fw` (an empty or missing listing proves nothing), `vault-fw` must read back with its SSH rule, and no attached
  * firewall may admit 443. Anything else stops the restore before any SSH.
  */
-export async function requireClosedFirewall(run: Runner, dropletId: string, firewallId: string): Promise<void> {
+export async function requireClosedFirewall(
+  run: Runner,
+  dropletId: string,
+  firewallId: string,
+  firewallName = VAULT_FIREWALL_NAME,
+): Promise<void> {
   const attached = await listAttachedFirewallIds(run, dropletId)
   if (!attached.includes(firewallId)) {
     throw new Error(
-      `Restore refused: ${VAULT_FIREWALL_NAME} (${firewallId}) is not among the firewalls attached to droplet ${dropletId} (${attached.length === 0 ? 'none listed' : attached.join(', ')}), so 443 cannot be confirmed closed. Attach it and read the firewall back (the runbook's Restore, step 1), then run provisioning again.`,
+      `Restore refused: ${firewallName} (${firewallId}) is not among the firewalls attached to droplet ${dropletId} (${attached.length === 0 ? 'none listed' : attached.join(', ')}), so 443 cannot be confirmed closed. Attach it and read the firewall back (the runbook's Restore, step 1), then run provisioning again.`,
     )
   }
   for (const id of attached) {
@@ -598,7 +609,7 @@ export async function requireClosedFirewall(run: Runner, dropletId: string, fire
     }
     if (id === firewallId && !rules.some(rule => rule.protocol === 'tcp' && rule.ports === String(SSH_PORT))) {
       throw new Error(
-        `Restore refused: ${VAULT_FIREWALL_NAME} (${id}) shows no SSH rule in the read-back, so its rules are not confirmed.`,
+        `Restore refused: ${firewallName} (${id}) shows no SSH rule in the read-back, so its rules are not confirmed.`,
       )
     }
   }
@@ -1134,6 +1145,10 @@ export interface ProvisionInput {
   knownHostsPath: string
   sshKeyName: string
   remoteUser: string
+  /** The droplet's name: `vault`, or a `vault-<words>` name for a rehearsal restore that runs beside production. */
+  dropletName: string
+  /** The cloud firewall's name: `vault-fw`, or a `vault-<words>` name for a rehearsal restore. */
+  firewallName: string
   /** The DigitalOcean volume to attach: `vault-data`, or a `vault-data-*` name when a restore keeps the original. */
   volumeName: string
   /**
@@ -1156,12 +1171,14 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
       `VAULT_DATA_VOLUME names a volume other than ${VAULT_VOLUME_NAME}, which only makes sense for a restore. Set VAULT_RESTORE_UUID (the filesystem UUID from the offline kit), or unset VAULT_DATA_VOLUME. Nothing was created.`,
     )
   }
+  const dropletName = validateDropletName(input.dropletName, restoreUuid !== undefined)
+  const firewallName = validateFirewallName(input.firewallName, restoreUuid !== undefined)
   const host = validateVaultHost(input.host)
   const {run, log} = deps
 
-  const {exists} = await checkDropletExistence(run)
+  const {exists} = await checkDropletExistence(run, dropletName)
   if (exists) {
-    log(`Droplet "${VAULT_DROPLET_NAME}" already exists; continuing (every step is safe to repeat)`)
+    log(`Droplet "${dropletName}" already exists; continuing (every step is safe to repeat)`)
   } else {
     const fingerprint = await deps.getSshFingerprint(input.sshKeyName)
     // No --enable-backups: the volume is snapshotted instead.
@@ -1169,7 +1186,7 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
       'compute',
       'droplet',
       'create',
-      VAULT_DROPLET_NAME,
+      dropletName,
       '--image',
       DROPLET_IMAGE,
       '--size',
@@ -1182,7 +1199,7 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
     ])
   }
 
-  const dropletId = await getDropletId(run)
+  const dropletId = await getDropletId(run, dropletName)
 
   const volumes = await listVolumes(run)
   let volume = volumes.find(row => row.name === volumeName)
@@ -1216,10 +1233,10 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
     await attachVolume(run, deps, volume, dropletId)
   }
 
-  const firewallId = await ensureFirewall(run, dropletId, log)
-  if (restoreUuid !== undefined) await requireClosedFirewall(run, dropletId, firewallId)
+  const firewallId = await ensureFirewall(run, dropletId, log, firewallName)
+  if (restoreUuid !== undefined) await requireClosedFirewall(run, dropletId, firewallId, firewallName)
 
-  const dropletIp = await getDropletIp(run, deps)
+  const dropletIp = await getDropletIp(run, deps, dropletName)
   await requireDns(host, dropletIp, deps)
 
   await withRemote(
@@ -1298,7 +1315,7 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
     printRestoreMessage({dropletIp, volumeName, log})
     return
   }
-  printOperatorSetupMessage({dropletIp, host, firewallId, volumeName, log})
+  printOperatorSetupMessage({dropletIp, host, firewallName, firewallId, volumeName, log})
 }
 
 /** The end of a restore: what is up, what is closed, and the runbook step that comes next. */
@@ -1320,15 +1337,16 @@ export function printRestoreMessage(args: {
 export function printOperatorSetupMessage(args: {
   dropletIp: string
   host: string
+  firewallName?: string
   firewallId: string
   volumeName: string
   log: (message: string) => void
 }): void {
-  const {dropletIp, host, firewallId, volumeName, log} = args
+  const {dropletIp, host, firewallName = VAULT_FIREWALL_NAME, firewallId, volumeName, log} = args
   log('\n\u001B[1;32m✓\u001B[0m Vault droplet provisioned\n')
   log(`Droplet IP: ${dropletIp}`)
   log(`Volume: ${volumeName} (${VOLUME_SIZE}, mounted at ${VAULT_VOLUME_MOUNT})`)
-  log(`Cloud firewall: ${VAULT_FIREWALL_NAME} (${firewallId}), inbound 22, and 443 once the store is initialised`)
+  log(`Cloud firewall: ${firewallName} (${firewallId}), inbound 22, and 443 once the store is initialised`)
   log('\nThe store is sealed. Put the unseal share and the root token in the offline kit, then unseal with:')
   log('  bunx @marcusrbrown/infra vault unseal')
   log(
@@ -1352,6 +1370,8 @@ export function buildProvisionInput(env: Partial<Record<string, string>>): Provi
     knownHostsPath: resolve(APP_ROOT, '..', '..', '.github', 'known_hosts'),
     sshKeyName: env.VAULT_SSH_KEY_NAME ?? DEFAULT_SSH_KEY_NAME,
     remoteUser: env.REMOTE_USER ?? 'root',
+    dropletName: readDropletName(env),
+    firewallName: readFirewallName(env),
     volumeName: readDataVolumeName(env),
     restoreUuid: readRestoreUuid(env),
     stack: readStackSecrets(env),
@@ -1368,7 +1388,7 @@ export async function main(
   await validateDoctl({checkAuth: true})
 
   if (mode.kind === 'check-exists') {
-    console.log(JSON.stringify(await checkDropletExistence(deps.run)))
+    console.log(JSON.stringify(await checkDropletExistence(deps.run, readDropletName(env))))
     return
   }
 

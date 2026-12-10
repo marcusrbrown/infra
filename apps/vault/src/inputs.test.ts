@@ -1,6 +1,15 @@
 import {describe, expect, it} from 'bun:test'
 
-import {readOidcClientSecret, readRestoreUuid, readStackSecrets, validateStackSecrets} from './inputs'
+import {
+  readDropletName,
+  readFirewallName,
+  readOidcClientSecret,
+  readRestoreUuid,
+  readStackSecrets,
+  validateDropletName,
+  validateFirewallName,
+  validateStackSecrets,
+} from './inputs'
 
 const GOOD = {
   VAULT_DEX_GITHUB_CLIENT_ID: 'Iv1.testclientid0001',
@@ -135,5 +144,96 @@ describe('readRestoreUuid', () => {
       expect(text, JSON.stringify(bad)).toContain('VAULT_RESTORE_UUID')
       expect(text, JSON.stringify(bad)).not.toContain(bad.trim().slice(0, 12))
     }
+  })
+})
+
+describe('the rehearsal name overrides (VAULT_DROPLET_NAME, VAULT_FIREWALL_NAME)', () => {
+  const RESTORE = {VAULT_RESTORE_UUID: '0f8c1d2e-4b5a-4c6d-8e7f-0123456789ab'}
+  const readers = [
+    {variable: 'VAULT_DROPLET_NAME', read: readDropletName, fallback: 'vault'},
+    {variable: 'VAULT_FIREWALL_NAME', read: readFirewallName, fallback: 'vault-fw'},
+  ] as const
+
+  it('default to the production names when unset, with or without a restore', () => {
+    for (const {read, fallback} of readers) {
+      expect(read({})).toBe(fallback)
+      expect(read({...RESTORE})).toBe(fallback)
+    }
+  })
+
+  it('take a rehearsal name, trimmed, only when VAULT_RESTORE_UUID is set', () => {
+    for (const {variable, read} of readers) {
+      expect(read({...RESTORE, [variable]: '  vault-rehearsal-20261209\n'})).toBe('vault-rehearsal-20261209')
+      const text = message(() => read({[variable]: 'vault-rehearsal-20261209'}))
+      expect(text, variable).toContain(variable)
+      expect(text, variable).toContain('VAULT_RESTORE_UUID')
+      expect(text, variable).not.toContain('rehearsal-20261209')
+    }
+  })
+
+  it('refuse a variable that is set but empty or blank, with or without a restore', () => {
+    for (const {variable, read} of readers) {
+      for (const blank of ['', ' ', ' \n\t']) {
+        expect(
+          message(() => read({...RESTORE, [variable]: blank})),
+          `${variable} ${JSON.stringify(blank)}`,
+        ).toContain(variable)
+        expect(
+          message(() => read({[variable]: blank})),
+          `${variable} ${JSON.stringify(blank)}`,
+        ).toContain(variable)
+      }
+    }
+  })
+
+  it('refuse a name that equals a production name', () => {
+    for (const {variable, read} of readers) {
+      for (const production of ['vault', 'vault-fw']) {
+        expect(
+          message(() => read({...RESTORE, [variable]: production})),
+          `${variable} ${production}`,
+        ).toContain(variable)
+      }
+    }
+  })
+
+  it('refuse a name outside vault-<words>, without echoing it', () => {
+    for (const {variable, read} of readers) {
+      for (const bad of [
+        'traces-rehearsal',
+        'Vault-Rehearsal',
+        'vault-',
+        'vault--x',
+        'vault-x-',
+        'vault_x',
+        'vault-x y',
+        '-oProxyCommand=secret-looking-value',
+        `vault-${'a'.repeat(60)}`,
+      ]) {
+        const text = message(() => read({...RESTORE, [variable]: bad}))
+        expect(text, `${variable} ${bad}`).toContain(variable)
+      }
+      // The short names are substrings of the message's own pattern text; a long value must not appear in it.
+      expect(message(() => read({...RESTORE, [variable]: '-oProxyCommand=secret-looking-value'}))).not.toContain(
+        'secret-looking-value',
+      )
+    }
+  })
+
+  it('keep the droplet name out of the data-volume family; the firewall name is not restricted that way', () => {
+    expect(message(() => readDropletName({...RESTORE, VAULT_DROPLET_NAME: 'vault-data-rehearsal'}))).toContain(
+      'VAULT_DROPLET_NAME',
+    )
+    expect(readFirewallName({...RESTORE, VAULT_FIREWALL_NAME: 'vault-data-fw'})).toBe('vault-data-fw')
+  })
+
+  it('validate an input value the same way, and let a production name through only as the default', () => {
+    expect(validateDropletName('vault', false)).toBe('vault')
+    expect(validateFirewallName('vault-fw', false)).toBe('vault-fw')
+    expect(validateDropletName('vault-rehearsal', true)).toBe('vault-rehearsal')
+    expect(message(() => validateDropletName('vault-rehearsal', false))).toContain('VAULT_RESTORE_UUID')
+    expect(message(() => validateFirewallName('vault-fw-rehearsal', false))).toContain('VAULT_RESTORE_UUID')
+    expect(message(() => validateDropletName('vault-fw', true))).toContain('VAULT_DROPLET_NAME')
+    expect(message(() => validateFirewallName('vault', true))).toContain('VAULT_FIREWALL_NAME')
   })
 })

@@ -4,7 +4,7 @@
 // read them here, so one value is accepted or refused the same way by both, and provisioning refuses a bad value
 // before it creates anything.
 
-import {VAULT_VOLUME_NAME} from './host'
+import {VAULT_DROPLET_NAME, VAULT_FIREWALL_NAME, VAULT_VOLUME_NAME} from './host'
 
 export type EnvLike = Readonly<Record<string, string | undefined>>
 
@@ -89,6 +89,80 @@ export function validateDataVolumeName(name: string): string {
 export function readDataVolumeName(env: EnvLike): string {
   const value = env.VAULT_DATA_VOLUME?.trim() ?? ''
   return value === '' ? VAULT_VOLUME_NAME : validateDataVolumeName(value)
+}
+
+/**
+ * A rehearsal restore runs beside production, so it needs its own droplet and firewall names. They are `vault-<lower-case
+ * words>`, never a production name, and only a restore (`VAULT_RESTORE_UUID`) may use one: a first install or a repair
+ * always targets `vault` and `vault-fw`. A droplet name also stays out of the `vault-data` volume family.
+ */
+const RESTORE_NAME_RE = /^vault-[a-z\d]+(?:-[a-z\d]+)*$/
+const RESTORE_NAME_MAX = 64
+const PRODUCTION_NAMES: readonly string[] = [VAULT_DROPLET_NAME, VAULT_FIREWALL_NAME]
+
+function validateRestoreName(
+  variable: string,
+  fallback: string,
+  name: string,
+  restore: boolean,
+  family: boolean,
+): string {
+  if (name === fallback) return name
+  if (!restore) {
+    throw new Error(
+      `${variable} names something other than ${fallback}, which only makes sense for a restore. Set VAULT_RESTORE_UUID, or unset ${variable}.`,
+    )
+  }
+  if (
+    name.length > RESTORE_NAME_MAX ||
+    !RESTORE_NAME_RE.test(name) ||
+    PRODUCTION_NAMES.includes(name) ||
+    (family && name.startsWith('vault-data'))
+  ) {
+    throw new Error(
+      `${variable} must be vault-<lower-case letters, digits and hyphens>, at most ${RESTORE_NAME_MAX} characters, and not ${PRODUCTION_NAMES.join(' or ')}${family ? ' or a vault-data name' : ''}`,
+    )
+  }
+  return name
+}
+
+function readRestoreName(
+  env: EnvLike,
+  variable: string,
+  fallback: string,
+  check: (name: string, restore: boolean) => string,
+): string {
+  const raw = env[variable]
+  if (raw === undefined) return fallback
+  const value = raw.trim()
+  if (value === '') throw new Error(`${variable} is set but empty. Unset it to use ${fallback}`)
+  // A production name given explicitly is refused: it would aim a rehearsal at production.
+  if (value === fallback || PRODUCTION_NAMES.includes(value)) {
+    throw new Error(
+      `${variable} must not be a production name (${PRODUCTION_NAMES.join(' or ')}). Unset it to use ${fallback}`,
+    )
+  }
+  return check(value, env.VAULT_RESTORE_UUID !== undefined)
+}
+
+/** Checks a droplet name. Throws naming `VAULT_DROPLET_NAME` and never the value. */
+export function validateDropletName(name: string, restore: boolean): string {
+  return validateRestoreName('VAULT_DROPLET_NAME', VAULT_DROPLET_NAME, name, restore, true)
+}
+
+/** Checks a firewall name. Throws naming `VAULT_FIREWALL_NAME` and never the value. */
+export function validateFirewallName(name: string, restore: boolean): string {
+  return validateRestoreName('VAULT_FIREWALL_NAME', VAULT_FIREWALL_NAME, name, restore, false)
+}
+
+/** `VAULT_DROPLET_NAME`, trimmed and validated. Unset is `vault`; set but blank is an error. */
+export function readDropletName(env: EnvLike): string {
+  return readRestoreName(env, 'VAULT_DROPLET_NAME', VAULT_DROPLET_NAME, validateDropletName)
+}
+
+/** `VAULT_FIREWALL_NAME`, trimmed and validated. Unset is `vault-fw`; set but blank is an error. */
+export function readFirewallName(env: EnvLike): string {
+  return readRestoreName(env, 'VAULT_FIREWALL_NAME', VAULT_FIREWALL_NAME, validateFirewallName)
 }
 
 /** A filesystem UUID as `blkid` prints it: 8-4-4-4-12 hex digits. */

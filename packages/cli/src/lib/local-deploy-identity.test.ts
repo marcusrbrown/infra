@@ -160,13 +160,14 @@ describe('the certificate serial a local deploy prints', () => {
     const events: string[] = []
     const identity = await openLocalDeployIdentity(
       {app: 'umami', command: 'umami deploy'},
-      deps(events, directory, {describe: undefined}),
+      deps(events, directory, {describe: undefined, now: () => new Date('2026-12-09T17:04:05.678Z')}),
     )
     expect(identity.serial).toBe('4242')
     const line = events.find(event => event.startsWith('log:'))
     expect(line).toContain('serial 4242')
     expect(line).toContain('infra-test')
-    expect(line).toContain('cert-cutover.ts logins --app umami --serial 4242')
+    expect(line).toContain('cert-cutover.ts logins --app umami --serial 4242 --since 2026-12-09T17:04:05Z')
+    expect(line).toContain('started 2026-12-09T17:04:05Z')
     // Non-secret: nothing of the key or the certificate body is printed.
     expect(line).not.toContain('AAAA')
     identity.cleanup()

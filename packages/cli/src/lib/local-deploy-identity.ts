@@ -40,6 +40,8 @@ export interface LocalDeployIdentityDeps {
   describe?: ((certificateFile: string) => Promise<CertificateSummary>) | undefined
   /** Where the one line naming the certificate goes. Default: stdout. */
   log?: ((line: string) => void) | undefined
+  /** The clock for the start time the line names. Default: the system clock. */
+  now?: (() => Date) | undefined
 }
 
 export interface CertificateSummary {
@@ -103,8 +105,11 @@ export async function openLocalDeployIdentity(
     access.cleanup()
     throw error
   }
+  // The certificate is signed and nothing of the deploy has run yet: every login the deploy makes is at or after this
+  // second (floored), and a static login made before it (a rotation's proof of the new CI key) is not in the window.
+  const started = `${(deps.now ?? (() => new Date()))().toISOString().slice(0, 19)}Z`
   ;(deps.log ?? console.log)(
-    `Operator certificate for this run: serial ${summary.serial}, key ID ${summary.keyId}. Prove the deploy used it: bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts logins --app ${request.app} --serial ${summary.serial}`,
+    `Operator certificate for this run: serial ${summary.serial}, key ID ${summary.keyId}, started ${started}. Prove the deploy used it: bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts logins --app ${request.app} --serial ${summary.serial} --since ${started}`,
   )
   const keyName = `${request.app.toUpperCase()}_SSH_KEY`
   let cleaned = false

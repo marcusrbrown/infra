@@ -713,9 +713,15 @@ const LOGIN_NAME = /^[a-z_][a-z\d_-]{0,31}$/
 
 /**
  * Read-only. Asks sshd for the effective `authorizedkeysfile` and `authorizedkeyscommand` of the login user
- * (`sshd -T -C user=...`, so Match blocks apply) and names every listed file other than the user's own
- * `.ssh/authorized_keys` that exists and is not empty, an `AuthorizedKeysCommand`, and any file name it does not expand.
- * `%h`, `%u` and `%%` are expanded; any other token is reported, never guessed at.
+ * (`sshd -T -C user=...`, so Match blocks apply for that user and a loopback client).
+ *
+ * `authorizedkeysfile` must be, after collapsing blanks, exactly one of two values; anything else is named and refused:
+ * - `.ssh/authorized_keys .ssh/authorized_keys2`, sshd's default, where `.ssh/authorized_keys2` must be missing or empty;
+ * - `.ssh/authorized_keys` alone: sshd then reads strictly less than its default, so this can only remove a source (a
+ *   common hardening), never add one, and what `keys list` shows is all sshd reads.
+ * It is an allowlist, not a parse: `sshd -T` prints a path with a space in it without its quotes, so splitting the line on
+ * blanks would check two paths that do not exist and find nothing. `none`, `%h` and `%u` spellings, a third file and a
+ * different order are refused too. `authorizedkeyscommand` must be `none`.
  */
 export function renderAuthorizedKeysSourcesScript(login: string, sudo = false): string {
   if (!LOGIN_NAME.test(login)) throw new Error(`Unsafe login name: ${JSON.stringify(login)}`)
@@ -728,14 +734,12 @@ files=$(printf '%s\n' "$cfg" | sed -n 's/^authorizedkeysfile //p')
 cmd=$(printf '%s\n' "$cfg" | sed -n 's/^authorizedkeyscommand //p')
 if [ -z "$files" ] || [ -z "$cmd" ]; then echo INFRA_AKSRC_NO_CONFIG; exit 1; fi
 if [ "$cmd" != none ]; then echo "INFRA_AKCMD $cmd"; fi
-for f in $files; do
-  [ "$f" = none ] && continue
-  p=$(printf '%s\n' "$f" | sed -e "s|%%|\001|g" -e "s|%h|$home|g" -e "s|%u|$user|g" -e "s|\001|%|g")
-  case "$p" in *%*) echo "INFRA_AKF_UNRESOLVED $f"; continue ;; esac
-  case "$p" in /*) ;; *) p="$home/$p" ;; esac
-  [ "$p" = "$home/.ssh/authorized_keys" ] && continue
-  if [ -s "$p" ]; then echo "INFRA_AKF_EXTRA $p"; fi
-done
+norm=$(printf '%s\n' "$files" | tr '\t' ' ' | tr -s ' ' | sed -e 's/^ //' -e 's/ $//')
+case "$norm" in
+  '.ssh/authorized_keys .ssh/authorized_keys2') if [ -s "$home/.ssh/authorized_keys2" ]; then echo "INFRA_AKF_EXTRA $home/.ssh/authorized_keys2"; fi ;;
+  '.ssh/authorized_keys') ;;
+  *) echo "INFRA_AKF_UNEXPECTED $norm" ;;
+esac
 echo INFRA_AKSRC_DONE`
 }
 
@@ -744,8 +748,8 @@ export interface AuthorizedKeysSources {
   extra: string[]
   /** `AuthorizedKeysCommand` values other than `none`. */
   commands: string[]
-  /** File names the script did not expand. */
-  unresolved: string[]
+  /** The `authorizedkeysfile` line when it is not one of the two accepted values (blanks collapsed). */
+  unexpected: string[]
 }
 
 /** Exit 0 and `INFRA_AKSRC_DONE` as the last line, or `undefined`: a partial answer is never a clean one. */
@@ -763,7 +767,7 @@ export function parseAuthorizedKeysSources(
   }
   const after = (prefix: string): string[] =>
     lines.filter(line => line.startsWith(`${prefix} `)).map(line => line.slice(prefix.length + 1))
-  return {extra: after('INFRA_AKF_EXTRA'), commands: after('INFRA_AKCMD'), unresolved: after('INFRA_AKF_UNRESOLVED')}
+  return {extra: after('INFRA_AKF_EXTRA'), commands: after('INFRA_AKCMD'), unexpected: after('INFRA_AKF_UNEXPECTED')}
 }
 
 /**
@@ -778,7 +782,7 @@ ${renderAuthorizedKeysSourcesScript(login, sudo)}
 }
 src=$(infra_sources) || { printf '%s\n' "$src"; exit 1; }
 printf '%s\n' "$src"
-case "$src" in *INFRA_AKF_EXTRA\\ *|*INFRA_AKCMD\\ *|*INFRA_AKF_UNRESOLVED\\ *) exit 3 ;; esac
+case "$src" in *INFRA_AKF_EXTRA\\ *|*INFRA_AKCMD\\ *|*INFRA_AKF_UNEXPECTED\\ *) exit 3 ;; esac
 ${body}`
 }
 
@@ -812,7 +816,7 @@ async function runWithSources(
   const parts = [
     ...parsed.extra.map(path => `a non-empty ${path} (sshd reads it too)`),
     ...parsed.commands.map(value => `an AuthorizedKeysCommand (${value})`),
-    ...parsed.unresolved.map(path => `an AuthorizedKeysFile it cannot expand (${path})`),
+    ...parsed.unexpected.map(line => `an AuthorizedKeysFile value that is not sshd's default (${line})`),
   ]
   return parts.length === 0
     ? {result}

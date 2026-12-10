@@ -1270,7 +1270,7 @@ describe('the other places the host reads authorized keys from', () => {
   it('finds nothing on the default configuration with only authorized_keys', async () => {
     const result = await run({config: DEFAULT, files: {'.ssh/authorized_keys': 'ssh-ed25519 AAAA x\n'}})
     expect(result.exitCode).toBe(0)
-    expect(result.parsed).toEqual({extra: [], commands: [], unresolved: []})
+    expect(result.parsed).toEqual({extra: [], commands: [], unexpected: []})
   })
 
   it('names a non-empty authorized_keys2', async () => {
@@ -1283,26 +1283,53 @@ describe('the other places the host reads authorized keys from', () => {
     expect((await run({config: DEFAULT, files: {'.ssh/authorized_keys2': ''}})).parsed?.extra).toEqual([])
   })
 
-  it('expands %u and %h in an AuthorizedKeysFile and names a non-empty file anywhere', async () => {
-    const elsewhere = join(sandbox, 'keys', 'root')
-    const result = await run({
-      config: `authorizedkeysfile ${join(sandbox, 'keys')}/%u %h/.ssh/authorized_keys\nauthorizedkeyscommand none`,
-      files: {[elsewhere]: 'ssh-ed25519 AAAA x\n'},
-    })
-    expect(result.parsed?.extra).toEqual([elsewhere])
-  })
+  describe('the AuthorizedKeysFile line must be one of exactly two values', () => {
+    const cmdNone = 'authorizedkeyscommand none'
 
-  it('treats %h/.ssh/authorized_keys as the default file, whichever way it is spelled', async () => {
-    const result = await run({
-      config: 'authorizedkeysfile %h/.ssh/authorized_keys\nauthorizedkeyscommand none',
-      files: {'.ssh/authorized_keys': 'ssh-ed25519 AAAA x\n'},
+    it("accepts sshd's default, `.ssh/authorized_keys .ssh/authorized_keys2`, and checks the second file", async () => {
+      const result = await run({config: `authorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2\n${cmdNone}`})
+      expect(result.parsed).toEqual({extra: [], commands: [], unexpected: []})
     })
-    expect(result.parsed).toEqual({extra: [], commands: [], unresolved: []})
-  })
 
-  it('reports a token it does not expand as unresolved, not as clean', async () => {
-    const result = await run({config: 'authorizedkeysfile /keys/%U\nauthorizedkeyscommand none'})
-    expect(result.parsed?.unresolved).toEqual(['/keys/%U'])
+    it('accepts the single value `.ssh/authorized_keys`: it reads strictly less than the default', async () => {
+      const result = await run({
+        config: `authorizedkeysfile .ssh/authorized_keys\n${cmdNone}`,
+        // A file sshd is told not to read does not matter, whatever it holds.
+        files: {'.ssh/authorized_keys2': 'ssh-ed25519 AAAA ignored\n'},
+      })
+      expect(result.parsed).toEqual({extra: [], commands: [], unexpected: []})
+    })
+
+    it('does not mind whitespace around and between the two default values', async () => {
+      const result = await run({
+        config: `authorizedkeysfile   .ssh/authorized_keys \t .ssh/authorized_keys2  \n${cmdNone}`,
+      })
+      expect(result.parsed).toEqual({extra: [], commands: [], unexpected: []})
+    })
+
+    it.each([
+      ['a path with a space (sshd prints it without its quotes)', '.ssh/team keys'],
+      ['a path with a space, after the default file', '.ssh/authorized_keys team keys'],
+      ['an unexpected path', '/etc/ssh/keys/%u'],
+      ['an extra third file', '.ssh/authorized_keys .ssh/authorized_keys2 .ssh/extra'],
+      ['the default in %h form', '%h/.ssh/authorized_keys'],
+      ['a different order', '.ssh/authorized_keys2 .ssh/authorized_keys'],
+      ['only the second file', '.ssh/authorized_keys2'],
+      ['none', 'none'],
+      ['a token it does not expand', '/keys/%U'],
+    ])('names %s and refuses', async (_name, value) => {
+      const result = await run({config: `authorizedkeysfile ${value}\n${cmdNone}`})
+      expect(result.parsed?.unexpected).toEqual([value])
+      expect(result.parsed?.extra).toEqual([])
+    })
+
+    it('still names a non-empty authorized_keys2 when the default line is in force', async () => {
+      const result = await run({
+        config: `authorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2\n${cmdNone}`,
+        files: {'.ssh/authorized_keys2': 'ssh-ed25519 AAAA old\n'},
+      })
+      expect(result.parsed?.extra).toEqual([join(result.home, '.ssh/authorized_keys2')])
+    })
   })
 
   it('names an AuthorizedKeysCommand', async () => {
@@ -1310,11 +1337,6 @@ describe('the other places the host reads authorized keys from', () => {
       config: 'authorizedkeysfile .ssh/authorized_keys\nauthorizedkeyscommand /usr/local/bin/fetch-keys %u',
     })
     expect(result.parsed?.commands).toEqual(['/usr/local/bin/fetch-keys %u'])
-  })
-
-  it('AuthorizedKeysFile none lists no file', async () => {
-    const result = await run({config: 'authorizedkeysfile none\nauthorizedkeyscommand none'})
-    expect(result.parsed).toEqual({extra: [], commands: [], unresolved: []})
   })
 
   it('is not a clean answer when sshd cannot print its config, or prints none of the two lines', async () => {
@@ -1328,7 +1350,7 @@ describe('the other places the host reads authorized keys from', () => {
     expect(parseAuthorizedKeysSources({exitCode: 0, stdout: 'INFRA_AKF_EXTRA /x\nINFRA_AKSRC_DONE\n'})).toEqual({
       extra: ['/x'],
       commands: [],
-      unresolved: [],
+      unexpected: [],
     })
   })
 
@@ -1361,7 +1383,7 @@ describe('the other places the host reads authorized keys from', () => {
       expect(parseAuthorizedKeysSources(result, {partOfLonger: true})).toEqual({
         extra: [],
         commands: [],
-        unresolved: [],
+        unexpected: [],
       })
     })
 
@@ -1402,6 +1424,27 @@ describe('the other places the host reads authorized keys from', () => {
       const outcome = interpretRetire(result)
       expect(outcome.ok && outcome.dropped).toEqual([old.fingerprint])
       expect(readFileSync(join(sandbox, '.ssh', 'authorized_keys'), 'utf8')).toBe(`${ci.line}\n`)
+    })
+
+    it.each([
+      ['a path with a space', 'authorizedkeysfile .ssh/team keys\nauthorizedkeyscommand none'],
+      ['an unexpected path', 'authorizedkeysfile /etc/ssh/keys/%u\nauthorizedkeyscommand none'],
+    ])('refuses %s before listing or retiring', async (_name, config) => {
+      const [ci, old] = [await makeKey('ci'), await makeKey('old')]
+      const original = `${ci.line}\n${old.line}\n`
+      const path = authorizedKeys(original)
+      const listed = await runCombined(renderKeysListWithSourcesScript('root', false), hostHere(config))
+      expect(listed.exitCode).toBe(3)
+      expect(listed.stdout).toContain('INFRA_AKF_UNEXPECTED ')
+      expect(listed.stdout).not.toContain('INFRA_KEY ')
+      const retired = await runCombined(
+        renderRetireWithSourcesScript('root', false),
+        hostHere(config),
+        `${ci.fingerprint}\n`,
+      )
+      expect(retired.exitCode).toBe(3)
+      expect(retired.stdout).not.toContain('INFRA_RETIRE')
+      expect(readFileSync(path, 'utf8')).toBe(original)
     })
 
     it('does not run the body when sshd cannot print its config', async () => {
@@ -1454,7 +1497,11 @@ describe('the other places the host reads authorized keys from', () => {
         {exitCode: 0, stdout: 'INFRA_AKCMD /usr/bin/fetch %u\nINFRA_AKSRC_DONE\n'},
         'AuthorizedKeysCommand',
       ],
-      ['an unresolved file name', {exitCode: 0, stdout: 'INFRA_AKF_UNRESOLVED /k/%U\nINFRA_AKSRC_DONE\n'}, '/k/%U'],
+      [
+        'an AuthorizedKeysFile value that is not the default',
+        {exitCode: 0, stdout: 'INFRA_AKF_UNEXPECTED .ssh/team keys\nINFRA_AKSRC_DONE\n'},
+        '.ssh/team keys',
+      ],
       ['an inconclusive answer', {exitCode: 1, stdout: 'INFRA_AKSRC_NO_SSHD\n'}, 'could not'],
     ] as const
 

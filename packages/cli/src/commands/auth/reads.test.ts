@@ -697,6 +697,70 @@ describe('the remote script, run under sh against a sample audit directory', () 
   })
 })
 
+/** Runs the script as production does (`bash -o pipefail -c`), with a `grep` that records its argv and then runs the real one. */
+async function runSpied(logs: Record<string, string>, stdin: string, grepFailsOn?: string) {
+  const dir = mkdtempSync(join(tmpdir(), 'audit-argv-'))
+  try {
+    const bin = join(dir, 'bin')
+    mkdirSync(bin)
+    mkdirSync(join(dir, 'logs'))
+    const real = Bun.which('grep')
+    if (real === null) throw new Error('no grep on PATH')
+    const log = join(dir, 'argv.log')
+    // A grep that cannot read one file exits 2, after draining its stdin as the real one does.
+    const failure = grepFailsOn === undefined ? '' : `case "$*" in *${grepFailsOn}*) cat >/dev/null; exit 2;; esac\n`
+    writeFileSync(join(bin, 'grep'), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\n${failure}exec '${real}' "$@"\n`, {
+      mode: 0o755,
+    })
+    for (const [name, text] of Object.entries(logs)) writeFileSync(join(dir, 'logs', name), text)
+    const script = AUDIT_SEARCH_SCRIPT.replace(AUDIT_LOG_DIR, join(dir, 'logs'))
+    const proc = Bun.spawn(['bash', '-o', 'pipefail', '-c', script], {
+      stdin: new TextEncoder().encode(stdin),
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: {PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`},
+    })
+    const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
+    const argv = await Bun.file(log)
+      .text()
+      .catch(() => '')
+    return {stdout, exitCode, argv}
+  } finally {
+    rmSync(dir, {recursive: true, force: true})
+  }
+}
+
+describe('the remote script never puts the hash in an external command argv', () => {
+  it('uses the hash only as a builtin read or as the argument of printf', () => {
+    // Each pipeline stage (and `||`/`&&`/`;` part) that names $h must be a `printf` (a shell builtin) or the `read`.
+    const stages = AUDIT_SEARCH_SCRIPT.split(/\|{1,2}|&&|;|\n/)
+      .map(stage => stage.trim())
+      .filter(stage => /\$\{?h\b/.test(stage))
+    expect(stages.length).toBeGreaterThan(0)
+    for (const stage of stages) expect(stage).toMatch(/^printf /)
+  })
+
+  it('hands grep the pattern on stdin: no spawned process sees the hash, and the match is still found', async () => {
+    const hit = line(HASH, 'request', '2026-11-12T10:00:00Z', 'read', 'kv/data/gateway/discord')
+    const result = await runSpied({'audit.log': `${hit}\n`, 'audit.log-20261101': 'nothing here\n'}, `${HASH}\n`)
+    expect(result.exitCode).toBe(0)
+    expect(result.argv).not.toBe('')
+    expect(result.argv).not.toContain(HASH)
+    expect(result.argv).not.toContain('a'.repeat(64))
+    expect(result.stdout).toContain(hit)
+    expect(result.stdout).toContain('INFRA_AUDIT_DONE')
+    // The file with no match (grep exit 1) is not an error, under pipefail either.
+    expect(result.stdout).not.toContain('INFRA_AUDIT_ERROR')
+  })
+
+  it('still names a file grep fails on (exit 2), and carries on', async () => {
+    const result = await runSpied({'audit.log': 'x\n', 'audit.log-20261101': 'y\n'}, `${HASH}\n`, 'audit.log-20261101')
+    expect(result.exitCode).toBe(0)
+    expect(result.stdout).toContain('INFRA_AUDIT_ERROR audit.log-20261101')
+    expect(result.argv).not.toContain(HASH)
+  })
+})
+
 describe('readablePaths', () => {
   it('lists read paths and signing paths, and skips denied ones', () => {
     expect(readablePaths(OPERATOR_POLICY)).toEqual({

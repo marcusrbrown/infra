@@ -32,7 +32,8 @@ import {defaultSsh, sshArgv} from '../vault/snapshot-token'
 export const AUDIT_LOG_DIR = '/mnt/vault/openbao/logs'
 
 /**
- * Runs on the vault host. The hash arrives on stdin, so it is never in argv or in the script text. A rotated file
+ * Runs on the vault host. The hash arrives on stdin, so it is never in argv or in the script text. It reaches grep on a
+ * pipe from `printf` (a builtin), as the pattern file `-f -`, so no process on the host is given it as an argument. A rotated file
  * (`audit.log-<date>`) is listed with the time of its first record. A file grep cannot read is named, not skipped, and
  * `INFRA_AUDIT_DONE` is the last line: output without it is inconclusive.
  *
@@ -49,7 +50,7 @@ for f in "$d"/audit.log "$d"/audit.log-*; do
   echo "INFRA_AUDIT_FILE $n"
   t=$(head -n 1 "$f" | sed -n 's/^{"time":"\([^"]*\)".*/\1/p')
   [ -z "$t" ] || echo "INFRA_AUDIT_FIRST $t"
-  grep -F -- "$h" "$f" || { [ "$?" -eq 1 ] || echo "INFRA_AUDIT_ERROR $n"; }
+  printf '%s\n' "$h" | grep -F -f - -- "$f" || { [ "$?" -eq 1 ] || echo "INFRA_AUDIT_ERROR $n"; }
 done
 if [ -f "$d/restored-at" ]; then echo "INFRA_AUDIT_RESTORED $(head -c 40 "$d/restored-at" | tr -d '\n')"; fi
 echo INFRA_AUDIT_DONE`

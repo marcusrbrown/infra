@@ -217,7 +217,7 @@ export async function openLocalDeployIdentity(
     throw error
   }
   ;(deps.log ?? console.log)(
-    `Operator certificate for this run: serial ${summary.serial}, key ID ${summary.keyId}, journal cursor ${cursor}. Prove the deploy used it: bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts logins --app ${request.app} --serial ${summary.serial} --after-cursor '${cursor}'`,
+    `Operator certificate for this run: serial ${summary.serial}, key ID ${summary.keyId}, journal cursor ${cursor}. Prove the deploy used it: bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts logins --app ${request.app} --serial ${summary.serial} --after-cursor '${cursor}' (add "--host <the same host>" if this app's host comes from .env)`,
   )
   const keyName = `${request.app.toUpperCase()}_SSH_KEY`
   let cleaned = false

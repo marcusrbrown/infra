@@ -179,6 +179,9 @@ describe('the certificate serial a local deploy prints', () => {
     // The position is the host's own journal cursor, quoted for the shell: no time, so no clock is trusted.
     expect(line).toContain(`cert-cutover.ts logins --app umami --serial 4242 --after-cursor '${CURSOR}'`)
     expect(line).toContain(`journal cursor ${CURSOR}`)
+    // C reads no .env: an app whose host is set only there needs --host. The hint never carries the host itself.
+    expect(line).toContain('add "--host <the same host>" if this app\'s host comes from .env')
+    expect(line).not.toContain('h.example.test')
     expect(line).not.toMatch(/\d{4}-\d{2}-\d{2}T/)
     // Non-secret: nothing of the key or the certificate body is printed.
     expect(line).not.toContain('AAAA')

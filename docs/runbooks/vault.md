@@ -158,13 +158,15 @@ Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's
    Retire the old droplet first, if there is one. Provisioning reuses a droplet named `vault`, and a volume made from a snapshot has the same filesystem UUID as the original: on the old droplet, with the original still mounted at `/mnt/vault`, a UUID check passes on the wrong disk. Rename the old droplet so provisioning creates a fresh `vault`, then power it off so it stops serving. Do not destroy it: the original volume stays attached to it, untouched, for rollback. Renaming is the safest choice because it keeps the droplet, its disk and its volume exactly as they are, and powering off alone would leave the name taken.
 
    ```bash
-   OLD_ID=$(doctl compute droplet list --format ID,Name --no-header | awk '$2 == "vault" {print $1}')
+   DROPLETS=$(doctl compute droplet list --format ID,Name --no-header) || echo "REFUSED: the droplet listing failed, so no droplet is proven absent. Stop here."
+   OLD_ID=$(printf '%s\n' "$DROPLETS" | awk '$2 == "vault" {print $1}')
    if [ -n "$OLD_ID" ]; then
      doctl compute droplet-action rename "$OLD_ID" --droplet-name "vault-old-$(date -u +%Y%m%d)" --wait
      doctl compute droplet-action power-off "$OLD_ID" --wait
    fi
-   ( [ -z "$(doctl compute droplet list --format Name --no-header | awk '$1 == "vault"')" ] \
-     || { echo "REFUSED: a droplet named vault still exists. Stop here."; exit 1; } ) && echo "OK: no droplet is named vault"
+   ( DROPLETS=$(doctl compute droplet list --format ID,Name --no-header) || { echo "REFUSED: the droplet listing failed, so absence is unproven. Stop here."; exit 1; }
+     [ -z "$(printf '%s\n' "$DROPLETS" | awk '$2 == "vault"')" ] \
+       || { echo "REFUSED: a droplet named vault still exists. Stop here."; exit 1; } ) && echo "OK: no droplet is named vault"
    ```
 
    Do not continue until the check prints `OK`. Provisioning also refuses, before anything starts, when more than one vault volume is attached to the droplet, when the host shows more than one vault volume device, and when `/mnt/vault` is mounted from a device other than the restored volume; the rename keeps those checks from ever being the first line of defence. If no droplet is named `vault` (the host is gone), skip this.
@@ -188,21 +190,21 @@ Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's
      && doctl compute volume create "$VAULT_DATA_VOLUME" --region nyc1 --size 5GiB --snapshot "$SNAP_ID"
    ```
 
-    If the check prints `REFUSED`, stop here: nothing was created. Then list the volume. DigitalOcean listings lag a create by a few seconds, so retry up to 12 times, 5 seconds apart, and refuse when it never shows up by its exact name with an ID and 5 GiB:
+   If the check prints `REFUSED`, stop here: nothing was created. Then list the volume. DigitalOcean listings lag a create by a few seconds, so retry up to 12 times, 5 seconds apart, and refuse when it never shows up by its exact name with an ID and 5 GiB:
 
-    ```bash
-    ROW=''
-    for _ in $(seq 1 12); do
-      ROW=$(doctl compute volume list --region nyc1 --format ID,Name,Size --no-header | awk -v n="$VAULT_DATA_VOLUME" '$2 == n')
-      printf '%s\n' "$ROW" | grep -Eq '^[0-9a-f-]{36}[[:space:]]+[^[:space:]]+[[:space:]]+5 ?GiB$' && break
-      sleep 5
-    done
-    ( printf '%s\n' "$ROW" | grep -Eq '^[0-9a-f-]{36}[[:space:]]+[^[:space:]]+[[:space:]]+5 ?GiB$' \
-      || { echo "REFUSED: $VAULT_DATA_VOLUME is not listed with an ID and 5 GiB (row: $ROW). Stop here."; exit 1; } ) \
-      && echo "OK: $ROW"
-    ```
+   ```bash
+   ROW=''
+   for _ in $(seq 1 12); do
+     ROW=$(doctl compute volume list --region nyc1 --format ID,Name,Size --no-header | awk -v n="$VAULT_DATA_VOLUME" '$2 == n')
+     printf '%s\n' "$ROW" | grep -Eq '^[0-9a-f-]{36}[[:space:]]+[^[:space:]]+[[:space:]]+5 ?GiB$' && break
+     sleep 5
+   done
+   ( printf '%s\n' "$ROW" | grep -Eq '^[0-9a-f-]{36}[[:space:]]+[^[:space:]]+[[:space:]]+5 ?GiB$' \
+     || { echo "REFUSED: $VAULT_DATA_VOLUME is not listed with an ID and 5 GiB (row: $ROW). Stop here."; exit 1; } ) \
+     && echo "OK: $ROW"
+   ```
 
-    The listing cannot tell a snapshot-made volume from a blank one: DigitalOcean reports a filesystem only when its own API formatted the volume, and vault volumes are formatted on the host, so the production `vault-data` lists with no filesystem or label too. That is why this check covers only the name, the ID and the size. A blank or wrong volume is caught by provisioning's restore-mode check in step 2: it probes the device's filesystem signature (a blank device, another filesystem or an ambiguous signature is refused) and requires the ext4 filesystem UUID to equal `VAULT_RESTORE_UUID`, all before anything is mounted or started. That check proves the UUID is the kit's, not which snapshot the volume was made from. Do not continue past a `REFUSED`.
+   The listing cannot tell a snapshot-made volume from a blank one: DigitalOcean reports a filesystem only when its own API formatted the volume, and vault volumes are formatted on the host, so the production `vault-data` lists with no filesystem or label too. That is why this check covers only the name, the ID and the size. A blank or wrong volume is caught by provisioning's restore-mode check in step 2: it probes the device's filesystem signature (a blank device, another filesystem or an ambiguous signature is refused) and requires the ext4 filesystem UUID to equal `VAULT_RESTORE_UUID`, all before anything is mounted or started. That check proves the UUID is the kit's, not which snapshot the volume was made from. Do not continue past a `REFUSED`.
 
    Then remove the 443 inbound rule from `vault-fw` and read the rules back. Restore-mode provisioning also refuses, before any SSH, when an attached firewall admits 443; this manual step keeps the rule closed first and shows you the read-back. Outside restore mode, an initialised store with a 443 rule counts as provisioned and provisioning starts Caddy; restore mode never starts Caddy, and refuses before any SSH if any attached firewall admits 443. If `vault-fw` does not exist, provisioning creates it with 22 only: skip to step 2.
 
@@ -510,12 +512,16 @@ save_state() { ( umask 077; mkdir -p "$(dirname "$STATE")"; for v in "$@"; do pr
    export BAO_TOKEN; unset attempt nonce otp result encoded
    [ -n "$BAO_TOKEN" ] && echo "OK: a root token is held in BAO_TOKEN (not shown)" || { echo "FAIL: no root token"; restore_hcl; exit 1; }
 
-   echo "== 3b. Remove the listener, restart, unseal"
-   restore_hcl
-   docker compose restart openbao >/dev/null 2>&1 || { echo "FAIL: restart"; exit 1; }
-   unseal || exit 1
-   code=$(api -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8200/v1/sys/generate-root/attempt)
-   [ "$code" != 200 ] && echo "OK: legacy generate-root endpoint is off ($code)" || { echo "FAIL: legacy endpoint still answers 200"; exit 1; }
+   echo "== 3b. Remove the listener, restart, unseal, prove the listener is gone"
+   restore_hcl || { echo "FAIL: config/openbao.hcl was not restored, so the temporary listener may still be configured. The copy is torn down next."; exit 1; }
+   docker compose restart openbao >/dev/null 2>&1 || { echo "FAIL: restart. The copy is torn down next."; exit 1; }
+   unseal || { echo "FAIL: unseal after the restart. The copy is torn down next."; exit 1; }
+   code=$(api -o /dev/null -w '%{http_code}' http://127.0.0.1:8210/v1/sys/seal-status 2>/dev/null); rc=$?
+   if [ "$rc" = 7 ] && [ "$code" = 000 ]; then echo "OK: the temporary listener on 8210 refuses connections"
+   else echo "FAIL: 8210 did not refuse the connection (curl exit $rc, http $code), so the listener may still be up. The copy is torn down next."; exit 1; fi
+   code=$(api -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8200/v1/sys/generate-root/attempt 2>/dev/null)
+   if [ "$code" = 405 ]; then echo "OK: legacy generate-root endpoint is off (405)"
+   else echo "FAIL: the legacy endpoint answered '$code', not 405. The copy is torn down next."; exit 1; fi
    unset SHARE
 
    echo "== 4. Checks with the root token, then revoke"
@@ -577,6 +583,7 @@ save_state() { ( umask 077; mkdir -p "$(dirname "$STATE")"; for v in "$@"; do pr
 
    - **`verify_revoked` is `UNCERTAIN`** (not a 403: a transport or CLI error) after `revoke -self` exited 0. The script keeps the token and offers Enter to rerun `verify_revoked` only. Never run the revoke a second time. If a retry prints `OK: the revoked root token gets HTTP 403`, the pass counts: the revoke exited 0 and a real 403 followed. If you give up (`q`), the script exits without `PASS`; record no pass, and rerun the whole step only on a copy you tear down after.
    - **`revoke -self` fails** (`FAIL: revoke -self failed`): the root token may be alive. Enter reruns the revoke; or give up and tear the copy down, which ends the token.
+   - **A `3b` check prints `FAIL`** (the config was not restored, 8210 still answers, or 8200 does not answer exactly 405): the script stops before the token checks and the recovered root token is not revoked. The copy is torn down next, which ends it.
    - **The ssh connection drops, or the script stops, between "3. Root recovery" and "3b"**: `config/openbao.hcl` on the copy may still hold the temporary listener (the original is `/root/openbao.hcl.orig`). Do not reuse the copy: tear it down.
 
    `C install-trust --static` is not part of a rehearsal. It pins from the repo's `known_hosts` under the name `vault.fro.bot` (`hostKeyAliasFor`, `packages/cli/scripts/cert-cutover.ts`) and fetches the CA key from `https://vault.fro.bot` (`SSH_CA_PUBLIC_KEY_URL`, `packages/shared/server/ssh-ca-reconcile.ts`), so it cannot use the temporary file and would read production's endpoint.
@@ -599,23 +606,29 @@ save_state() { ( umask 077; mkdir -p "$(dirname "$STATE")"; for v in "$@"; do pr
      case "$VAULT_DROPLET_NAME" in vault-rehearsal-?*) ;; *) fail "VAULT_DROPLET_NAME lacks the vault-rehearsal- prefix";; esac
      case "$VAULT_FIREWALL_NAME" in vault-fw-rehearsal-?*) ;; *) fail "VAULT_FIREWALL_NAME lacks the vault-fw-rehearsal- prefix";; esac
      case "$VAULT_DATA_VOLUME" in vault-data-rehearsal-?*) ;; *) fail "VAULT_DATA_VOLUME lacks the vault-data-rehearsal- prefix";; esac
-     [ "$(doctl compute droplet list --format ID,Name --no-header | awk -v n="$VAULT_DROPLET_NAME" '$2 == n {print $1}')" = "$REH_DROPLET_ID" ] \
+     LIST=$(doctl compute droplet list --format ID,Name --no-header) || fail "the droplet listing failed"
+     [ "$(printf '%s\n' "$LIST" | awk -v n="$VAULT_DROPLET_NAME" '$2 == n {print $1}')" = "$REH_DROPLET_ID" ] \
        || fail "the droplet named $VAULT_DROPLET_NAME is not the recorded one"
-     [ "$(doctl compute firewall list --format ID,Name --no-header | awk -v n="$VAULT_FIREWALL_NAME" '$2 == n {print $1}')" = "$REH_FW_ID" ] \
+     LIST=$(doctl compute firewall list --format ID,Name --no-header) || fail "the firewall listing failed"
+     [ "$(printf '%s\n' "$LIST" | awk -v n="$VAULT_FIREWALL_NAME" '$2 == n {print $1}')" = "$REH_FW_ID" ] \
        || fail "the firewall named $VAULT_FIREWALL_NAME is not the recorded one"
-     [ "$(doctl compute volume list --format ID,Name --no-header | awk -v n="$VAULT_DATA_VOLUME" '$2 == n {print $1}')" = "$REH_VOLUME_ID" ] \
+     LIST=$(doctl compute volume list --format ID,Name --no-header) || fail "the volume listing failed"
+     [ "$(printf '%s\n' "$LIST" | awk -v n="$VAULT_DATA_VOLUME" '$2 == n {print $1}')" = "$REH_VOLUME_ID" ] \
        || fail "the volume named $VAULT_DATA_VOLUME is not the recorded one"
      doctl compute droplet delete "$REH_DROPLET_ID" && doctl compute firewall delete "$REH_FW_ID" || exit 1
      deleted=''
      for _ in $(seq 1 60); do
-       ROW=$(doctl compute volume list --format ID,DropletIDs --no-header | awk -v v="$REH_VOLUME_ID" '$1 == v')
-       [ -z "$ROW" ] && break
+       LIST=$(doctl compute volume list --format ID,DropletIDs --no-header) || { echo "UNCERTAIN: the volume listing failed; retrying."; sleep 5; continue; }
+       ROW=$(printf '%s\n' "$LIST" | awk -v v="$REH_VOLUME_ID" '$1 == v')
+       [ -z "$ROW" ] && break      # absent only from a listing that succeeded
        if [ -z "$deleted" ] && [ "$(printf '%s\n' "$ROW" | awk '{print $2}')" = '[]' ]; then
          doctl compute volume delete "$REH_VOLUME_ID" && deleted=1
        fi
        sleep 5
      done
-     [ -z "$(doctl compute volume list --format ID --no-header | awk -v v="$REH_VOLUME_ID" '$1 == v')" ] \
+     LIST=$(doctl compute volume list --format ID --no-header) \
+       || { echo "UNCERTAIN: the final volume listing failed, so the delete is unproven. List the volumes again before counting it."; exit 2; }
+     [ -z "$(printf '%s\n' "$LIST" | awk -v v="$REH_VOLUME_ID" '$1 == v')" ] \
        && echo "OK: volume $REH_VOLUME_ID is gone" \
        || { echo "NOT GONE: volume $REH_VOLUME_ID is still listed after 5 minutes. Delete it by its recorded ID in the DigitalOcean console."; exit 1; } )
    ```
@@ -633,11 +646,11 @@ save_state() { ( umask 077; mkdir -p "$(dirname "$STATE")"; for v in "$@"; do pr
 
    The check requires the exact file name `known_hosts`, a directory that is a direct child of the system temp directory with the `vault-rehearsal-` prefix and six random characters (what provisioning makes), no symlink in either, and nothing inside the repository.
 
-   Last, remove the kit key file (`rm -P` overwrites it before unlinking), the step 4 script and the state file once the final check below has passed. Remove the state file after step 6, not before:
+   Last, remove the kit key file and the step 4 script. The workstation is macOS: `rm -P` overwrites the file before unlinking it (use plain `rm -f` on another system, as the block does). This is not secure erasure: the key file is short-lived, and SSDs and copy-on-write filesystems such as APFS may keep the old blocks. Remove the state file after step 6, not before:
 
    ```bash
    ( [ -n "$KIT_DIR" ] && [ "$KIT" = "$KIT_DIR/kit" ] && [ -f "$KIT" ] && [ ! -L "$KIT" ] && case "$KIT_DIR" in */vault-kit.??????) true;; *) false;; esac \
-     && rm -P "$KIT" && rmdir "$KIT_DIR" && echo "OK: removed the kit key file" \
+     && { if [ "$(uname -s)" = Darwin ]; then rm -P "$KIT"; else rm -f "$KIT"; fi; } && rmdir "$KIT_DIR" && echo "OK: removed the kit key file" \
      || { echo "REFUSED: $KIT is not the kit key file made in step 3. Nothing deleted."; exit 1; } )
    rm -f .context/vault-rehearsal/step4.sh
    ```
@@ -651,9 +664,13 @@ save_state() { ( umask 077; mkdir -p "$(dirname "$STATE")"; for v in "$@"; do pr
    dig +short vault.fro.bot                                                                          # $PROD_IP
    curl -fsS https://vault.fro.bot/v1/sys/seal-status                                                # "sealed": false
    git status --short .github/known_hosts                                                            # prints nothing
-   doctl compute droplet list --format Name --no-header | grep -F rehearsal                           # prints nothing
-   doctl compute volume list --format Name --no-header | grep -F rehearsal                            # prints nothing
-   doctl compute firewall list --format Name --no-header | grep -F rehearsal                          # prints nothing
+   no_rehearsal() {      # OK only after a listing that succeeded and holds no rehearsal name
+     local out
+     out=$(doctl compute "$1" list --format Name --no-header) || { echo "UNCERTAIN: doctl $1 list failed, so nothing is proven. Rerun."; return 2; }
+     if printf '%s\n' "$out" | grep -Fq rehearsal; then echo "FAIL: a rehearsal $1 is still listed:"; printf '%s\n' "$out" | grep -F rehearsal; return 1
+     else echo "OK: no rehearsal $1 is listed"; fi
+   }
+   for r in droplet volume firewall; do no_rehearsal "$r"; done                                      # three OK lines
    ```
 
    Record the rehearsal in the [table below](#restore-rehearsal), then delete `.context/vault-rehearsal/state.env`.
@@ -720,7 +737,7 @@ Run it in one SSH session with a terminal (`vault_ssh -t`), with the store reach
    docker compose exec openbao bao operator unseal
    ```
 
-   Check that the legacy endpoint is gone: `curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8200/v1/sys/generate-root/attempt` is not 200. The next deploy would also put the repository's `openbao.hcl` back, which has no extra listener.
+   Check that the listener is gone and the legacy endpoint is off, from the container's network namespace (`$pid` is from step 3): `nsenter -t "$pid" -n curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8210/v1/sys/seal-status` must fail to connect (curl exit 7, printing `000`), and `nsenter -t "$pid" -n curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8200/v1/sys/generate-root/attempt` must print exactly `405`. Any other result means the listener may still be up: repeat this step. The next deploy would also put the repository's `openbao.hcl` back, which has no extra listener.
 
 5. **Use the root token only for the recovery work**, entered at a hidden prompt (`vault configure --root ...`, which reads it that way; its apply needs `VAULT_OIDC_CLIENT_SECRET` in that one command's environment, as in the Restore, step 4). Then retire it: `bun packages/cli/src/cli.ts vault configure --revoke-root`, and see the 403 it requires. Do not leave a recovered root token alive.
 

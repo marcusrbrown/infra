@@ -463,7 +463,9 @@ sequenceDiagram
 **Verification:**
 - A fresh store reaches the full configured state from one command, and the init root token is revoked by the separate `--revoke-root` step once a login works.
 
-- [ ] **Unit 5: Backups, monitoring, offline kit and restore rehearsal**
+- [x] **Unit 5: Backups, monitoring, offline kit and restore rehearsal**
+
+A restore rehearsal passed on 2026-12-10, recorded in the runbook's rehearsal table: it covers unseal, root recovery from the share, the KV read, a Raft snapshot, the marker and the revoked root token's 403. A TOTP login, certificate signing and revoke-all reach the store by hostname, so only a full restore covers them.
 
 **Goal:** The store can be recovered from the offline kit alone.
 

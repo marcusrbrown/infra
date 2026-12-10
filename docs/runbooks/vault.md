@@ -576,7 +576,7 @@ save_state() { ( umask 077; mkdir -p "$(dirname "$STATE")"; for v in "$@"; do pr
    The script's checks and what each proves:
    1. **Unseal with the kit share.** `OK: unsealed`.
    2. **The marker is the snapshot's own.** A restored volume carries the marker of the snapshot it came from, and the copy has no snapshot service (the deploy installs it and `vault snapshot-token` gives it a token, both forbidden here), so nothing on the copy refreshes it. It must be a timestamp older than `RESTORE_START`.
-   3. **Root recovery.** The exchange of [Root recovery](#root-recovery-from-the-unseal-share) steps 1 to 4, with the share held by the script instead of typed each time: add the loopback listener, restart and unseal, decode the token into `BAO_TOKEN`, remove the listener, restart and unseal again. The legacy `generate-root` endpoint must then answer something other than 200 (405 on the live run).
+   3. **Root recovery.** The exchange of [Root recovery](#root-recovery-from-the-unseal-share) steps 1 to 4, with the share held by the script instead of typed each time: add the loopback listener, restart and unseal, decode the token into `BAO_TOKEN`, remove the listener, restart and unseal again. Port 8210 must then refuse the connection, and port 8200 must answer `405` to the legacy `generate-root` endpoint.
    4. **The checks that use the root token.** They print only pass or fail: `kv/data/config/hosts` is readable (exit status only, the record is not shown), the token authenticates, and a Raft snapshot is taken in the container's `/tmp`, never on the data volume, and removed. Only then `bao token revoke -self`, and a follow-up lookup with the same token must return HTTP 403.
 
    A KV read, a lookup or a snapshot that fails stops the script before the revoke, so a rejected token is never reported as revoked; a 403 counts only after `revoke -self` exited 0. The script ends with `PASS: every check printed OK.`; do not record a pass without that line.
@@ -737,7 +737,15 @@ Run it in one SSH session with a terminal (`vault_ssh -t`), with the store reach
    docker compose exec openbao bao operator unseal
    ```
 
-   Check that the listener is gone and the legacy endpoint is off, from the container's network namespace (`$pid` is from step 3): `nsenter -t "$pid" -n curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8210/v1/sys/seal-status` must fail to connect (curl exit 7, printing `000`), and `nsenter -t "$pid" -n curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8200/v1/sys/generate-root/attempt` must print exactly `405`. Any other result means the listener may still be up: repeat this step. The next deploy would also put the repository's `openbao.hcl` back, which has no extra listener.
+   Then check that the listener is gone and the legacy endpoint is off, from the restarted container's network namespace. A restart gives OpenBao a new PID, so look it up again; these probes are reads and can be rerun on their own:
+
+   ```bash
+   pid=$(docker inspect -f '{{.State.Pid}}' "$(docker compose ps -q openbao)")
+   nsenter -t "$pid" -n curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8210/v1/sys/seal-status                 # must fail to connect: 000, curl exit 7
+   nsenter -t "$pid" -n curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8200/v1/sys/generate-root/attempt  # must print 405
+   ```
+
+   If 8210 still answers, `config/openbao.hcl` still has the extra listener: check it against the repository's copy (the backup in `/root` is gone after the `cp`), fix it, then restart, unseal and probe again. The next deploy would also put the repository's `openbao.hcl` back, which has no extra listener.
 
 5. **Use the root token only for the recovery work**, entered at a hidden prompt (`vault configure --root ...`, which reads it that way; its apply needs `VAULT_OIDC_CLIENT_SECRET` in that one command's environment, as in the Restore, step 4). Then retire it: `bun packages/cli/src/cli.ts vault configure --revoke-root`, and see the 403 it requires. Do not leave a recovered root token alive.
 

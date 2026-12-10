@@ -708,6 +708,70 @@ describe('rehearsal mode (restore with a droplet or firewall name)', () => {
     expect(w.calls).toHaveLength(0)
   })
 
+  it('reads an existing unattached rehearsal firewall before attaching it, and refuses one that admits 443 with no attach and no ssh', async () => {
+    const w = rehearsal({firewall: 'ssh-and-443', attachedFirewalls: []})
+    const error = await runProvision(input, w.deps).then(
+      () => '',
+      (error_: unknown) => String(error_),
+    )
+    expect(error).toMatch(/rehearsal firewall/)
+    expect(error).toContain('443')
+    expect(error).not.toMatch(NO_DNS_OR_PRODUCTION_ADVICE)
+    expect(labels(w)).not.toContain('doctl compute firewall add-droplets')
+    expect(sshArgvs(w)).toHaveLength(0)
+    expect(w.pins).toHaveLength(0)
+  })
+
+  it('refuses an existing unattached rehearsal firewall that shows no tcp/22 rule, before it attaches it', async () => {
+    const w = rehearsal({attachedFirewalls: []})
+    const base = w.deps.run
+    w.deps.run = async (argv, options) =>
+      argv.slice(1, 4).join(' ') === 'compute firewall get' && argv[4] === 'fw-1'
+        ? ok('protocol:icmp,address:0.0.0.0/0\n')
+        : base(argv, options)
+    await expect(runProvision(input, w.deps)).rejects.toThrow(/rehearsal firewall.*SSH/s)
+    expect(labels(w)).not.toContain('doctl compute firewall add-droplets')
+    expect(sshArgvs(w)).toHaveLength(0)
+  })
+
+  it('attaches a closed existing rehearsal firewall only after its rules read back clean, and keeps the read-back after', async () => {
+    const w = rehearsal({attachedFirewalls: []})
+    const base = w.deps.run
+    const order: string[] = []
+    w.deps.run = async (argv, options) => {
+      order.push(argv.slice(1, 4).join(' '))
+      // Once attached, the droplet lists the firewall: the post-attach read-back must see it.
+      if (
+        argv.slice(1, 4).join(' ') === 'compute firewall list-by-droplet' &&
+        order.includes('compute firewall add-droplets')
+      ) {
+        return ok('fw-1\n')
+      }
+      return base(argv, options)
+    }
+    await runProvision(input, w.deps)
+    const firstGet = order.indexOf('compute firewall get')
+    expect(firstGet).toBeGreaterThan(-1)
+    expect(firstGet).toBeLessThan(order.indexOf('compute firewall add-droplets'))
+    expect(order.lastIndexOf('compute firewall get')).toBeGreaterThan(order.indexOf('compute firewall add-droplets'))
+  })
+
+  it('does the same pre-attach read in an ordinary restore', async () => {
+    const w = world({
+      droplet: 'exists',
+      volume: 'free',
+      volumeName: 'vault-data-restore-20261206',
+      firewall: 'ssh-and-443',
+      attachedFirewalls: [],
+      state: 'sealed',
+    })
+    await expect(
+      runProvision({...INPUT, volumeName: 'vault-data-restore-20261206', restoreUuid: UUID}, w.deps),
+    ).rejects.toThrow(/443/)
+    expect(labels(w)).not.toContain('doctl compute firewall add-droplets')
+    expect(sshArgvs(w)).toHaveLength(0)
+  })
+
   it('refuses a firewall name left out beside a droplet name before it creates or attaches anything', async () => {
     const w = world({production: true, dropletName: NAMES.dropletName})
     await expect(

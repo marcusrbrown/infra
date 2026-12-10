@@ -553,6 +553,29 @@ async function readInboundRules(run: Runner, firewallId: string): Promise<Firewa
   )
 }
 
+/** Restore mode, before an existing firewall is attached: it must admit no 443 and must show its SSH rule. */
+async function requireCandidateClosed(
+  run: Runner,
+  firewallId: string,
+  firewallName: string,
+  rehearsal: boolean,
+): Promise<void> {
+  const label = rehearsal ? `rehearsal firewall ${firewallName}` : firewallName
+  const rules = await readInboundRules(run, firewallId)
+  if (admitsIngress(rules)) {
+    throw new Error(
+      rehearsal
+        ? `Restore refused: ${label} (${firewallId}) admits ${INGRESS_PORT}, so it was not attached and nothing was started. A rehearsal never opens it: delete the rehearsal firewall by ID (the runbook's Restore, Rehearsal, teardown) and run provisioning again; change no other firewall.`
+        : `Restore refused: ${label} (${firewallId}) admits ${INGRESS_PORT}, so it was not attached and nothing was started. Remove the rule and read the firewall back (the runbook's Restore, step 1), then run provisioning again.`,
+    )
+  }
+  if (!rules.some(rule => rule.protocol === 'tcp' && rule.ports === String(SSH_PORT))) {
+    throw new Error(
+      `Restore refused: ${label} (${firewallId}) shows no SSH rule in the read-back, so it was not attached and its rules are not confirmed.`,
+    )
+  }
+}
+
 /**
  * Creates the firewall with port 22 only and attaches it, or attaches the existing one. An existing firewall's rules
  * are left as they are here: `closeIngress` and `openIngress` are the only steps that change port 443.
@@ -562,10 +585,14 @@ export async function ensureFirewall(
   dropletId: string,
   log: ProvisionDeps['log'],
   name = VAULT_FIREWALL_NAME,
+  restore?: {rehearsal: boolean},
 ): Promise<string> {
   const existing = await findFirewallId(run, name)
   if (existing) {
     if (!(await listAttachedFirewallIds(run, dropletId)).includes(existing)) {
+      // A restore reads the candidate's rules first: attaching a firewall that admits 443 would open the copy before the
+      // refusal. The read-back of every attached firewall still runs after (`requireClosedFirewall`).
+      if (restore !== undefined) await requireCandidateClosed(run, existing, name, restore.rehearsal)
       await doctl(run, ['compute', 'firewall', 'add-droplets', existing, '--droplet-ids', dropletId])
     }
     log(`Cloud firewall ${name} already exists; rules left as they are`)
@@ -1302,7 +1329,13 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
     await attachVolume(run, deps, volume, dropletId)
   }
 
-  const firewallId = await ensureFirewall(run, dropletId, log, firewallName)
+  const firewallId = await ensureFirewall(
+    run,
+    dropletId,
+    log,
+    firewallName,
+    restoreUuid === undefined ? undefined : {rehearsal},
+  )
   if (restoreUuid !== undefined) await requireClosedFirewall(run, dropletId, firewallId, firewallName, rehearsal)
 
   const dropletIp = await getDropletIp(run, deps, dropletName)

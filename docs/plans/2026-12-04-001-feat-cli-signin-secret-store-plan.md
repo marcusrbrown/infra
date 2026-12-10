@@ -514,7 +514,7 @@ A restore rehearsal passed on 2026-12-10, recorded in the runbook's rehearsal ta
 
 **Verification:**
 - A rehearsed restore onto a fresh droplet, using only the kit, restores the snapshot, passes the restore-mode safeguards and recovers a root token from the unseal share that then revokes itself (403 on a follow-up request). Done 2026-12-10.
-- TOTP login, certificate signing, audit through the hostname and revoke-all go through `vault.fro.bot`, which a rehearsal beside production cannot reach. They are proven live on production (`infra login` with MFA and revoke-all: Unit 7; signing: Units 8 and 9), and a real restore checks them again per the runbook's Restore section.
+- TOTP login, certificate signing, audit through the hostname and revoke-all go through `vault.fro.bot`, which a rehearsal beside production cannot reach. They are proven live on production (`infra login` with MFA and revoke-all: Unit 7; signing: Unit 8 and the vault host's cutover in Unit 9), and a real restore checks them again per the runbook's Restore section.
 
 ### Phase D: CLI sign-in and tiers
 

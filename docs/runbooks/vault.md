@@ -363,17 +363,13 @@ If the filesystem UUID check fails, `docker compose down` first. If `vault-fw` s
 
 ### Rehearsal
 
-A rehearsal restores the latest volume snapshot onto a throwaway droplet while production (`vault`, `vault-data`, `vault-fw`, `vault.fro.bot`) keeps serving. It is Restore with the changes below. It changes no production droplet, volume, firewall rule or DNS record. Never run step 6's `add-rules`, and never open 443 on any firewall.
+A rehearsal restores the latest volume snapshot onto a throwaway droplet while production (`vault`, `vault-data`, `vault-fw`, `vault.fro.bot`) keeps serving. It reaches the copy by IP address only, over `ssh -F /dev/null` with a temporary `known_hosts`, and runs its checks on the box. Nothing in it uses the name `vault.fro.bot`.
 
-1. **Names, and a record of production.** In restore mode only, `VAULT_DROPLET_NAME` and `VAULT_FIREWALL_NAME` replace `vault` and `vault-fw`. Provisioning refuses them without `VAULT_RESTORE_UUID`, and refuses `vault` or `vault-fw` as a value. Set all three names, refuse any that equals a production name, and record production first:
+**Forbidden:** `/etc/hosts` edits, the ssh forward, `bun run deploy:vault`, `infra login`, `infra auth revoke-all`, `vault configure`, `vault snapshot-token` (each reaches a store by hostname, so it can land on production), any action on another host, CA rotation, step 6's `add-rules`, and opening 443 on any firewall. It changes no production droplet, volume, firewall rule or DNS record.
+
+1. **Record production, mark the start, name the copy.**
 
    ```bash
-   DATE=$(date -u +%Y%m%d)
-   export VAULT_DROPLET_NAME=vault-rehearsal-$DATE VAULT_FIREWALL_NAME=vault-fw-rehearsal-$DATE VAULT_DATA_VOLUME=vault-data-rehearsal-$DATE
-   ( for n in "$VAULT_DROPLET_NAME" "$VAULT_FIREWALL_NAME" "$VAULT_DATA_VOLUME"; do
-       case "$n" in vault|vault-fw|vault-data) echo "REFUSED: $n is a production name. Stop here."; exit 1;; esac
-     done ) && echo "OK: no rehearsal name is a production name"
-
    PROD_DROPLET_ID=$(doctl compute droplet list --format ID,Name --no-header | awk '$2 == "vault" {print $1}')
    PROD_FW_ID=$(doctl compute firewall list --format ID,Name --no-header | awk '$2 == "vault-fw" {print $1}')
    PROD_VOLUME_ID=$(doctl compute volume list --format ID,Name,DropletIDs --no-header | awk -v d="[$PROD_DROPLET_ID]" '$3 == d {print $1}')
@@ -381,51 +377,77 @@ A rehearsal restores the latest volume snapshot onto a throwaway droplet while p
    PROD_RULES=$(doctl compute firewall get "$PROD_FW_ID" --format InboundRules --no-header)
    ( [ -n "$PROD_DROPLET_ID" ] && [ -n "$PROD_FW_ID" ] && [ -n "$PROD_VOLUME_ID" ] && [ -n "$PROD_IP" ] \
      || { echo "REFUSED: production is not fully recorded. Stop here."; exit 1; } ) && echo "OK: $PROD_DROPLET_ID $PROD_VOLUME_ID $PROD_FW_ID $PROD_IP"
+
+   RESTORE_START=$(date -u +%Y-%m-%dT%H:%M:%SZ); export RESTORE_START
+   DATE=$(date -u +%Y%m%d)
+   export VAULT_DROPLET_NAME=vault-rehearsal-$DATE VAULT_FIREWALL_NAME=vault-fw-rehearsal-$DATE VAULT_DATA_VOLUME=vault-data-rehearsal-$DATE
+   ( for n in "$VAULT_DROPLET_NAME" "$VAULT_FIREWALL_NAME" "$VAULT_DATA_VOLUME"; do
+       case "$n" in vault|vault-fw|vault-data) echo "REFUSED: $n is a production name. Stop here."; exit 1;; esac
+     done ) && echo "OK: no rehearsal name is a production name"
    ```
 
-   Run step 1's snapshot lookup, volume creation and listing as written (they use only `$VAULT_DATA_VOLUME`). Skip its rename, power-off, 443 removal and the `vault` name check: production keeps the name `vault`, and `vault-fw` is production's. Provisioning creates `$VAULT_FIREWALL_NAME` with port 22 only.
+   With `VAULT_RESTORE_UUID` set, a droplet name or a firewall name turns provisioning into rehearsal mode, and then all three names must be set, valid and not production's: it refuses before any cloud call, naming the one that is missing. A name is `vault-<lower-case words>`, and the data volume is `vault-data-<words>`.
 
-2. **Route `vault.fro.bot` to the copy with `/etc/hosts`, not DNS.** Skip the A record. Provisioning, the deploy and the store commands connect by that name, so a wrong or missing line sends them to production.
+2. **Make the volume.** Run step 1's snapshot lookup, volume creation and listing as written; they use only `$VAULT_DATA_VOLUME`. Skip its rename, power-off, `vault` name check and 443 removal, and step 2's DNS bullet: production keeps its name, its firewall and its record.
 
-   - Provisioning creates the droplet, then stops at its DNS check. Read the copy's IP, refuse production's, and add the exact line:
-
-     ```bash
-     export VAULT_RESTORE_UUID=<filesystem UUID from the kit>
-     bun run provision:vault                       # stops at the DNS check; the droplet exists now
-     COPY_IP=$(doctl compute droplet get "$VAULT_DROPLET_NAME" --format PublicIPv4 --no-header)
-     ( [ -n "$COPY_IP" ] && [ "$COPY_IP" != "$PROD_IP" ] || { echo "REFUSED: the copy's IP is empty or production's. Stop here."; exit 1; } ) && echo "OK: $COPY_IP"
-     echo "$COPY_IP vault.fro.bot" | sudo tee -a /etc/hosts
-     sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder      # macOS
-     ```
-
-   - Snapshot the pinned host keys: `git status --short .github/known_hosts` must print nothing, then `KH_BEFORE=$(mktemp); cp .github/known_hosts "$KH_BEFORE"`. Provisioning appends the copy's keys under `vault.fro.bot`.
-   - **SSH identity.** With `VAULT_SSH_KEY` unset (it is not in `.env`), provisioning and `bun run deploy:vault` pass no key to ssh and no certificate: ssh offers what the agent holds and what `~/.ssh/config` names. `ssh-add <kit-key-file>` loads the kit key, the key DigitalOcean put on the droplet as `fro-bot-vault`, and `ssh-add -l` must show it. If the agent holds many keys, sshd's six-attempt limit can refuse the login: unload the others, or give the one command the key itself with `VAULT_SSH_KEY="$(cat <kit-key-file>)"`, which pins that key and offers no other (an unencrypted key file only). Neither command needs 443 or a certificate.
-   - **Route check before every store write** (provisioning, deploy, `unseal`, `login`, `configure`, `revoke-all`, `snapshot-token`, `install-trust`), so no write reaches production. Before the forward exists, with 443 closed on the copy, the request itself fails: the printed address is the check.
-
-     ```bash
-     curl -sS -o /dev/null -w '%{remote_ip}' https://vault.fro.bot/v1/sys/seal-status
-     ```
-
-     It must print `$COPY_IP`. Production's IP, or a seal-status answer, means the line is not in effect: stop and fix it. Once the forward from step 3 runs and the line reads `127.0.0.1`, check instead that `sudo lsof -nP -iTCP:443 -sTCP:LISTEN` shows ssh on `127.0.0.1:443` and that `ps -o args= -p <that pid>` names `root@$COPY_IP`.
-   - Run `bun run provision:vault` again; it passes the DNS check and completes.
-
-3. **Deploy and forward.** Run `bun run deploy:vault` as in step 3, after the route check above. Its public-route check must fail, because 443 is closed on the copy. If it passes, the name led to production and the deploy has already run against it: stop and do the final production check below. Then start the forward to `root@$COPY_IP`, and change the line to `127.0.0.1 vault.fro.bot` (`sudo sed -i.bak '/ vault\.fro\.bot$/d' /etc/hosts`, `echo '127.0.0.1 vault.fro.bot' | sudo tee -a /etc/hosts`, delete the `.bak`, flush the cache), as in step 3. Use `VAULT_ADDR_IP=$COPY_IP` for `vault_ssh`.
-
-4. **Steps 4 to 6.** Run them as written against the copy, each store write route-checked. They act on the copy's own store, which shares nothing with production's Raft data. Skip step 6's last block (the `add-rules`, `infra vault status` over the public route) and the backup dispatch: the backup workflow targets the droplet named `vault` only, so the copy is never snapshotted.
-
-5. **Close the access path.**
+3. **Provision the copy.** The kit key goes in the agent (`ssh-add <kit-key-file>`, then `ssh-add -l` must show it). Rehearsal mode has no certificate and offers the agent's keys; with many keys loaded, give the one command `VAULT_SSH_KEY="$(cat <kit-key-file>)"` instead (an unencrypted key file only).
 
    ```bash
-   infra logout                                       # while the line still leads to the copy: it revokes the copy's session
-   # stop the ssh forward (Ctrl-C in its terminal)
-   sudo sed -i.bak '/ vault\.fro\.bot$/d' /etc/hosts  # check /etc/hosts afterwards; delete the .bak
-   sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder
-   git checkout -- .github/known_hosts && cmp .github/known_hosts "$KH_BEFORE" && echo "OK: known_hosts restored"
-   curl -sS -o /dev/null -w '%{remote_ip}\n' https://vault.fro.bot/v1/sys/seal-status      # must print $PROD_IP
-   infra login                                        # against production
+   export VAULT_RESTORE_UUID=<filesystem UUID from the kit>
+   bun run provision:vault
    ```
 
-6. **Tear down by ID.** Look each resource up by its exact rehearsal name, and refuse an empty, malformed or production ID. `doctl` asks for confirmation on each delete; keep that prompt.
+   Provisioning skips the DNS check, creates `$VAULT_DROPLET_NAME` and `$VAULT_FIREWALL_NAME` (port 22 only), connects by the IP `doctl` reports, and pins that address's host keys in a temporary `known_hosts` under a new 0700 directory. It prints the file's path; stop at the fingerprint prompt and compare each key with the DigitalOcean console. It never touches `.github/known_hosts`. A rerun makes a new file: use the path of the last run, and delete the others. Then define the helper:
+
+   ```bash
+   KH=<path printed by provisioning>
+   COPY_IP=$(doctl compute droplet get "$VAULT_DROPLET_NAME" --format PublicIPv4 --no-header)
+   ( [ -n "$COPY_IP" ] && [ "$COPY_IP" != "$PROD_IP" ] || { echo "REFUSED: the copy's IP is empty or production's. Stop here."; exit 1; } ) && echo "OK: $COPY_IP"
+   copy_ssh() {
+     local tty=(); if [ "${1:-}" = -t ]; then tty=(-t); shift; fi
+     ssh -F /dev/null "${tty[@]}" -o UserKnownHostsFile="$KH" -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes root@"$COPY_IP" "$@"
+   }
+   ```
+
+   The host allows six new SSH connections per 30 seconds (`ufw limit 22/tcp`): prefer one session to many commands.
+
+4. **Checks, on the box.** Every command below goes through `copy_ssh`; `bao` runs inside the `openbao` container against its own listener (`BAO_ADDR` is `http://127.0.0.1:8200` there). Secrets are typed at hidden prompts and travel over ssh stdin or the remote session, never argv.
+
+   1. **Unseal with the kit share.** The share is read at a hidden prompt and piped to `bao` over stdin. If `bao` rejects a piped share, type it at its own hidden prompt instead (`copy_ssh -t 'cd /opt/vault && docker compose exec openbao bao operator unseal'`):
+
+      ```bash
+      read -rs -p 'Unseal share (from the kit): ' SHARE; echo
+      printf '%s\n' "$SHARE" | copy_ssh 'cd /opt/vault && docker compose exec -T openbao bao operator unseal'
+      unset SHARE
+      copy_ssh 'cd /opt/vault && docker compose exec -T openbao bao status -format=json'      # "sealed": false
+      ```
+
+   2. **The marker is the snapshot's own.** A restored volume carries the marker of the snapshot it came from, and the copy has no snapshot service (the deploy installs it and `vault snapshot-token` gives it a token, both forbidden here), so nothing on the copy refreshes it. Read it on the box; it must be a timestamp older than `RESTORE_START`:
+
+      ```bash
+      MARKER=$(copy_ssh 'cat /mnt/vault/marker/snapshot-marker')
+      ( [[ "$MARKER" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] && [[ "$MARKER" < "$RESTORE_START" ]] \
+        || { echo "REFUSED: marker '$MARKER' is not an older timestamp than $RESTORE_START. Stop here."; exit 1; } ) \
+        && echo "OK: marker $MARKER predates the restore"
+      ```
+
+   3. **Root recovery, then the checks that use the root token.** Open one session with `copy_ssh -t`, run `cd /opt/vault`, and follow [Root recovery](#root-recovery-from-the-unseal-share) steps 1 to 4 as written (the listener, the restart, the unseal, the OTP and token exchange, the removal and the final unseal). The files and the container are the copy's own. Instead of step 5, stay in that session:
+
+      ```bash
+      read -rs -p 'Root token: ' BAO_TOKEN; echo; export BAO_TOKEN
+      bao() { docker compose exec -T -e BAO_TOKEN openbao bao "$@"; }
+      bao read kv/data/config/hosts                    # the host names come back: the restored store is readable
+      docker compose exec -T -e BAO_TOKEN openbao sh -c 'bao operator raft snapshot save /tmp/rehearsal.snap && ls -l /tmp/rehearsal.snap && rm -f /tmp/rehearsal.snap'
+      bao token revoke -self
+      bao token lookup-self 2>&1 | grep -q 'Code: 403' && echo "OK: the recovered root token is dead (403)"
+      unset BAO_TOKEN; exit
+      ```
+
+      The snapshot is written in the container's `/tmp`, never on the data volume, and removed. If the 403 check does not print `OK`, the root token is still alive: stop and tear the copy down.
+
+   `C install-trust --static` is not part of a rehearsal. It pins from the repo's `known_hosts` under the name `vault.fro.bot` (`hostKeyAliasFor`, `packages/cli/scripts/cert-cutover.ts`) and fetches the CA key from `https://vault.fro.bot` (`SSH_CA_PUBLIC_KEY_URL`, `packages/shared/server/ssh-ca-reconcile.ts`), so it cannot use the temporary file and would read production's endpoint.
+
+5. **Tear down by ID.** Look each resource up by its exact rehearsal name, and refuse an empty, malformed or production ID. `doctl` asks for confirmation on each delete; keep that prompt. Then delete the temporary `known_hosts` and its directory (and the ones earlier runs left):
 
    ```bash
    D_ID=$(doctl compute droplet list --format ID,Name --no-header | awk -v n="$VAULT_DROPLET_NAME" '$2 == n {print $1}')
@@ -436,16 +458,18 @@ A rehearsal restores the latest volume snapshot onto a throwaway droplet while p
        case "$id" in ''|*[!0-9a-f-]*) echo "REFUSED: '$id' is not a single ID. Stop here."; exit 1;; esac
        [ "$id" != "$prod" ] || { echo "REFUSED: $id is a production ID. Stop here."; exit 1; }
      done ) && doctl compute droplet delete "$D_ID" && doctl compute firewall delete "$F_ID" && doctl compute volume delete "$V_ID"
+   case "$KH" in */vault-rehearsal-*/known_hosts) rm -f "$KH" && rmdir "$(dirname "$KH")";; esac
    ```
 
-7. **Final production check.** Droplet, volume and firewall must be as recorded, DNS must lead to production, and production must answer:
+6. **Final production check.** Droplet, volume and firewall must be as recorded, DNS must lead to production, and production must answer. These are reads:
 
    ```bash
    doctl compute droplet get "$PROD_DROPLET_ID" --format ID,Name,PublicIPv4,Status --no-header     # vault, $PROD_IP, active
    doctl compute volume list --format ID,Name,DropletIDs --no-header | grep -F "$PROD_VOLUME_ID"      # still attached to $PROD_DROPLET_ID
    [ "$(doctl compute firewall get "$PROD_FW_ID" --format InboundRules --no-header)" = "$PROD_RULES" ] && echo "OK: vault-fw unchanged"
    dig +short vault.fro.bot                                                                          # $PROD_IP
-   curl -fsS https://vault.fro.bot/v1/sys/seal-status && infra vault status
+   curl -fsS https://vault.fro.bot/v1/sys/seal-status                                                # "sealed": false
+   git status --short .github/known_hosts                                                            # prints nothing
    ```
 
    Record the rehearsal in the [table below](#restore-rehearsal).

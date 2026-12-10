@@ -44,8 +44,9 @@ import type {WaitForSshOptions} from '@marcusrbrown/infra-shared/server/droplet-
 import type {ManagedFile, RemoteDeps, RemoteExec, Runner, RunResult} from '../src/remote'
 import type {StackInputs, StoreState} from '../src/stack'
 
-import {closeSync, openSync, readFileSync, writeSync} from 'node:fs'
-import {resolve} from 'node:path'
+import {chmodSync, closeSync, mkdtempSync, openSync, readFileSync, writeFileSync, writeSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join, resolve} from 'node:path'
 import process from 'node:process'
 import {createInterface} from 'node:readline/promises'
 import {
@@ -59,6 +60,7 @@ import {
   waitForSsh,
 } from '@marcusrbrown/infra-shared/server/droplet-helpers'
 import {caTrustHandoff} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
+import {sshIdentityArgs} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 
 import {
   validateVaultHost,
@@ -73,9 +75,14 @@ import {
 } from '../src/host'
 import {
   readDataVolumeName,
+  readDropletName,
+  readFirewallName,
   readRestoreUuid,
   readStackSecrets,
+  rehearsalMode,
   validateDataVolumeName,
+  validateDropletName,
+  validateFirewallName,
   validateRestoreUuid,
   validateStackSecrets,
 } from '../src/inputs'
@@ -130,6 +137,8 @@ export interface ProvisionDeps extends RemoteDeps {
   hostKeysPinned: typeof hostKeysPinned
   /** The text of the pinned known_hosts file. */
   readKnownHosts: (path: string) => string
+  /** An empty known_hosts file in a new 0700 directory, for a rehearsal's pins. The caller names its path to the operator. */
+  makeKnownHostsFile: () => string
   /**
    * Shows the fingerprints of the pinned keys and asks whether they match the provider console. `false` stops the run.
    * The default needs a terminal: with none it answers `false`.
@@ -247,6 +256,15 @@ async function promptConfirm(fingerprints: string): Promise<boolean> {
   }
 }
 
+/** A new 0700 directory holding an empty 0600 `known_hosts`. Nothing removes it: the runbook's teardown does. */
+export function makeKnownHostsFile(): string {
+  const directory = mkdtempSync(join(tmpdir(), 'vault-rehearsal-'))
+  chmodSync(directory, 0o700)
+  const file = join(directory, 'known_hosts')
+  writeFileSync(file, '', {mode: 0o600})
+  return file
+}
+
 export function defaultDeps(env: Readonly<Record<string, string | undefined>> = process.env): ProvisionDeps {
   return {
     run: createProvisionRunner(env),
@@ -258,6 +276,7 @@ export function defaultDeps(env: Readonly<Record<string, string | undefined>> = 
     pinHostKeys,
     hostKeysPinned,
     readKnownHosts: path => readFileSync(path, 'utf8'),
+    makeKnownHostsFile,
     confirmHostKey: promptConfirm,
     lookupHost: async host => (await Bun.dns.lookup(host)).map(answer => answer.address),
     sleep,
@@ -324,30 +343,27 @@ export interface DropletExistenceState {
 }
 
 /** Non-mutating state probe for agents/CI. Only lists droplets. */
-export async function checkDropletExistence(run: Runner): Promise<DropletExistenceState> {
+export async function checkDropletExistence(run: Runner, name = VAULT_DROPLET_NAME): Promise<DropletExistenceState> {
   const names = nonEmptyLines(await doctl(run, ['compute', 'droplet', 'list', '--format', 'Name', '--no-header']))
-  return {name: VAULT_DROPLET_NAME, exists: names.includes(VAULT_DROPLET_NAME)}
+  return {name, exists: names.includes(name)}
 }
 
-async function getDropletId(run: Runner): Promise<string> {
-  const id = await doctl(run, ['compute', 'droplet', 'get', VAULT_DROPLET_NAME, '--format', 'ID', '--no-header'])
+async function getDropletId(run: Runner, name: string): Promise<string> {
+  const id = await doctl(run, ['compute', 'droplet', 'get', name, '--format', 'ID', '--no-header'])
   if (!/^\d+$/.test(id)) {
-    throw new Error(`Could not resolve the droplet ID for "${VAULT_DROPLET_NAME}"`)
+    throw new Error(`Could not resolve the droplet ID for "${name}"`)
   }
   return id
 }
 
-async function getDropletIp(run: Runner, deps: Pick<ProvisionDeps, 'sleep'>, attempts = 20): Promise<string> {
+async function getDropletIp(
+  run: Runner,
+  deps: Pick<ProvisionDeps, 'sleep'>,
+  name: string,
+  attempts = 20,
+): Promise<string> {
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    const ip = await doctl(run, [
-      'compute',
-      'droplet',
-      'get',
-      VAULT_DROPLET_NAME,
-      '--format',
-      'PublicIPv4',
-      '--no-header',
-    ])
+    const ip = await doctl(run, ['compute', 'droplet', 'get', name, '--format', 'PublicIPv4', '--no-header'])
     if (ip) return ip
     await deps.sleep(5000)
   }
@@ -515,12 +531,12 @@ export function rulePortsCover(rule: FirewallRule, port: number): boolean {
 
 const admitsIngress = (rules: FirewallRule[]): boolean => rules.some(rule => rulePortsCover(rule, INGRESS_PORT))
 
-async function findFirewallId(run: Runner): Promise<string | undefined> {
+async function findFirewallId(run: Runner, name: string): Promise<string | undefined> {
   for (const line of nonEmptyLines(
     await doctl(run, ['compute', 'firewall', 'list', '--format', 'ID,Name', '--no-header']),
   )) {
-    const [id, ...name] = line.split(/\s+/)
-    if (id && name.join(' ') === VAULT_FIREWALL_NAME) return id
+    const [id, ...fields] = line.split(/\s+/)
+    if (id && fields.join(' ') === name) return id
   }
   return undefined
 }
@@ -537,17 +553,49 @@ async function readInboundRules(run: Runner, firewallId: string): Promise<Firewa
   )
 }
 
+/** Restore mode, before an existing firewall is attached: it must admit no 443 and must show its SSH rule. */
+async function requireCandidateClosed(
+  run: Runner,
+  firewallId: string,
+  firewallName: string,
+  rehearsal: boolean,
+): Promise<void> {
+  const label = rehearsal ? `rehearsal firewall ${firewallName}` : firewallName
+  const rules = await readInboundRules(run, firewallId)
+  if (admitsIngress(rules)) {
+    throw new Error(
+      rehearsal
+        ? `Restore refused: ${label} (${firewallId}) admits ${INGRESS_PORT}, so it was not attached and nothing was started. A rehearsal never opens it: delete the rehearsal firewall by ID (the runbook's Restore, Rehearsal, teardown) and run provisioning again; change no other firewall.`
+        : `Restore refused: ${label} (${firewallId}) admits ${INGRESS_PORT}, so it was not attached and nothing was started. Remove the rule and read the firewall back (the runbook's Restore, step 1), then run provisioning again.`,
+    )
+  }
+  if (!rules.some(rule => rule.protocol === 'tcp' && rule.ports === String(SSH_PORT))) {
+    throw new Error(
+      `Restore refused: ${label} (${firewallId}) shows no SSH rule in the read-back, so it was not attached and its rules are not confirmed.`,
+    )
+  }
+}
+
 /**
  * Creates the firewall with port 22 only and attaches it, or attaches the existing one. An existing firewall's rules
  * are left as they are here: `closeIngress` and `openIngress` are the only steps that change port 443.
  */
-export async function ensureFirewall(run: Runner, dropletId: string, log: ProvisionDeps['log']): Promise<string> {
-  const existing = await findFirewallId(run)
+export async function ensureFirewall(
+  run: Runner,
+  dropletId: string,
+  log: ProvisionDeps['log'],
+  name = VAULT_FIREWALL_NAME,
+  restore?: {rehearsal: boolean},
+): Promise<string> {
+  const existing = await findFirewallId(run, name)
   if (existing) {
     if (!(await listAttachedFirewallIds(run, dropletId)).includes(existing)) {
+      // A restore reads the candidate's rules first: attaching a firewall that admits 443 would open the copy before the
+      // refusal. The read-back of every attached firewall still runs after (`requireClosedFirewall`).
+      if (restore !== undefined) await requireCandidateClosed(run, existing, name, restore.rehearsal)
       await doctl(run, ['compute', 'firewall', 'add-droplets', existing, '--droplet-ids', dropletId])
     }
-    log(`Cloud firewall ${VAULT_FIREWALL_NAME} already exists; rules left as they are`)
+    log(`Cloud firewall ${name} already exists; rules left as they are`)
     return existing
   }
 
@@ -556,7 +604,7 @@ export async function ensureFirewall(run: Runner, dropletId: string, log: Provis
     'firewall',
     'create',
     '--name',
-    VAULT_FIREWALL_NAME,
+    name,
     '--inbound-rules',
     FIREWALL_INBOUND_RULES.join(' '),
     '--outbound-rules',
@@ -564,8 +612,8 @@ export async function ensureFirewall(run: Runner, dropletId: string, log: Provis
     '--droplet-ids',
     dropletId,
   ])
-  const created = await findFirewallId(run)
-  if (!created) throw new Error(`Firewall ${VAULT_FIREWALL_NAME} not found after creation`)
+  const created = await findFirewallId(run, name)
+  if (!created) throw new Error(`Firewall ${name} not found after creation`)
   return created
 }
 
@@ -582,23 +630,34 @@ async function ingressAdmitted(run: Runner, dropletId: string): Promise<boolean>
  * `vault-fw` (an empty or missing listing proves nothing), `vault-fw` must read back with its SSH rule, and no attached
  * firewall may admit 443. Anything else stops the restore before any SSH.
  */
-export async function requireClosedFirewall(run: Runner, dropletId: string, firewallId: string): Promise<void> {
+export async function requireClosedFirewall(
+  run: Runner,
+  dropletId: string,
+  firewallId: string,
+  firewallName = VAULT_FIREWALL_NAME,
+  rehearsal = false,
+): Promise<void> {
+  const label = rehearsal ? `rehearsal firewall ${firewallName}` : firewallName
   const attached = await listAttachedFirewallIds(run, dropletId)
   if (!attached.includes(firewallId)) {
     throw new Error(
-      `Restore refused: ${VAULT_FIREWALL_NAME} (${firewallId}) is not among the firewalls attached to droplet ${dropletId} (${attached.length === 0 ? 'none listed' : attached.join(', ')}), so 443 cannot be confirmed closed. Attach it and read the firewall back (the runbook's Restore, step 1), then run provisioning again.`,
+      rehearsal
+        ? `Restore refused: ${label} (${firewallId}) is not among the firewalls attached to rehearsal droplet ${dropletId} (${attached.length === 0 ? 'none listed' : attached.join(', ')}), so 443 cannot be confirmed closed. Attach it to the rehearsal droplet only and read it back, or delete the rehearsal droplet and firewall by ID (the runbook's Restore, Rehearsal), then run provisioning again.`
+        : `Restore refused: ${label} (${firewallId}) is not among the firewalls attached to droplet ${dropletId} (${attached.length === 0 ? 'none listed' : attached.join(', ')}), so 443 cannot be confirmed closed. Attach it and read the firewall back (the runbook's Restore, step 1), then run provisioning again.`,
     )
   }
   for (const id of attached) {
     const rules = await readInboundRules(run, id)
     if (admitsIngress(rules)) {
       throw new Error(
-        `Restore refused: firewall ${id} attached to the droplet admits ${INGRESS_PORT}. A restore never opens it and does not start while it is open: remove the rule and read the firewall back (the runbook's Restore, step 1), then run provisioning again.`,
+        rehearsal
+          ? `Restore refused: firewall ${id} attached to the rehearsal droplet admits ${INGRESS_PORT}. A rehearsal never opens it and does not start while it is open. Delete the rehearsal droplet and firewall by ID (the runbook's Restore, Rehearsal) and start again; change no other firewall.`
+          : `Restore refused: firewall ${id} attached to the droplet admits ${INGRESS_PORT}. A restore never opens it and does not start while it is open: remove the rule and read the firewall back (the runbook's Restore, step 1), then run provisioning again.`,
       )
     }
     if (id === firewallId && !rules.some(rule => rule.protocol === 'tcp' && rule.ports === String(SSH_PORT))) {
       throw new Error(
-        `Restore refused: ${VAULT_FIREWALL_NAME} (${id}) shows no SSH rule in the read-back, so its rules are not confirmed.`,
+        `Restore refused: ${label} (${id}) shows no SSH rule in the read-back, so its rules are not confirmed.`,
       )
     }
   }
@@ -1105,6 +1164,49 @@ async function pinnedFingerprints(deps: ProvisionDeps, knownHostsPath: string, m
   return result.stdout.trim()
 }
 
+// ─── Waiting for SSH, by address ──────────────────────────────────────────────
+
+/**
+ * Waits until the droplet's sshd answers, for a rehearsal that reaches the copy by address. `-F /dev/null` keeps any ssh
+ * config out of it, and no host key is read or written: this connection only proves sshd answers (it runs `echo ready`),
+ * and sends nothing secret. The keys are pinned and compared with the provider console right after.
+ */
+export async function waitForSshIsolated(
+  deps: Pick<ProvisionDeps, 'run' | 'sleep'>,
+  host: string,
+  user: string,
+  identityFile: string | undefined,
+  attempts = 24,
+): Promise<void> {
+  const argv = [
+    'ssh',
+    '-F',
+    '/dev/null',
+    ...sshIdentityArgs(identityFile),
+    '-o',
+    'BatchMode=yes',
+    '-o',
+    'ConnectTimeout=10',
+    '-o',
+    'StrictHostKeyChecking=no',
+    '-o',
+    'UserKnownHostsFile=/dev/null',
+    '-o',
+    'GlobalKnownHostsFile=/dev/null',
+    '-o',
+    'ControlMaster=no',
+    '-o',
+    'ControlPath=none',
+    `${user}@${host}`,
+    'echo ready',
+  ]
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    if ((await deps.run(argv)).exitCode === 0) return
+    await deps.sleep(5000)
+  }
+  throw new Error('Timed out waiting for SSH connectivity to the rehearsal droplet')
+}
+
 // ─── DNS ──────────────────────────────────────────────────────────────────────
 
 export class DnsNotReadyError extends Error {
@@ -1134,6 +1236,10 @@ export interface ProvisionInput {
   knownHostsPath: string
   sshKeyName: string
   remoteUser: string
+  /** The droplet's name: `vault`, or a `vault-<words>` name for a rehearsal restore that runs beside production. */
+  dropletName: string
+  /** The cloud firewall's name: `vault-fw`, or a `vault-<words>` name for a rehearsal restore. */
+  firewallName: string
   /** The DigitalOcean volume to attach: `vault-data`, or a `vault-data-*` name when a restore keeps the original. */
   volumeName: string
   /**
@@ -1156,12 +1262,16 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
       `VAULT_DATA_VOLUME names a volume other than ${VAULT_VOLUME_NAME}, which only makes sense for a restore. Set VAULT_RESTORE_UUID (the filesystem UUID from the offline kit), or unset VAULT_DATA_VOLUME. Nothing was created.`,
     )
   }
+  const dropletName = validateDropletName(input.dropletName, restoreUuid !== undefined)
+  const firewallName = validateFirewallName(input.firewallName, restoreUuid !== undefined)
+  // Before any cloud call: a half-set rehearsal would attach production's firewall or volume name.
+  const rehearsal = rehearsalMode({dropletName, firewallName, volumeName}, restoreUuid !== undefined)
   const host = validateVaultHost(input.host)
   const {run, log} = deps
 
-  const {exists} = await checkDropletExistence(run)
+  const {exists} = await checkDropletExistence(run, dropletName)
   if (exists) {
-    log(`Droplet "${VAULT_DROPLET_NAME}" already exists; continuing (every step is safe to repeat)`)
+    log(`Droplet "${dropletName}" already exists; continuing (every step is safe to repeat)`)
   } else {
     const fingerprint = await deps.getSshFingerprint(input.sshKeyName)
     // No --enable-backups: the volume is snapshotted instead.
@@ -1169,7 +1279,7 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
       'compute',
       'droplet',
       'create',
-      VAULT_DROPLET_NAME,
+      dropletName,
       '--image',
       DROPLET_IMAGE,
       '--size',
@@ -1182,13 +1292,13 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
     ])
   }
 
-  const dropletId = await getDropletId(run)
+  const dropletId = await getDropletId(run, dropletName)
 
   const volumes = await listVolumes(run)
   let volume = volumes.find(row => row.name === volumeName)
   if (!volume && restoreUuid !== undefined) {
     throw new Error(
-      `Restore refused: volume "${volumeName}" does not exist. Create it from the snapshot first (the runbook's Restore, step 1); a restore never creates a blank volume.`,
+      `Restore refused: volume "${volumeName}" does not exist. Create it from the snapshot first (the runbook's ${rehearsal ? 'Restore, Rehearsal' : 'Restore, step 1'}); a restore never creates a blank volume.`,
     )
   }
   if (!volume) {
@@ -1207,8 +1317,11 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
       row => row.id !== volume.id && isVolumeFamily(row.name) && row.dropletIds.includes(dropletId),
     )
     if (carried.length > 0) {
+      const names = [volume.name, ...carried.map(row => row.name)].join(', ')
       throw new Error(
-        `Restore refused: more than one vault volume is attached to droplet ${dropletId} (${[volume.name, ...carried.map(row => row.name)].join(', ')}). The restored volume has the original's filesystem UUID, so the host could mount the original. Retire the old droplet first and let provisioning create a fresh one (the runbook's Restore, step 1).`,
+        rehearsal
+          ? `Restore refused: more than one vault volume is attached to rehearsal droplet ${dropletId} (${names}). The restored volume has the original's filesystem UUID, so the host could mount the original. Delete the rehearsal droplet by ID and start again (the runbook's Restore, Rehearsal).`
+          : `Restore refused: more than one vault volume is attached to droplet ${dropletId} (${names}). The restored volume has the original's filesystem UUID, so the host could mount the original. Retire the old droplet first and let provisioning create a fresh one (the runbook's Restore, step 1).`,
       )
     }
   }
@@ -1216,30 +1329,52 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
     await attachVolume(run, deps, volume, dropletId)
   }
 
-  const firewallId = await ensureFirewall(run, dropletId, log)
-  if (restoreUuid !== undefined) await requireClosedFirewall(run, dropletId, firewallId)
+  const firewallId = await ensureFirewall(
+    run,
+    dropletId,
+    log,
+    firewallName,
+    restoreUuid === undefined ? undefined : {rehearsal},
+  )
+  if (restoreUuid !== undefined) await requireClosedFirewall(run, dropletId, firewallId, firewallName, rehearsal)
 
-  const dropletIp = await getDropletIp(run, deps)
-  await requireDns(host, dropletIp, deps)
+  const dropletIp = await getDropletIp(run, deps, dropletName)
+  // A rehearsal never touches the public name: the copy is reached by the address doctl reports, and its keys go in a
+  // temporary file, so neither DNS nor .github/known_hosts is involved.
+  if (!rehearsal) await requireDns(host, dropletIp, deps)
+  const knownHostsPath = rehearsal ? deps.makeKnownHostsFile() : input.knownHostsPath
+  if (rehearsal) {
+    log(
+      `Rehearsal: connecting to ${dropletIp} by address. Host keys are pinned in ${knownHostsPath}, not in .github/known_hosts.`,
+    )
+  }
 
   await withRemote(
     deps,
-    {privateKey: input.privateKey, remoteUser: input.remoteUser, knownHostsFile: input.knownHostsPath},
+    {privateKey: input.privateKey, remoteUser: input.remoteUser, knownHostsFile: knownHostsPath, isolated: rehearsal},
     dropletIp,
     async (exec, target) => {
-      await deps.waitForSsh(dropletIp, input.remoteUser, {identityFile: target.identityFile})
+      await (rehearsal
+        ? waitForSshIsolated(deps, dropletIp, input.remoteUser, target.identityFile)
+        : deps.waitForSsh(dropletIp, input.remoteUser, {identityFile: target.identityFile}))
 
-      const marker = `# vault droplet (${dropletIp} / ${host})`
-      const willScan = !deps.hostKeysPinned(input.knownHostsPath, marker)
-      await deps.pinHostKeys(host, dropletIp, input.knownHostsPath, {marker, pauseBeforeScanMs: SSH_SCAN_PAUSE_MS})
+      const marker = rehearsal ? `# vault rehearsal droplet (${dropletIp})` : `# vault droplet (${dropletIp} / ${host})`
+      const willScan = !deps.hostKeysPinned(knownHostsPath, marker)
+      await deps.pinHostKeys(rehearsal ? dropletIp : host, dropletIp, knownHostsPath, {
+        marker,
+        pauseBeforeScanMs: SSH_SCAN_PAUSE_MS,
+        ...(rehearsal ? {ipOnly: true} : {}),
+      })
       // The scans just spent the connection budget; the control master must not open in the same window.
       if (willScan) await deps.sleep(SSH_SCAN_PAUSE_MS)
 
       // Every run: a run that pinned and then stopped must not skip the comparison on its rerun.
-      const fingerprints = await pinnedFingerprints(deps, input.knownHostsPath, marker)
+      const fingerprints = await pinnedFingerprints(deps, knownHostsPath, marker)
       if (!(await deps.confirmHostKey(fingerprints))) {
         throw new Error(
-          'The pinned host key was not confirmed against the provider console. Nothing was changed on the host. Remove the vault block from .github/known_hosts and run provisioning again after comparing.',
+          rehearsal
+            ? `The pinned host key was not confirmed against the provider console. Nothing was changed on the host. Delete ${knownHostsPath} (and its directory) and run provisioning again after comparing.`
+            : 'The pinned host key was not confirmed against the provider console. Nothing was changed on the host. Remove the vault block from .github/known_hosts and run provisioning again after comparing.',
         )
       }
 
@@ -1294,11 +1429,15 @@ export async function runProvision(input: ProvisionInput, deps: ProvisionDeps): 
     },
   )
 
+  if (rehearsal) {
+    printRehearsalMessage({dropletIp, dropletName, volumeName, knownHostsPath, log})
+    return
+  }
   if (restoreUuid !== undefined) {
     printRestoreMessage({dropletIp, volumeName, log})
     return
   }
-  printOperatorSetupMessage({dropletIp, host, firewallId, volumeName, log})
+  printOperatorSetupMessage({dropletIp, host, firewallName, firewallId, volumeName, log})
 }
 
 /** The end of a restore: what is up, what is closed, and the runbook step that comes next. */
@@ -1317,18 +1456,38 @@ export function printRestoreMessage(args: {
   )
 }
 
+/** The end of a rehearsal: the address and the temporary known_hosts the checks use, and where the runbook goes on. */
+export function printRehearsalMessage(args: {
+  dropletIp: string
+  dropletName: string
+  volumeName: string
+  knownHostsPath: string
+  log: (message: string) => void
+}): void {
+  const {dropletIp, dropletName, volumeName, knownHostsPath, log} = args
+  log('\n\u001B[1;32m✓\u001B[0m Rehearsal provisioning finished\n')
+  log(`Rehearsal droplet: ${dropletName}, IP ${dropletIp} (reach it by this address only)`)
+  log(`Pinned host keys: ${knownHostsPath} (temporary; the runbook's teardown deletes it)`)
+  log(`Volume: ${volumeName}, filesystem UUID checked against VAULT_RESTORE_UUID before anything started`)
+  log('OpenBao and Dex are up. Caddy is down, 443 is closed, nothing was initialised and no kit was shown.')
+  log(
+    '\nNext: docs/runbooks/vault.md, Restore, Rehearsal. No production resource was touched and .github/known_hosts is unchanged.',
+  )
+}
+
 export function printOperatorSetupMessage(args: {
   dropletIp: string
   host: string
+  firewallName?: string
   firewallId: string
   volumeName: string
   log: (message: string) => void
 }): void {
-  const {dropletIp, host, firewallId, volumeName, log} = args
+  const {dropletIp, host, firewallName = VAULT_FIREWALL_NAME, firewallId, volumeName, log} = args
   log('\n\u001B[1;32m✓\u001B[0m Vault droplet provisioned\n')
   log(`Droplet IP: ${dropletIp}`)
   log(`Volume: ${volumeName} (${VOLUME_SIZE}, mounted at ${VAULT_VOLUME_MOUNT})`)
-  log(`Cloud firewall: ${VAULT_FIREWALL_NAME} (${firewallId}), inbound 22, and 443 once the store is initialised`)
+  log(`Cloud firewall: ${firewallName} (${firewallId}), inbound 22, and 443 once the store is initialised`)
   log('\nThe store is sealed. Put the unseal share and the root token in the offline kit, then unseal with:')
   log('  bunx @marcusrbrown/infra vault unseal')
   log(
@@ -1352,6 +1511,8 @@ export function buildProvisionInput(env: Partial<Record<string, string>>): Provi
     knownHostsPath: resolve(APP_ROOT, '..', '..', '.github', 'known_hosts'),
     sshKeyName: env.VAULT_SSH_KEY_NAME ?? DEFAULT_SSH_KEY_NAME,
     remoteUser: env.REMOTE_USER ?? 'root',
+    dropletName: readDropletName(env),
+    firewallName: readFirewallName(env),
     volumeName: readDataVolumeName(env),
     restoreUuid: readRestoreUuid(env),
     stack: readStackSecrets(env),
@@ -1368,7 +1529,7 @@ export async function main(
   await validateDoctl({checkAuth: true})
 
   if (mode.kind === 'check-exists') {
-    console.log(JSON.stringify(await checkDropletExistence(deps.run)))
+    console.log(JSON.stringify(await checkDropletExistence(deps.run, readDropletName(env))))
     return
   }
 

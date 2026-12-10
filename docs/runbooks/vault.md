@@ -203,7 +203,7 @@ Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's
 
    A blank volume shows neither `ext4` nor the label. Do not continue past a `REFUSED`.
 
-   Then remove the 443 inbound rule from `vault-fw` and read the rules back. Restore-mode provisioning also refuses, before any SSH, when an attached firewall admits 443; this manual step keeps the rule closed first and shows you the read-back. Without restore mode, an initialised store with 443 open counts as already provisioned and Caddy starts at once. If `vault-fw` does not exist, provisioning creates it with 22 only: skip to step 2.
+   Then remove the 443 inbound rule from `vault-fw` and read the rules back. Restore-mode provisioning also refuses, before any SSH, when an attached firewall admits 443; this manual step keeps the rule closed first and shows you the read-back. Outside restore mode, an initialised store with a 443 rule counts as provisioned and provisioning starts Caddy; restore mode never starts Caddy, and refuses before any SSH if any attached firewall admits 443. If `vault-fw` does not exist, provisioning creates it with 22 only: skip to step 2.
 
    ```bash
    FW_ID=$(doctl compute firewall list --format ID,Name --no-header | awk '$2 == "vault-fw" {print $1}')
@@ -355,11 +355,213 @@ A restored store is never rebuilt on a failure: the volume holds the store. Prov
 - one droplet is named `vault`, and it is the one this restore made (not the old one: rename and power off the old droplet as in step 1);
 - the volume named by `VAULT_DATA_VOLUME` shows `ext4` and the label `vault-data`, and is either unattached or attached to that droplet;
 - no other `vault-data*` volume is attached to that droplet;
-- `vault-fw` shows exactly one inbound rule, port 22. With any 443 rule on an initialised store, provisioning starts Caddy.
+- `vault-fw` shows exactly one inbound rule, port 22. Outside restore mode, an initialised store with a 443 rule counts as provisioned and provisioning starts Caddy; restore mode never starts Caddy, and refuses before any SSH if any attached firewall admits 443.
 
 Check them with `doctl compute droplet list --format ID,Name`, `doctl compute volume list --region nyc1 --format ID,Name,FilesystemType,FilesystemLabel,DropletIDs` and `doctl compute firewall get "$FW_ID"`. Stop, and do not run provisioning again, when the volume's identity or attachment is ambiguous: two volumes match, a volume is attached to a droplet you do not expect, an attach ended with `Could not confirm the attach`, or the listing does not show the volume. Settle it by hand first, by volume ID in the DigitalOcean console.
 
 If the filesystem UUID check fails, `docker compose down` first. If `vault-fw` shows a 443 rule before step 6, remove it with `doctl compute firewall remove-rules` and read the rules back as in step 1.
+
+### Rehearsal
+
+A rehearsal restores the latest volume snapshot onto a throwaway droplet while production (`vault`, `vault-data`, `vault-fw`, `vault.fro.bot`) keeps serving. It reaches the copy by IP address only, over `ssh -F /dev/null` with a temporary `known_hosts`, and runs its checks on the box. Nothing in it uses the name `vault.fro.bot`.
+
+**Forbidden:** `/etc/hosts` edits, the ssh forward, `bun run deploy:vault`, `infra login`, `infra auth revoke-all`, `vault configure`, `vault snapshot-token` (each reaches a store by hostname, so it can land on production), any action on another host, CA rotation, step 6's `add-rules`, and opening 443 on any firewall. It changes no production droplet, volume, firewall rule or DNS record.
+
+1. **Record production, mark the start, name the copy.**
+
+   ```bash
+   PROD_DROPLET_ID=$(doctl compute droplet list --format ID,Name --no-header | awk '$2 == "vault" {print $1}')
+   PROD_FW_ID=$(doctl compute firewall list --format ID,Name --no-header | awk '$2 == "vault-fw" {print $1}')
+   PROD_VOLUME_ID=$(doctl compute volume list --format ID,Name,DropletIDs --no-header | awk -v d="[$PROD_DROPLET_ID]" '$3 == d {print $1}')
+   PROD_IP=$(doctl compute droplet get "$PROD_DROPLET_ID" --format PublicIPv4 --no-header)
+   PROD_RULES=$(doctl compute firewall get "$PROD_FW_ID" --format InboundRules --no-header)
+   UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+   ( [[ "$PROD_DROPLET_ID" =~ ^[0-9]+$ ]] && [[ "$PROD_FW_ID" =~ $UUID_RE ]] && [[ "$PROD_VOLUME_ID" =~ $UUID_RE ]] && [ -n "$PROD_IP" ] \
+     || { echo "REFUSED: production is not fully recorded (a droplet ID, two UUIDs and an IP). Stop here."; exit 1; } ) && echo "OK: $PROD_DROPLET_ID $PROD_VOLUME_ID $PROD_FW_ID $PROD_IP"
+
+   RESTORE_START=$(date -u +%Y-%m-%dT%H:%M:%SZ); export RESTORE_START
+   DATE=$(date -u +%Y%m%d)
+   export VAULT_DROPLET_NAME=vault-rehearsal-$DATE VAULT_FIREWALL_NAME=vault-fw-rehearsal-$DATE VAULT_DATA_VOLUME=vault-data-rehearsal-$DATE
+   ( for n in "$VAULT_DROPLET_NAME" "$VAULT_FIREWALL_NAME" "$VAULT_DATA_VOLUME"; do
+       case "$n" in vault|vault-fw|vault-data) echo "REFUSED: $n is a production name. Stop here."; exit 1;; esac
+     done
+     case "$VAULT_DATA_VOLUME" in vault-data-rehearsal-?*) ;; *) echo "REFUSED: the volume must start with vault-data-rehearsal-. Stop here."; exit 1;; esac ) \
+     && echo "OK: no rehearsal name is a production name"
+   ```
+
+   With `VAULT_RESTORE_UUID` set, a droplet name or a firewall name turns provisioning into rehearsal mode, and then all three names must be set, valid and not production's: it refuses before any cloud call, naming the one that is missing. A droplet or firewall name is `vault-<lower-case words>`, and the data volume is `vault-data-rehearsal-<words>`. That prefix is reserved: rehearsal mode refuses any other volume name (a `vault-data-restore-<date>` volume may be a production rollback copy), and an ordinary restore refuses the prefix, naming the two variables it lacks.
+
+2. **Make the volume.** Run step 1's snapshot lookup, volume creation and listing as written; they use only `$VAULT_DATA_VOLUME`. Skip its rename, power-off, `vault` name check and 443 removal, and step 2's DNS bullet: production keeps its name, its firewall and its record. Record the volume's ID now, when it has just been created; teardown deletes this ID and no other:
+
+   ```bash
+   REH_VOLUME_ID=$(doctl compute volume list --format ID,Name --no-header | awk -v n="$VAULT_DATA_VOLUME" '$2 == n {print $1}')
+   ( [[ "$REH_VOLUME_ID" =~ $UUID_RE ]] && [ "$REH_VOLUME_ID" != "$PROD_VOLUME_ID" ] \
+     || { echo "REFUSED: the volume ID is not one new UUID, or is production's. Stop here."; exit 1; } ) && echo "OK: recorded volume $REH_VOLUME_ID"
+   ```
+
+3. **Provision the copy.** The kit key goes in the agent (`ssh-add <kit-key-file>`, then `ssh-add -l` must show it). Rehearsal mode has no certificate and offers the agent's keys; with many keys loaded, give the one command `VAULT_SSH_KEY="$(cat <kit-key-file>)"` instead (an unencrypted key file only).
+
+   ```bash
+   export VAULT_RESTORE_UUID=<filesystem UUID from the kit>
+   bun run provision:vault
+   ```
+
+   Right after provisioning, record the droplet's and the firewall's IDs, while they are the ones it just created. Teardown deletes these IDs and no other, never the result of a later lookup by name:
+
+   ```bash
+   REH_DROPLET_ID=$(doctl compute droplet list --format ID,Name --no-header | awk -v n="$VAULT_DROPLET_NAME" '$2 == n {print $1}')
+   REH_FW_ID=$(doctl compute firewall list --format ID,Name --no-header | awk -v n="$VAULT_FIREWALL_NAME" '$2 == n {print $1}')
+   ( [[ "$REH_DROPLET_ID" =~ ^[0-9]+$ ]] && [[ "$REH_FW_ID" =~ $UUID_RE ]] && [ "$REH_DROPLET_ID" != "$PROD_DROPLET_ID" ] && [ "$REH_FW_ID" != "$PROD_FW_ID" ] \
+     || { echo "REFUSED: a rehearsal ID is missing, malformed or production's. Stop here."; exit 1; } ) && echo "OK: recorded droplet $REH_DROPLET_ID and firewall $REH_FW_ID"
+   ```
+
+   Provisioning skips the DNS check, creates `$VAULT_DROPLET_NAME` and `$VAULT_FIREWALL_NAME` (port 22 only), connects by the IP `doctl` reports, and pins that address's host keys in a temporary `known_hosts` under a new 0700 directory. It prints the file's path; stop at the fingerprint prompt and compare each key with the DigitalOcean console. It never touches `.github/known_hosts`. A rerun makes a new file: use the path of the last run, and delete the others as in step 5. Then define the helper:
+
+   ```bash
+   KH=<path printed by provisioning>
+   COPY_IP=$(doctl compute droplet get "$VAULT_DROPLET_NAME" --format PublicIPv4 --no-header)
+   ( [ -n "$COPY_IP" ] && [ "$COPY_IP" != "$PROD_IP" ] || { echo "REFUSED: the copy's IP is empty or production's. Stop here."; exit 1; } ) && echo "OK: $COPY_IP"
+   copy_ssh() {
+     local tty=(); if [ "${1:-}" = -t ]; then tty=(-t); shift; fi
+     ssh -F /dev/null "${tty[@]}" -o UserKnownHostsFile="$KH" -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes root@"$COPY_IP" "$@"
+   }
+   ```
+
+   The host allows six new SSH connections per 30 seconds (`ufw limit 22/tcp`): prefer one session to many commands.
+
+4. **Checks, on the box.** Every command below goes through `copy_ssh`; `bao` runs inside the `openbao` container against its own listener (`BAO_ADDR` is `http://127.0.0.1:8200` there). Secrets are typed at hidden prompts and travel over ssh stdin or the remote session, never argv.
+
+   1. **Unseal with the kit share.** The share is read at a hidden prompt and piped to `bao` over stdin. If `bao` rejects a piped share, type it at its own hidden prompt instead (`copy_ssh -t 'cd /opt/vault && docker compose exec openbao bao operator unseal'`):
+
+      ```bash
+      read -rs -p 'Unseal share (from the kit): ' SHARE; echo
+      printf '%s\n' "$SHARE" | copy_ssh 'cd /opt/vault && docker compose exec -T openbao bao operator unseal'
+      unset SHARE
+      copy_ssh 'cd /opt/vault && docker compose exec -T openbao bao status -format=json'      # "sealed": false
+      ```
+
+   2. **The marker is the snapshot's own.** A restored volume carries the marker of the snapshot it came from, and the copy has no snapshot service (the deploy installs it and `vault snapshot-token` gives it a token, both forbidden here), so nothing on the copy refreshes it. Read it on the box; it must be a timestamp older than `RESTORE_START`:
+
+      ```bash
+      MARKER=$(copy_ssh 'cat /mnt/vault/marker/snapshot-marker')
+      ( [[ "$MARKER" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] && [[ "$MARKER" < "$RESTORE_START" ]] \
+        || { echo "REFUSED: marker '$MARKER' is not an older timestamp than $RESTORE_START. Stop here."; exit 1; } ) \
+        && echo "OK: marker $MARKER predates the restore"
+      ```
+
+   3. **Root recovery, then the checks that use the root token.** The rehearsal runs its own recovery exchange, so the root token is decoded into a shell variable on the copy and never printed. Open one session with `copy_ssh -t`, run `cd /opt/vault`, and do [Root recovery](#root-recovery-from-the-unseal-share) steps 1 and 2 as written (add the listener; restart and unseal). Then, in place of step 3, decode the token into the variable (the share is typed at a hidden prompt; nothing here echoes the OTP, the encoded token or the root token):
+
+      ```bash
+      pid=$(docker inspect -f '{{.State.Pid}}' "$(docker compose ps -q openbao)")
+      bao_api() { nsenter -t "$pid" -n curl -fsS -H 'Content-Type: application/json' "$@"; }
+      json() { python3 -c "import json,sys; print(json.load(sys.stdin)[sys.argv[1]])" "$1"; }
+
+      attempt=$(bao_api -X POST http://127.0.0.1:8210/v1/sys/generate-root/attempt)
+      nonce=$(printf '%s' "$attempt" | json nonce); otp=$(printf '%s' "$attempt" | json otp)
+      read -rs -p 'Unseal share: ' share; echo
+      result=$(printf '{"key":"%s","nonce":"%s"}' "$share" "$nonce" | bao_api -X POST -d @- http://127.0.0.1:8210/v1/sys/generate-root/update)
+      unset share
+      encoded=$(printf '%s' "$result" | json encoded_token)
+      BAO_TOKEN=$(printf '{"encoded_token":"%s","otp":"%s"}' "$encoded" "$otp" | bao_api -X POST -d @- http://127.0.0.1:8210/v1/sys/decode-token | python3 -c "import json,sys; print(json.load(sys.stdin)['data']['token'])")
+      export BAO_TOKEN; unset attempt nonce otp result encoded
+      [ -n "$BAO_TOKEN" ] && echo "OK: a root token is held in BAO_TOKEN (not shown)"
+      ```
+
+      If the exchange fails midway, cancel the attempt (`bao_api -X DELETE http://127.0.0.1:8210/v1/sys/generate-root/attempt`) before another try. Then do Root recovery step 4 as written (remove the listener, restart, unseal again; the token survives a restart) and, still in the same session, run the checks. They print only pass or fail:
+
+      ```bash
+      bao() { docker compose exec -T -e BAO_TOKEN openbao bao "$@"; }
+      verify_revoked() {      # OK only for a real HTTP 403 on a lookup with the revoked token
+        local out
+        if out=$(bao token lookup 2>&1 >/dev/null); then echo "FAIL: the token still works."; return 1
+        elif printf '%s' "$out" | grep -Eq '^Code: 403\.'; then echo "OK: the revoked root token gets HTTP 403"
+        else echo "UNCERTAIN: not an HTTP 403 (a transport or CLI error). Not counted: fix the cause, then run verify_revoked again."; return 2; fi
+      }
+      revoke_root() {         # the revoke must exit 0 before a 403 counts
+        bao token revoke -self >/dev/null || { echo "FAIL: revoke -self failed, so the token may be alive. Run revoke_root again."; return 1; }
+        verify_revoked
+      }
+      rehearsal_checks() {    # every authenticated check passes before anything is revoked
+        bao read -format=json kv/data/config/hosts >/dev/null || { echo "FAIL: the KV read failed (a rejected token, or an unreadable store). Nothing was revoked."; return 1; }
+        echo "OK: kv/data/config/hosts is readable"      # exit status only: the record is not shown
+        bao token lookup >/dev/null || { echo "FAIL: the token does not authenticate (lookup). Nothing was revoked."; return 1; }
+        echo "OK: the token authenticates"
+        docker compose exec -T -e BAO_TOKEN openbao sh -c 'bao operator raft snapshot save /tmp/rehearsal.snap && ls -l /tmp/rehearsal.snap && rm -f /tmp/rehearsal.snap' \
+          || { echo "FAIL: the Raft snapshot failed. Nothing was revoked."; return 1; }
+        echo "OK: a Raft snapshot was taken and removed"
+        revoke_root
+      }
+      if rehearsal_checks; then unset BAO_TOKEN; echo "PASS: every check printed OK. Leaving the session."; exit
+      else echo "NOT PASSED. The session is still open and BAO_TOKEN is still set: rerun rehearsal_checks, revoke_root or verify_revoked as the message says, or unset BAO_TOKEN and tear the copy down. Do not record a pass."; fi
+      ```
+
+      The snapshot is written in the container's `/tmp`, never on the data volume, and removed. `bao token lookup` with no argument looks up the token in `BAO_TOKEN`, and its output is discarded. A KV read, a lookup or a snapshot that fails stops the block before the revoke, so a rejected token is never reported as revoked; a 403 counts only after `revoke -self` exited 0. The block leaves the session only on `PASS`. On `FAIL` after the revoke, the root token may still be alive: retry `revoke_root`, or `unset BAO_TOKEN` and tear the copy down. Do not record a pass without the `PASS` line.
+
+   `C install-trust --static` is not part of a rehearsal. It pins from the repo's `known_hosts` under the name `vault.fro.bot` (`hostKeyAliasFor`, `packages/cli/scripts/cert-cutover.ts`) and fetches the CA key from `https://vault.fro.bot` (`SSH_CA_PUBLIC_KEY_URL`, `packages/shared/server/ssh-ca-reconcile.ts`), so it cannot use the temporary file and would read production's endpoint.
+
+5. **Tear down by the IDs recorded at creation.** Teardown deletes `REH_DROPLET_ID`, `REH_FW_ID` and `REH_VOLUME_ID`, which steps 2 and 3 recorded, and a fresh lookup by name is only a cross-check. It aborts before any delete unless all three `PROD_*` IDs from step 1 and all three `REH_*` IDs are set and well formed (a droplet ID is digits, the other four are UUIDs), no rehearsal ID is a production ID, the names carry the rehearsal prefixes, and each name still resolves to its recorded ID. `doctl` asks for confirmation on each delete; keep that prompt. After a partial delete the cross-check refuses a rerun: delete the rest by their recorded IDs in the DigitalOcean console.
+
+   ```bash
+   ( UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+     fail() { echo "REFUSED: $1. Nothing deleted."; exit 1; }
+     [[ "$PROD_DROPLET_ID" =~ ^[0-9]+$ ]] || fail "PROD_DROPLET_ID is unset or not a droplet ID"
+     [[ "$PROD_FW_ID" =~ $UUID_RE ]] || fail "PROD_FW_ID is unset or not a UUID"
+     [[ "$PROD_VOLUME_ID" =~ $UUID_RE ]] || fail "PROD_VOLUME_ID is unset or not a UUID"
+     [[ "$REH_DROPLET_ID" =~ ^[0-9]+$ ]] || fail "REH_DROPLET_ID is unset or not a droplet ID"
+     [[ "$REH_FW_ID" =~ $UUID_RE ]] || fail "REH_FW_ID is unset or not a UUID"
+     [[ "$REH_VOLUME_ID" =~ $UUID_RE ]] || fail "REH_VOLUME_ID is unset or not a UUID"
+     [ "$REH_DROPLET_ID" != "$PROD_DROPLET_ID" ] && [ "$REH_FW_ID" != "$PROD_FW_ID" ] && [ "$REH_VOLUME_ID" != "$PROD_VOLUME_ID" ] \
+       || fail "a rehearsal ID equals a production ID"
+     case "$VAULT_DROPLET_NAME" in vault-rehearsal-?*) ;; *) fail "VAULT_DROPLET_NAME lacks the vault-rehearsal- prefix";; esac
+     case "$VAULT_FIREWALL_NAME" in vault-fw-rehearsal-?*) ;; *) fail "VAULT_FIREWALL_NAME lacks the vault-fw-rehearsal- prefix";; esac
+     case "$VAULT_DATA_VOLUME" in vault-data-rehearsal-?*) ;; *) fail "VAULT_DATA_VOLUME lacks the vault-data-rehearsal- prefix";; esac
+     [ "$(doctl compute droplet list --format ID,Name --no-header | awk -v n="$VAULT_DROPLET_NAME" '$2 == n {print $1}')" = "$REH_DROPLET_ID" ] \
+       || fail "the droplet named $VAULT_DROPLET_NAME is not the recorded one"
+     [ "$(doctl compute firewall list --format ID,Name --no-header | awk -v n="$VAULT_FIREWALL_NAME" '$2 == n {print $1}')" = "$REH_FW_ID" ] \
+       || fail "the firewall named $VAULT_FIREWALL_NAME is not the recorded one"
+     [ "$(doctl compute volume list --format ID,Name --no-header | awk -v n="$VAULT_DATA_VOLUME" '$2 == n {print $1}')" = "$REH_VOLUME_ID" ] \
+       || fail "the volume named $VAULT_DATA_VOLUME is not the recorded one"
+     doctl compute droplet delete "$REH_DROPLET_ID" && doctl compute firewall delete "$REH_FW_ID" && doctl compute volume delete "$REH_VOLUME_ID" )
+   ```
+
+   Then delete the temporary `known_hosts` file provisioning printed, and only that file (repeat the command with each path an earlier run printed):
+
+   ```bash
+   ( KD=$(cd "$(dirname "$KH")" && pwd -P) && T=$(cd "${TMPDIR:-/tmp}" && pwd -P) && REPO=$(git rev-parse --show-toplevel) \
+     && [ "$(basename "$KH")" = known_hosts ] && [ -f "$KH" ] && [ ! -L "$KH" ] && [ ! -L "$(dirname "$KH")" ] \
+     && [ "$(dirname "$KD")" = "$T" ] && case "$(basename "$KD")" in vault-rehearsal-??????) true;; *) false;; esac \
+     && case "$KD/" in "$REPO"/*) false;; *) true;; esac \
+     && rm -f "$KD/known_hosts" && rmdir "$KD" && echo "OK: deleted $KD" \
+     || { echo "REFUSED: $KH is not a rehearsal known_hosts file made by provisioning. Nothing deleted."; exit 1; } )
+   ```
+
+   The check requires the exact file name `known_hosts`, a directory that is a direct child of the system temp directory with the `vault-rehearsal-` prefix and six random characters (what provisioning makes), no symlink in either, and nothing inside the repository.
+
+6. **Final production check.** Droplet, volume and firewall must be as recorded, DNS must lead to production, and production must answer. These are reads:
+
+   ```bash
+   doctl compute droplet get "$PROD_DROPLET_ID" --format ID,Name,PublicIPv4,Status --no-header     # vault, $PROD_IP, active
+   doctl compute volume list --format ID,Name,DropletIDs --no-header | grep -F "$PROD_VOLUME_ID"      # still attached to $PROD_DROPLET_ID
+   [ "$(doctl compute firewall get "$PROD_FW_ID" --format InboundRules --no-header)" = "$PROD_RULES" ] && echo "OK: vault-fw unchanged"
+   dig +short vault.fro.bot                                                                          # $PROD_IP
+   curl -fsS https://vault.fro.bot/v1/sys/seal-status                                                # "sealed": false
+   git status --short .github/known_hosts                                                            # prints nothing
+   ```
+
+   Record the rehearsal in the [table below](#restore-rehearsal).
+
+   **Resuming a rehearsal** (a new shell, or a rerun after a failure): re-export everything below from your records (the IDs also show in the DigitalOcean console; never fill the `PROD_*` or `REH_*` IDs from a fresh lookup by name), then rerun step 3's helper block for `COPY_IP` and `copy_ssh`. Provisioning needs all three names and the UUID; with any missing it refuses (the reserved volume prefix stops it becoming an ordinary restore) and never guesses.
+
+   ```bash
+   ssh-add <kit-key-file>
+   DATE=<yyyymmdd of the original run>
+   export VAULT_DROPLET_NAME=vault-rehearsal-$DATE VAULT_FIREWALL_NAME=vault-fw-rehearsal-$DATE VAULT_DATA_VOLUME=vault-data-rehearsal-$DATE
+   export VAULT_RESTORE_UUID=<filesystem UUID from the kit>
+   export RESTORE_START=<the original RESTORE_START>
+   PROD_DROPLET_ID=<recorded in step 1>  PROD_FW_ID=<recorded in step 1>  PROD_VOLUME_ID=<recorded in step 1>  PROD_IP=<recorded in step 1>
+   REH_VOLUME_ID=<recorded in step 2>  REH_DROPLET_ID=<recorded in step 3>  REH_FW_ID=<recorded in step 3>
+   KH=<path printed by the last provisioning run>
+   ```
 
 ---
 
@@ -564,8 +766,8 @@ A revoked token stops new signing at once. Certificates already signed live out 
 
 ## Restore rehearsal
 
-Record each rehearsal here. A rehearsal restores onto a fresh droplet using only the kit, reaches a working TOTP login, signing (the `snapshot-token --address` certificate login, confirmed as `ED25519-CERT` in the host's journal) and audit, and ends with revoke-all. Run the no-authenticator branch at least once: recover a root token from the unseal share alone, retire it with `vault configure --revoke-root`, and see the 403 on a follow-up request before 443 opens.
+Record each [rehearsal](#rehearsal) here. A rehearsal passes only when every check of its step 4 printed `OK` over the copy's IP (the unseal with the kit share, the recovery of a root token from that share, the readable `kv/data/config/hosts`, the Raft snapshot, a marker older than the restore start, and the recovered root token dead with HTTP 403), and its teardown and final production check came back clean. It does not cover a TOTP login, certificate signing or revoke-all: those reach the store by its hostname, so only a real [Restore](#restore) covers them.
 
-| Date | Snapshot | Branch (TOTP login or recovered root) | Result | Notes |
-| ---- | -------- | ------------------------------------- | ------ | ----- |
-|      |          |                                       |        |       |
+| Date | Snapshot | Step 4 checks (all OK) | Production unchanged | Notes |
+| ---- | -------- | ---------------------- | -------------------- | ----- |
+|      |          |                        |                      |       |

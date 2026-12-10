@@ -788,6 +788,34 @@ describe('droplet-helpers', () => {
       expect(contents).toContain('# cliproxy droplet (1.2.3.4 / example.com)')
     })
 
+    it('with ipOnly scans the address alone and writes no name entry', async () => {
+      const {events, scan, sleepFn} = recorder()
+      const marker = '# vault rehearsal droplet (1.2.3.4)'
+
+      await pinHostKeys('1.2.3.4', '1.2.3.4', knownHostsPath, {
+        marker,
+        ipOnly: true,
+        pauseBeforeScanMs: 35_000,
+        sleep: sleepFn,
+        scan,
+      })
+
+      expect(events).toEqual(['sleep:35000', 'scan:ssh-keyscan -H 1.2.3.4'])
+      expect(readFileSync(knownHostsPath, 'utf-8')).toBe(`\n${marker}\n|1|hash== ssh-ed25519 AAAA...ip\n`)
+    })
+
+    it('with ipOnly does not tell the operator to commit .github/known_hosts', async () => {
+      const {scan} = recorder()
+      const logs: string[] = []
+      const spy = spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+        logs.push(args.join(' '))
+      })
+      spies.push(spy)
+      await pinHostKeys('1.2.3.4', '1.2.3.4', knownHostsPath, {marker: '# m', ipOnly: true, scan})
+      expect(logs.join('\n')).toContain(knownHostsPath)
+      expect(logs.join('\n')).not.toContain('.github/known_hosts')
+    })
+
     it('is idempotent when marker already present — no-op', async () => {
       const marker = '# cliproxy droplet (1.2.3.4 / example.com)'
       writeFileSync(knownHostsPath, `${marker}\nexample.com ssh-ed25519 AAAA...\n`)

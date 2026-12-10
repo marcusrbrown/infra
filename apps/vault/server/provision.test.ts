@@ -33,6 +33,7 @@ const ROOT_TOKEN = 's.rootTokenForTestsOnly000000'
 const GITHUB_SECRET = 'github-secret-value-0000000000000000'
 const OIDC_SECRET = 'oidc-secret-value-1111111111111111'
 const IP = '203.0.113.10'
+const REHEARSAL_KNOWN_HOSTS = '/tmp/vault-rehearsal-test/known_hosts'
 const HOST = 'vault.example.test'
 
 const ok = (stdout: string): RunResult => ({exitCode: 0, stdout, stderr: ''})
@@ -70,6 +71,11 @@ interface WorldOptions {
   attachedFirewalls?: string[]
   /** What the host says about `/mnt/vault` before the mount, and after it. Default: not mounted, then the right device. */
   restoreMount?: {before?: 'absent' | 'other-device' | 'unknown'; after?: 'verified' | 'other-device' | 'not-mounted'}
+  /** The droplet and firewall names provisioning is asked for. Default: `vault` and `vault-fw`. */
+  dropletName?: string
+  firewallName?: string
+  /** A live production `vault` droplet and `vault-fw` firewall (ID `fw-prod`) beside the ones under test. */
+  production?: boolean
 }
 
 function world(options: WorldOptions = {}) {
@@ -77,6 +83,8 @@ function world(options: WorldOptions = {}) {
   const logs: string[] = []
   const revealed: string[] = []
   const events: string[] = []
+  const pins: {domain: string; ip: string; path: string; ipOnly: boolean | undefined}[] = []
+  const lookups: string[] = []
   const state = {
     droplet: (options.droplet ?? 'missing') === 'exists',
     volume: options.volume ?? 'missing',
@@ -114,15 +122,22 @@ function world(options: WorldOptions = {}) {
           ]),
     ])
 
+  const dropletName = options.dropletName ?? 'vault'
+  const firewallName = options.firewallName ?? 'vault-fw'
+
   function doctl(args: readonly string[]): RunResult {
     const key = args.slice(0, 3).join(' ')
     switch (key) {
       case 'compute droplet list':
-        return ok(state.droplet ? 'vault\n' : '')
+        return ok(
+          [...(options.production === true ? ['vault'] : []), ...(state.droplet ? [dropletName] : [])].join('\n'),
+        )
       case 'compute droplet create':
+        if (args[3] !== dropletName) throw new Error(`unexpected droplet create for ${args[3]}`)
         state.droplet = true
         return ok('')
       case 'compute droplet get':
+        if (args[3] !== dropletName) throw new Error(`unexpected droplet get for ${args[3]}`)
         return ok(args.includes('ID') ? '4242\n' : `${IP}\n`)
       case 'compute volume list':
         return ok(volumeRows())
@@ -133,21 +148,31 @@ function world(options: WorldOptions = {}) {
         state.volume = 'attached'
         return ok('')
       case 'compute firewall list':
-        return ok(state.firewall === 'none' ? '' : 'fw-1 vault-fw\n')
+        return ok(
+          [
+            ...(options.production === true ? ['fw-prod vault-fw'] : []),
+            ...(state.firewall === 'none' ? [] : [`fw-1 ${firewallName}`]),
+          ].join('\n'),
+        )
       case 'compute firewall create':
+        if (args[args.indexOf('--name') + 1] !== firewallName) throw new Error('unexpected firewall create name')
         state.firewall = 'ssh-only'
         return ok('')
       case 'compute firewall list-by-droplet':
         return ok((options.attachedFirewalls ?? ['fw-1']).map(id => `${id}\n`).join(''))
       case 'compute firewall get':
+        if (args[3] === 'fw-prod') throw new Error('production firewall read')
         return ok(`${inboundText()}\n`)
       case 'compute firewall add-rules':
+        if (args[3] === 'fw-prod') throw new Error('production firewall changed')
         if (options.firewallIgnoresOpen !== true) state.firewall = 'ssh-and-443'
         return ok('')
       case 'compute firewall remove-rules':
+        if (args[3] === 'fw-prod') throw new Error('production firewall changed')
         if (options.firewallIgnoresClose !== true) state.firewall = 'ssh-only'
         return ok('')
       case 'compute firewall add-droplets':
+        if (args[3] === 'fw-prod') throw new Error('production firewall changed')
         return ok('')
       default:
         throw new Error(`unexpected doctl call: ${args.join(' ')}`)
@@ -157,6 +182,7 @@ function world(options: WorldOptions = {}) {
   function remote(argv: readonly string[], stdin: string | undefined): RunResult {
     const script = String(argv.at(-1))
     if (argv.includes('-O')) return ok('')
+    if (script === 'echo ready') return ok('ready\n')
     if (script.includes('# vault-step:swap')) return ok('VAULT_SWAP_UNCHANGED\n')
     const file = /# vault-step:file:(\S+)/.exec(script)?.[1]
     if (file !== undefined) return ok('VAULT_FILE_CHANGED\n')
@@ -264,15 +290,21 @@ function world(options: WorldOptions = {}) {
       events.push('wait-for-ssh')
     },
     hostKeysPinned: () => false,
-    pinHostKeys: async () => {
+    pinHostKeys: async (domain, ip, path, pinOptions) => {
       events.push('pin-host-keys')
+      pins.push({domain, ip, path, ipOnly: pinOptions.ipOnly})
     },
-    readKnownHosts: () => `# vault droplet (${IP} / ${HOST})\nvault.example.test ssh-ed25519 AAAAtest\n`,
+    makeKnownHostsFile: () => REHEARSAL_KNOWN_HOSTS,
+    readKnownHosts: () =>
+      `# vault droplet (${IP} / ${HOST})\nvault.example.test ssh-ed25519 AAAAtest\n# vault rehearsal droplet (${IP})\n|1|hash== ssh-ed25519 AAAAtest\n`,
     confirmHostKey: async () => {
       events.push('confirm-host-key')
       return options.confirm ?? true
     },
-    lookupHost: async () => options.dns ?? [IP],
+    lookupHost: async host => {
+      lookups.push(host)
+      return options.dns ?? [IP]
+    },
     sleep: async () => {},
     log: line => {
       logs.push(line)
@@ -292,7 +324,7 @@ function world(options: WorldOptions = {}) {
     },
   }
 
-  return {deps, calls, logs, revealed, events, state}
+  return {deps, calls, logs, revealed, events, state, pins, lookups}
 }
 
 const INPUT: ProvisionInput = {
@@ -301,6 +333,8 @@ const INPUT: ProvisionInput = {
   knownHostsPath: '/repo/.github/known_hosts',
   sshKeyName: 'fro-bot-vault',
   remoteUser: 'root',
+  dropletName: 'vault',
+  firewallName: 'vault-fw',
   volumeName: 'vault-data',
   restoreUuid: undefined,
   stack: {githubClientId: 'Iv1.testclientid0001', githubClientSecret: GITHUB_SECRET, oidcClientSecret: OIDC_SECRET},
@@ -491,6 +525,383 @@ describe('the data volume name (VAULT_DATA_VOLUME)', () => {
     const w = world({volume: 'free', volumeName: RESTORE, droplet: 'exists', firewall: 'ssh-only', state: 'sealed'})
     await runProvision({...INPUT, volumeName: RESTORE, restoreUuid: '0f8c1d2e-4b5a-4c6d-8e7f-0123456789ab'}, w.deps)
     expect(w.logs.join('\n')).toContain(`Volume: ${RESTORE}`)
+  })
+})
+
+describe('rehearsal name overrides (VAULT_DROPLET_NAME, VAULT_FIREWALL_NAME)', () => {
+  const UUID = '0f8c1d2e-4b5a-4c6d-8e7f-0123456789ab'
+  const RESTORE = 'vault-data-rehearsal-20261209'
+  const NAMES = {dropletName: 'vault-rehearsal-20261209', firewallName: 'vault-fw-rehearsal-20261209'}
+  const rehearsalInput: ProvisionInput = {...INPUT, ...NAMES, volumeName: RESTORE, restoreUuid: UUID}
+  const env = {
+    VAULT_HOST: HOST,
+    VAULT_DEX_GITHUB_CLIENT_ID: 'Iv1.testclientid0001',
+    VAULT_DEX_GITHUB_CLIENT_SECRET: GITHUB_SECRET,
+    VAULT_OIDC_CLIENT_SECRET: OIDC_SECRET,
+  }
+  const doctlArgv = (w: ReturnType<typeof world>): (readonly string[])[] =>
+    w.calls.filter(call => call.argv[0] === 'doctl').map(call => call.argv)
+  const rehearsal = (options: WorldOptions = {}) =>
+    world({volume: 'free', volumeName: RESTORE, state: 'sealed', production: true, ...NAMES, ...options})
+
+  it('defaults to vault and vault-fw in the input, and in every doctl call of a first install', async () => {
+    expect(buildProvisionInput(env)).toMatchObject({dropletName: 'vault', firewallName: 'vault-fw'})
+    const w = world()
+    await runProvision(INPUT, w.deps)
+    const create = w.calls.find(call => call.label.startsWith('doctl compute droplet create'))
+    expect(create?.argv.slice(1, 5)).toEqual(['compute', 'droplet', 'create', 'vault'])
+    const firewall = w.calls.find(call => call.label.startsWith('doctl compute firewall create'))
+    expect(firewall?.argv[firewall.argv.indexOf('--name') + 1]).toBe('vault-fw')
+  })
+
+  it('creates the droplet and firewall under the override names and touches no production resource', async () => {
+    const w = rehearsal({firewall: 'none'})
+    await runProvision(rehearsalInput, w.deps)
+
+    const create = doctlArgv(w).find(argv => argv.slice(1, 4).join(' ') === 'compute droplet create')
+    expect(create?.[4]).toBe(NAMES.dropletName)
+    const firewall = doctlArgv(w).find(argv => argv.slice(1, 4).join(' ') === 'compute firewall create')
+    expect(firewall?.[firewall.indexOf('--name') + 1]).toBe(NAMES.firewallName)
+    const gets = doctlArgv(w).filter(argv => argv.slice(1, 4).join(' ') === 'compute droplet get')
+    expect(gets.length).toBeGreaterThanOrEqual(2)
+    for (const argv of gets) expect(argv[4]).toBe(NAMES.dropletName)
+    for (const argv of doctlArgv(w)) {
+      expect(argv.slice(1), argv.join(' ')).not.toContain('vault')
+      expect(argv.slice(1), argv.join(' ')).not.toContain('vault-fw')
+      expect(argv.slice(1), argv.join(' ')).not.toContain('fw-prod')
+    }
+    // The firewall created under the override is the one read back, attached and checked.
+    expect(doctlArgv(w).some(argv => argv.slice(1, 4).join(' ') === 'compute firewall get' && argv[4] === 'fw-1')).toBe(
+      true,
+    )
+    expect(labels(w)).not.toContain('doctl compute firewall add-rules --inbound-rules')
+  })
+
+  it('reuses an existing override droplet and firewall by name, and logs those names', async () => {
+    const w = rehearsal({droplet: 'exists', firewall: 'ssh-only'})
+    await runProvision(rehearsalInput, w.deps)
+
+    expect(labels(w)).not.toContain('doctl compute droplet create')
+    expect(labels(w)).not.toContain('doctl compute firewall create')
+    const text = w.logs.join('\n')
+    expect(text).toContain(`Droplet "${NAMES.dropletName}" already exists`)
+    expect(text).toContain(`Cloud firewall ${NAMES.firewallName} already exists`)
+    expect(
+      w.calls.some(call => call.label.startsWith('doctl compute firewall add-rules')),
+      'a restore never opens 443',
+    ).toBe(false)
+  })
+
+  it('reads the override names from the environment, only with a restore UUID', () => {
+    const vars = {
+      ...env,
+      VAULT_RESTORE_UUID: UUID,
+      VAULT_DATA_VOLUME: RESTORE,
+      VAULT_DROPLET_NAME: ` ${NAMES.dropletName} `,
+      VAULT_FIREWALL_NAME: NAMES.firewallName,
+    }
+    expect(buildProvisionInput(vars)).toMatchObject(NAMES)
+    expect(() => buildProvisionInput({...vars, VAULT_RESTORE_UUID: undefined})).toThrow('VAULT_RESTORE_UUID')
+  })
+
+  it('refuses an override without VAULT_RESTORE_UUID, before any cloud call', async () => {
+    for (const input of [{dropletName: NAMES.dropletName}, {firewallName: NAMES.firewallName}]) {
+      const w = world()
+      await expect(runProvision({...INPUT, ...input}, w.deps), JSON.stringify(input)).rejects.toThrow(
+        /VAULT_(DROPLET|FIREWALL)_NAME.*VAULT_RESTORE_UUID/s,
+      )
+      expect(w.calls).toHaveLength(0)
+    }
+  })
+
+  it('refuses a production name or a bad name in the environment and as an input, before any cloud call', async () => {
+    const base = {...env, VAULT_RESTORE_UUID: UUID, VAULT_DATA_VOLUME: RESTORE}
+    for (const [variable, bad] of [
+      ['VAULT_DROPLET_NAME', 'vault'],
+      ['VAULT_DROPLET_NAME', 'vault-fw'],
+      ['VAULT_DROPLET_NAME', 'vault-data-rehearsal'],
+      ['VAULT_DROPLET_NAME', 'traces'],
+      ['VAULT_DROPLET_NAME', ''],
+      ['VAULT_FIREWALL_NAME', 'vault-fw'],
+      ['VAULT_FIREWALL_NAME', 'vault'],
+      ['VAULT_FIREWALL_NAME', 'Vault-FW-x'],
+      ['VAULT_FIREWALL_NAME', '  '],
+    ] as const) {
+      expect(() => buildProvisionInput({...base, [variable]: bad}), `${variable} ${bad}`).toThrow(variable)
+    }
+    for (const input of [
+      {dropletName: 'vault-fw'},
+      {dropletName: 'vault-data-rehearsal'},
+      {dropletName: 'traces'},
+      {firewallName: 'vault'},
+      {firewallName: 'not-vault'},
+    ]) {
+      const w = world()
+      await expect(
+        runProvision({...INPUT, volumeName: RESTORE, restoreUuid: UUID, ...input}, w.deps),
+        JSON.stringify(input),
+      ).rejects.toThrow(/VAULT_(DROPLET|FIREWALL)_NAME/)
+      expect(w.calls).toHaveLength(0)
+    }
+  })
+
+  it('refuses a restore when the override firewall is not attached, and never falls back to the production one', async () => {
+    const w = rehearsal({droplet: 'exists', firewall: 'ssh-only', attachedFirewalls: ['fw-prod']})
+    await expect(runProvision(rehearsalInput, w.deps)).rejects.toThrow(
+      new RegExp(`${NAMES.firewallName}.*not among the firewalls attached`),
+    )
+    expect(ranRemoteStep(w)).toBe(false)
+  })
+})
+
+describe('rehearsal mode (restore with a droplet or firewall name)', () => {
+  const UUID = '0f8c1d2e-4b5a-4c6d-8e7f-0123456789ab'
+  const VOLUME = 'vault-data-rehearsal-20261209'
+  const NAMES = {dropletName: 'vault-rehearsal-20261209', firewallName: 'vault-fw-rehearsal-20261209'}
+  const input: ProvisionInput = {...INPUT, ...NAMES, volumeName: VOLUME, restoreUuid: UUID}
+  const rehearsal = (options: WorldOptions = {}) =>
+    world({
+      droplet: 'exists',
+      volume: 'free',
+      volumeName: VOLUME,
+      firewall: 'ssh-only',
+      state: 'sealed',
+      production: true,
+      dns: [],
+      ...NAMES,
+      ...options,
+    })
+  const scripts = (w: ReturnType<typeof world>): string[] => w.calls.map(call => String(call.argv.at(-1)))
+  const sshArgvs = (w: ReturnType<typeof world>): (readonly string[])[] =>
+    w.calls.filter(call => call.argv[0] === 'ssh' && !call.argv.includes('-O')).map(call => call.argv)
+  /** The words an operator must never be sent to in rehearsal mode. */
+  const NO_DNS_OR_PRODUCTION_ADVICE = /DNS|A record|public|Restore, step 1|\bvault-fw\b(?!-)/
+
+  it('needs all three names, and refuses before any cloud call, naming the missing variable', async () => {
+    const cases: [Partial<ProvisionInput>, string][] = [
+      [{firewallName: 'vault-fw'}, 'VAULT_FIREWALL_NAME'],
+      [{dropletName: 'vault'}, 'VAULT_DROPLET_NAME'],
+      [{volumeName: 'vault-data'}, 'VAULT_DATA_VOLUME'],
+    ]
+    for (const [override, missing] of cases) {
+      const w = world({production: true})
+      await expect(runProvision({...input, ...override}, w.deps), missing).rejects.toThrow(missing)
+      expect(w.calls, `${missing}: no doctl or ssh call, so no firewall was attached`).toHaveLength(0)
+    }
+  })
+
+  it('refuses a volume without the reserved prefix in rehearsal mode, before any cloud call', async () => {
+    for (const volumeName of ['vault-data-restore-20261206', 'vault-data-other-1']) {
+      const w = world({production: true, volumeName})
+      await expect(runProvision({...input, volumeName}, w.deps), volumeName).rejects.toThrow(
+        /VAULT_DATA_VOLUME.*vault-data-rehearsal-/s,
+      )
+      expect(w.calls, volumeName).toHaveLength(0)
+    }
+  })
+
+  it('refuses the reserved prefix in an ordinary restore, so a resumed rehearsal cannot fall into it', async () => {
+    const w = world({production: true, volumeName: VOLUME})
+    await expect(runProvision({...INPUT, volumeName: VOLUME, restoreUuid: UUID}, w.deps)).rejects.toThrow(
+      /VAULT_DROPLET_NAME.*VAULT_FIREWALL_NAME/s,
+    )
+    expect(w.calls).toHaveLength(0)
+  })
+
+  it('reads an existing unattached rehearsal firewall before attaching it, and refuses one that admits 443 with no attach and no ssh', async () => {
+    const w = rehearsal({firewall: 'ssh-and-443', attachedFirewalls: []})
+    const error = await runProvision(input, w.deps).then(
+      () => '',
+      (error_: unknown) => String(error_),
+    )
+    expect(error).toMatch(/rehearsal firewall/)
+    expect(error).toContain('443')
+    expect(error).not.toMatch(NO_DNS_OR_PRODUCTION_ADVICE)
+    expect(labels(w)).not.toContain('doctl compute firewall add-droplets')
+    expect(sshArgvs(w)).toHaveLength(0)
+    expect(w.pins).toHaveLength(0)
+  })
+
+  it('refuses an existing unattached rehearsal firewall that shows no tcp/22 rule, before it attaches it', async () => {
+    const w = rehearsal({attachedFirewalls: []})
+    const base = w.deps.run
+    w.deps.run = async (argv, options) =>
+      argv.slice(1, 4).join(' ') === 'compute firewall get' && argv[4] === 'fw-1'
+        ? ok('protocol:icmp,address:0.0.0.0/0\n')
+        : base(argv, options)
+    await expect(runProvision(input, w.deps)).rejects.toThrow(/rehearsal firewall.*SSH/s)
+    expect(labels(w)).not.toContain('doctl compute firewall add-droplets')
+    expect(sshArgvs(w)).toHaveLength(0)
+  })
+
+  it('attaches a closed existing rehearsal firewall only after its rules read back clean, and keeps the read-back after', async () => {
+    const w = rehearsal({attachedFirewalls: []})
+    const base = w.deps.run
+    const order: string[] = []
+    w.deps.run = async (argv, options) => {
+      order.push(argv.slice(1, 4).join(' '))
+      // Once attached, the droplet lists the firewall: the post-attach read-back must see it.
+      if (
+        argv.slice(1, 4).join(' ') === 'compute firewall list-by-droplet' &&
+        order.includes('compute firewall add-droplets')
+      ) {
+        return ok('fw-1\n')
+      }
+      return base(argv, options)
+    }
+    await runProvision(input, w.deps)
+    const firstGet = order.indexOf('compute firewall get')
+    expect(firstGet).toBeGreaterThan(-1)
+    expect(firstGet).toBeLessThan(order.indexOf('compute firewall add-droplets'))
+    expect(order.lastIndexOf('compute firewall get')).toBeGreaterThan(order.indexOf('compute firewall add-droplets'))
+  })
+
+  it('does the same pre-attach read in an ordinary restore', async () => {
+    const w = world({
+      droplet: 'exists',
+      volume: 'free',
+      volumeName: 'vault-data-restore-20261206',
+      firewall: 'ssh-and-443',
+      attachedFirewalls: [],
+      state: 'sealed',
+    })
+    await expect(
+      runProvision({...INPUT, volumeName: 'vault-data-restore-20261206', restoreUuid: UUID}, w.deps),
+    ).rejects.toThrow(/443/)
+    expect(labels(w)).not.toContain('doctl compute firewall add-droplets')
+    expect(sshArgvs(w)).toHaveLength(0)
+  })
+
+  it('refuses a firewall name left out beside a droplet name before it creates or attaches anything', async () => {
+    const w = world({production: true, dropletName: NAMES.dropletName})
+    await expect(
+      runProvision({...INPUT, dropletName: NAMES.dropletName, volumeName: VOLUME, restoreUuid: UUID}, w.deps),
+    ).rejects.toThrow('VAULT_FIREWALL_NAME')
+    expect(w.calls).toHaveLength(0)
+  })
+
+  it('refuses the reverse: a firewall name with no droplet name', async () => {
+    const w = world({production: true, firewallName: NAMES.firewallName})
+    await expect(
+      runProvision({...INPUT, firewallName: NAMES.firewallName, volumeName: VOLUME, restoreUuid: UUID}, w.deps),
+    ).rejects.toThrow('VAULT_DROPLET_NAME')
+    expect(w.calls).toHaveLength(0)
+  })
+
+  it('leaves an ordinary restore as it was: DNS is checked, the repo known_hosts is pinned, ssh reads the user config', async () => {
+    const w = world({
+      droplet: 'exists',
+      volume: 'free',
+      volumeName: 'vault-data-restore-20261206',
+      firewall: 'ssh-only',
+      state: 'sealed',
+    })
+    await runProvision({...INPUT, volumeName: 'vault-data-restore-20261206', restoreUuid: UUID}, w.deps)
+    expect(w.lookups).toEqual([HOST])
+    expect(w.pins).toEqual([{domain: HOST, ip: IP, path: INPUT.knownHostsPath, ipOnly: undefined}])
+    expect(w.events).toContain('wait-for-ssh')
+    for (const argv of sshArgvs(w)) expect(argv, argv.join(' ')).not.toContain('-F')
+  })
+
+  it('does not check DNS: the copy is reached by the IP doctl reports, and DnsNotReadyError never comes up', async () => {
+    const w = rehearsal()
+    await runProvision(input, w.deps)
+    expect(w.lookups).toEqual([])
+    for (const argv of sshArgvs(w)) expect(argv.at(-2), argv.join(' ')).toBe(`root@${IP}`)
+    expect(w.logs.join('\n')).not.toMatch(/DNS|A record/)
+  })
+
+  it('pins the host keys of the address in the temporary known_hosts, never in .github/known_hosts', async () => {
+    const w = rehearsal()
+    await runProvision(input, w.deps)
+    expect(w.pins).toEqual([{domain: IP, ip: IP, path: REHEARSAL_KNOWN_HOSTS, ipOnly: true}])
+    expect(w.pins.some(pin => pin.path === INPUT.knownHostsPath)).toBe(false)
+    expect(w.logs.join('\n')).toContain(REHEARSAL_KNOWN_HOSTS)
+    for (const argv of sshArgvs(w).filter(argv => argv.at(-1) !== 'echo ready')) {
+      expect(argv, argv.join(' ')).toContain(`UserKnownHostsFile=${REHEARSAL_KNOWN_HOSTS}`)
+      expect(argv, argv.join(' ')).not.toContain(`UserKnownHostsFile=${INPUT.knownHostsPath}`)
+    }
+  })
+
+  it('runs every ssh with -F /dev/null, so no ssh config can redirect it, and checks host keys strictly', async () => {
+    const w = rehearsal()
+    await runProvision(input, w.deps)
+    const all = w.calls.filter(call => call.argv[0] === 'ssh').map(call => call.argv)
+    expect(all.length).toBeGreaterThan(5)
+    for (const argv of all) expect(argv.slice(0, 3), argv.join(' ')).toEqual(['ssh', '-F', '/dev/null'])
+    for (const argv of sshArgvs(w).filter(argv => !argv.includes('echo ready'))) {
+      expect(argv, argv.join(' ')).toContain('StrictHostKeyChecking=yes')
+    }
+    expect(w.events).not.toContain('wait-for-ssh')
+  })
+
+  it('waits for ssh without recording a key anywhere before the pin', async () => {
+    const w = rehearsal()
+    await runProvision(input, w.deps)
+    const wait = sshArgvs(w).find(argv => argv.at(-1) === 'echo ready') ?? []
+    expect(wait.slice(0, 3)).toEqual(['ssh', '-F', '/dev/null'])
+    expect(wait).toContain('UserKnownHostsFile=/dev/null')
+    expect(wait).toContain('GlobalKnownHostsFile=/dev/null')
+    expect(wait.join(' ')).not.toContain('accept-new')
+    expect(w.events.indexOf('pin-host-keys')).toBeGreaterThan(-1)
+  })
+
+  it('ends with OpenBao and Dex up, names the temp known_hosts and the IP, and sends no one to deploy or to DNS', async () => {
+    const w = rehearsal()
+    await runProvision(input, w.deps)
+    const text = w.logs.join('\n')
+    expect(text).toContain('Rehearsal')
+    expect(text).toContain(REHEARSAL_KNOWN_HOSTS)
+    expect(text).toContain(IP)
+    expect(text).toContain('Restore, Rehearsal')
+    expect(text).not.toContain('deploy:vault')
+    expect(text).not.toMatch(NO_DNS_OR_PRODUCTION_ADVICE)
+    expect(
+      w.calls.some(call => call.label.startsWith('doctl compute firewall add-rules')),
+      'a rehearsal never opens 443',
+    ).toBe(false)
+    expect(scripts(w).some(script => script.includes('# vault-step:init'))).toBe(false)
+    expect(scripts(w).some(script => /--profile edge up/.test(script))).toBe(false)
+  })
+
+  it('refuses with rehearsal wording, never DNS or the production firewall', async () => {
+    const attempts: [string, WorldOptions, RegExp][] = [
+      ['not attached', {attachedFirewalls: ['fw-prod']}, /rehearsal firewall/],
+      ['attached nowhere', {attachedFirewalls: []}, /rehearsal firewall/],
+      ['443 open', {firewall: 'ssh-and-443'}, /rehearsal/],
+      ['original volume still attached', {originalAttached: true}, /rehearsal droplet/],
+      ['no volume', {volume: 'missing'}, /rehearsal/i],
+    ]
+    for (const [name, options, expected] of attempts) {
+      const w = rehearsal(options)
+      const error = await runProvision(input, w.deps).then(
+        () => '',
+        (error_: unknown) => String(error_),
+      )
+      expect(error, name).toMatch(expected)
+      expect(error, name).not.toMatch(NO_DNS_OR_PRODUCTION_ADVICE)
+      expect(sshArgvs(w), name).toHaveLength(0)
+    }
+  })
+
+  it('refuses an unconfirmed host key with a rehearsal instruction, not the .github/known_hosts one', async () => {
+    const w = rehearsal({confirm: false})
+    const error = await runProvision(input, w.deps).then(
+      () => '',
+      (error_: unknown) => String(error_),
+    )
+    expect(error).toContain(REHEARSAL_KNOWN_HOSTS)
+    expect(error).not.toContain('.github/known_hosts')
+  })
+
+  it('never touches the production droplet or firewall, and never attaches either', async () => {
+    const w = rehearsal({firewall: 'none', droplet: 'missing'})
+    await runProvision(input, w.deps)
+    for (const call of w.calls.filter(call => call.argv[0] === 'doctl')) {
+      expect(call.argv.slice(1), call.label).not.toContain('vault')
+      expect(call.argv.slice(1), call.label).not.toContain('fw-prod')
+      expect(call.argv.slice(1), call.label).not.toContain('vault-fw')
+    }
   })
 })
 

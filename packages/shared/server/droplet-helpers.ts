@@ -381,6 +381,11 @@ export interface PinHostKeysOptions {
   sleep?: (ms: number) => Promise<void>
   /** Test seam: runs one scan command and returns its output. Defaults to `runCapture`. */
   scan?: (command: string[]) => Promise<string>
+  /**
+   * Scans the address alone and writes only its hashed entry; `domain` is not scanned. For a copy reached by IP into a
+   * temporary file: the messages name that file and do not mention `.github/known_hosts`.
+   */
+  ipOnly?: boolean
 }
 
 /** True when `pinHostKeys` would skip: the marker is already in the known_hosts file, so no scan connects. */
@@ -412,7 +417,7 @@ export async function pinHostKeys(
     if (pause > 0) await wait(pause)
     return scanRunner(command)
   }
-  const domainKeys = await scan(['ssh-keyscan', domain])
+  const domainKeys = opts.ipOnly === true ? '' : await scan(['ssh-keyscan', domain])
   const ipKeys = await scan(['ssh-keyscan', '-H', ip])
 
   if (!domainKeys.trim() && !ipKeys.trim()) {
@@ -422,6 +427,11 @@ export async function pinHostKeys(
     return
   }
 
+  if (opts.ipOnly === true) {
+    appendFileSync(knownHostsPath, `\n${marker}\n${ipKeys}\n`)
+    console.log(`\u001B[1;32m✓\u001B[0m Pinned host keys for ${ip} in ${knownHostsPath}`)
+    return
+  }
   const newBlock = `\n${marker}\n${domainKeys}\n${ipKeys}\n`
   appendFileSync(knownHostsPath, newBlock)
   console.log(`\u001B[1;32m✓\u001B[0m Pinned host keys for ${ip} / ${domain} in .github/known_hosts`)

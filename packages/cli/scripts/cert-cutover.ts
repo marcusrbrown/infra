@@ -707,6 +707,80 @@ export async function installTrust(
   )
 }
 
+// ─── the other places the host reads authorized keys from ─────────────────────
+
+const LOGIN_NAME = /^[a-z_][a-z\d_-]{0,31}$/
+
+/**
+ * Read-only. Asks sshd for the effective `authorizedkeysfile` and `authorizedkeyscommand` of the login user
+ * (`sshd -T -C user=...`, so Match blocks apply) and names every listed file other than the user's own
+ * `.ssh/authorized_keys` that exists and is not empty, an `AuthorizedKeysCommand`, and any file name it does not expand.
+ * `%h`, `%u` and `%%` are expanded; any other token is reported, never guessed at.
+ */
+export function renderAuthorizedKeysSourcesScript(login: string): string {
+  if (!LOGIN_NAME.test(login)) throw new Error(`Unsafe login name: ${JSON.stringify(login)}`)
+  return String.raw`user=${login}
+home=$(getent passwd "$user" | cut -d: -f6)
+case "$home" in ''|*'|'*|*'&'*|*'\'*) echo INFRA_AKSRC_NO_HOME; exit 1 ;; esac
+sshd=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
+cfg=$("$sshd" -T -C "user=$user,host=localhost,addr=127.0.0.1" 2>/dev/null) || { echo INFRA_AKSRC_NO_SSHD; exit 1; }
+files=$(printf '%s\n' "$cfg" | sed -n 's/^authorizedkeysfile //p')
+cmd=$(printf '%s\n' "$cfg" | sed -n 's/^authorizedkeyscommand //p')
+if [ -z "$files" ] || [ -z "$cmd" ]; then echo INFRA_AKSRC_NO_CONFIG; exit 1; fi
+if [ "$cmd" != none ]; then echo "INFRA_AKCMD $cmd"; fi
+for f in $files; do
+  [ "$f" = none ] && continue
+  p=$(printf '%s\n' "$f" | sed -e "s|%%|\001|g" -e "s|%h|$home|g" -e "s|%u|$user|g" -e "s|\001|%|g")
+  case "$p" in *%*) echo "INFRA_AKF_UNRESOLVED $f"; continue ;; esac
+  case "$p" in /*) ;; *) p="$home/$p" ;; esac
+  [ "$p" = "$home/.ssh/authorized_keys" ] && continue
+  if [ -s "$p" ]; then echo "INFRA_AKF_EXTRA $p"; fi
+done
+echo INFRA_AKSRC_DONE`
+}
+
+export interface AuthorizedKeysSources {
+  /** Non-empty files other than the user's own `authorized_keys`. */
+  extra: string[]
+  /** `AuthorizedKeysCommand` values other than `none`. */
+  commands: string[]
+  /** File names the script did not expand. */
+  unresolved: string[]
+}
+
+/** Exit 0 and `INFRA_AKSRC_DONE` as the last line, or `undefined`: a partial answer is never a clean one. */
+export function parseAuthorizedKeysSources(result: {
+  exitCode: number
+  stdout: string
+}): AuthorizedKeysSources | undefined {
+  const lines = linesOf(result.stdout)
+  if (result.exitCode !== 0 || lines.at(-1) !== 'INFRA_AKSRC_DONE') return undefined
+  const after = (prefix: string): string[] =>
+    lines.filter(line => line.startsWith(`${prefix} `)).map(line => line.slice(prefix.length + 1))
+  return {extra: after('INFRA_AKF_EXTRA'), commands: after('INFRA_AKCMD'), unresolved: after('INFRA_AKF_UNRESOLVED')}
+}
+
+/**
+ * The refusal text when the host reads authorized keys from anywhere but the login user's `authorized_keys`, or when it
+ * could not be established; `undefined` when `authorized_keys` is the only source. A fingerprint list of that one file
+ * would otherwise say nothing about a key the host accepts from another.
+ */
+async function authorizedKeysSourcesRefusal(session: Session, app: CertApp): Promise<string | undefined> {
+  const command = remoteScript(renderAuthorizedKeysSourcesScript(session.access.user))
+  const parsed = parseAuthorizedKeysSources(await session.run(needsSudo(app) ? `sudo -n ${command}` : command))
+  if (parsed === undefined) {
+    return "the host's authorized-keys sources (sshd -T) could not be read, so a key accepted from somewhere other than authorized_keys might exist. Nothing was concluded."
+  }
+  const parts = [
+    ...parsed.extra.map(path => `a non-empty ${path} (sshd reads it too)`),
+    ...parsed.commands.map(value => `an AuthorizedKeysCommand (${value})`),
+    ...parsed.unresolved.map(path => `an AuthorizedKeysFile it cannot expand (${path})`),
+  ]
+  return parts.length === 0
+    ? undefined
+    : `the host accepts keys from more than authorized_keys: ${parts.join('; ')}. Empty or remove them (or the command) first. Nothing was changed.`
+}
+
 // ─── keys ─────────────────────────────────────────────────────────────────────
 
 export async function listKeys(
@@ -716,6 +790,11 @@ export async function listKeys(
   print: (line: string) => void,
 ): Promise<boolean> {
   return withSession(app, host, {command: 'cert-cutover keys list', forceCertificate: false}, deps, async session => {
+    const refusal = await authorizedKeysSourcesRefusal(session, app)
+    if (refusal !== undefined) {
+      print(`FAIL ${refusal}`)
+      return false
+    }
     const listing = parseKeysList(await session.run(remoteScript(renderKeysListScript())))
     if (listing === undefined) {
       print('FAIL the host gave no complete listing. Nothing was concluded.')
@@ -752,6 +831,11 @@ export async function retireKeys(
   print(`Keep set (${keep.length}): ${keep.join(', ')}`)
   // A certificate session only: removing a static key over a connection that uses it would lock the operator out.
   return withSession(app, host, {command: 'cert-cutover keys retire', forceCertificate: true}, deps, async session => {
+    const refusal = await authorizedKeysSourcesRefusal(session, app)
+    if (refusal !== undefined) {
+      print(`FAIL ${refusal}`)
+      return false
+    }
     const result = interpretRetire(await session.run(remoteScript(renderRetireScript()), `${keep.join('\n')}\n`))
     if (!result.ok) {
       print(`FAIL ${result.reason}`)
@@ -1339,9 +1423,13 @@ interface WorkstationScan {
   unreadable: string[]
 }
 
+/** Expands a leading `~` only. */
 function expandTilde(path: string, home: string): string {
   return path === '~' ? home : path.startsWith('~/') ? join(home, path.slice(2)) : path
 }
+
+/** What ssh lists as `identityfile` with no config at all: absent files among these are ordinary. */
+const DEFAULT_IDENTITY_FILES = ['id_rsa', 'id_ecdsa', 'id_ecdsa_sk', 'id_ed25519', 'id_ed25519_sk', 'id_xmss', 'id_dsa']
 
 /** The `identityfile` and `identityagent` lines of `ssh -G`: what this workstation's ssh config would offer. */
 function parseSshG(stdout: string, home: string): {files: string[]; agents: string[]} {
@@ -1361,10 +1449,18 @@ function parseSshG(stdout: string, home: string): {files: string[]; agents: stri
   return {files, agents}
 }
 
+/** The agent's own words for an agent with nothing in it: the only exit 1 that is "empty". */
+const AGENT_EMPTY = 'The agent has no identities.'
+
 /**
  * Every key this workstation could offer the host, as fingerprints: the ssh-agents' keys (`ssh-add -l -E sha256`: the
  * agent lists public keys only) and the identity files (the `.pub` beside a private key when there is one; a private key
  * is only ever handed to `ssh-keygen -l`, which prints its fingerprint). Nothing but a fingerprint is read into a value.
+ *
+ * Only these are empty: a `~/.ssh` that does not exist (ENOENT) and an agent that says "The agent has no identities."
+ * Anything else that stops a source being read (an unreadable `~/.ssh`, an agent listing with no fingerprint line, any
+ * other exit, an `IdentityFile` with a `%` or `${` token or a file that is not there) is reported in `unreadable`, and
+ * the check fails naming it: a key that cannot be seen might be the authorized one.
  */
 async function scanWorkstation(options: {
   exec: Exec
@@ -1387,32 +1483,56 @@ async function scanWorkstation(options: {
   const sockets = [...new Set([env.SSH_AUTH_SOCK ?? '', ...fromConfig.agents].filter(socket => socket !== ''))]
   for (const socket of sockets) {
     const listed = await exec(['ssh-add', '-l', '-E', 'sha256'], {env: {...base, SSH_AUTH_SOCK: socket}})
-    if (listed.exitCode === 1) continue // reachable, no identities
+    const said = `${listed.stdout}\n${listed.stderr}`
+    if (listed.exitCode === 1 && said.includes(AGENT_EMPTY)) continue
     if (listed.exitCode !== 0) {
-      unreadable.push(`ssh-agent ${socket}`)
+      unreadable.push(`ssh-agent ${socket} (ssh-add exited ${listed.exitCode} without saying it has no identities)`)
       continue
     }
+    const before = keys.length
     for (const line of listed.stdout.split('\n').filter(entry => entry.trim() !== '')) {
       const fingerprint = FINGERPRINT_LINE.exec(line.trim())?.[1]
       if (fingerprint === undefined) unreadable.push(`ssh-agent ${socket} (a line that is not a fingerprint)`)
       else keys.push({fingerprint, source: `ssh-agent ${socket}`, origin: 'agent'})
     }
+    if (keys.length === before && !unreadable.some(entry => entry.startsWith(`ssh-agent ${socket}`))) {
+      unreadable.push(`ssh-agent ${socket} (a listing with no fingerprint)`)
+    }
   }
 
+  const sshDirectory = join(home, '.ssh')
   let defaults: string[] = []
   try {
-    defaults = readdirSync(join(home, '.ssh'))
+    defaults = readdirSync(sshDirectory)
       .filter(name => name.startsWith('id_'))
-      .map(name => join(home, '.ssh', name))
-  } catch {
-    // No ~/.ssh: only the files the config names.
+      .map(name => join(sshDirectory, name))
+  } catch (error) {
+    // Only a directory that is not there is empty. Anything else (permissions, a file where the directory is) hides keys.
+    if ((error as {code?: string}).code !== 'ENOENT') unreadable.push(`${sshDirectory} (it could not be listed)`)
   }
-  const bases = [
-    ...new Set([...fromConfig.files, ...defaults].map(path => (path.endsWith('.pub') ? path.slice(0, -4) : path))),
+  const defaultPaths = new Set(DEFAULT_IDENTITY_FILES.map(name => join(sshDirectory, name)))
+  const candidates: {path: string; named: boolean}[] = [
+    ...fromConfig.files.map(path => ({
+      path,
+      named: !defaultPaths.has(path.endsWith('.pub') ? path.slice(0, -4) : path),
+    })),
+    ...defaults.map(path => ({path, named: false})),
   ]
-  for (const path of bases) {
+  const seen = new Set<string>()
+  for (const {path: raw, named} of candidates) {
+    const path = raw.endsWith('.pub') ? raw.slice(0, -4) : raw
+    if (seen.has(path)) continue
+    seen.add(path)
+    // Tokens (`%n`, `%h`, `${VAR}`) are not expanded here: a path that still has one names no file this tool can read.
+    if (path.includes('%') || path.includes('${')) {
+      unreadable.push(`${path} (an IdentityFile with a token this tool does not expand)`)
+      continue
+    }
     const readable = existsSync(`${path}.pub`) ? `${path}.pub` : existsSync(path) ? path : undefined
-    if (readable === undefined) continue
+    if (readable === undefined) {
+      if (named) unreadable.push(`${path} (an IdentityFile that does not exist)`)
+      continue
+    }
     const printed = await exec(['ssh-keygen', '-lf', readable], {env: base})
     const fingerprint = printed.exitCode === 0 ? FINGERPRINT_LINE.exec(printed.stdout.trim())?.[1] : undefined
     if (fingerprint === undefined) unreadable.push(path)
@@ -1484,9 +1604,14 @@ export async function checkStaticRefused(
     deps,
     async session => ({
       user: session.access.user,
+      refusal: await authorizedKeysSourcesRefusal(session, app),
       parsed: parseKeysList(await session.run(remoteScript(renderKeysListScript()))),
     }),
   )
+  if (listing.refusal !== undefined) {
+    print(`FAIL ${listing.refusal}`)
+    return false
+  }
   if (listing.parsed === undefined || listing.parsed.unreadable > 0) {
     print(
       listing.parsed === undefined

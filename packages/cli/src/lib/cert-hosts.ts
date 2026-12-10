@@ -37,3 +37,18 @@ export function loginUserFor(app: CertApp): string {
 export function statusHostTypeFor(app: CertApp): StatusHostType {
   return app
 }
+
+/** The environment variable each app's deploy reads its host from. */
+export const HOST_ENV_VAR: Readonly<Record<CertApp, string>> = {
+  gateway: 'GATEWAY_HOST',
+  umami: 'UMAMI_DOMAIN',
+  dashboard: 'DASHBOARD_DOMAIN',
+  cliproxy: 'CLIPROXY_DOMAIN',
+  broker: 'BROKER_HOST',
+  traces: 'TRACES_HOST',
+  vpn: 'VPN_HOST',
+  vault: 'VAULT_HOST',
+}
+
+/** The one host with a default: the store's public name. */
+export const VAULT_DEFAULT_HOST = 'vault.fro.bot'

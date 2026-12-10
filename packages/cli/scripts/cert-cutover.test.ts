@@ -1983,6 +1983,110 @@ describe('logins: proof that a deploy authenticated with a certificate', () => {
     await expect(main([...base, '--serial', SERIAL, '--minutes', 'x'], h.deps, h.print)).rejects.toThrow('--minutes')
   })
 
+  describe("--after-cursor: the host's own journal position, which a skewed clock cannot move", () => {
+    const CURSOR = 's=0a1b2c;i=1f4;b=9e8d7c;m=3c2b1a;t=5f3e;x=77aa'
+    const remoteOf = (h: ReturnType<typeof harness>) => h.calls.map(call => call.argv.at(-1) ?? '').join('\n')
+
+    it('renders journalctl --after-cursor, and no time at all', () => {
+      const script = renderLoginsScript({afterCursor: CURSOR})
+      expect(script).toContain(`--after-cursor "${CURSOR}"`)
+      expect(script).not.toContain('--since')
+      expect(script).not.toMatch(/\b(rm|mv|cp|tee|chmod|systemctl)\b/)
+    })
+
+    it.each(['', 'x', 's=1;"; reboot; "', '$(id)', 's=1;i=2\nrm', 'a'.repeat(400)])(
+      "refuses a cursor a shell would read or that is not systemd's: %p",
+      cursor => {
+        expect(() => renderLoginsScript({afterCursor: cursor})).toThrow('--after-cursor')
+      },
+    )
+
+    it('asks the host for the journal after the cursor and says so', async () => {
+      const h = harness({answers: answer(own, deploy)})
+      expect(await checkLogins('umami', 'h.example.test', {afterCursor: CURSOR}, SERIAL, h.deps, h.print)).toBe(true)
+      expect(remoteOf(h)).toContain(`--after-cursor "${CURSOR}"`)
+      expect(h.printed.join('\n')).toContain('after the journal cursor')
+    })
+
+    it('still fails when a static key logged in after the cursor', async () => {
+      const h = harness({answers: answer(own, deploy, staticLogin)})
+      expect(await checkLogins('umami', 'h.example.test', {afterCursor: CURSOR}, SERIAL, h.deps, h.print)).toBe(false)
+      expect(h.printed.join('\n')).toContain('static key')
+    })
+
+    it("regression: a workstation clock behind the host's no longer hides a static login next to the start", async () => {
+      // The host's journal, in the host's own order and time. The host runs 2 seconds AHEAD of the workstation.
+      const journal = [
+        {at: '2026-12-09T17:04:04Z', line: own}, // the deploy's reading login: the cursor names the position after it
+        {at: '2026-12-09T17:04:08Z', line: staticLogin}, // a static login just after the start
+        {at: '2026-12-09T17:04:09Z', line: deploy}, // the deploy's certificate login
+      ]
+      // The host answers for the window the command names: by its own time for `--since`, by position for a cursor.
+      const hostAnswer = (argv: string[]) => {
+        const remote = argv.at(-1) ?? ''
+        const since = /--since "(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) UTC"/.exec(remote)
+        const seen = remote.includes('--after-cursor')
+          ? journal.slice(1)
+          : journal.filter(entry => since !== null && Date.parse(entry.at) >= Date.parse(`${since[1]}T${since[2]}Z`))
+        return {
+          exitCode: 0,
+          stdout: `${seen.map(entry => `INFRA_LOGIN ${entry.line}`).join('\n')}\nINFRA_LOGINS_DONE\n`,
+        }
+      }
+      // The workstation read 17:04:07 as the start (the host's clock said 17:04:09 then): the static login of 17:04:08 is
+      // before it on the host's clock, so the old rule's window drops it and the check passes.
+      const oldRule = harness({answers: hostAnswer})
+      expect(
+        await checkLogins(
+          'umami',
+          'h.example.test',
+          {since: '2026-12-09T17:04:09Z'},
+          SERIAL,
+          oldRule.deps,
+          oldRule.print,
+        ),
+      ).toBe(true)
+      // The host's own position puts the static login after the start, and the check fails.
+      const cursor = harness({answers: hostAnswer})
+      expect(
+        await checkLogins('umami', 'h.example.test', {afterCursor: CURSOR}, SERIAL, cursor.deps, cursor.print),
+      ).toBe(false)
+      expect(cursor.printed.join('\n')).toContain('static key')
+    })
+
+    it('is reached as `logins --serial N --after-cursor C`, and refuses combining it with --since or --minutes', async () => {
+      const h = harness({answers: answer(own, deploy)})
+      const base = ['logins', '--app', 'umami', '--host', 'h.example.test', '--serial', SERIAL]
+      expect(await main([...base, '--after-cursor', CURSOR], h.deps, h.print)).toBe(true)
+      expect(remoteOf(h)).toContain(`--after-cursor "${CURSOR}"`)
+      await expect(
+        main([...base, '--after-cursor', CURSOR, '--since', '2026-12-09T17:04:05Z'], h.deps, h.print),
+      ).rejects.toThrow('one window')
+      await expect(main([...base, '--after-cursor', CURSOR, '--minutes', '5'], h.deps, h.print)).rejects.toThrow(
+        'one window',
+      )
+      await expect(main([...base, '--after-cursor', 'bad cursor'], h.deps, h.print)).rejects.toThrow('--after-cursor')
+    })
+
+    it('--plan shows the cursor window and runs nothing', async () => {
+      const h = harness()
+      const base = [
+        'logins',
+        '--app',
+        'umami',
+        '--host',
+        'h.example.test',
+        '--serial',
+        SERIAL,
+        '--after-cursor',
+        CURSOR,
+      ]
+      expect(await main([...base, '--plan'], h.deps, h.print)).toBe(true)
+      expect(h.calls).toHaveLength(0)
+      expect(h.printed.join('\n')).toContain('--after-cursor')
+    })
+  })
+
   describe('--since: the time the deploy started', () => {
     const SINCE = '2026-12-09T17:04:05Z'
     const remoteOf = (h: ReturnType<typeof harness>) => h.calls.map(call => call.argv.at(-1) ?? '').join('\n')

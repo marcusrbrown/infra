@@ -45,8 +45,9 @@
  *                      the workstation's own way in is made too, and fails the check if it logs in.
  *   expired            Step 5, after. A certificate works, then, once past its expiry, is refused.
  *   logins             Step 4. The host's sshd journal shows a login of the certificate with --serial N and no static key. The
- *                      window is --since <UTC time> (the local deploy prints its start time, so a static login made before it,
- *                      such as a rotation's proof of the new CI key, is outside) or --minutes M (default 10).
+ *                      window is --after-cursor C (the journal position the local deploy read from the host before it deployed,
+ *                      so a static login made before it, such as a rotation's proof of the new CI key, is outside, and no clock
+ *                      decides the edge), --since <UTC time>, or --minutes M (default 10); one of them.
  *
  * Remote text, all of it: `sh -s` (`sudo -n sh -s` on a login that is not root) with the ssh-ca-trust script on stdin;
  * `sh -c '<fixed script>'` for the key scripts in this file, with the keep list or the new public key on stdin; `echo
@@ -63,7 +64,16 @@ import {
   type RemoteRun,
 } from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
 
-import {CERT_APPS, CERT_HOSTS, loginUserFor, type CertApp, type CertHostFlags} from '../src/lib/cert-hosts'
+import {
+  CERT_APPS,
+  CERT_HOSTS,
+  HOST_ENV_VAR,
+  loginUserFor,
+  VAULT_DEFAULT_HOST,
+  type CertApp,
+  type CertHostFlags,
+} from '../src/lib/cert-hosts'
+import {isJournalCursor} from '../src/lib/host-journal-cursor'
 import {buildKnownHostsArgs, resolveKnownHostsPath} from '../src/lib/known-hosts'
 import {
   NO_MULTIPLEX_ARGS,
@@ -96,18 +106,9 @@ declare const process: {
 
 // ─── Hosts ────────────────────────────────────────────────────────────────────
 
-const HOST_ENV: Record<CertApp, string> = {
-  gateway: 'GATEWAY_HOST',
-  umami: 'UMAMI_DOMAIN',
-  dashboard: 'DASHBOARD_DOMAIN',
-  cliproxy: 'CLIPROXY_DOMAIN',
-  broker: 'BROKER_HOST',
-  traces: 'TRACES_HOST',
-  vpn: 'VPN_HOST',
-  vault: 'VAULT_HOST',
-}
+const HOST_ENV = HOST_ENV_VAR
 
-const VAULT_DEFAULT = 'vault.fro.bot'
+const VAULT_DEFAULT = VAULT_DEFAULT_HOST
 const HOST_SHAPE = /^[a-z\d][a-z\d.-]*$/i
 
 export function parseApp(value: string | undefined): CertApp {
@@ -1085,8 +1086,11 @@ export function planExpired(target: Target, files: {keyFile: string; certFile: s
  * key type (`ED25519-CERT` for a certificate, `ED25519` for a plain key), its fingerprint and, for a certificate, its ID
  * and serial. Nothing on the workstation can fake that line, which is why the cutover reads it as proof.
  */
-/** The journal window: the last N minutes, or everything since an exact UTC time (the local deploy prints its own). */
-export type LoginsWindow = number | {since: string}
+/**
+ * The journal window: the last N minutes, everything since an exact UTC time, or everything after a journal cursor. The
+ * cursor is the host's own position (the local deploy reads it from the host before it deploys), so no clock decides it.
+ */
+export type LoginsWindow = number | {since: string} | {afterCursor: string}
 
 /** `2026-12-09T17:04:05Z` as journalctl's `2026-12-09 17:04:05 UTC`. Exact shape, a real date, nothing else. */
 function journalSince(since: string): string {
@@ -1103,11 +1107,15 @@ export function renderLoginsScript(window: LoginsWindow): string {
     if (!Number.isInteger(window) || window < 1 || window > 1440) {
       throw new Error('--minutes must be a whole number from 1 to 1440')
     }
-    from = `-${window} min`
+    from = `--since "-${window} min"`
+  } else if ('afterCursor' in window) {
+    if (!isJournalCursor(window.afterCursor))
+      throw new Error('--after-cursor must be a journal cursor like s=...;i=...')
+    from = `--after-cursor "${window.afterCursor}"`
   } else {
-    from = journalSince(window.since)
+    from = `--since "${journalSince(window.since)}"`
   }
-  return String.raw`out=$(journalctl -u ssh -u sshd --since "${from}" --no-pager -o cat 2>/dev/null) || { echo INFRA_LOGINS_NO_JOURNAL; exit 1; }
+  return String.raw`out=$(journalctl -u ssh -u sshd ${from} --no-pager -o cat 2>/dev/null) || { echo INFRA_LOGINS_NO_JOURNAL; exit 1; }
 printf '%s\n' "$out" | grep -E '^Accepted publickey for ' | while IFS= read -r line; do echo "INFRA_LOGIN $line"; done
 echo INFRA_LOGINS_DONE`
 }
@@ -1138,6 +1146,11 @@ export function parseLogins(result: {exitCode: number; stdout: string}): {logins
     logins.push({user, from, type, fingerprint, certificate: type.endsWith('-CERT'), id, serial})
   }
   return {logins}
+}
+
+function describeWindow(window: LoginsWindow): string {
+  if (typeof window === 'number') return `in the last ${window} minute(s)`
+  return 'afterCursor' in window ? 'after the journal cursor' : `since ${window.since}`
 }
 
 function loginsCommand(app: CertApp, window: LoginsWindow): string {
@@ -1206,9 +1219,7 @@ export async function checkLogins(
     const staticLogins = mine.filter(login => !login.certificate)
     const certificates = mine.filter(login => login.certificate && login.fingerprint !== own)
     const matched = certificates.filter(login => login.serial === serial)
-    print(
-      `Accepted public-key logins for ${user} ${typeof window === 'number' ? `in the last ${window} minute(s)` : `since ${window.since}`}, this command's own left out:`,
-    )
+    print(`Accepted public-key logins for ${user} ${describeWindow(window)}, this command's own left out:`)
     for (const login of [...staticLogins, ...certificates]) {
       print(
         `  ${login.certificate ? 'certificate' : 'STATIC KEY '}  ${login.type} ${login.fingerprint}${login.id === undefined ? '' : ` ID ${login.id} serial ${login.serial ?? '?'}`}  from ${login.from}`,
@@ -1605,10 +1616,15 @@ export async function main(
   }
 
   const minutes = options.minutes === undefined ? 10 : Number(options.minutes)
-  const window: LoginsWindow = options.since === undefined ? minutes : {since: options.since}
+  const window: LoginsWindow =
+    options['after-cursor'] === undefined
+      ? options.since === undefined
+        ? minutes
+        : {since: options.since}
+      : {afterCursor: options['after-cursor']}
   if (first === 'logins') {
-    if (options.since !== undefined && options.minutes !== undefined) {
-      throw new Error('--minutes cannot be used with --since: give one window.')
+    if ([options.since, options['after-cursor'], options.minutes].filter(value => value !== undefined).length > 1) {
+      throw new Error('--minutes, --since and --after-cursor cannot be combined: give one window.')
     }
     renderLoginsScript(window)
     if (options.serial === undefined || !/^\d{1,20}$/.test(options.serial)) {

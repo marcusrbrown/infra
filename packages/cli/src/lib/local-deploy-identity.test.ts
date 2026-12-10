@@ -5,7 +5,7 @@ import {join} from 'node:path'
 import {certIdentityArgs, SSH_CERT_DIR_ENV} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
-import {CERT_APPS, certHostEnabled} from './cert-hosts'
+import {CERT_APPS, certHostEnabled, HOST_ENV_VAR} from './cert-hosts'
 import {certHostsOn, NO_CERT_HOSTS} from './cert-hosts-fixture'
 import {
   localDeployUsesCertificate,
@@ -89,6 +89,8 @@ function access(directory: string | undefined, events: string[]): SshAccess {
   }
 }
 
+const CURSOR = 's=0a1b2c;i=1f4;b=9e8d7c;m=3c2b1a;t=5f3e;x=77aa'
+
 function deps(
   events: string[],
   directory: string | undefined,
@@ -96,6 +98,8 @@ function deps(
 ): LocalDeployIdentityDeps {
   return {
     flags: on('umami'),
+    env: {UMAMI_DOMAIN: 'h.example.test'},
+    readCursor: async () => CURSOR,
     describe: async () => ({serial: '999', keyId: 'infra-operator-test'}),
     log: line => events.push(`log:${line}`),
     open: async (app, command) => {
@@ -160,14 +164,16 @@ describe('the certificate serial a local deploy prints', () => {
     const events: string[] = []
     const identity = await openLocalDeployIdentity(
       {app: 'umami', command: 'umami deploy'},
-      deps(events, directory, {describe: undefined, now: () => new Date('2026-12-09T17:04:05.678Z')}),
+      deps(events, directory, {describe: undefined}),
     )
     expect(identity.serial).toBe('4242')
     const line = events.find(event => event.startsWith('log:'))
     expect(line).toContain('serial 4242')
     expect(line).toContain('infra-test')
-    expect(line).toContain('cert-cutover.ts logins --app umami --serial 4242 --since 2026-12-09T17:04:05Z')
-    expect(line).toContain('started 2026-12-09T17:04:05Z')
+    // The position is the host's own journal cursor, quoted for the shell: no time, so no clock is trusted.
+    expect(line).toContain(`cert-cutover.ts logins --app umami --serial 4242 --after-cursor '${CURSOR}'`)
+    expect(line).toContain(`journal cursor ${CURSOR}`)
+    expect(line).not.toMatch(/\d{4}-\d{2}-\d{2}T/)
     // Non-secret: nothing of the key or the certificate body is printed.
     expect(line).not.toContain('AAAA')
     identity.cleanup()
@@ -208,6 +214,167 @@ describe('the certificate serial a local deploy prints', () => {
     )
     expect(identity.serial).toBeUndefined()
     expect(events.filter(event => event.startsWith('log:'))).toEqual([])
+  })
+})
+
+describe('the cutoff a local deploy reads from the host before it deploys', () => {
+  const run = (events: string[], overrides: Partial<LocalDeployIdentityDeps> = {}) =>
+    openLocalDeployIdentity({app: 'umami', command: 'umami deploy'}, deps(events, undefined, overrides))
+
+  it('is read over the operator certificate just signed, before the identity is handed to the deploy', async () => {
+    const {directory} = await signedIdentity(4242)
+    const events: string[] = []
+    const seen: {host: string; user: string}[] = []
+    const identity = await openLocalDeployIdentity(
+      {app: 'umami', command: 'umami deploy'},
+      deps(events, directory, {
+        readCursor: async request => {
+          events.push('read-cursor')
+          seen.push({host: request.host, user: request.access.user})
+          return CURSOR
+        },
+      }),
+    )
+    expect(seen).toEqual([{host: 'h.example.test', user: 'root'}])
+    expect(events.indexOf('read-cursor')).toBeLessThan(events.findIndex(event => event.startsWith('log:')))
+    identity.cleanup()
+  })
+
+  it('runs ssh with the issued identity only, the pinned host keys and the journal script, as the login user', async () => {
+    const {directory} = await signedIdentity(4242)
+    const events: string[] = []
+    const commands: {argv: string[]; env: Record<string, string>}[] = []
+    const identity = await openLocalDeployIdentity(
+      {app: 'umami', command: 'umami deploy'},
+      deps(events, directory, {
+        readCursor: undefined,
+        pins: () => ['-o', 'UserKnownHostsFile=/repo/known_hosts'],
+        run: async (argv, env) => {
+          commands.push({argv, env})
+          return {exitCode: 0, stdout: `INFRA_CURSOR ${CURSOR}\nINFRA_CURSOR_DONE\n`}
+        },
+        ssh: {env: {PATH: '/usr/bin:/bin', HOME: '/h', SSH_AUTH_SOCK: '/agent'}},
+      }),
+    )
+    expect(identity.mode).toBe('certificate')
+    const [command] = commands
+    expect(command?.argv[0]).toBe('ssh')
+    expect(command?.argv).toContain('UserKnownHostsFile=/repo/known_hosts')
+    expect(command?.argv).toContain('StrictHostKeyChecking=yes')
+    expect(command?.argv).toContain('GlobalKnownHostsFile=/dev/null')
+    expect(command?.argv).toContain('BatchMode=yes')
+    expect(command?.argv.at(-2)).toBe('root@h.example.test')
+    expect(command?.argv.at(-1)).toContain('journalctl')
+    // No agent reaches it.
+    expect(command?.env).not.toHaveProperty('SSH_AUTH_SOCK')
+    identity.cleanup()
+  })
+
+  it('goes through sudo for a login that is not root (the VPN box)', async () => {
+    const commands: string[][] = []
+    const events: string[] = []
+    const base = deps(events, undefined)
+    const vpnAccess: SshAccess = {
+      ...access(undefined, events),
+      mode: 'certificate',
+      user: 'ubuntu',
+      directory: '/tmp/x',
+    }
+    const identity = await openLocalDeployIdentity(
+      {app: 'vpn', command: 'vpn deploy'},
+      {
+        ...base,
+        flags: on('vpn'),
+        env: {VPN_HOST: '203.0.113.9'},
+        readCursor: undefined,
+        pins: () => [],
+        open: async () => ({ok: true, access: vpnAccess}),
+        run: async argv => {
+          commands.push(argv)
+          return {exitCode: 0, stdout: `INFRA_CURSOR ${CURSOR}\nINFRA_CURSOR_DONE\n`}
+        },
+      },
+    )
+    expect(commands[0]?.at(-2)).toBe('ubuntu@203.0.113.9')
+    expect(commands[0]?.at(-1)).toStartWith('sudo -n sh -c')
+    identity.cleanup()
+  })
+
+  it.each([
+    ['the host answers nothing', async () => ({exitCode: 255, stdout: ''})],
+    ['the host answers no cursor', async () => ({exitCode: 0, stdout: 'INFRA_CURSOR_DONE\n'})],
+    [
+      'the host answers a cursor a shell would read',
+      async () => ({exitCode: 0, stdout: 'INFRA_CURSOR s=1;$(id)\nINFRA_CURSOR_DONE\n'}),
+    ],
+  ])('refuses before the deploy when %s, and removes the key', async (_name, answer) => {
+    const {directory} = await signedIdentity(4242)
+    const events: string[] = []
+    await expect(
+      openLocalDeployIdentity(
+        {app: 'umami', command: 'umami deploy'},
+        deps(events, directory, {readCursor: undefined, pins: () => [], run: answer}),
+      ),
+    ).rejects.toThrow('journal position')
+    expect(events).toContain('access-cleanup')
+    expect(events.some(event => event.startsWith('log:'))).toBe(false)
+  })
+
+  it('refuses when the reading itself fails, and never falls back to the workstation clock', async () => {
+    const {directory} = await signedIdentity(4242)
+    const events: string[] = []
+    await expect(
+      openLocalDeployIdentity(
+        {app: 'umami', command: 'umami deploy'},
+        deps(events, directory, {
+          readCursor: async () => {
+            throw new Error('connection refused')
+          },
+        }),
+      ),
+    ).rejects.toThrow('journal position')
+    expect(events).toContain('access-cleanup')
+    expect(events.some(event => event.startsWith('log:'))).toBe(false)
+  })
+
+  it('refuses when the app has no host to read from, naming the variable', async () => {
+    const {directory} = await signedIdentity(4242)
+    const events: string[] = []
+    await expect(
+      openLocalDeployIdentity({app: 'umami', command: 'umami deploy'}, deps(events, directory, {env: {}})),
+    ).rejects.toThrow('UMAMI_DOMAIN')
+    expect(events).toContain('access-cleanup')
+  })
+
+  it('refuses a host ssh could read as an option', async () => {
+    const events: string[] = []
+    await expect(
+      run(events, {
+        env: {UMAMI_DOMAIN: '-oProxyCommand=x'},
+        open: async () => ({ok: true, access: {...access('/tmp/x', events)}}),
+      }),
+    ).rejects.toThrow('host')
+  })
+
+  it('the vault defaults to its public name when VAULT_HOST is unset', async () => {
+    const events: string[] = []
+    const seen: string[] = []
+    const base = deps(events, undefined)
+    const certAccess: SshAccess = {...access('/tmp/x', events), mode: 'certificate'}
+    await openLocalDeployIdentity(
+      {app: 'vault', command: 'vault deploy'},
+      {
+        ...base,
+        flags: on('vault'),
+        env: {},
+        open: async () => ({ok: true, access: certAccess}),
+        readCursor: async request => {
+          seen.push(request.host)
+          return CURSOR
+        },
+      },
+    )
+    expect(seen).toEqual(['vault.fro.bot'])
   })
 })
 
@@ -275,7 +442,7 @@ describe('openLocalDeployIdentity', () => {
     const key = `${app.toUpperCase()}_SSH_KEY`
     const identity = await openLocalDeployIdentity(
       {app, command: `${app} deploy`},
-      deps(events, '/tmp/infra-x', {flags: on(app)}),
+      deps(events, '/tmp/infra-x', {flags: on(app), env: {[HOST_ENV_VAR[app]]: 'h.example.test'}}),
     )
     expect(identity.apply({...ENV, [key]: 'bytes'})).not.toHaveProperty(key)
   })

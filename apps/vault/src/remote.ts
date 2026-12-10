@@ -60,6 +60,11 @@ export interface SshTarget {
   controlPath: string
   /** The pinned host keys. In CI the workflow copies them to `~/.ssh/known_hosts`, so this is unset there. */
   knownHostsFile: string | undefined
+  /**
+   * Reads no user ssh config (`-F /dev/null`) and no system known_hosts, so nothing in `~/.ssh/config` (a `HostName`, a
+   * `ProxyCommand`, an `IdentityFile`) can change where the connection goes. The agent and the default identity files stay.
+   */
+  isolated?: boolean | undefined
 }
 
 const SSH_HOST_RE = /^[a-z\d][a-z\d.-]*$/i
@@ -75,6 +80,7 @@ function assertSshHost(host: string): void {
  */
 function baseSshArgs(target: SshTarget): string[] {
   return [
+    ...(target.isolated === true ? ['-F', '/dev/null', '-o', 'GlobalKnownHostsFile=/dev/null'] : []),
     ...sshIdentityArgs(target.identityFile),
     '-o',
     'BatchMode=yes',
@@ -141,7 +147,12 @@ export interface RemoteDeps {
  */
 export async function withRemote<T>(
   deps: RemoteDeps,
-  input: {privateKey: string | undefined; remoteUser: string; knownHostsFile?: string | undefined},
+  input: {
+    privateKey: string | undefined
+    remoteUser: string
+    knownHostsFile?: string | undefined
+    isolated?: boolean | undefined
+  },
   host: string,
   fn: (exec: RemoteExec, target: SshTarget) => Promise<T>,
 ): Promise<T> {
@@ -157,6 +168,7 @@ export async function withRemote<T>(
       identityFile: identity?.path,
       controlPath: join(control.path, 'cm'),
       knownHostsFile: input.knownHostsFile,
+      isolated: input.isolated,
     }
     return await fn(createRemoteExec(deps.run, target), target)
   } finally {

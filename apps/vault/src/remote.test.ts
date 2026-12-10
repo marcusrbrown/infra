@@ -13,6 +13,7 @@ import {
   managedFileScript,
   safePath,
   shellQuote,
+  sshArgv,
   withRemote,
 } from './remote'
 
@@ -129,6 +130,20 @@ describe('createRemoteExec', () => {
     const exec = createRemoteExec(run, {...TARGET, host: '-oProxyCommand=touch-pwned'})
     await expect(exec('true')).rejects.toThrow('Invalid SSH host')
     expect(calls).toHaveLength(0)
+  })
+
+  it('reads no user ssh config and no system known_hosts when isolated, whatever the connection does', async () => {
+    const {run, calls} = recorder()
+    const target = {...TARGET, isolated: true, knownHostsFile: '/tmp/vr/known_hosts'}
+    await createRemoteExec(run, target)('true')
+    const [argv = []] = calls.map(call => call.argv)
+    expect(argv.slice(0, 3)).toEqual(['ssh', '-F', '/dev/null'])
+    expect(argv).toContain('GlobalKnownHostsFile=/dev/null')
+    expect(argv).toContain('UserKnownHostsFile=/tmp/vr/known_hosts')
+    expect(argv).toContain('StrictHostKeyChecking=yes')
+    expect(closeMasterArgv(target).slice(0, 3)).toEqual(['ssh', '-F', '/dev/null'])
+    // Not isolated: the argv is what it was.
+    expect(sshArgv(TARGET, 'true')).not.toContain('-F')
   })
 
   it('closes the master with ssh -O exit through the same socket', () => {
@@ -294,6 +309,20 @@ describe('withRemote', () => {
       },
     )
     expect(events).toEqual(['control-cleanup'])
+  })
+
+  it('passes the isolation to every step, including the one that closes the master', async () => {
+    const {run, calls} = recorder()
+    await withRemote(
+      {run, ...makeDeps([])},
+      {privateKey: undefined, remoteUser: 'root', knownHostsFile: '/tmp/vr/known_hosts', isolated: true},
+      '203.0.113.10',
+      async exec => {
+        await exec('true')
+      },
+    )
+    expect(calls.length).toBeGreaterThanOrEqual(2)
+    for (const call of calls) expect(call.argv.slice(0, 3), call.argv.join(' ')).toEqual(['ssh', '-F', '/dev/null'])
   })
 
   it('still cleans up when closing the master fails', async () => {

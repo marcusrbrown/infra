@@ -33,6 +33,7 @@ const ROOT_TOKEN = 's.rootTokenForTestsOnly000000'
 const GITHUB_SECRET = 'github-secret-value-0000000000000000'
 const OIDC_SECRET = 'oidc-secret-value-1111111111111111'
 const IP = '203.0.113.10'
+const REHEARSAL_KNOWN_HOSTS = '/tmp/vault-rehearsal-test/known_hosts'
 const HOST = 'vault.example.test'
 
 const ok = (stdout: string): RunResult => ({exitCode: 0, stdout, stderr: ''})
@@ -82,6 +83,8 @@ function world(options: WorldOptions = {}) {
   const logs: string[] = []
   const revealed: string[] = []
   const events: string[] = []
+  const pins: {domain: string; ip: string; path: string; ipOnly: boolean | undefined}[] = []
+  const lookups: string[] = []
   const state = {
     droplet: (options.droplet ?? 'missing') === 'exists',
     volume: options.volume ?? 'missing',
@@ -179,6 +182,7 @@ function world(options: WorldOptions = {}) {
   function remote(argv: readonly string[], stdin: string | undefined): RunResult {
     const script = String(argv.at(-1))
     if (argv.includes('-O')) return ok('')
+    if (script === 'echo ready') return ok('ready\n')
     if (script.includes('# vault-step:swap')) return ok('VAULT_SWAP_UNCHANGED\n')
     const file = /# vault-step:file:(\S+)/.exec(script)?.[1]
     if (file !== undefined) return ok('VAULT_FILE_CHANGED\n')
@@ -286,15 +290,21 @@ function world(options: WorldOptions = {}) {
       events.push('wait-for-ssh')
     },
     hostKeysPinned: () => false,
-    pinHostKeys: async () => {
+    pinHostKeys: async (domain, ip, path, pinOptions) => {
       events.push('pin-host-keys')
+      pins.push({domain, ip, path, ipOnly: pinOptions.ipOnly})
     },
-    readKnownHosts: () => `# vault droplet (${IP} / ${HOST})\nvault.example.test ssh-ed25519 AAAAtest\n`,
+    makeKnownHostsFile: () => REHEARSAL_KNOWN_HOSTS,
+    readKnownHosts: () =>
+      `# vault droplet (${IP} / ${HOST})\nvault.example.test ssh-ed25519 AAAAtest\n# vault rehearsal droplet (${IP})\n|1|hash== ssh-ed25519 AAAAtest\n`,
     confirmHostKey: async () => {
       events.push('confirm-host-key')
       return options.confirm ?? true
     },
-    lookupHost: async () => options.dns ?? [IP],
+    lookupHost: async host => {
+      lookups.push(host)
+      return options.dns ?? [IP]
+    },
     sleep: async () => {},
     log: line => {
       logs.push(line)
@@ -314,7 +324,7 @@ function world(options: WorldOptions = {}) {
     },
   }
 
-  return {deps, calls, logs, revealed, events, state}
+  return {deps, calls, logs, revealed, events, state, pins, lookups}
 }
 
 const INPUT: ProvisionInput = {
@@ -641,6 +651,175 @@ describe('rehearsal name overrides (VAULT_DROPLET_NAME, VAULT_FIREWALL_NAME)', (
       new RegExp(`${NAMES.firewallName}.*not among the firewalls attached`),
     )
     expect(ranRemoteStep(w)).toBe(false)
+  })
+})
+
+describe('rehearsal mode (restore with a droplet or firewall name)', () => {
+  const UUID = '0f8c1d2e-4b5a-4c6d-8e7f-0123456789ab'
+  const VOLUME = 'vault-data-rehearsal-20261209'
+  const NAMES = {dropletName: 'vault-rehearsal-20261209', firewallName: 'vault-fw-rehearsal-20261209'}
+  const input: ProvisionInput = {...INPUT, ...NAMES, volumeName: VOLUME, restoreUuid: UUID}
+  const rehearsal = (options: WorldOptions = {}) =>
+    world({
+      droplet: 'exists',
+      volume: 'free',
+      volumeName: VOLUME,
+      firewall: 'ssh-only',
+      state: 'sealed',
+      production: true,
+      dns: [],
+      ...NAMES,
+      ...options,
+    })
+  const scripts = (w: ReturnType<typeof world>): string[] => w.calls.map(call => String(call.argv.at(-1)))
+  const sshArgvs = (w: ReturnType<typeof world>): (readonly string[])[] =>
+    w.calls.filter(call => call.argv[0] === 'ssh' && !call.argv.includes('-O')).map(call => call.argv)
+  /** The words an operator must never be sent to in rehearsal mode. */
+  const NO_DNS_OR_PRODUCTION_ADVICE = /DNS|A record|public|Restore, step 1|\bvault-fw\b(?!-)/
+
+  it('needs all three names, and refuses before any cloud call, naming the missing variable', async () => {
+    const cases: [Partial<ProvisionInput>, string][] = [
+      [{firewallName: 'vault-fw'}, 'VAULT_FIREWALL_NAME'],
+      [{dropletName: 'vault'}, 'VAULT_DROPLET_NAME'],
+      [{volumeName: 'vault-data'}, 'VAULT_DATA_VOLUME'],
+    ]
+    for (const [override, missing] of cases) {
+      const w = world({production: true})
+      await expect(runProvision({...input, ...override}, w.deps), missing).rejects.toThrow(missing)
+      expect(w.calls, `${missing}: no doctl or ssh call, so no firewall was attached`).toHaveLength(0)
+    }
+  })
+
+  it('refuses a firewall name left out beside a droplet name before it creates or attaches anything', async () => {
+    const w = world({production: true, dropletName: NAMES.dropletName})
+    await expect(
+      runProvision({...INPUT, dropletName: NAMES.dropletName, volumeName: VOLUME, restoreUuid: UUID}, w.deps),
+    ).rejects.toThrow('VAULT_FIREWALL_NAME')
+    expect(w.calls).toHaveLength(0)
+  })
+
+  it('refuses the reverse: a firewall name with no droplet name', async () => {
+    const w = world({production: true, firewallName: NAMES.firewallName})
+    await expect(
+      runProvision({...INPUT, firewallName: NAMES.firewallName, volumeName: VOLUME, restoreUuid: UUID}, w.deps),
+    ).rejects.toThrow('VAULT_DROPLET_NAME')
+    expect(w.calls).toHaveLength(0)
+  })
+
+  it('leaves an ordinary restore as it was: DNS is checked, the repo known_hosts is pinned, ssh reads the user config', async () => {
+    const w = world({
+      droplet: 'exists',
+      volume: 'free',
+      volumeName: VOLUME,
+      firewall: 'ssh-only',
+      state: 'sealed',
+    })
+    await runProvision({...INPUT, volumeName: VOLUME, restoreUuid: UUID}, w.deps)
+    expect(w.lookups).toEqual([HOST])
+    expect(w.pins).toEqual([{domain: HOST, ip: IP, path: INPUT.knownHostsPath, ipOnly: undefined}])
+    expect(w.events).toContain('wait-for-ssh')
+    for (const argv of sshArgvs(w)) expect(argv, argv.join(' ')).not.toContain('-F')
+  })
+
+  it('does not check DNS: the copy is reached by the IP doctl reports, and DnsNotReadyError never comes up', async () => {
+    const w = rehearsal()
+    await runProvision(input, w.deps)
+    expect(w.lookups).toEqual([])
+    for (const argv of sshArgvs(w)) expect(argv.at(-2), argv.join(' ')).toBe(`root@${IP}`)
+    expect(w.logs.join('\n')).not.toMatch(/DNS|A record/)
+  })
+
+  it('pins the host keys of the address in the temporary known_hosts, never in .github/known_hosts', async () => {
+    const w = rehearsal()
+    await runProvision(input, w.deps)
+    expect(w.pins).toEqual([{domain: IP, ip: IP, path: REHEARSAL_KNOWN_HOSTS, ipOnly: true}])
+    expect(w.pins.some(pin => pin.path === INPUT.knownHostsPath)).toBe(false)
+    expect(w.logs.join('\n')).toContain(REHEARSAL_KNOWN_HOSTS)
+    for (const argv of sshArgvs(w).filter(argv => argv.at(-1) !== 'echo ready')) {
+      expect(argv, argv.join(' ')).toContain(`UserKnownHostsFile=${REHEARSAL_KNOWN_HOSTS}`)
+      expect(argv, argv.join(' ')).not.toContain(`UserKnownHostsFile=${INPUT.knownHostsPath}`)
+    }
+  })
+
+  it('runs every ssh with -F /dev/null, so no ssh config can redirect it, and checks host keys strictly', async () => {
+    const w = rehearsal()
+    await runProvision(input, w.deps)
+    const all = w.calls.filter(call => call.argv[0] === 'ssh').map(call => call.argv)
+    expect(all.length).toBeGreaterThan(5)
+    for (const argv of all) expect(argv.slice(0, 3), argv.join(' ')).toEqual(['ssh', '-F', '/dev/null'])
+    for (const argv of sshArgvs(w).filter(argv => !argv.includes('echo ready'))) {
+      expect(argv, argv.join(' ')).toContain('StrictHostKeyChecking=yes')
+    }
+    expect(w.events).not.toContain('wait-for-ssh')
+  })
+
+  it('waits for ssh without recording a key anywhere before the pin', async () => {
+    const w = rehearsal()
+    await runProvision(input, w.deps)
+    const wait = sshArgvs(w).find(argv => argv.at(-1) === 'echo ready') ?? []
+    expect(wait.slice(0, 3)).toEqual(['ssh', '-F', '/dev/null'])
+    expect(wait).toContain('UserKnownHostsFile=/dev/null')
+    expect(wait).toContain('GlobalKnownHostsFile=/dev/null')
+    expect(wait.join(' ')).not.toContain('accept-new')
+    expect(w.events.indexOf('pin-host-keys')).toBeGreaterThan(-1)
+  })
+
+  it('ends with OpenBao and Dex up, names the temp known_hosts and the IP, and sends no one to deploy or to DNS', async () => {
+    const w = rehearsal()
+    await runProvision(input, w.deps)
+    const text = w.logs.join('\n')
+    expect(text).toContain('Rehearsal')
+    expect(text).toContain(REHEARSAL_KNOWN_HOSTS)
+    expect(text).toContain(IP)
+    expect(text).toContain('Restore, Rehearsal')
+    expect(text).not.toContain('deploy:vault')
+    expect(text).not.toMatch(NO_DNS_OR_PRODUCTION_ADVICE)
+    expect(
+      w.calls.some(call => call.label.startsWith('doctl compute firewall add-rules')),
+      'a rehearsal never opens 443',
+    ).toBe(false)
+    expect(scripts(w).some(script => script.includes('# vault-step:init'))).toBe(false)
+    expect(scripts(w).some(script => /--profile edge up/.test(script))).toBe(false)
+  })
+
+  it('refuses with rehearsal wording, never DNS or the production firewall', async () => {
+    const attempts: [string, WorldOptions, RegExp][] = [
+      ['not attached', {attachedFirewalls: ['fw-prod']}, /rehearsal firewall/],
+      ['attached nowhere', {attachedFirewalls: []}, /rehearsal firewall/],
+      ['443 open', {firewall: 'ssh-and-443'}, /rehearsal/],
+      ['original volume still attached', {originalAttached: true}, /rehearsal droplet/],
+      ['no volume', {volume: 'missing'}, /rehearsal/i],
+    ]
+    for (const [name, options, expected] of attempts) {
+      const w = rehearsal(options)
+      const error = await runProvision(input, w.deps).then(
+        () => '',
+        (error_: unknown) => String(error_),
+      )
+      expect(error, name).toMatch(expected)
+      expect(error, name).not.toMatch(NO_DNS_OR_PRODUCTION_ADVICE)
+      expect(sshArgvs(w), name).toHaveLength(0)
+    }
+  })
+
+  it('refuses an unconfirmed host key with a rehearsal instruction, not the .github/known_hosts one', async () => {
+    const w = rehearsal({confirm: false})
+    const error = await runProvision(input, w.deps).then(
+      () => '',
+      (error_: unknown) => String(error_),
+    )
+    expect(error).toContain(REHEARSAL_KNOWN_HOSTS)
+    expect(error).not.toContain('.github/known_hosts')
+  })
+
+  it('never touches the production droplet or firewall, and never attaches either', async () => {
+    const w = rehearsal({firewall: 'none', droplet: 'missing'})
+    await runProvision(input, w.deps)
+    for (const call of w.calls.filter(call => call.argv[0] === 'doctl')) {
+      expect(call.argv.slice(1), call.label).not.toContain('vault')
+      expect(call.argv.slice(1), call.label).not.toContain('fw-prod')
+      expect(call.argv.slice(1), call.label).not.toContain('vault-fw')
+    }
   })
 })
 

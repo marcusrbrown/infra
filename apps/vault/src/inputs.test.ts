@@ -6,6 +6,7 @@ import {
   readOidcClientSecret,
   readRestoreUuid,
   readStackSecrets,
+  rehearsalMode,
   validateDropletName,
   validateFirewallName,
   validateStackSecrets,
@@ -235,5 +236,54 @@ describe('the rehearsal name overrides (VAULT_DROPLET_NAME, VAULT_FIREWALL_NAME)
     expect(message(() => validateFirewallName('vault-fw-rehearsal', false))).toContain('VAULT_RESTORE_UUID')
     expect(message(() => validateDropletName('vault-fw', true))).toContain('VAULT_DROPLET_NAME')
     expect(message(() => validateFirewallName('vault', true))).toContain('VAULT_FIREWALL_NAME')
+  })
+})
+
+describe('the override names read the restore UUID with the same parser as provisioning', () => {
+  it('refuse a blank or malformed VAULT_RESTORE_UUID before honouring a name', () => {
+    for (const uuid of ['', ' ', 'nope', '0f8c1d2e-4b5a-4c6d-8e7f-0123456789a']) {
+      for (const read of [readDropletName, readFirewallName]) {
+        const variable = read === readDropletName ? 'VAULT_DROPLET_NAME' : 'VAULT_FIREWALL_NAME'
+        const text = message(() => read({VAULT_RESTORE_UUID: uuid, [variable]: 'vault-rehearsal-20261209'}))
+        expect(text, `${variable} ${JSON.stringify(uuid)}`).toContain('VAULT_RESTORE_UUID')
+      }
+    }
+  })
+
+  it('accept an upper-case UUID, as provisioning does', () => {
+    expect(
+      readDropletName({
+        VAULT_RESTORE_UUID: '0F8C1D2E-4B5A-4C6D-8E7F-0123456789AB',
+        VAULT_DROPLET_NAME: 'vault-rehearsal-20261209',
+      }),
+    ).toBe('vault-rehearsal-20261209')
+  })
+})
+
+describe('rehearsalMode', () => {
+  const PROD = {dropletName: 'vault', firewallName: 'vault-fw', volumeName: 'vault-data'}
+  const ALL = {
+    dropletName: 'vault-rehearsal-1',
+    firewallName: 'vault-fw-rehearsal-1',
+    volumeName: 'vault-data-rehearsal-1',
+  }
+
+  it('is off for a first install and for an ordinary restore, whatever the volume is named', () => {
+    expect(rehearsalMode(PROD, false)).toBe(false)
+    expect(rehearsalMode(PROD, true)).toBe(false)
+    expect(rehearsalMode({...PROD, volumeName: 'vault-data-restore-20261206'}, true)).toBe(false)
+  })
+
+  it('is on when a restore carries a droplet or a firewall name, and then needs all three', () => {
+    expect(rehearsalMode(ALL, true)).toBe(true)
+    const refusal = (names: typeof PROD): string => message(() => rehearsalMode(names, true))
+    expect(refusal({...ALL, firewallName: 'vault-fw'})).toContain('VAULT_FIREWALL_NAME')
+    expect(refusal({...ALL, dropletName: 'vault'})).toContain('VAULT_DROPLET_NAME')
+    expect(refusal({...ALL, volumeName: 'vault-data'})).toContain('VAULT_DATA_VOLUME')
+    const all = refusal({...PROD, dropletName: ALL.dropletName})
+    expect(all).toContain('VAULT_FIREWALL_NAME')
+    expect(all).toContain('VAULT_DATA_VOLUME')
+    expect(all).not.toContain('VAULT_DROPLET_NAME')
+    expect(refusal({...PROD, firewallName: ALL.firewallName})).toContain('VAULT_DROPLET_NAME')
   })
 })

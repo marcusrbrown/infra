@@ -142,7 +142,8 @@ function readRestoreName(
       `${variable} must not be a production name (${PRODUCTION_NAMES.join(' or ')}). Unset it to use ${fallback}`,
     )
   }
-  return check(value, env.VAULT_RESTORE_UUID !== undefined)
+  // The same parser as provisioning: a blank or malformed UUID is an error here too, never a quiet "not a restore".
+  return check(value, readRestoreUuid(env) !== undefined)
 }
 
 /** Checks a droplet name. Throws naming `VAULT_DROPLET_NAME` and never the value. */
@@ -163,6 +164,29 @@ export function readDropletName(env: EnvLike): string {
 /** `VAULT_FIREWALL_NAME`, trimmed and validated. Unset is `vault-fw`; set but blank is an error. */
 export function readFirewallName(env: EnvLike): string {
   return readRestoreName(env, 'VAULT_FIREWALL_NAME', VAULT_FIREWALL_NAME, validateFirewallName)
+}
+
+/**
+ * Rehearsal mode: a restore that carries a droplet or a firewall name runs beside production, so all three names (droplet,
+ * firewall, data volume) must be set to non-production values. A restore with only a volume name is an ordinary restore.
+ * Throws, naming each missing variable, before any cloud call: a half-set rehearsal would attach production's resources.
+ */
+export function rehearsalMode(
+  names: {dropletName: string; firewallName: string; volumeName: string},
+  restore: boolean,
+): boolean {
+  if (!restore || (names.dropletName === VAULT_DROPLET_NAME && names.firewallName === VAULT_FIREWALL_NAME)) return false
+  const missing = [
+    ...(names.dropletName === VAULT_DROPLET_NAME ? ['VAULT_DROPLET_NAME'] : []),
+    ...(names.firewallName === VAULT_FIREWALL_NAME ? ['VAULT_FIREWALL_NAME'] : []),
+    ...(names.volumeName === VAULT_VOLUME_NAME ? ['VAULT_DATA_VOLUME'] : []),
+  ]
+  if (missing.length > 0) {
+    throw new Error(
+      `Rehearsal mode (a restore with a droplet or firewall name) needs all three names, each a non-production value. Missing: ${missing.join(', ')}. Nothing was created.`,
+    )
+  }
+  return true
 }
 
 /** A filesystem UUID as `blkid` prints it: 8-4-4-4-12 hex digits. */

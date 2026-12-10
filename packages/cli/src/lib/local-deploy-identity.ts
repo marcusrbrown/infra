@@ -171,15 +171,43 @@ export async function openLocalDeployIdentity(
         {app, tier: 'operator', command, target: app},
         {...deps.ssh, ...(deps.flags ? {flags: deps.flags} : {})},
       ))
+  // 1. The preflight. It signs a certificate of its own, reads the host's journal position over it, and is removed. The
+  //    deploy never uses it, so its serial is never the deploy's: a journal that ingests the preflight's "Accepted" line
+  //    after the position was taken cannot be counted as the deploy having connected.
+  const preflight = await open(request.app, request.command)
+  if (!preflight.ok) throw new Error(preflight.message)
+  if (preflight.access.mode !== 'certificate' || preflight.access.directory === undefined) {
+    // Actions, or a flag read as off: the static identity is what the deploy was given.
+    preflight.access.cleanup()
+    return unchanged
+  }
+  let cursor: string
+  try {
+    // The cutoff comes from the host, before anything is deployed, and never from this machine's clock: a skewed clock
+    // cannot move it. If it cannot be read the run does not start.
+    const host = deployHostFor(request.app, deps.env ?? process.env)
+    cursor = await (deps.readCursor ?? (read => readHostCursor(read, deps)))({
+      app: request.app,
+      host,
+      access: preflight.access,
+    })
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : 'unknown error'
+    throw new Error(
+      `Could not read the host's journal position (${reason}), so the run cannot be proven to have used the certificate. Nothing was deployed.`,
+    )
+  } finally {
+    preflight.access.cleanup()
+  }
+
+  // 2. The deploy's certificate, signed after the position was taken. Only the deploy's connections use it.
   const opened = await open(request.app, request.command)
   if (!opened.ok) throw new Error(opened.message)
   const {access} = opened
   if (access.mode !== 'certificate' || access.directory === undefined) {
-    // Actions, or a flag read as off: the static identity is what the deploy was given.
     access.cleanup()
-    return unchanged
+    throw new Error('The deploy was not given a certificate after the preflight was. Nothing was deployed.')
   }
-
   const {directory} = access
   let summary: CertificateSummary
   try {
@@ -187,20 +215,6 @@ export async function openLocalDeployIdentity(
   } catch (error) {
     access.cleanup()
     throw error
-  }
-  // The cutoff, read from the host before anything is deployed: every login the deploy makes is after this journal
-  // position, and a static login made before it (a rotation's proof of the new CI key) is not. It is never a time from
-  // this machine's clock, so a skewed clock cannot move it. If it cannot be read the run does not start.
-  let cursor: string
-  try {
-    const host = deployHostFor(request.app, deps.env ?? process.env)
-    cursor = await (deps.readCursor ?? (read => readHostCursor(read, deps)))({app: request.app, host, access})
-  } catch (error) {
-    access.cleanup()
-    const reason = error instanceof Error ? error.message : 'unknown error'
-    throw new Error(
-      `Could not read the host's journal position (${reason}), so the run cannot be proven to have used the certificate. Nothing was deployed.`,
-    )
   }
   ;(deps.log ?? console.log)(
     `Operator certificate for this run: serial ${summary.serial}, key ID ${summary.keyId}, journal cursor ${cursor}. Prove the deploy used it: bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts logins --app ${request.app} --serial ${summary.serial} --after-cursor '${cursor}'`,

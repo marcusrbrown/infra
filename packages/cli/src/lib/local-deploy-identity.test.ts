@@ -96,15 +96,20 @@ function deps(
   directory: string | undefined,
   overrides: Partial<LocalDeployIdentityDeps> = {},
 ): LocalDeployIdentityDeps {
+  let opens = 0
   return {
     flags: on('umami'),
     env: {UMAMI_DOMAIN: 'h.example.test'},
     readCursor: async () => CURSOR,
     describe: async () => ({serial: '999', keyId: 'infra-operator-test'}),
     log: line => events.push(`log:${line}`),
+    // The first open is the cursor preflight's own certificate; the second is the deploy's.
     open: async (app, command) => {
       events.push(`open:${app}:${command}`)
-      return {ok: true, access: access(directory, events)} satisfies SshAccessOutcome
+      const preflight = opens === 0
+      opens += 1
+      const where = directory === undefined || !preflight ? directory : mkdtempSync(join(tmpdir(), 'infra-preflight-'))
+      return {ok: true, access: access(where, events)} satisfies SshAccessOutcome
     },
     ...overrides,
   }
@@ -141,7 +146,8 @@ describe('a certificate identity, with the real ssh tools', () => {
     identity.cleanup()
     identity.cleanup()
     expect(existsSync(directory)).toBe(false)
-    expect(events.filter(event => event === 'access-cleanup')).toHaveLength(1)
+    // The preflight's certificate and the deploy's, each removed once.
+    expect(events.filter(event => event === 'access-cleanup')).toHaveLength(2)
   })
 
   it('removes the key and certificate when the run ends in failure', async () => {
@@ -214,6 +220,98 @@ describe('the certificate serial a local deploy prints', () => {
     )
     expect(identity.serial).toBeUndefined()
     expect(events.filter(event => event.startsWith('log:'))).toEqual([])
+  })
+})
+
+describe('the cursor preflight signs its own certificate', () => {
+  it('opens two identities: the preflight reads the cursor and is removed, then the deploy gets its own', async () => {
+    const {directory} = await signedIdentity(4242)
+    const events: string[] = []
+    const preflightDirectories: (string | undefined)[] = []
+    const identity = await openLocalDeployIdentity(
+      {app: 'umami', command: 'umami deploy'},
+      deps(events, directory, {
+        readCursor: async request => {
+          events.push('read-cursor')
+          preflightDirectories.push(request.access.directory)
+          return CURSOR
+        },
+      }),
+    )
+    // Two signings; the preflight is cleaned before the deploy's identity is opened, and before the line is printed.
+    const order = events.filter(
+      event => event.startsWith('open:') || event === 'read-cursor' || event === 'access-cleanup',
+    )
+    expect(order).toEqual(['open:umami:umami deploy', 'read-cursor', 'access-cleanup', 'open:umami:umami deploy'])
+    const env = identity.apply({})
+    const deployDirectory = env[SSH_CERT_DIR_ENV]
+    expect(deployDirectory).toBe(directory)
+    expect(preflightDirectories).toHaveLength(1)
+    expect(preflightDirectories[0]).not.toBe(deployDirectory)
+    expect(existsSync(preflightDirectories[0] ?? '')).toBe(false)
+    expect(events.findIndex(event => event.startsWith('log:'))).toBeGreaterThan(
+      events.lastIndexOf('access-cleanup') - 1,
+    )
+    identity.cleanup()
+  })
+
+  it("prints the serial of the certificate the deploy uses, not the preflight's", async () => {
+    const {directory} = await signedIdentity(4242)
+    const events: string[] = []
+    const described: string[] = []
+    const identity = await openLocalDeployIdentity(
+      {app: 'umami', command: 'umami deploy'},
+      deps(events, directory, {
+        describe: async file => {
+          described.push(file)
+          return {serial: '4242', keyId: 'infra-test'}
+        },
+      }),
+    )
+    expect(described).toEqual([join(directory, 'id-cert.pub')])
+    expect(identity.serial).toBe('4242')
+    expect(events.find(event => event.startsWith('log:'))).toContain('serial 4242')
+    identity.cleanup()
+  })
+
+  it('a preflight that fails removes its certificate and signs no second one', async () => {
+    const {directory} = await signedIdentity(4242)
+    const events: string[] = []
+    await expect(
+      openLocalDeployIdentity(
+        {app: 'umami', command: 'umami deploy'},
+        deps(events, directory, {
+          readCursor: async () => {
+            throw new Error('connection refused')
+          },
+        }),
+      ),
+    ).rejects.toThrow('journal position')
+    expect(events.filter(event => event.startsWith('open:'))).toHaveLength(1)
+    expect(events.filter(event => event === 'access-cleanup')).toHaveLength(1)
+    expect(existsSync(directory)).toBe(true)
+  })
+
+  it('a deploy certificate that cannot be signed stops the run after the preflight, with nothing left behind', async () => {
+    const events: string[] = []
+    let opens = 0
+    const dirs: string[] = []
+    await expect(
+      openLocalDeployIdentity(
+        {app: 'umami', command: 'umami deploy'},
+        {
+          ...deps(events, undefined),
+          open: async () => {
+            opens += 1
+            if (opens === 2) return {ok: false, reason: 'denied', message: 'The store refused to sign.'}
+            const dir = mkdtempSync(join(tmpdir(), 'infra-preflight-'))
+            dirs.push(dir)
+            return {ok: true, access: access(dir, events)}
+          },
+        },
+      ),
+    ).rejects.toThrow('refused to sign')
+    expect(dirs.every(dir => !existsSync(dir))).toBe(true)
   })
 })
 

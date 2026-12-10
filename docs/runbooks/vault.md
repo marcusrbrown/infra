@@ -536,7 +536,7 @@ Afterwards, in order:
 
 Revoke-all does not revoke a root token. A root token is retired with `vault configure --revoke-root`.
 
-To find what a token read before it was revoked: `bunx @marcusrbrown/infra auth reads <accessor>`. A `partial` answer means rotated audit files or a restored snapshot hide some records: rotate everything the token's policy could read.
+To find what a token read before it was revoked: `bunx @marcusrbrown/infra auth reads <accessor>`. It opens an operator-certificate SSH session to the vault host (one Touch ID prompt for the whole command) and refuses if the vault flag is off in your checkout. A `partial` answer means rotated audit files or a restored snapshot hide some records: rotate everything the token's policy could read.
 
 ## Emergency containment
 

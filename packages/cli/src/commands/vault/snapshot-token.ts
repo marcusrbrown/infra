@@ -177,7 +177,7 @@ function quote(value: string): string {
   return `'${value.replaceAll("'", String.raw`'\''`)}'`
 }
 
-function defaultSsh(): SshRun {
+export function defaultSsh(): SshRun {
   return async (argv, request) => {
     const proc = Bun.spawn([...argv], {
       env: request.env,
@@ -194,7 +194,8 @@ function defaultSsh(): SshRun {
   }
 }
 
-function sshArgv(options: {
+/** The ssh argv for one script: pinned host keys, strict checking, no prompt, the script as one quoted `bash -c`. */
+export function sshArgv(options: {
   user: string
   host: string
   address: string | undefined
@@ -208,6 +209,9 @@ function sshArgv(options: {
     '-o',
     'StrictHostKeyChecking=yes',
     ...buildKnownHostsArgs(),
+    // The pinned file is the only host-key source: the system known_hosts files do not count.
+    '-o',
+    'GlobalKnownHostsFile=/dev/null',
     ...options.accessArgs,
     ...(options.address === undefined
       ? []

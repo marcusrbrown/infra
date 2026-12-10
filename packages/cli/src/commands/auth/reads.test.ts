@@ -1,12 +1,16 @@
-import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import type {KeygenFn} from '../../lib/ssh-identity'
+import type {SshRun} from '../vault/snapshot-token'
+import {mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {describe, expect, it} from 'bun:test'
-
+import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
+import {createSessionStore} from '../../lib/auth/session-store'
+import {certHostsOn, NO_CERT_HOSTS} from '../../lib/cert-hosts-fixture'
 import {createCapturedCtx, MockProcessExit} from '../../lib/mcp-ctx-fixture'
 import {
   fakeSessionStore,
   fakeStore,
+  fakeTouchIdHelper,
   forbiddenFetch,
   refusal,
   type FakeSessionOptions,
@@ -17,6 +21,7 @@ import {
   AUDIT_LOG_DIR,
   AUDIT_SEARCH_SCRIPT,
   MAX_ROTATION_GAP_DAYS,
+  productionRemote,
   readablePaths,
   readsAction,
   runReads,
@@ -692,6 +697,105 @@ describe('the remote script, run under sh against a sample audit directory', () 
   })
 })
 
+/** Runs the script as production does (`bash -o pipefail -c`), with a `grep` that records its argv and then runs the real one. */
+async function runSpied(logs: Record<string, string>, stdin: string, grepFailsOn?: string) {
+  const dir = mkdtempSync(join(tmpdir(), 'audit-argv-'))
+  try {
+    const bin = join(dir, 'bin')
+    mkdirSync(bin)
+    mkdirSync(join(dir, 'logs'))
+    const real = Bun.which('grep')
+    if (real === null) throw new Error('no grep on PATH')
+    const log = join(dir, 'argv.log')
+    // A grep that cannot read one file exits 2, after draining its stdin as the real one does.
+    const failure = grepFailsOn === undefined ? '' : `case "$*" in *${grepFailsOn}*) cat >/dev/null; exit 2;; esac\n`
+    writeFileSync(join(bin, 'grep'), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\n${failure}exec '${real}' "$@"\n`, {
+      mode: 0o755,
+    })
+    for (const [name, text] of Object.entries(logs)) writeFileSync(join(dir, 'logs', name), text)
+    const script = AUDIT_SEARCH_SCRIPT.replace(AUDIT_LOG_DIR, join(dir, 'logs'))
+    const proc = Bun.spawn(['bash', '-o', 'pipefail', '-c', script], {
+      stdin: new TextEncoder().encode(stdin),
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: {PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`},
+    })
+    const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
+    const argv = await Bun.file(log)
+      .text()
+      .catch(() => '')
+    return {stdout, exitCode, argv}
+  } finally {
+    rmSync(dir, {recursive: true, force: true})
+  }
+}
+
+describe('the remote script never puts the hash in an external command argv', () => {
+  it('uses the hash only as a builtin read or as the argument of printf', () => {
+    // Each pipeline stage (and `||`/`&&`/`;` part) that names $h must be a `printf` (a shell builtin) or the `read`.
+    const stages = AUDIT_SEARCH_SCRIPT.split(/\|{1,2}|&&|;|\n/)
+      .map(stage => stage.trim())
+      .filter(stage => /\$\{?h\b/.test(stage))
+    expect(stages.length).toBeGreaterThan(0)
+    for (const stage of stages) expect(stage).toMatch(/^printf /)
+  })
+
+  it('hands grep the pattern on stdin: no spawned process sees the hash, and the match is still found', async () => {
+    const hit = line(HASH, 'request', '2026-11-12T10:00:00Z', 'read', 'kv/data/gateway/discord')
+    const result = await runSpied({'audit.log': `${hit}\n`, 'audit.log-20261101': 'nothing here\n'}, `${HASH}\n`)
+    expect(result.exitCode).toBe(0)
+    expect(result.argv).not.toBe('')
+    expect(result.argv).not.toContain(HASH)
+    expect(result.argv).not.toContain('a'.repeat(64))
+    expect(result.stdout).toContain(hit)
+    expect(result.stdout).toContain('INFRA_AUDIT_DONE')
+    // The file with no match (grep exit 1) is not an error, under pipefail either.
+    expect(result.stdout).not.toContain('INFRA_AUDIT_ERROR')
+  })
+
+  /** The script's output for `logs`, read as the command reads it. */
+  async function searchResult(logs: Record<string, string>) {
+    const spied = await runSpied(logs, `${HASH}\n`)
+    const h = harness({})
+    const result = await runReads(
+      {accessor: ACCESSOR, policies: []},
+      {...h.deps, remote: {run: async () => ({exitCode: spied.exitCode, stdout: spied.stdout, stderr: ''})}},
+    )
+    return {result, spied}
+  }
+
+  const NUL = String.fromCodePoint(0)
+  const FIRST = JSON.stringify({time: '2026-11-01T00:00:05Z', type: 'request', auth: {}, request: {}})
+  const READ = line(HASH, 'request', '2026-11-12T10:00:00Z', 'read', 'kv/data/gateway/discord')
+
+  it('finds a read in a log that holds a NUL byte, never reporting COMPLETE with no reads', async () => {
+    const {result, spied} = await searchResult({'audit.log': `${FIRST}\n{"time":"x${NUL}y"}\n${READ}\n`})
+    expect(spied.stdout).not.toMatch(/binary file/i)
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.entries.map(entry => `${entry.operation} ${entry.path} x${entry.count}`)).toEqual([
+      'read kv/data/gateway/discord x1',
+    ])
+  })
+
+  it('reads the first record of a log whose first line holds a NUL byte', async () => {
+    const first = `${FIRST.slice(0, -1)},"note":"a${NUL}b"}`
+    const {result} = await searchResult({'audit.log': `${first}\n${READ}\n`})
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.entries).toHaveLength(1)
+    // The first record's time was read, so the log is shown to reach back before the token existed.
+    expect(result.complete).toBe(true)
+  })
+
+  it('still names a file grep fails on (exit 2), and carries on', async () => {
+    const result = await runSpied({'audit.log': 'x\n', 'audit.log-20261101': 'y\n'}, `${HASH}\n`, 'audit.log-20261101')
+    expect(result.exitCode).toBe(0)
+    expect(result.stdout).toContain('INFRA_AUDIT_ERROR audit.log-20261101')
+    expect(result.argv).not.toContain(HASH)
+  })
+})
+
 describe('readablePaths', () => {
   it('lists read paths and signing paths, and skips denied ones', () => {
     expect(readablePaths(OPERATOR_POLICY)).toEqual({
@@ -714,5 +818,142 @@ describe('readsAction', () => {
     const {ctx, captured} = createCapturedCtx()
     await expect(readsAction(ACCESSOR, {policy: []}, ctx, h.deps)).rejects.toBeInstanceOf(MockProcessExit)
     expect(captured.stderr.join('\n')).toContain('SSH')
+  })
+})
+
+describe('the production remote runner', () => {
+  let sandbox: string
+  beforeEach(() => {
+    sandbox = mkdtempSync(join(tmpdir(), 'infra-reads-test-'))
+  })
+  afterEach(() => {
+    rmSync(sandbox, {recursive: true, force: true})
+  })
+
+  const env = {PATH: '/usr/bin:/bin', HOME: '/tmp', VAULT_HOST: 'vault.example.test', SSH_AUTH_SOCK: '/agent.sock'}
+
+  const keygen: KeygenFn = async path => {
+    writeFileSync(path, 'fake private key\n', {mode: 0o600})
+    writeFileSync(
+      `${path}.pub`,
+      'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl infra-operator\n',
+    )
+    return {ok: true}
+  }
+
+  /** The real runner over fakes: the store, the Touch ID helper behind the real session store, keygen and ssh. */
+  function wired(options: {flags?: typeof NO_CERT_HOSTS; sign?: RouteHandler; sshExit?: number | null} = {}) {
+    const store = fakeStore({
+      'GET sys/audit': {status: 200, body: {data: {'file/': {type: 'file', path: 'file/'}}}},
+      'POST sys/audit-hash/file': {status: 200, body: {data: {hash: HASH}}},
+      'POST auth/token/lookup-accessor': {
+        status: 200,
+        body: {data: {policies: ['default', 'operator'], creation_time: CREATED}},
+      },
+      'GET sys/policies/acl/operator': {status: 200, body: {data: {policy: OPERATOR_POLICY}}},
+      'POST ssh/sign/operator': options.sign ?? {
+        status: 200,
+        body: {data: {signed_key: 'ssh-ed25519-cert-v01@openssh.com AAAA'}},
+      },
+    })
+    const helper = fakeTouchIdHelper()
+    const ssh: {argv: string[]; stdin: string; env: Record<string, string>}[] = []
+    const run: SshRun = async (argv, request) => {
+      ssh.push({argv: [...argv], stdin: request.stdin, env: request.env})
+      return {
+        exitCode: options.sshExit === undefined ? 0 : options.sshExit,
+        stdout: remoteOutput({files: [COVERING_FILE, ACTIVE_LOG]}),
+        stderr: '',
+      }
+    }
+    const deps = {
+      env,
+      fetch: store.fetch,
+      session: createSessionStore(helper.helper),
+      ssh: run,
+      access: {flags: options.flags ?? certHostsOn('vault'), root: sandbox, keygen},
+    }
+    return {store, helper, ssh, deps}
+  }
+
+  it('is wired when the vault flag is on, and absent when it is off', () => {
+    expect(productionRemote(wired().deps)).toBeDefined()
+    expect(productionRemote(wired({flags: NO_CERT_HOSTS}).deps)).toBeUndefined()
+  })
+
+  it('searches over an operator-certificate ssh session, with the script on stdin and the hash off argv', async () => {
+    const h = wired()
+    const result = await runReads({accessor: ACCESSOR, policies: []}, {...h.deps, remote: productionRemote(h.deps)})
+    expect(result.ok && result.complete).toBe(true)
+    expect(h.ssh).toHaveLength(1)
+    const call = h.ssh[0]
+    if (call === undefined) throw new Error('no ssh call')
+    const {argv} = call
+    expect(argv[0]).toBe('ssh')
+    expect(argv).toContain('BatchMode=yes')
+    expect(argv).toContain('StrictHostKeyChecking=yes')
+    expect(argv.some(arg => arg.startsWith('UserKnownHostsFile=') && arg.endsWith('known_hosts'))).toBe(true)
+    // The pinned file is the only host-key source: the system file is switched off, as an `-o` option.
+    expect(argv[argv.indexOf('GlobalKnownHostsFile=/dev/null') - 1]).toBe('-o')
+    expect(argv.slice(argv.indexOf('-F'), argv.indexOf('-F') + 2)).toEqual(['-F', '/dev/null'])
+    const identity = argv[argv.indexOf('-i') + 1] ?? ''
+    expect(identity.startsWith(sandbox)).toBe(true)
+    expect(argv.some(arg => arg.startsWith('CertificateFile=') && arg.endsWith('id-cert.pub'))).toBe(true)
+    for (const option of ['IdentitiesOnly=yes', 'IdentityAgent=none', 'ControlMaster=no', 'ControlPath=none']) {
+      expect(argv).toContain(option)
+    }
+    expect(argv.at(-2)).toBe('root@vault.example.test')
+    const command = argv.at(-1) ?? ''
+    expect(command.startsWith("bash -o pipefail -c '")).toBe(true)
+    expect(command).toContain('INFRA_AUDIT_BEGIN')
+    expect(command).toContain(AUDIT_LOG_DIR)
+    expect(command).not.toContain('2>/dev/null')
+    expect(call.stdin).toBe(`${HASH}\n`)
+    expect(argv.join('\n')).not.toContain(HASH)
+    expect(argv.join('\n')).not.toContain(ACCESSOR)
+    expect(Object.keys(call.env)).not.toContain('SSH_AUTH_SOCK')
+    // The key and certificate are gone once the search is over.
+    expect(readdirSync(sandbox)).toEqual([])
+  })
+
+  it('shows one Touch ID prompt for the whole command, the ssh certificate included', async () => {
+    const h = wired()
+    const {ctx} = createCapturedCtx()
+    await readsAction(ACCESSOR, {policy: []}, ctx, h.deps)
+    expect(h.ssh).toHaveLength(1)
+    expect(h.store.calls.filter(call => call.path === 'ssh/sign/operator')).toHaveLength(1)
+    expect(h.helper.releases).toEqual([`run infra auth reads on ${ACCESSOR}`])
+    expect(h.store.renewals).toHaveLength(1)
+  })
+
+  it('refuses with no prompt, no store call and no ssh when the vault flag is off', async () => {
+    const h = wired({flags: NO_CERT_HOSTS})
+    const network = forbiddenFetch()
+    const {ctx, captured} = createCapturedCtx()
+    await expect(readsAction(ACCESSOR, {policy: []}, ctx, {...h.deps, fetch: network.fetch})).rejects.toBeInstanceOf(
+      MockProcessExit,
+    )
+    const message = captured.stderr.join('\n')
+    expect(message).toContain('operator-certificate')
+    expect(message).toContain('certificate flag')
+    expect(message).not.toContain('not cut over')
+    expect(h.helper.releases).toEqual([])
+    expect(network.calls()).toBe(0)
+    expect(h.ssh).toEqual([])
+  })
+
+  it('says why when the certificate cannot be signed, and runs no ssh', async () => {
+    const h = wired({sign: {status: 403}})
+    const result = await runReads({accessor: ACCESSOR, policies: []}, {...h.deps, remote: productionRemote(h.deps)})
+    expect(result.ok === false && result.message).toContain('infra login')
+    expect(h.ssh).toEqual([])
+    expect(readdirSync(sandbox)).toEqual([])
+  })
+
+  it('reports an ssh failure and still removes the key', async () => {
+    const h = wired({sshExit: 255})
+    const result = await runReads({accessor: ACCESSOR, policies: []}, {...h.deps, remote: productionRemote(h.deps)})
+    expect(result.ok === false && result.message).toContain('255')
+    expect(readdirSync(sandbox)).toEqual([])
   })
 })

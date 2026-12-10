@@ -717,13 +717,13 @@ const LOGIN_NAME = /^[a-z_][a-z\d_-]{0,31}$/
  * `.ssh/authorized_keys` that exists and is not empty, an `AuthorizedKeysCommand`, and any file name it does not expand.
  * `%h`, `%u` and `%%` are expanded; any other token is reported, never guessed at.
  */
-export function renderAuthorizedKeysSourcesScript(login: string): string {
+export function renderAuthorizedKeysSourcesScript(login: string, sudo = false): string {
   if (!LOGIN_NAME.test(login)) throw new Error(`Unsafe login name: ${JSON.stringify(login)}`)
   return String.raw`user=${login}
 home=$(getent passwd "$user" | cut -d: -f6)
 case "$home" in ''|*'|'*|*'&'*|*'\'*) echo INFRA_AKSRC_NO_HOME; exit 1 ;; esac
 sshd=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
-cfg=$("$sshd" -T -C "user=$user,host=localhost,addr=127.0.0.1" 2>/dev/null) || { echo INFRA_AKSRC_NO_SSHD; exit 1; }
+cfg=$(${sudo ? 'sudo -n ' : ''}"$sshd" -T -C "user=$user,host=localhost,addr=127.0.0.1" 2>/dev/null) || { echo INFRA_AKSRC_NO_SSHD; exit 1; }
 files=$(printf '%s\n' "$cfg" | sed -n 's/^authorizedkeysfile //p')
 cmd=$(printf '%s\n' "$cfg" | sed -n 's/^authorizedkeyscommand //p')
 if [ -z "$files" ] || [ -z "$cmd" ]; then echo INFRA_AKSRC_NO_CONFIG; exit 1; fi
@@ -749,27 +749,65 @@ export interface AuthorizedKeysSources {
 }
 
 /** Exit 0 and `INFRA_AKSRC_DONE` as the last line, or `undefined`: a partial answer is never a clean one. */
-export function parseAuthorizedKeysSources(result: {
-  exitCode: number
-  stdout: string
-}): AuthorizedKeysSources | undefined {
+export function parseAuthorizedKeysSources(
+  result: {exitCode: number; stdout: string},
+  options: {partOfLonger?: boolean} = {},
+): AuthorizedKeysSources | undefined {
   const lines = linesOf(result.stdout)
-  if (result.exitCode !== 0 || lines.at(-1) !== 'INFRA_AKSRC_DONE') return undefined
+  // Alone: exit 0 and the sentinel last. At the head of a longer script: the sentinel is printed only once the sources part
+  // finished, and the exit code and the rest are the body's.
+  if (options.partOfLonger === true) {
+    if (!lines.includes('INFRA_AKSRC_DONE')) return undefined
+  } else if (result.exitCode !== 0 || lines.at(-1) !== 'INFRA_AKSRC_DONE') {
+    return undefined
+  }
   const after = (prefix: string): string[] =>
     lines.filter(line => line.startsWith(`${prefix} `)).map(line => line.slice(prefix.length + 1))
   return {extra: after('INFRA_AKF_EXTRA'), commands: after('INFRA_AKCMD'), unresolved: after('INFRA_AKF_UNRESOLVED')}
 }
 
 /**
- * The refusal text when the host reads authorized keys from anywhere but the login user's `authorized_keys`, or when it
- * could not be established; `undefined` when `authorized_keys` is the only source. A fingerprint list of that one file
- * would otherwise say nothing about a key the host accepts from another.
+ * The sources part first, in a function so it runs in a subshell, then the body only if nothing is refused. One script is
+ * one connection: the host allows six new SSH connections per 30 seconds (`ufw limit 22/tcp`), and the step-5 commands
+ * would otherwise each open two. The sources part is the only privileged part (`sudo -n` on the VPN box): the body runs as
+ * the login user, whose `authorized_keys` it reads.
  */
-async function authorizedKeysSourcesRefusal(session: Session, app: CertApp): Promise<string | undefined> {
-  const command = remoteScript(renderAuthorizedKeysSourcesScript(session.access.user))
-  const parsed = parseAuthorizedKeysSources(await session.run(needsSudo(app) ? `sudo -n ${command}` : command))
+function withAuthorizedKeysSources(login: string, sudo: boolean, body: string): string {
+  return `infra_sources() {
+${renderAuthorizedKeysSourcesScript(login, sudo)}
+}
+src=$(infra_sources) || { printf '%s\n' "$src"; exit 1; }
+printf '%s\n' "$src"
+case "$src" in *INFRA_AKF_EXTRA\\ *|*INFRA_AKCMD\\ *|*INFRA_AKF_UNRESOLVED\\ *) exit 3 ;; esac
+${body}`
+}
+
+export function renderKeysListWithSourcesScript(login: string, sudo: boolean): string {
+  return withAuthorizedKeysSources(login, sudo, renderKeysListScript())
+}
+
+export function renderRetireWithSourcesScript(login: string, sudo: boolean): string {
+  return withAuthorizedKeysSources(login, sudo, renderRetireScript())
+}
+
+/**
+ * Runs `script` (a `*WithSourcesScript`) over the session and reads its sources part. A refusal is the text to print when
+ * the host reads authorized keys from anywhere but the login user's `authorized_keys`, or when that could not be
+ * established; otherwise the whole answer is the body's, for the caller to read. A fingerprint list of that one file would
+ * say nothing about a key the host accepts from another.
+ */
+async function runWithSources(
+  session: Session,
+  script: string,
+  stdin?: string,
+): Promise<{refusal: string} | {result: RunResult}> {
+  const result = await session.run(remoteScript(script), stdin)
+  const parsed = parseAuthorizedKeysSources(result, {partOfLonger: true})
   if (parsed === undefined) {
-    return "the host's authorized-keys sources (sshd -T) could not be read, so a key accepted from somewhere other than authorized_keys might exist. Nothing was concluded."
+    return {
+      refusal:
+        "the host's authorized-keys sources (sshd -T) could not be read, so a key accepted from somewhere other than authorized_keys might exist. Nothing was concluded.",
+    }
   }
   const parts = [
     ...parsed.extra.map(path => `a non-empty ${path} (sshd reads it too)`),
@@ -777,8 +815,10 @@ async function authorizedKeysSourcesRefusal(session: Session, app: CertApp): Pro
     ...parsed.unresolved.map(path => `an AuthorizedKeysFile it cannot expand (${path})`),
   ]
   return parts.length === 0
-    ? undefined
-    : `the host accepts keys from more than authorized_keys: ${parts.join('; ')}. Empty or remove them (or the command) first. Nothing was changed.`
+    ? {result}
+    : {
+        refusal: `the host accepts keys from more than authorized_keys: ${parts.join('; ')}. Empty or remove them (or the command) first. Nothing was changed.`,
+      }
 }
 
 // ─── keys ─────────────────────────────────────────────────────────────────────
@@ -790,12 +830,12 @@ export async function listKeys(
   print: (line: string) => void,
 ): Promise<boolean> {
   return withSession(app, host, {command: 'cert-cutover keys list', forceCertificate: false}, deps, async session => {
-    const refusal = await authorizedKeysSourcesRefusal(session, app)
-    if (refusal !== undefined) {
-      print(`FAIL ${refusal}`)
+    const ran = await runWithSources(session, renderKeysListWithSourcesScript(session.access.user, needsSudo(app)))
+    if ('refusal' in ran) {
+      print(`FAIL ${ran.refusal}`)
       return false
     }
-    const listing = parseKeysList(await session.run(remoteScript(renderKeysListScript())))
+    const listing = parseKeysList(ran.result)
     if (listing === undefined) {
       print('FAIL the host gave no complete listing. Nothing was concluded.')
       return false
@@ -831,12 +871,16 @@ export async function retireKeys(
   print(`Keep set (${keep.length}): ${keep.join(', ')}`)
   // A certificate session only: removing a static key over a connection that uses it would lock the operator out.
   return withSession(app, host, {command: 'cert-cutover keys retire', forceCertificate: true}, deps, async session => {
-    const refusal = await authorizedKeysSourcesRefusal(session, app)
-    if (refusal !== undefined) {
-      print(`FAIL ${refusal}`)
+    const ran = await runWithSources(
+      session,
+      renderRetireWithSourcesScript(session.access.user, needsSudo(app)),
+      `${keep.join('\n')}\n`,
+    )
+    if ('refusal' in ran) {
+      print(`FAIL ${ran.refusal}`)
       return false
     }
-    const result = interpretRetire(await session.run(remoteScript(renderRetireScript()), `${keep.join('\n')}\n`))
+    const result = interpretRetire(ran.result)
     if (!result.ok) {
       print(`FAIL ${result.reason}`)
       return false
@@ -1432,9 +1476,10 @@ function expandTilde(path: string, home: string): string {
 const DEFAULT_IDENTITY_FILES = ['id_rsa', 'id_ecdsa', 'id_ecdsa_sk', 'id_ed25519', 'id_ed25519_sk', 'id_xmss', 'id_dsa']
 
 /** The `identityfile` and `identityagent` lines of `ssh -G`: what this workstation's ssh config would offer. */
-function parseSshG(stdout: string, home: string): {files: string[]; agents: string[]} {
+function parseSshG(stdout: string, home: string): {files: string[]; agents: string[]; badAgents: string[]} {
   const files: string[] = []
   const agents: string[] = []
+  const badAgents: string[] = []
   for (const line of stdout.split('\n')) {
     const [keyword = '', ...rest] = line.trim().split(/\s+/)
     const value = rest.join(' ')
@@ -1443,10 +1488,12 @@ function parseSshG(stdout: string, home: string): {files: string[]; agents: stri
     // `none`, and the SSH_AUTH_SOCK keyword or variable, name no agent beyond the shell's own.
     if (keyword === 'identityagent' && value !== 'none' && !/^\$?SSH_AUTH_SOCK$/.test(value)) {
       const socket = expandTilde(value, home)
-      if (socket.startsWith('/')) agents.push(socket)
+      // A relative path, a variable or a token names no socket this tool can ask: it is reported, never dropped.
+      if (socket.startsWith('/') && !socket.includes('%')) agents.push(socket)
+      else badAgents.push(value)
     }
   }
-  return {files, agents}
+  return {files, agents, badAgents}
 }
 
 /** The agent's own words for an agent with nothing in it: the only exit 1 that is "empty". */
@@ -1477,7 +1524,10 @@ async function scanWorkstation(options: {
   const config = await exec(['ssh', '-G', `${target.loginUser}@${target.host}`], {
     env: {...base, ...(env.SSH_AUTH_SOCK ? {SSH_AUTH_SOCK: env.SSH_AUTH_SOCK} : {})},
   })
-  const fromConfig = config.exitCode === 0 ? parseSshG(config.stdout, home) : {files: [], agents: []}
+  const fromConfig = config.exitCode === 0 ? parseSshG(config.stdout, home) : {files: [], agents: [], badAgents: []}
+  for (const value of fromConfig.badAgents) {
+    unreadable.push(`${value} (an IdentityAgent that is not an absolute socket path, which this tool does not resolve)`)
+  }
   if (config.exitCode !== 0) unreadable.push('the ssh config (`ssh -G` failed)')
 
   const sockets = [...new Set([env.SSH_AUTH_SOCK ?? '', ...fromConfig.agents].filter(socket => socket !== ''))]
@@ -1602,11 +1652,14 @@ export async function checkStaticRefused(
     host,
     {command: 'cert-cutover static-refused', forceCertificate: true},
     deps,
-    async session => ({
-      user: session.access.user,
-      refusal: await authorizedKeysSourcesRefusal(session, app),
-      parsed: parseKeysList(await session.run(remoteScript(renderKeysListScript()))),
-    }),
+    async session => {
+      const ran = await runWithSources(session, renderKeysListWithSourcesScript(session.access.user, needsSudo(app)))
+      return {
+        user: session.access.user,
+        refusal: 'refusal' in ran ? ran.refusal : undefined,
+        parsed: 'result' in ran ? parseKeysList(ran.result) : undefined,
+      }
+    },
   )
   if (listing.refusal !== undefined) {
     print(`FAIL ${listing.refusal}`)

@@ -690,6 +690,24 @@ describe('rehearsal mode (restore with a droplet or firewall name)', () => {
     }
   })
 
+  it('refuses a volume without the reserved prefix in rehearsal mode, before any cloud call', async () => {
+    for (const volumeName of ['vault-data-restore-20261206', 'vault-data-other-1']) {
+      const w = world({production: true, volumeName})
+      await expect(runProvision({...input, volumeName}, w.deps), volumeName).rejects.toThrow(
+        /VAULT_DATA_VOLUME.*vault-data-rehearsal-/s,
+      )
+      expect(w.calls, volumeName).toHaveLength(0)
+    }
+  })
+
+  it('refuses the reserved prefix in an ordinary restore, so a resumed rehearsal cannot fall into it', async () => {
+    const w = world({production: true, volumeName: VOLUME})
+    await expect(runProvision({...INPUT, volumeName: VOLUME, restoreUuid: UUID}, w.deps)).rejects.toThrow(
+      /VAULT_DROPLET_NAME.*VAULT_FIREWALL_NAME/s,
+    )
+    expect(w.calls).toHaveLength(0)
+  })
+
   it('refuses a firewall name left out beside a droplet name before it creates or attaches anything', async () => {
     const w = world({production: true, dropletName: NAMES.dropletName})
     await expect(
@@ -710,11 +728,11 @@ describe('rehearsal mode (restore with a droplet or firewall name)', () => {
     const w = world({
       droplet: 'exists',
       volume: 'free',
-      volumeName: VOLUME,
+      volumeName: 'vault-data-restore-20261206',
       firewall: 'ssh-only',
       state: 'sealed',
     })
-    await runProvision({...INPUT, volumeName: VOLUME, restoreUuid: UUID}, w.deps)
+    await runProvision({...INPUT, volumeName: 'vault-data-restore-20261206', restoreUuid: UUID}, w.deps)
     expect(w.lookups).toEqual([HOST])
     expect(w.pins).toEqual([{domain: HOST, ip: IP, path: INPUT.knownHostsPath, ipOnly: undefined}])
     expect(w.events).toContain('wait-for-ssh')

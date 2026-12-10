@@ -274,6 +274,30 @@ describe('rehearsalMode', () => {
     expect(rehearsalMode({...PROD, volumeName: 'vault-data-restore-20261206'}, true)).toBe(false)
   })
 
+  it('needs the reserved volume prefix in rehearsal mode, and refuses it everywhere else', () => {
+    const volume = (volumeName: string, names = ALL): string =>
+      message(() => rehearsalMode({...names, volumeName}, true))
+    // Rehearsal mode: a production rollback name, or the prefix without a word after it, is not a rehearsal volume.
+    for (const bad of [
+      'vault-data-restore-20261206',
+      'vault-data-other',
+      'vault-data-rehearsal',
+      'vault-data-rehearsal-',
+    ]) {
+      const text = volume(bad)
+      expect(text, bad).toContain('VAULT_DATA_VOLUME')
+      expect(text, bad).toContain('vault-data-rehearsal-')
+    }
+    expect(volume('vault-data-rehearsal-20261209')).toBe('')
+    // Not rehearsal mode (no droplet or firewall name): the prefix is refused, and the message names what is missing.
+    for (const restore of [true, false]) {
+      const text = message(() => rehearsalMode({...PROD, volumeName: 'vault-data-rehearsal-20261209'}, restore))
+      expect(text, String(restore)).toContain('VAULT_DROPLET_NAME')
+      expect(text, String(restore)).toContain('VAULT_FIREWALL_NAME')
+    }
+    expect(message(() => rehearsalMode({...PROD, volumeName: 'vault-data-restore-20261206'}, true))).toBe('')
+  })
+
   it('is on when a restore carries a droplet or a firewall name, and then needs all three', () => {
     expect(rehearsalMode(ALL, true)).toBe(true)
     const refusal = (names: typeof PROD): string => message(() => rehearsalMode(names, true))

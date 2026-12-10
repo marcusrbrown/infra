@@ -167,15 +167,33 @@ export function readFirewallName(env: EnvLike): string {
 }
 
 /**
+ * The data volume prefix only a rehearsal uses. Rehearsal mode requires it, and every other mode refuses it, so a resumed
+ * rehearsal that lost its droplet or firewall name stops instead of becoming an ordinary restore, and a production
+ * rollback volume (`vault-data-restore-<date>`) can never be a rehearsal volume.
+ */
+export const REHEARSAL_VOLUME_PREFIX = 'vault-data-rehearsal-'
+
+/**
  * Rehearsal mode: a restore that carries a droplet or a firewall name runs beside production, so all three names (droplet,
- * firewall, data volume) must be set to non-production values. A restore with only a volume name is an ordinary restore.
- * Throws, naming each missing variable, before any cloud call: a half-set rehearsal would attach production's resources.
+ * firewall, data volume) must be set to non-production values, and the volume must start with the rehearsal prefix. A
+ * restore without those names is an ordinary restore and refuses a rehearsal volume. Throws, naming each missing
+ * variable, before any cloud call: a half-set rehearsal would attach production's resources.
  */
 export function rehearsalMode(
   names: {dropletName: string; firewallName: string; volumeName: string},
   restore: boolean,
 ): boolean {
-  if (!restore || (names.dropletName === VAULT_DROPLET_NAME && names.firewallName === VAULT_FIREWALL_NAME)) return false
+  const active = restore && (names.dropletName !== VAULT_DROPLET_NAME || names.firewallName !== VAULT_FIREWALL_NAME)
+  const hasPrefix =
+    names.volumeName.startsWith(REHEARSAL_VOLUME_PREFIX) && names.volumeName.length > REHEARSAL_VOLUME_PREFIX.length
+  if (!active) {
+    if (names.volumeName.startsWith(REHEARSAL_VOLUME_PREFIX)) {
+      throw new Error(
+        `VAULT_DATA_VOLUME starts with ${REHEARSAL_VOLUME_PREFIX}, which only a rehearsal uses. A rehearsal also needs VAULT_RESTORE_UUID, VAULT_DROPLET_NAME and VAULT_FIREWALL_NAME, and none of the last two is set. Set them all to resume it, or use another volume name. Nothing was created.`,
+      )
+    }
+    return false
+  }
   const missing = [
     ...(names.dropletName === VAULT_DROPLET_NAME ? ['VAULT_DROPLET_NAME'] : []),
     ...(names.firewallName === VAULT_FIREWALL_NAME ? ['VAULT_FIREWALL_NAME'] : []),
@@ -184,6 +202,11 @@ export function rehearsalMode(
   if (missing.length > 0) {
     throw new Error(
       `Rehearsal mode (a restore with a droplet or firewall name) needs all three names, each a non-production value. Missing: ${missing.join(', ')}. Nothing was created.`,
+    )
+  }
+  if (!hasPrefix) {
+    throw new Error(
+      `Rehearsal mode needs VAULT_DATA_VOLUME to be ${REHEARSAL_VOLUME_PREFIX}<words>: any other name may be a production volume, such as a rollback copy. Nothing was created.`,
     )
   }
   return true

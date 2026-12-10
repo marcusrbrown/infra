@@ -499,11 +499,13 @@ const isPlaceList = (list: string): boolean =>
     .every(word => /^[A-Z][A-Za-z]*$/.test(word) || PLACE_WORDS.has(word))
 
 /**
- * True when the sentence is the recognised form, with at most a label in front of it: `**Beam Free:** Not available
- * in Angola.` Whatever precedes `Not available in` must hold no availability word, so "Beam Free is not available in
- * Angola." (a reworded restriction) is not recognised. The label itself is never parsed; names are read separately.
+ * True when the sentence is a recognised form. `Not available in <places>.` may have a label in front of it:
+ * `**Beam Free:** Not available in Angola.` Whatever precedes `Not available in` must hold no availability word, so
+ * "Beam Free is not available in Angola." (a reworded restriction) is not recognised. The label itself is never
+ * parsed; names are read separately. The licensor form (`AVAILABILITY_SENTENCE`) is the whole sentence, exact.
  */
 function isRecognisedAvailability(sentence: string): boolean {
+  if (AVAILABILITY_SENTENCE.test(sentence)) return true
   const at = sentence.indexOf('Not available in ')
   if (at === -1 || AVAILABILITY_WORDS.test(sentence.slice(0, at))) return false
   const places = NOT_AVAILABLE_SENTENCE.exec(sentence.slice(at))?.[1]

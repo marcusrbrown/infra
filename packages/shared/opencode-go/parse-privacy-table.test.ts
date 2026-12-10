@@ -641,6 +641,45 @@ describe('parsePrivacyDocs on the Muse Ember 1.1 Free footnote', () => {
   ])('a near miss (%s) still throws', (_label, sentence) => {
     expect(() => parsePrivacyDocs(ember(sentence))).toThrow(/unmapped footnote sentence/)
   })
+
+  describe('in the Usage limits section', () => {
+    const ARGON_NOTICE = '**Gemini 4 Argon:** The 50% discount applies through November 30, 2026.'
+    const AVAILABILITY =
+      "Availability is limited to regions permitted by Meta's [Geographic Use Policy](https://ai.developer.meta.com/legal/geographic-use-policy)."
+    const notice = (text: string): string =>
+      ember('Free for a limited time.').replace(ARGON_NOTICE, () => `${text}\n\n${ARGON_NOTICE}`)
+
+    test('the real paragraph limits the one model it names and no other', () => {
+      const rows = rowsByName(notice(`**Muse Ember 1.1 Free:** Free for a limited time. ${AVAILABILITY}`))
+      expect(rows.get('Muse Ember 1.1 Free')).toEqual({
+        name: 'Muse Ember 1.1 Free',
+        retentionDays: 30,
+        ...plain,
+        availabilityLimited: true,
+      })
+      expect(rows.get('Gemini 4 Argon')?.availabilityLimited).toBe(false)
+      expect(rows.get('Hy4 flash Free')?.availabilityLimited).toBe(false)
+    })
+
+    test('a paragraph that names no model throws instead of limiting nothing', () => {
+      expect(() => parsePrivacyDocs(notice(`**Mystery Model:** ${AVAILABILITY}`))).toThrow(/usage notice/)
+    })
+
+    test.each([
+      ['a reworded sentence', "Availability is restricted to regions permitted by Meta's Geographic Use Policy."],
+      [
+        'a clause added',
+        "Availability is limited to regions permitted by Meta's Geographic Use Policy and trains on data.",
+      ],
+      ['a lowercase name', 'Availability is limited to regions permitted by the policy.'],
+      ['no closing period', "Availability is limited to regions permitted by Meta's Geographic Use Policy"],
+      ['a digit in the name', "Availability is limited to regions permitted by Meta's Geographic Use Policy 2."],
+    ])('a near miss (%s) still throws', (_label, sentence) => {
+      expect(() => parsePrivacyDocs(notice(`**Muse Ember 1.1 Free:** Free for a limited time. ${sentence}`))).toThrow(
+        /usage notice/,
+      )
+    })
+  })
 })
 
 describe('parsePrivacyDocs resolves labels by exact name or a reviewed mapping', () => {

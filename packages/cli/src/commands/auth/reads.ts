@@ -1,19 +1,26 @@
 import type {goke} from 'goke'
 import type {ActionCtx} from '../../lib/action-ctx'
+import type {SshAccessDeps} from '../../lib/ssh-identity'
 import type {ClientDeps, VaultApi} from '../../lib/vault/client'
+import type {SshRun} from '../vault/snapshot-token'
 
 import {z} from 'zod'
 
 import {sharedSessionStore} from '../../lib/auth/session-store'
+import {CERT_HOSTS, certHostEnabled} from '../../lib/cert-hosts'
+import {openSshAccess} from '../../lib/ssh-identity'
 import {describeReply, openSession} from '../../lib/vault/client'
+import {resolveVaultHost} from '../vault/host'
+import {defaultSsh, sshArgv} from '../vault/snapshot-token'
 
 /**
  * `infra auth reads <accessor>`: what did this token read? After a compromise it answers "which secrets do I rotate".
  *
  * OpenBao's audit log holds an HMAC of every accessor, so the command hashes the accessor with `sys/audit-hash`, sends
  * only that hash to the vault host over an operator-certificate SSH session, and searches the audit files there. The
- * SSH session is injected (`RemoteRunner`): the command is built and tested against a stub, and the live run needs the
- * vault host cut over to certificate trust.
+ * SSH session is a `RemoteRunner`: `productionRemote` is the real one, and tests inject a stub. There is no static-key
+ * fallback: with the vault host's certificate flag off (`CERT_HOSTS.vault`), the command refuses before it asks for
+ * Touch ID.
  *
  * A search is COMPLETE only when it can show it covered the token's whole life: every audit file readable, the oldest
  * record at or before the token's creation, no rotated file missing from the weekly sequence since then, and no restore
@@ -54,6 +61,10 @@ export interface RemoteRunner {
 
 export interface ReadsDeps extends ClientDeps {
   remote?: RemoteRunner | undefined
+  /** One ssh invocation. Injected, so tests run no process. */
+  ssh?: SshRun | undefined
+  /** How the certificate session is made (the flags, the key generator, where its directory goes). */
+  access?: SshAccessDeps | undefined
 }
 
 export interface ReadsOptions {
@@ -320,7 +331,7 @@ export async function runReads(options: ReadsOptions, deps: ReadsDeps = {}): Pro
     return {
       ok: false,
       message:
-        '`infra auth reads` searches the audit files on the vault host over an operator-certificate SSH session, and no such session is available yet: the vault host is not cut over to certificate trust. Nothing was sent.',
+        "`infra auth reads` searches the audit files on the vault host over an operator-certificate SSH session, and there is no static-key fallback. The vault host's certificate flag (`CERT_HOSTS.vault` in `packages/cli/src/lib/cert-hosts.ts`) is off in this build, so no such session can be opened. Nothing was sent.",
     }
   }
   const {remote} = deps
@@ -374,9 +385,10 @@ export async function runReads(options: ReadsOptions, deps: ReadsDeps = {}): Pro
 
   const ran = await remote.run({script: AUDIT_SEARCH_SCRIPT, stdin: `${hash}\n`})
   if (ran.exitCode !== 0) {
+    const detail = ran.stderr.replaceAll(/\s+/g, ' ').trim().slice(0, 400)
     return {
       ok: false,
-      message: `The audit search on the vault host failed (exit ${ran.exitCode ?? 'signal'}). Nothing was concluded.`,
+      message: `The audit search on the vault host failed (exit ${ran.exitCode ?? 'signal'}${detail === '' ? '' : `: ${detail}`}). Nothing was concluded.`,
     }
   }
   const parsed = parseAuditOutput(ran.stdout, hash)
@@ -442,13 +454,70 @@ export async function runReads(options: ReadsOptions, deps: ReadsDeps = {}): Pro
   return {ok: true, complete, entries, lines}
 }
 
+/**
+ * The real runner: one operator-certificate SSH session per search, to the vault host (`VAULT_HOST` or the default
+ * name), with the script as the command and the hash on stdin only. `undefined` when the vault flag is off, because
+ * there is no static fallback.
+ *
+ * Certificate signing goes through the same session store `runReads` opened its own session with, so the process asks
+ * for Touch ID once. The key and certificate are removed when the search ends, whatever its outcome.
+ */
+export function productionRemote(deps: ReadsDeps = {}): RemoteRunner | undefined {
+  const flags = deps.access?.flags ?? CERT_HOSTS
+  if (!certHostEnabled('vault', flags)) return undefined
+  const env = deps.env ?? process.env
+  const failed = (message: string) => ({exitCode: null, stdout: '', stderr: message})
+  return {
+    run: async ({script, stdin}) => {
+      let host: string
+      try {
+        host = resolveVaultHost(env)
+      } catch (error) {
+        return failed(error instanceof Error ? error.message : 'Invalid VAULT_HOST')
+      }
+      const opened = await openSshAccess(
+        {app: 'vault', tier: 'operator', command: 'auth reads'},
+        {
+          ...deps.access,
+          flags,
+          env: deps.access?.env ?? env,
+          client: deps.access?.client ?? {
+            env,
+            fetch: deps.fetch,
+            timeoutMs: deps.timeoutMs,
+            session: deps.session ?? sharedSessionStore(),
+          },
+        },
+      )
+      if (!opened.ok) return failed(opened.message)
+      const {access} = opened
+      try {
+        if (access.mode !== 'certificate') {
+          return failed('No operator certificate was issued, and `auth reads` never uses a static key.')
+        }
+        const argv = sshArgv({user: access.user, host, address: undefined, accessArgs: access.args, script})
+        try {
+          return await (deps.ssh ?? defaultSsh())(argv, {stdin, env: access.env})
+        } catch (error) {
+          return failed(error instanceof Error ? error.message : String(error))
+        }
+      } finally {
+        access.cleanup()
+      }
+    },
+  }
+}
+
 export async function readsAction(
   accessor: string,
   options: {policy?: string[] | undefined},
   ctx: ActionCtx,
   deps: ReadsDeps = {},
 ): Promise<void> {
-  const result = await runReads({accessor, policies: options.policy ?? []}, deps)
+  const result = await runReads(
+    {accessor, policies: options.policy ?? []},
+    {...deps, remote: deps.remote ?? productionRemote(deps)},
+  )
   if (!result.ok) {
     ctx.console.error(result.message)
     ctx.process.exit(1)
@@ -462,7 +531,7 @@ export function registerReads(cli: ReturnType<typeof goke>): void {
   cli
     .command(
       'auth reads <accessor>',
-      "List what a token read, from the store's audit log: the accessor is hashed with sys/audit-hash and the audit files on the vault host are searched over an operator-certificate SSH session. Needs the operator session (Touch ID). Exit 0: search complete; 2: PARTIAL (rotated files or post-restore records may be missing, so rotate everything the token's policies could read); 1: failure.",
+      "List what a token read, from the store's audit log: the accessor is hashed with sys/audit-hash and the audit files on the vault host are searched over an operator-certificate SSH session (the vault host's certificate flag must be on; there is no static-key fallback). Needs the operator session (Touch ID, asked once). Exit 0: search complete; 2: PARTIAL (rotated files or post-restore records may be missing, so rotate everything the token's policies could read); 1: failure.",
     )
     .option(
       '--policy [name]',

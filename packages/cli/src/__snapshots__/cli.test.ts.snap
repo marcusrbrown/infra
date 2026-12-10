@@ -62,7 +62,7 @@ Commands:
   auth status-token revoke [accessor]            Revoke one status token by accessor, or by --consumer using the accessor in its local file. Refuses an accessor that is not a status token. Removes a local file only when it records this accessor and was issued by the vault that revoked it; a file from another vault, or with no recorded vault, is left alone (by --consumer it is refused, with nothing sent).
     --consumer [name]                            Revoke the token recorded in this consumer's local file.
 
-  auth reads <accessor>                          List what a token read, from the store's audit log: the accessor is hashed with sys/audit-hash and the audit files on the vault host are searched over an operator-certificate SSH session. Needs the operator session (Touch ID). Exit 0: search complete; 2: PARTIAL (rotated files or post-restore records may be missing, so rotate everything the token's policies could read); 1: failure.
+  auth reads <accessor>                          List what a token read, from the store's audit log: the accessor is hashed with sys/audit-hash and the audit files on the vault host are searched over an operator-certificate SSH session (the vault host's certificate flag must be on; there is no static-key fallback). Needs the operator session (Touch ID, asked once). Exit 0: search complete; 2: PARTIAL (rotated files or post-restore records may be missing, so rotate everything the token's policies could read); 1: failure.
     --policy [name]                              A policy the token held, for a token the store no longer knows (repeatable).
 
   cliproxy status                                Show operational health of CLIProxyAPI and its management endpoints.

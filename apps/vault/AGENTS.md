@@ -60,6 +60,8 @@ The share and the root token go to the terminal only: never to a log, a file, a 
 
 `VAULT_DATA_VOLUME` (optional, default `vault-data`) names the volume provisioning attaches: `vault-data`, or `vault-data-<lower-case words>` for a restore that keeps the original for rollback (it needs `VAULT_RESTORE_UUID` too, and provisioning refuses it without). The name is checked before any cloud call. The filesystem label stays `vault-data`. The volume backup selects the volume of that name family that is attached to the `vault` droplet, so it follows the override. The deploy takes no volume name: it checks the mount point and the sentinel.
 
+`VAULT_DROPLET_NAME` (optional, default `vault`) and `VAULT_FIREWALL_NAME` (optional, default `vault-fw`) name the droplet and cloud firewall for a rehearsal restore that runs beside production. They need `VAULT_RESTORE_UUID` too, must match `vault-<lower-case words>`, may not be `vault` or `vault-fw` (a set value that equals a production name is refused), and a droplet name may not start with `vault-data`. A set-but-blank value is an error. Only provisioning reads them: the deploy and status address the host by `VAULT_HOST`, and the volume backup keeps targeting the droplet named `vault`. See `docs/runbooks/vault.md`, Restore, Rehearsal.
+
 Provisioning reads the three Dex and OIDC secrets through the same reader as the deploy (`src/inputs.ts`) before it creates anything, so a value the deploy would refuse stops provisioning first.
 
 After provisioning, commit the updated `.github/known_hosts` and copy it byte-identical to `packages/cli/src/resources/known_hosts`. The vault host did not exist when this unit was written, so neither file carries a vault entry yet, and a CI deploy fails closed until they do.

@@ -37,6 +37,9 @@ export const AUDIT_LOG_DIR = '/mnt/vault/openbao/logs'
  * (`audit.log-<date>`) is listed with the time of its first record. A file grep cannot read is named, not skipped, and
  * `INFRA_AUDIT_DONE` is the last line: output without it is inconclusive.
  *
+ * grep runs with `-a`: a NUL byte in an audit file would otherwise make it print "binary file matches" and no line, and the
+ * read would vanish from a search that still ends cleanly.
+ *
  * `restored-at`, when present, holds the time the store was last restored from a snapshot.
  */
 export const AUDIT_SEARCH_SCRIPT = String.raw`set -eu
@@ -50,7 +53,7 @@ for f in "$d"/audit.log "$d"/audit.log-*; do
   echo "INFRA_AUDIT_FILE $n"
   t=$(head -n 1 "$f" | sed -n 's/^{"time":"\([^"]*\)".*/\1/p')
   [ -z "$t" ] || echo "INFRA_AUDIT_FIRST $t"
-  printf '%s\n' "$h" | grep -F -f - -- "$f" || { [ "$?" -eq 1 ] || echo "INFRA_AUDIT_ERROR $n"; }
+  printf '%s\n' "$h" | grep -a -F -f - -- "$f" || { [ "$?" -eq 1 ] || echo "INFRA_AUDIT_ERROR $n"; }
 done
 if [ -f "$d/restored-at" ]; then echo "INFRA_AUDIT_RESTORED $(head -c 40 "$d/restored-at" | tr -d '\n')"; fi
 echo INFRA_AUDIT_DONE`

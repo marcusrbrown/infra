@@ -209,6 +209,9 @@ export function sshArgv(options: {
     '-o',
     'StrictHostKeyChecking=yes',
     ...buildKnownHostsArgs(),
+    // The pinned file is the only host-key source: the system known_hosts files do not count.
+    '-o',
+    'GlobalKnownHostsFile=/dev/null',
     ...options.accessArgs,
     ...(options.address === undefined
       ? []

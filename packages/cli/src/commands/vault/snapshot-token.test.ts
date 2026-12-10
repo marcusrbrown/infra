@@ -134,6 +134,9 @@ describe('vault snapshot-token: issue, install, retire the old one, then run', (
       expect(call.argv).toContain('StrictHostKeyChecking=yes')
       expect(call.argv).toContain('BatchMode=yes')
       expect(call.argv.some(entry => entry.startsWith('UserKnownHostsFile='))).toBe(true)
+      // The pinned file is the only host-key source: the system known_hosts is switched off.
+      expect(call.argv[call.argv.indexOf('GlobalKnownHostsFile=/dev/null') - 1]).toBe('-o')
+      expect(call.argv.indexOf('GlobalKnownHostsFile=/dev/null')).toBeGreaterThan(0)
       expect(call.argv).toContain('root@vault.example.test')
       expect(call.argv.at(-1)).not.toContain(NEW_TOKEN)
     }

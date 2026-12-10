@@ -753,6 +753,41 @@ describe('the remote script never puts the hash in an external command argv', ()
     expect(result.stdout).not.toContain('INFRA_AUDIT_ERROR')
   })
 
+  /** The script's output for `logs`, read as the command reads it. */
+  async function searchResult(logs: Record<string, string>) {
+    const spied = await runSpied(logs, `${HASH}\n`)
+    const h = harness({})
+    const result = await runReads(
+      {accessor: ACCESSOR, policies: []},
+      {...h.deps, remote: {run: async () => ({exitCode: spied.exitCode, stdout: spied.stdout, stderr: ''})}},
+    )
+    return {result, spied}
+  }
+
+  const NUL = String.fromCodePoint(0)
+  const FIRST = JSON.stringify({time: '2026-11-01T00:00:05Z', type: 'request', auth: {}, request: {}})
+  const READ = line(HASH, 'request', '2026-11-12T10:00:00Z', 'read', 'kv/data/gateway/discord')
+
+  it('finds a read in a log that holds a NUL byte, never reporting COMPLETE with no reads', async () => {
+    const {result, spied} = await searchResult({'audit.log': `${FIRST}\n{"time":"x${NUL}y"}\n${READ}\n`})
+    expect(spied.stdout).not.toMatch(/binary file/i)
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.entries.map(entry => `${entry.operation} ${entry.path} x${entry.count}`)).toEqual([
+      'read kv/data/gateway/discord x1',
+    ])
+  })
+
+  it('reads the first record of a log whose first line holds a NUL byte', async () => {
+    const first = `${FIRST.slice(0, -1)},"note":"a${NUL}b"}`
+    const {result} = await searchResult({'audit.log': `${first}\n${READ}\n`})
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.entries).toHaveLength(1)
+    // The first record's time was read, so the log is shown to reach back before the token existed.
+    expect(result.complete).toBe(true)
+  })
+
   it('still names a file grep fails on (exit 2), and carries on', async () => {
     const result = await runSpied({'audit.log': 'x\n', 'audit.log-20261101': 'y\n'}, `${HASH}\n`, 'audit.log-20261101')
     expect(result.exitCode).toBe(0)
@@ -858,6 +893,8 @@ describe('the production remote runner', () => {
     expect(argv).toContain('BatchMode=yes')
     expect(argv).toContain('StrictHostKeyChecking=yes')
     expect(argv.some(arg => arg.startsWith('UserKnownHostsFile=') && arg.endsWith('known_hosts'))).toBe(true)
+    // The pinned file is the only host-key source: the system file is switched off, as an `-o` option.
+    expect(argv[argv.indexOf('GlobalKnownHostsFile=/dev/null') - 1]).toBe('-o')
     expect(argv.slice(argv.indexOf('-F'), argv.indexOf('-F') + 2)).toEqual(['-F', '/dev/null'])
     const identity = argv[argv.indexOf('-i') + 1] ?? ''
     expect(identity.startsWith(sandbox)).toBe(true)

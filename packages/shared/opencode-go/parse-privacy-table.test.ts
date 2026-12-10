@@ -605,6 +605,44 @@ describe('parsePrivacyDocs on the SubQ Savant 1.4 Free footnote', () => {
   })
 })
 
+describe('parsePrivacyDocs on the Muse Ember 1.1 Free footnote', () => {
+  const ROW = '| Muse Ember 1.1 Free        | 30 days        |'
+  const HY4_FLASH_ROW = '| Hy4 flash Free             | 0 days         |'
+  const NO_TRAINING = 'No data training: your prompts and completions are not used to train models.'
+  const FOOTNOTE = `Free for a limited time. ${NO_TRAINING} Data is retained for 30 days. Availability is limited to regions permitted by Meta's [Geographic Use Policy](https://ai.developer.meta.com/legal/geographic-use-policy).`
+  const ember = (footnote: string): string =>
+    mutate(HY4_FLASH_ROW, `${HY4_FLASH_ROW}\n${ROW}`).replace(
+      '- **DeepSeek:**',
+      () => `- **Muse Ember 1.1 Free:** ${footnote}\n- **DeepSeek:**`,
+    )
+
+  test('the real footnote parses: no training, 30 days, availability limited', () => {
+    expect(rowsByName(ember(FOOTNOTE)).get('Muse Ember 1.1 Free')).toEqual({
+      name: 'Muse Ember 1.1 Free',
+      retentionDays: 30,
+      ...plain,
+      availabilityLimited: true,
+      trainingGranted: false,
+    })
+  })
+
+  test('the plain no-training sentence parses alone and changes no field', () => {
+    expect(rowsByName(ember(NO_TRAINING)).get('Muse Ember 1.1 Free')).toEqual({
+      name: 'Muse Ember 1.1 Free',
+      retentionDays: 30,
+      ...plain,
+    })
+  })
+
+  test.each([
+    ['a reworded sentence', 'No data training: your prompts and completions are not used to train the models.'],
+    ['a sentence with a clause added', `${NO_TRAINING.slice(0, -1)} and are shared with partners.`],
+    ['a sentence that flips the claim', NO_TRAINING.replace('are not used', 'are used')],
+  ])('a near miss (%s) still throws', (_label, sentence) => {
+    expect(() => parsePrivacyDocs(ember(sentence))).toThrow(/unmapped footnote sentence/)
+  })
+})
+
 describe('parsePrivacyDocs resolves labels by exact name or a reviewed mapping', () => {
   const HY4_ROW = '| Hy4                        | 0 days         |'
   const withoutHy4 = (): string => mutate(`${HY4_ROW}\n`, '')

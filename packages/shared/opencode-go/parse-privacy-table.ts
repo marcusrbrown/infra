@@ -354,6 +354,8 @@ const INFORMATIONAL_SENTENCES: ReadonlySet<string> = new Set([
   'ZDR agreement is renewed monthly.',
   // A free-tier notice: it changes no field.
   'Free for a limited time.',
+  // A plain no-training notice (no retention claim): training defaults to not granted, so it changes no field.
+  'No data training: your prompts and completions are not used to train models.',
 ])
 /**
  * Says prompts are not used for training, and that requests are retained. Changes no field, but contradicts a

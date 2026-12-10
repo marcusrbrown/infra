@@ -4,7 +4,7 @@ Day-2 procedures for the OpenBao store at `vault.fro.bot`: the offline kit, unse
 
 Commands run from a checkout whose `bun install` is current. Commands that start `bun packages/cli/src/cli.ts` need the checkout: the published CLI does not ship `apps/vault`.
 
-Break-glass SSH to the host uses the kit's SSH key as `root`, with the host keys pinned in `.github/known_hosts`. Load the key into the agent (`ssh-add <kit-key-file>`) and define this helper in the shell:
+Break-glass SSH to the host uses the kit's SSH key as `root`, with the host keys pinned in `.github/known_hosts`. The kit key is the deploy key generated when the host was first provisioned and imported to DigitalOcean as `fro-bot-vault` ([The offline kit](#the-offline-kit)): there is no second break-glass key. Load the key into the agent (`ssh-add <kit-key-file>`) and define this helper in the shell:
 
 ```bash
 vault_ssh() {
@@ -37,7 +37,7 @@ The kit is encrypted, stored offline and never readable by `infra`. It holds:
 
 | Item | Used for |
 | --- | --- |
-| Store host SSH key (private) | break-glass SSH as `root`; provisioning a replacement host |
+| Store host SSH key (private): the provisioning deploy key, DigitalOcean name `fro-bot-vault` | break-glass SSH as `root`; provisioning a replacement host |
 | DigitalOcean API token | provisioning, restore, the firewall |
 | Unseal share (one Shamir share) | unseal, root recovery |
 | Dex GitHub OAuth app client ID and secret | `VAULT_DEX_GITHUB_CLIENT_ID`, `VAULT_DEX_GITHUB_CLIENT_SECRET` for the deploy |
@@ -46,6 +46,8 @@ The kit is encrypted, stored offline and never readable by `infra`. It holds:
 | Snapshot locations | the volume snapshot name prefix (`vault-`), the region (`nyc1`), the volume name (`vault-data`, or the `vault-data-restore-<date>` in use after a restore) and the volume's filesystem UUID |
 
 Record the filesystem UUID when the store is first provisioned, and again after any rebuild: `vault_ssh 'findmnt -n -o UUID --mountpoint /mnt/vault'`. The restore compares against it, and a replacement host cannot supply it.
+
+The store host SSH key is the **kit key**: the deploy key generated when the host was first provisioned, imported to DigitalOcean as `fro-bot-vault` (`SHA256:FnAsf/Pr14xs8FvLP969ehAvsdccLLRn7x7G6w9wTAQ`). It was the CI deploy key too (`VAULT_SSH_KEY`) until the certificate cutover, which adds a new CI key beside it and leaves this one in `authorized_keys` as the break-glass path. Its private half lives in the offline kit. After the cutover it is removed from `.env` (the `VAULT_SSH_KEY` line) and from the agent, and loaded again only for a restore, a CA rotation or an emergency. No other host has a kit key: their static keys were retired at their cutover.
 
 The root token is not in the kit: it is revoked after the first configuration. Recover one from the unseal share ([Root recovery](#root-recovery-from-the-unseal-share)).
 
@@ -454,16 +456,18 @@ Every host `infra` connects to, this one included, moves from a workstation stat
 
 The vault host trusts its own CA like every other host. Its kit key stays in `authorized_keys` as the break-glass path, and only the CI deploy key rotates. Afterwards the kit key and the CI deploy key are the only static keys on this host; every other host keeps only its CI deploy key. None is on the workstation.
 
-1. [ ] Before: the store is unsealed, `I login` and `I auth status-token issue` are done, and a CI deploy has passed since the last change (`I vault status`).
-2. [ ] Install trust beside the existing keys: `C install-trust --app vault --plan`, then without `--plan`. Pass: the second run says UNCHANGED. The kit key and the CI deploy key still work.
-3. [ ] `C verify --app vault`. Pass: an operator login, a status login that runs only the status script, no pty and no forwarding, and `sshd -T` reports the status account's settings. Then flip `CERT_HOSTS.vault` to `true` in `packages/cli/src/lib/cert-hosts.ts` in a PR.
-4. [ ] Rotate the CI deploy key: `C rotate-deploy-key --app vault`. It sets the `vault` Environment secret `VAULT_SSH_KEY`. The new public key sits beside the old one.
-5. [ ] Prove both paths, local first: `I vault deploy --local`, then `C logins --app vault --serial N`, with the serial that deploy printed (a login of that certificate and no static key), then `I vault deploy` (approve the Environment). Each deploy ends with `CA trust (vault): UNCHANGED`.
-6. [ ] Retire the static keys: `C keys list --app vault`, then `C keys retire --app vault --keep SHA256:<new CI key>,SHA256:<kit key>`. The kit key's fingerprint is `ssh-keygen -lf` of its public key in the offline kit. Delete the workstation copies of everything dropped.
-7. [ ] `C static-refused --app vault` (before deleting the workstation copies, with their keys loaded in the agent), delete the dropped workstation keys, then `C expired --app vault`, then one more CI deploy and one `--local` deploy.
-8. [ ] Vault only: `I auth reads <accessor>` finds a known read over an operator-certificate session, and the kit key still logs in as root (`ssh-add <kit-key-file>`, then the helper at the top of this runbook).
+Status as of 2026-12-09: steps 1 to 6 are done, 7 is done except its last deploy, 8 is pending. The recorded results are in `cert-ssh-cutover.md` (Recorded checks, vault).
 
-`C` is the shell function `bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts "$@"` and `I` is `bun --env-file=/dev/null packages/cli/src/cli.ts "$@"` (defined in `cert-ssh-cutover.md`), both run from the checkout (never `bunx`). Record each check in the table in `cert-ssh-cutover.md`. If the certificate path breaks after step 6, the kit key is the way in; `authorized_keys.retired-<time>` beside `authorized_keys` holds the file as it was.
+1. [x] Before: the store is unsealed, `I login` and `I auth status-token issue` are done, and a CI deploy has passed since the last change (`I vault status`).
+2. [x] Install trust beside the existing keys: `C install-trust --app vault --plan`, then without `--plan`. Pass: the second run says UNCHANGED. The kit key and the CI deploy key still work. (2026-12-08)
+3. [x] `C verify --app vault`. Pass: an operator login, a status login that runs only the status script, no pty and no forwarding, and `sshd -T` reports the status account's settings. Then flip `CERT_HOSTS.vault` to `true` in `packages/cli/src/lib/cert-hosts.ts` in a PR. (verify 2026-12-08; flag merged in #2266)
+4. [x] Rotate the CI deploy key: `C rotate-deploy-key --app vault`. It sets the `vault` Environment secret `VAULT_SSH_KEY`. The new public key sits beside the old one, which is the kit key.
+5. [x] Prove both paths, local first: `L vault deploy --local` (`L`, not `I`: a local deploy needs the repo `.env`), then `C logins --app vault --serial N --since T`, with the serial and start time that deploy printed (a login of that certificate and no static key since it started), then `I vault deploy` (approve the Environment). Each deploy ends with `CA trust (vault): UNCHANGED`.
+6. [x] Retire the static keys: `C keys list --app vault`, then `C keys retire --app vault --keep SHA256:<new CI key>,SHA256:FnAsf/Pr14xs8FvLP969ehAvsdccLLRn7x7G6w9wTAQ`. The second is the kit key, the original provisioning deploy key, so after the rotation the host holds exactly the two and `keys retire` has nothing to remove. Anything else it lists (the key the provider injected, an old workstation key) is dropped.
+7. [ ] `C static-refused --app vault` with the workstation keys still in the agent or `~/.ssh` and the kit key unloaded (it is authorized by design, so it must not be among the keys compared), delete the workstation copies, then `C expired --app vault`, then one more CI deploy and one `L vault deploy --local`. (static-refused and expired done; the final local deploy is pending.)
+8. [ ] Vault only: `I auth reads <accessor>` finds a known read over an operator-certificate session, and the kit key still logs in as root (`ssh-add <kit-key-file>`, then the helper at the top of this runbook). Afterwards remove the kit key from the agent (`ssh-add -d`) and its `VAULT_SSH_KEY` line from `.env`.
+
+`C` is the shell function `bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts "$@"`, `I` is `bun --env-file=/dev/null packages/cli/src/cli.ts "$@"` and `L` is `bun packages/cli/src/cli.ts "$@"`, the same CLI with the repo `.env` loaded, for `--local` deploys only (defined in `cert-ssh-cutover.md`), all run from the checkout (never `bunx`). Record each check in the table in `cert-ssh-cutover.md`. If the certificate path breaks after step 6, the kit key is the way in; `authorized_keys.retired-<time>` beside `authorized_keys` holds the file as it was.
 
 ## CA rotation
 

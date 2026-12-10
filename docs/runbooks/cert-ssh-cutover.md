@@ -6,13 +6,16 @@ An expired certificate is refused, but while a static key stays authorized, ssh 
 
 ## The tool
 
-Everything operator-side is `packages/cli/scripts/cert-cutover.ts`. It is not in the published CLI, so it is never an MCP tool. Run every command from the checkout (the repository root), with the repo `.env` kept out. `C` and `I` are shell functions, not variables, because zsh does not split an unquoted `$C` into words; the commands below call them as `C` and `I`, with no `$`. Define them in the shell you run the cutover from:
+Everything operator-side is `packages/cli/scripts/cert-cutover.ts`. It is not in the published CLI, so it is never an MCP tool. Run every command from the checkout (the repository root), with the repo `.env` kept out. The one exception is a `--local` deploy, which needs it. `C`, `I` and `L` are shell functions, not variables, because zsh does not split an unquoted `$C` into words; the commands below call them as `C`, `I` and `L`, with no `$`. Define them in the shell you run the cutover from:
 
 ```sh
 C() { bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts "$@"; }
 I() { bun --env-file=/dev/null packages/cli/src/cli.ts "$@"; }   # the checkout's CLI, which carries the host flags and the pinned host keys
+L() { bun packages/cli/src/cli.ts "$@"; }                         # the same CLI with the repo .env loaded: for `<app> deploy --local` only
 A=umami   # gateway umami dashboard cliproxy broker traces vpn vault
 ```
+
+`I <app> deploy --local` fails: the deploy takes `VAULT_HOST`, the app's domain and the rest of its inputs from the environment, and `--env-file=/dev/null` leaves `.env` unread, so the run finds none of them. `L` is the only form that loads `.env`. The CLI hands its own child process an allowlist of names (and that child runs with `--env-file=/dev/null`), so the rest of `.env` does not reach the deploy. I chose the helper over making the CLI read `.env` itself: the repo already documents that Bun loads `.env` from the working directory and that deploys need it, the change touches no code or secret-handling path, and `I` stays a command that can never see a secret by accident. Every other command (checks, `status`, `login`, a CI deploy) keeps using `C` and `I`.
 
 Never use `bunx @marcusrbrown/infra` for a cutover check or a `--local` deploy: the published CLI is a release behind this checkout, and its host flags, pinned host keys and certificate path are not the ones you are cutting over.
 
@@ -25,8 +28,8 @@ Every command takes `--app $A`, takes `--host H` (default: the app's host variab
 | `rotate-deploy-key [--supersede-pending]` | 3 | New ed25519 key in a 0700 temp directory. One locked host step writes a rotation marker (the new fingerprint and the host's time) and appends the public half to `authorized_keys` beside the old key; a login with the new key alone; a host check under the lock that the marker is still this rotation's and under 10 minutes old; `gh secret set <APP>_SSH_KEY --env <app>` with the private key on stdin (killed after 2 minutes or at the deadline); one more locked step that clears the marker only if it is still this rotation's. |
 | `keys list` | 5 | The login user's `authorized_keys` fingerprints. |
 | `keys retire --keep FP[,FP]` | 5 | Keeps exactly the named fingerprints and removes the rest. `--keep` may repeat and mix with commas; the full keep set prints before the host is touched. |
-| `logins --serial N [--minutes M]` | 4 | Reads the host's sshd journal for the last M minutes (default 10). Passes only if a login of the certificate with serial N is in it and no static key logged in. N is the serial the `--local` deploy printed; a login of any other certificate, this command's own included, does not count. |
-| `static-refused` | 5 | With the workstation's own ssh-agent, ssh config and default identity files, a login is refused (`Permission denied (publickey)`). It prints what it offered. |
+| `logins --serial N [--since T \| --minutes M]` | 4 | Reads the host's sshd journal from T (an exact UTC time like `2026-12-09T17:04:05Z`, the start time the `--local` deploy printed) or for the last M minutes (default 10); not both. Passes only if a login of the certificate with serial N is in it and no static key logged in. N is the serial the `--local` deploy printed; a login of any other certificate, this command's own included, does not count. The clocks of the workstation and the host must agree to a few seconds. |
+| `static-refused` | 5 | Reads the fingerprint of every key the workstation could offer (each ssh-agent's, the identity files the ssh config and `~/.ssh/id_*` name; public fingerprints only), reads the host's `authorized_keys` fingerprints over a certificate session, and passes only if none of the first is in the second. It also tries one login with the workstation's own way in, which fails the check if it succeeds. |
 | `expired` | 5 | A certificate works, then, after its 5 minutes are up, is refused. |
 
 What the scripts send to the host, all of it: the `ssh-ca-trust` script on stdin to `sh -s` (`sudo -n sh -s` on the VPN box); `sh -c '<fixed script>'` for `keys list`, `keys retire` and the key append, with the keep fingerprints, the new public key or the new fingerprint on stdin; `echo INFRA_..._OK` for logins; `journalctl` for the sshd journal (`sudo -n` on the VPN box), read-only; `status`; the checks `verify-cert-ssh.ts` documents. No secret is in an argv. Every remote answer needs exit 0 and a recognised sentinel; anything else is a failure, never a pass.
@@ -58,7 +61,7 @@ Only the vault host keeps a static key on the workstation (the kit key). Every o
 
 ## Order
 
-1. `vault`. The CA lives there and every other host's trust needs it unsealed. Its kit key stays as the break-glass path.
+1. `vault`. The CA lives there and every other host's trust needs it unsealed. Its kit key stays as the break-glass path: it is the deploy key generated when the host was first provisioned (see the kit in [vault.md](vault.md#the-offline-kit)).
 2. `umami`, then `traces`. Low impact, and they exercise the droplet path and the shared-connection deploy.
 3. `dashboard`, then `broker`.
 4. `vpn`. It logs in as `ubuntu` and keeps its pinned host key.
@@ -120,9 +123,9 @@ A busy lock at any step means another retire or rotation is running: wait for it
 
 ### Step 4: prove both deploy paths
 
-- Local first: `I $A deploy --local` (Touch ID). Pass: its log ends with `CA trust (<app>): UNCHANGED`, with the flag on.
-- The deploy prints one line first: `Operator certificate for this run: serial N, key ID ...`, with the exact `logins` command to run. Write N down. The serial is not secret.
-- Proof it authenticated with that certificate, from the host's own journal, right after it and inside 10 minutes: `C logins --app $A --serial N`. Pass: a `certificate` login with that serial is listed and no `STATIC KEY` login. A CI deploy in the window would log in with a static key and fail the check, so run this before the next bullet.
+- Local first: `L $A deploy --local` (Touch ID). Pass: its log ends with `CA trust (<app>): UNCHANGED`, with the flag on.
+- The deploy prints one line first: `Operator certificate for this run: serial N, key ID ..., started T`, with the exact `logins` command to run. Write N and T down. Neither is secret.
+- Proof it authenticated with that certificate, from the host's own journal, right after it: `C logins --app $A --serial N --since T`. Pass: a `certificate` login with that serial is listed and no `STATIC KEY` login since T. `--since` is the point: `rotate-deploy-key` proves the new CI key with a static login a few minutes before this deploy, and the default 10-minute window would include it and fail the check. A static login after T still fails it, so a CI deploy before this check would fail it too: run the check before the next bullet.
 - Then CI: `I $A deploy`, then approve the Environment in GitHub. Pass: the run is green and its log ends with `CA trust (<app>): UNCHANGED`.
 
 Do not go on until all three pass. They are the proof that the new key and the certificate path each work before the old key goes.
@@ -140,13 +143,13 @@ C keys retire --app $A --keep SHA256:<ci-key>             # vault: --keep SHA256
 C keys list --app $A                                       # exactly the keep set
 ```
 
-Now, with the workstation copies of the keys still in place, prove the host refuses them:
+Now, with the workstation copies of the keys still in place, prove the host would not accept them:
 
 ```sh
 C static-refused --app $A
 ```
 
-Pass: `static-refused` offers the workstation's own ssh-agent, ssh config and default identity files (it prints what it offered), and the host answers `Permission denied (publickey)`. Load the keys you are about to delete into the agent first: an empty agent proves little, and the tool says when there is none. A login that succeeds fails the check, and so does any other answer, because the host may not have been reached.
+Pass: `static-refused` reports `Compared N workstation key fingerprint(s) (… from the ssh-agent, … from key files)` and `none is in <user>'s authorized_keys`. It does not depend on sshd refusing each key in turn: a crowded agent (a gpg-agent can offer fifteen or more) makes sshd stop at MaxAuthTries with `Too many authentication failures` before every key is tried, so the attempt it also makes is read only for a failure (a login that succeeds) and the tool says when the attempt was inconclusive for that reason. Keep the keys you are about to delete in the agent or in `~/.ssh` for this run: with none to compare the tool fails, because a pass would prove nothing. A key it cannot read, or a listing the host does not complete, fails it too. On the vault host the kit key is authorized by design, so it must not be among the workstation's keys here: unload it from the agent (`ssh-add -d`) and keep its file out of `~/.ssh` first.
 
 Only then delete the workstation copies of the dropped keys: the files under `~/.ssh`, and any agent or password-manager entries. Then:
 
@@ -156,14 +159,14 @@ C expired --app $A
 
 Pass: a certificate logs in while valid and is refused about 5 minutes later, and ssh does not fall back to a workstation key. `expired` waits about 5 minutes.
 
-Finish with one more CI deploy and one `--local` deploy.
+Finish with one more CI deploy (`I $A deploy`) and one `--local` deploy (`L $A deploy --local`).
 
 ## Host notes
 
 ### vault
 
 - Order: the CA must exist (`vault configure` ran) and the store must be unsealed. A deploy reads the key from the store it deploys, so `vault deploy` reconciles trust once the host has it.
-- Keep set at step 5: the new CI key and the kit key. The kit key is the break-glass path; do not retire it.
+- Keep set at step 5: the new CI key and the kit key. The kit key is the break-glass path; do not retire it. It is the original provisioning deploy key (DigitalOcean name `fro-bot-vault`, `SHA256:FnAsf/Pr14xs8FvLP969ehAvsdccLLRn7x7G6w9wTAQ`), so after `rotate-deploy-key` the host holds exactly the kit key and the new CI key, and `keys retire` has nothing to remove.
 - Recorded check, vault only: `I auth reads <accessor>` finds a known read over an operator-certificate session, and the kit key still logs in (`ssh -i <kit key> root@<vault host> true` from the offline kit).
 
 ### vpn
@@ -195,13 +198,32 @@ Copy one block per host. A check that did not run is not a pass.
 | Step 1: trust installed, second run UNCHANGED | |
 | Step 2: operator login, status login runs only the status script | |
 | Step 2: status login refused agent, X11, Unix-socket and TCP forwarding and a pty | |
+| Step 3: `rotate-deploy-key` sets the secret and the new key logs in | |
 | Step 4: CI deploy with the rotated key | |
 | Step 4: `--local` deploy with an operator certificate | |
 | Step 4: `logins` shows a certificate login and no static key | |
 | Step 5: keep set equals what `keys list` shows | |
 | Step 5: `static-refused` | |
 | Step 5: `expired` | |
+| Step 5, last: one more CI deploy and one `--local` deploy | |
 | Vault only: `auth reads` finds a known read; kit key logs in | |
+
+### vault (2026-12-09 unless noted)
+
+| Check | Result |
+| --- | --- |
+| Step 1: trust installed, second run UNCHANGED | PASS (2026-12-08): applied, then UNCHANGED |
+| Step 2: operator login, status login runs only the status script | PASS (2026-12-08): every `verify` step passed, including the sshd journal showing `ED25519-CERT` for the key it signed |
+| Step 2: status login refused agent, X11, Unix-socket and TCP forwarding and a pty | PASS (2026-12-08): the same `verify` run |
+| Step 3: `rotate-deploy-key` sets the secret and the new key logs in | PASS: new CI key `SHA256:364SwGekbBdtlilHiRXo6MMrboKBiH0KrBdOSb37tsc` |
+| Step 4: CI deploy with the rotated key | PASS: green twice, runs 48420704104 and 48425653778 |
+| Step 4: `--local` deploy with an operator certificate | PASS: `L vault deploy --local` (the `I` form found no inputs: it leaves `.env` unread), certificate serial 18295686502163881368 |
+| Step 4: `logins` shows a certificate login and no static key | PASS: `logins --serial 18295686502163881368 --minutes 2`. The default 10 minutes failed: `rotate-deploy-key`'s static login of the new CI key was inside it. `--since` (the deploy's printed start time) now excludes it |
+| Step 5: keep set equals what `keys list` shows | PASS: exactly the kit key (`SHA256:FnAsf/Pr14xs8FvLP969ehAvsdccLLRn7x7G6w9wTAQ`, the provisioning deploy key) and the new CI key; `keys retire` had nothing to remove |
+| Step 5: `static-refused` | PASS by fingerprint comparison: the tool as it was then was inconclusive (a gpg-agent offering about 15 keys made sshd stop at MaxAuthTries, `Too many authentication failures`), and 39 workstation fingerprints were compared with the host's `keys list` instead: neither authorized key was among them. The tool now makes that comparison itself |
+| Step 5: `expired` | PASS |
+| Step 5, last: one more CI deploy and one `--local` deploy | PENDING: the final `--local` deploy (the CI side is covered by the two green runs above) |
+| Vault only: `auth reads` finds a known read; kit key logs in | PENDING: plan step 6 |
 
 ## After the last host
 

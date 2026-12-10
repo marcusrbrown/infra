@@ -20,15 +20,19 @@ import {
   listKeys,
   main,
   parseApp,
+  parseAuthorizedKeysSources,
   parseKeep,
   parseKeysList,
   parseLogins,
   planCertLoginProof,
   planOperatorLogin,
   remoteScript,
+  renderAuthorizedKeysSourcesScript,
   renderKeysListScript,
+  renderKeysListWithSourcesScript,
   renderLoginsScript,
   renderRetireScript,
+  renderRetireWithSourcesScript,
   renderRotationBeginScript,
   renderRotationCheckScript,
   renderRotationCompleteScript,
@@ -799,6 +803,24 @@ function staticAccess(user = 'root'): SshAccess {
   }
 }
 
+/** The host's answer to the authorized-keys sources check: every listed file missing or empty, no command. */
+const CLEAN_SOURCES = {exitCode: 0, stdout: 'INFRA_AKSRC_DONE\n'}
+const isAuthSources = (argv: string[]): boolean => (argv.at(-1) ?? '').includes('INFRA_AKSRC_DONE')
+/** Answers the sources check, and everything else with `answers`. */
+const withSources =
+  (
+    answers: (argv: string[], stdin: string | undefined) => {exitCode: number; stdout?: string; stderr?: string},
+    sources: {exitCode: number; stdout?: string; stderr?: string} = CLEAN_SOURCES,
+  ) =>
+  (argv: string[], stdin: string | undefined) => {
+    if (!isAuthSources(argv)) return answers(argv, stdin)
+    // One script does both, as on the host: the sources part first, the body only when nothing is refused.
+    const refused = sources.exitCode !== 0 || /INFRA_AK(?:F_EXTRA|CMD|F_UNRESOLVED) /.test(sources.stdout ?? '')
+    if (refused) return {exitCode: sources.exitCode === 0 ? 3 : sources.exitCode, stdout: sources.stdout ?? ''}
+    const body = answers(argv, stdin)
+    return {exitCode: body.exitCode, stdout: `${sources.stdout ?? ''}${body.stdout ?? ''}`, stderr: body.stderr ?? ''}
+  }
+
 function harness(
   options: {
     mode?: 'certificate' | 'static'
@@ -946,13 +968,17 @@ describe('install-trust --static: a host that does not trust the current CA', ()
       for (const argv of await argvOf(host, {static: true})) {
         const at = argv.indexOf('-F')
         expect(argv.slice(at, at + 2)).toEqual(['-F', '/dev/null'])
-        // The pins still apply.
+        // The pins still apply, and no system-wide known_hosts adds hosts beside them.
+        expect(argv).toContain('GlobalKnownHostsFile=/dev/null')
         expect(argv).toContain('StrictHostKeyChecking=yes')
         expect(argv).toContain('UserKnownHostsFile=/repo/known_hosts')
       }
     }
     // Without --static the run is whatever the opener gave: nothing is added.
-    for (const argv of await argvOf(IP, {static: false})) expect(argv).not.toContain('-F')
+    for (const argv of await argvOf(IP, {static: false})) {
+      expect(argv).not.toContain('-F')
+      expect(argv).not.toContain('GlobalKnownHostsFile=/dev/null')
+    }
   })
 
   it('asks the opener for a forced static identity, and without --static does not', async () => {
@@ -1108,10 +1134,10 @@ describe('--keep', () => {
 
   it('keeps every fingerprint given as repeated or mixed options, and prints the full set before it changes anything', async () => {
     const h = harness({
-      answers: () => ({
+      answers: withSources(() => ({
         exitCode: 0,
         stdout: `INFRA_RETIRE_DROP SHA256:${'D'.repeat(43)}\nINFRA_RETIRE_BACKUP /root/.ssh/authorized_keys.retired-x\nINFRA_RETIRE_DONE\n`,
-      }),
+      })),
     })
     const argv = [
       'keys',
@@ -1128,7 +1154,7 @@ describe('--keep', () => {
       a,
     ]
     expect(await main(argv, h.deps, h.print)).toBe(true)
-    expect(h.calls[0]?.stdin).toBe(`${a}\n${b}\n${c}\n`)
+    expect(h.calls.at(-1)?.stdin).toBe(`${a}\n${b}\n${c}\n`)
     const listed = h.printed.findIndex(line => line.includes('Keep set'))
     expect(listed).toBeGreaterThanOrEqual(0)
     for (const fingerprint of [a, b, c]) expect(h.printed.slice(0, listed + 3).join('\n')).toContain(fingerprint)
@@ -1151,15 +1177,16 @@ describe('keys list and keys retire', () => {
   it('lists over the host access with one fixed script', async () => {
     const h = harness({
       mode: 'static',
-      answers: () => ({exitCode: 0, stdout: 'INFRA_KEY 256 SHA256:abc ci (ED25519)\nINFRA_KEYS_DONE\n'}),
+      answers: withSources(() => ({exitCode: 0, stdout: 'INFRA_KEY 256 SHA256:abc ci (ED25519)\nINFRA_KEYS_DONE\n'})),
     })
     expect(await listKeys('umami', 'h.example.test', h.deps, h.print)).toBe(true)
-    expect(h.calls[0]?.argv.at(-1)).toBe(remoteScript(renderKeysListScript()))
+    expect(h.calls).toHaveLength(1)
+    expect(h.calls[0]?.argv.at(-1)).toBe(remoteScript(renderKeysListWithSourcesScript('root', false)))
     expect(h.printed.join('\n')).toContain('SHA256:abc')
   })
 
   it('does not call a partial listing a listing', async () => {
-    const h = harness({answers: () => ({exitCode: 0, stdout: 'INFRA_KEY 256 SHA256:abc ci (ED25519)\n'})})
+    const h = harness({answers: withSources(() => ({exitCode: 0, stdout: 'INFRA_KEY 256 SHA256:abc ci (ED25519)\n'}))})
     expect(await listKeys('umami', 'h.example.test', h.deps, h.print)).toBe(false)
   })
 
@@ -1175,21 +1202,339 @@ describe('keys list and keys retire', () => {
   it('retire sends the keep list on stdin and the fixed script as the command', async () => {
     const keep = [`SHA256:${'A'.repeat(43)}`, `SHA256:${'B'.repeat(43)}`]
     const h = harness({
-      answers: () => ({
+      answers: withSources(() => ({
         exitCode: 0,
         stdout: `INFRA_RETIRE_DROP SHA256:${'C'.repeat(43)}\nINFRA_RETIRE_BACKUP /root/.ssh/authorized_keys.retired-x\nINFRA_RETIRE_DONE\n`,
-      }),
+      })),
     })
     expect(await retireKeys('umami', 'h.example.test', keep, h.deps, h.print)).toBe(true)
-    expect(h.calls[0]?.stdin).toBe(`${keep.join('\n')}\n`)
-    expect(h.calls[0]?.argv.at(-1)).toBe(remoteScript(renderRetireScript()))
+    expect(h.calls.at(-1)?.stdin).toBe(`${keep.join('\n')}\n`)
+    expect(h.calls).toHaveLength(1)
+    expect(h.calls[0]?.argv.at(-1)).toBe(remoteScript(renderRetireWithSourcesScript('root', false)))
     expect(h.printed.join('\n')).toContain('removed')
   })
 
   it('retire reports a refusal and does not claim success', async () => {
-    const h = harness({answers: () => ({exitCode: 1, stdout: `INFRA_RETIRE_KEEP_MISSING SHA256:${'A'.repeat(43)}\n`})})
+    const h = harness({
+      answers: withSources(() => ({exitCode: 1, stdout: `INFRA_RETIRE_KEEP_MISSING SHA256:${'A'.repeat(43)}\n`})),
+    })
     expect(await retireKeys('umami', 'h.example.test', [`SHA256:${'A'.repeat(43)}`], h.deps, h.print)).toBe(false)
     expect(h.printed.join('\n')).toContain('Nothing was changed')
+  })
+})
+
+describe('the other places the host reads authorized keys from', () => {
+  const login = 'root'
+  /** A host in a sandbox: a fake sshd printing the effective config, a fake getent, and real files. */
+  const host = (options: {config: string; sshdExit?: number; files?: Record<string, string>}) => {
+    const home = join(sandbox, 'home')
+    const bin = join(sandbox, 'bin')
+    mkdirSync(join(home, '.ssh'), {recursive: true})
+    mkdirSync(bin, {recursive: true})
+    writeFileSync(join(bin, 'getent'), `#!/bin/sh\necho 'root:x:0:0::${home}:/bin/sh'\n`, {mode: 0o755})
+    writeFileSync(
+      join(bin, 'sshd'),
+      `#!/bin/sh\ncat <<'EOF'\n${options.config}\nEOF\nexit ${options.sshdExit ?? 0}\n`,
+      {mode: 0o755},
+    )
+    for (const [name, text] of Object.entries(options.files ?? {})) {
+      const path = name.startsWith('/') ? name : join(home, name)
+      mkdirSync(join(path, '..'), {recursive: true})
+      writeFileSync(path, text)
+    }
+    return {home, env: {PATH: `${bin}:/usr/bin:/bin`, HOME: home}}
+  }
+  const run = async (options: Parameters<typeof host>[0]) => {
+    const {env, home} = host(options)
+    const answer = await spawn(['sh', '-c', renderAuthorizedKeysSourcesScript(login)], '', env)
+    return {...answer, home, parsed: parseAuthorizedKeysSources(answer)}
+  }
+  const DEFAULT = 'authorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2\nauthorizedkeyscommand none'
+
+  it('is read-only: it asks sshd for the effective config and reads file sizes', () => {
+    const script = renderAuthorizedKeysSourcesScript(login)
+    expect(script).toContain('sshd')
+    expect(script).toContain('-T')
+    expect(script).toContain('user=root')
+    expect(script).toContain('-C "user=$user,host=localhost,addr=127.0.0.1"')
+    expect(script).not.toMatch(/\b(rm|mv|cp|tee|chmod|systemctl)\b/)
+    expect(script).not.toMatch(/>\s*[^&\s/]/)
+  })
+
+  it('refuses a login that is not a plain account name', () => {
+    for (const bad of ['', 'a b', 'x;id', '$(id)', '-oX', 'a'.repeat(40)]) {
+      expect(() => renderAuthorizedKeysSourcesScript(bad)).toThrow('login')
+    }
+  })
+
+  it('finds nothing on the default configuration with only authorized_keys', async () => {
+    const result = await run({config: DEFAULT, files: {'.ssh/authorized_keys': 'ssh-ed25519 AAAA x\n'}})
+    expect(result.exitCode).toBe(0)
+    expect(result.parsed).toEqual({extra: [], commands: [], unexpected: []})
+  })
+
+  it('names a non-empty authorized_keys2', async () => {
+    const result = await run({config: DEFAULT, files: {'.ssh/authorized_keys2': 'ssh-ed25519 AAAA old\n'}})
+    expect(result.parsed?.extra).toEqual([join(result.home, '.ssh/authorized_keys2')])
+  })
+
+  it('does not mind a missing or an empty one', async () => {
+    expect((await run({config: DEFAULT})).parsed?.extra).toEqual([])
+    expect((await run({config: DEFAULT, files: {'.ssh/authorized_keys2': ''}})).parsed?.extra).toEqual([])
+  })
+
+  describe('the AuthorizedKeysFile line must be one of exactly two values', () => {
+    const cmdNone = 'authorizedkeyscommand none'
+
+    it("accepts sshd's default, `.ssh/authorized_keys .ssh/authorized_keys2`, and checks the second file", async () => {
+      const result = await run({config: `authorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2\n${cmdNone}`})
+      expect(result.parsed).toEqual({extra: [], commands: [], unexpected: []})
+    })
+
+    it('accepts the single value `.ssh/authorized_keys`: it reads strictly less than the default', async () => {
+      const result = await run({
+        config: `authorizedkeysfile .ssh/authorized_keys\n${cmdNone}`,
+        // A file sshd is told not to read does not matter, whatever it holds.
+        files: {'.ssh/authorized_keys2': 'ssh-ed25519 AAAA ignored\n'},
+      })
+      expect(result.parsed).toEqual({extra: [], commands: [], unexpected: []})
+    })
+
+    it('does not mind whitespace around and between the two default values', async () => {
+      const result = await run({
+        config: `authorizedkeysfile   .ssh/authorized_keys \t .ssh/authorized_keys2  \n${cmdNone}`,
+      })
+      expect(result.parsed).toEqual({extra: [], commands: [], unexpected: []})
+    })
+
+    it.each([
+      ['a path with a space (sshd prints it without its quotes)', '.ssh/team keys'],
+      ['a path with a space, after the default file', '.ssh/authorized_keys team keys'],
+      ['an unexpected path', '/etc/ssh/keys/%u'],
+      ['an extra third file', '.ssh/authorized_keys .ssh/authorized_keys2 .ssh/extra'],
+      ['the default in %h form', '%h/.ssh/authorized_keys'],
+      ['a different order', '.ssh/authorized_keys2 .ssh/authorized_keys'],
+      ['only the second file', '.ssh/authorized_keys2'],
+      ['none', 'none'],
+      ['a token it does not expand', '/keys/%U'],
+    ])('names %s and refuses', async (_name, value) => {
+      const result = await run({config: `authorizedkeysfile ${value}\n${cmdNone}`})
+      expect(result.parsed?.unexpected).toEqual([value])
+      expect(result.parsed?.extra).toEqual([])
+    })
+
+    it('still names a non-empty authorized_keys2 when the default line is in force', async () => {
+      const result = await run({
+        config: `authorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2\n${cmdNone}`,
+        files: {'.ssh/authorized_keys2': 'ssh-ed25519 AAAA old\n'},
+      })
+      expect(result.parsed?.extra).toEqual([join(result.home, '.ssh/authorized_keys2')])
+    })
+  })
+
+  it('names an AuthorizedKeysCommand', async () => {
+    const result = await run({
+      config: 'authorizedkeysfile .ssh/authorized_keys\nauthorizedkeyscommand /usr/local/bin/fetch-keys %u',
+    })
+    expect(result.parsed?.commands).toEqual(['/usr/local/bin/fetch-keys %u'])
+  })
+
+  it('is not a clean answer when sshd cannot print its config, or prints none of the two lines', async () => {
+    expect((await run({config: DEFAULT, sshdExit: 1})).parsed).toBeUndefined()
+    expect((await run({config: 'port 22'})).parsed).toBeUndefined()
+  })
+
+  it('parses only a complete answer', () => {
+    expect(parseAuthorizedKeysSources({exitCode: 0, stdout: 'INFRA_AKF_EXTRA /x\n'})).toBeUndefined()
+    expect(parseAuthorizedKeysSources({exitCode: 1, stdout: 'INFRA_AKSRC_DONE\n'})).toBeUndefined()
+    expect(parseAuthorizedKeysSources({exitCode: 0, stdout: 'INFRA_AKF_EXTRA /x\nINFRA_AKSRC_DONE\n'})).toEqual({
+      extra: ['/x'],
+      commands: [],
+      unexpected: [],
+    })
+  })
+
+  describe('one script, one connection', () => {
+    const FP = (letter: string): string => `SHA256:${letter.repeat(43)}`
+    /** The host's HOME is the sandbox, as in the key-script tests above, with a fake sshd and getent in front. */
+    const hostHere = (config: string, sshdExit = 0) => {
+      const bin = join(sandbox, 'fakebin')
+      mkdirSync(bin, {recursive: true})
+      writeFileSync(join(bin, 'getent'), `#!/bin/sh\necho 'root:x:0:0::${sandbox}:/bin/sh'\n`, {mode: 0o755})
+      writeFileSync(join(bin, 'sshd'), `#!/bin/sh\ncat <<'EOF'\n${config}\nEOF\nexit ${sshdExit}\n`, {mode: 0o755})
+      return bin
+    }
+    const runCombined = async (script: string, bin: string, stdin = '') => {
+      const {bin: stub} = stubBin()
+      return spawn(['sh', '-c', remoteScript(script)], stdin, {
+        HOME: sandbox,
+        TMPDIR: sandbox,
+        PATH: `${bin}:${stub}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+      })
+    }
+    const CLEAN = 'authorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2\nauthorizedkeyscommand none'
+
+    it('lists the keys in the same answer as the sources, when nothing else feeds sshd', async () => {
+      const ci = await makeKey('ci')
+      authorizedKeys(`${ci.line}\n`)
+      const result = await runCombined(renderKeysListWithSourcesScript('root', false), hostHere(CLEAN))
+      expect(result.exitCode).toBe(0)
+      expect(parseKeysList(result)?.keys.join('\n')).toContain(ci.fingerprint)
+      expect(parseAuthorizedKeysSources(result, {partOfLonger: true})).toEqual({
+        extra: [],
+        commands: [],
+        unexpected: [],
+      })
+    })
+
+    it('stops before listing when a second file feeds sshd: exit 3, the sources named, no key line', async () => {
+      const ci = await makeKey('ci')
+      authorizedKeys(`${ci.line}\n`)
+      writeFileSync(join(sandbox, '.ssh', 'authorized_keys2'), 'ssh-ed25519 AAAA old\n')
+      const result = await runCombined(renderKeysListWithSourcesScript('root', false), hostHere(CLEAN))
+      expect(result.exitCode).toBe(3)
+      expect(result.stdout).toContain(`INFRA_AKF_EXTRA ${join(sandbox, '.ssh', 'authorized_keys2')}`)
+      expect(result.stdout).not.toContain('INFRA_KEY ')
+      expect(parseAuthorizedKeysSources(result, {partOfLonger: true})?.extra).toHaveLength(1)
+    })
+
+    it('stops before retiring when an AuthorizedKeysCommand is set: authorized_keys is untouched', async () => {
+      const [ci, old] = [await makeKey('ci'), await makeKey('old')]
+      const original = `${ci.line}\n${old.line}\n`
+      const path = authorizedKeys(original)
+      const result = await runCombined(
+        renderRetireWithSourcesScript('root', false),
+        hostHere('authorizedkeysfile .ssh/authorized_keys\nauthorizedkeyscommand /usr/bin/fetch %u'),
+        `${ci.fingerprint}\n`,
+      )
+      expect(result.exitCode).toBe(3)
+      expect(result.stdout).toContain('INFRA_AKCMD /usr/bin/fetch %u')
+      expect(result.stdout).not.toContain('INFRA_RETIRE')
+      expect(readFileSync(path, 'utf8')).toBe(original)
+    })
+
+    it('retires, in the same connection, when the sources are clean', async () => {
+      const [ci, old] = [await makeKey('ci'), await makeKey('old')]
+      authorizedKeys(`${ci.line}\n${old.line}\n`)
+      const result = await runCombined(
+        renderRetireWithSourcesScript('root', false),
+        hostHere(CLEAN),
+        `${ci.fingerprint}\n`,
+      )
+      const outcome = interpretRetire(result)
+      expect(outcome.ok && outcome.dropped).toEqual([old.fingerprint])
+      expect(readFileSync(join(sandbox, '.ssh', 'authorized_keys'), 'utf8')).toBe(`${ci.line}\n`)
+    })
+
+    it.each([
+      ['a path with a space', 'authorizedkeysfile .ssh/team keys\nauthorizedkeyscommand none'],
+      ['an unexpected path', 'authorizedkeysfile /etc/ssh/keys/%u\nauthorizedkeyscommand none'],
+    ])('refuses %s before listing or retiring', async (_name, config) => {
+      const [ci, old] = [await makeKey('ci'), await makeKey('old')]
+      const original = `${ci.line}\n${old.line}\n`
+      const path = authorizedKeys(original)
+      const listed = await runCombined(renderKeysListWithSourcesScript('root', false), hostHere(config))
+      expect(listed.exitCode).toBe(3)
+      expect(listed.stdout).toContain('INFRA_AKF_UNEXPECTED ')
+      expect(listed.stdout).not.toContain('INFRA_KEY ')
+      const retired = await runCombined(
+        renderRetireWithSourcesScript('root', false),
+        hostHere(config),
+        `${ci.fingerprint}\n`,
+      )
+      expect(retired.exitCode).toBe(3)
+      expect(retired.stdout).not.toContain('INFRA_RETIRE')
+      expect(readFileSync(path, 'utf8')).toBe(original)
+    })
+
+    it('does not run the body when sshd cannot print its config', async () => {
+      authorizedKeys(`${(await makeKey('ci')).line}\n`)
+      const result = await runCombined(renderKeysListWithSourcesScript('root', false), hostHere(CLEAN, 1))
+      expect(result.exitCode).not.toBe(0)
+      expect(result.stdout).toContain('INFRA_AKSRC_NO_SSHD')
+      expect(result.stdout).not.toContain('INFRA_KEY ')
+    })
+
+    it("puts sudo on the sshd call alone: the keys are the login user's own", () => {
+      const script = renderKeysListWithSourcesScript('ubuntu', true)
+      expect(script.match(/sudo -n/g)).toHaveLength(1)
+      expect(script).toContain('sudo -n "$sshd" -T')
+      expect(renderKeysListWithSourcesScript('ubuntu', false)).not.toContain('sudo')
+    })
+
+    it('counts the connections of the whole step-5 sequence', async () => {
+      // keys list, keys retire, keys list, static-refused (its listing and its attempt), then expired (a valid login and a
+      // refused one, minutes later, after the workstation keys are deleted).
+      const connections = async (
+        run: (h: ReturnType<typeof harness>) => Promise<unknown>,
+        answers: Parameters<typeof harness>[0],
+      ) => {
+        const h = harness(answers)
+        await run(h)
+        return h.calls.filter(call => call.argv[0] === 'ssh' && !call.argv.includes('-G')).length
+      }
+      const list = await connections(h => listKeys('umami', 'h.example.test', h.deps, h.print), {
+        answers: withSources(() => ({exitCode: 0, stdout: `INFRA_KEYS_DONE\n`})),
+      })
+      const retire = await connections(h => retireKeys('umami', 'h.example.test', [FP('A')], h.deps, h.print), {
+        answers: withSources(() => ({exitCode: 0, stdout: 'INFRA_RETIRE_BACKUP /b\nINFRA_RETIRE_DONE\n'})),
+      })
+      expect([list, retire]).toEqual([1, 1])
+    })
+  })
+
+  describe('keys list, keys retire and static-refused refuse', () => {
+    const FPA = `SHA256:${'A'.repeat(43)}`
+    const listed = `INFRA_KEY 256 ${FPA} ci (ED25519)\nINFRA_KEYS_DONE\n`
+    const refusals = [
+      [
+        'a non-empty extra file',
+        {exitCode: 0, stdout: 'INFRA_AKF_EXTRA /root/.ssh/authorized_keys2\nINFRA_AKSRC_DONE\n'},
+        '/root/.ssh/authorized_keys2',
+      ],
+      [
+        'an AuthorizedKeysCommand',
+        {exitCode: 0, stdout: 'INFRA_AKCMD /usr/bin/fetch %u\nINFRA_AKSRC_DONE\n'},
+        'AuthorizedKeysCommand',
+      ],
+      [
+        'an AuthorizedKeysFile value that is not the default',
+        {exitCode: 0, stdout: 'INFRA_AKF_UNEXPECTED .ssh/team keys\nINFRA_AKSRC_DONE\n'},
+        '.ssh/team keys',
+      ],
+      ['an inconclusive answer', {exitCode: 1, stdout: 'INFRA_AKSRC_NO_SSHD\n'}, 'could not'],
+    ] as const
+
+    it.each(refusals)('keys list refuses on %s, and lists nothing', async (_name, sources, text) => {
+      const h = harness({answers: withSources(() => ({exitCode: 0, stdout: listed}), sources)})
+      expect(await listKeys('umami', 'h.example.test', h.deps, h.print)).toBe(false)
+      expect(h.printed.join('\n')).toContain(text)
+      expect(h.calls).toHaveLength(1)
+      expect(h.printed.join('\n')).not.toContain('INFRA_KEY')
+    })
+
+    it.each(refusals)(
+      'keys retire refuses on %s, and never reaches the retire script',
+      async (_name, sources, text) => {
+        const h = harness({answers: withSources(() => ({exitCode: 0, stdout: 'INFRA_RETIRE_DONE\n'}), sources)})
+        expect(await retireKeys('umami', 'h.example.test', [FPA], h.deps, h.print)).toBe(false)
+        expect(h.printed.join('\n')).toContain(text)
+        expect(h.calls).toHaveLength(1)
+        expect(h.printed.join('\n')).not.toContain('removed')
+      },
+    )
+
+    it('keys list reads the sources and the keys in ONE connection, as the login user, with sudo only for sshd on the VPN box', async () => {
+      const h = harness({user: 'ubuntu', answers: withSources(() => ({exitCode: 0, stdout: listed}))})
+      expect(await listKeys('vpn', '203.0.113.9', h.deps, h.print)).toBe(true)
+      expect(h.calls).toHaveLength(1)
+      const remote = h.calls[0]?.argv.at(-1) ?? ''
+      // The whole script runs as the login, so $HOME is the login's; only the sshd call is privileged.
+      expect(remote).toStartWith("sh -c '")
+      expect(remote).toContain('user=ubuntu')
+      expect(remote).toContain('sudo -n')
+      expect(remote.match(/sudo -n/g)).toHaveLength(1)
+    })
   })
 })
 
@@ -1854,6 +2199,27 @@ describe('the logins script and parser', () => {
     expect(() => renderLoginsScript(100_000)).toThrow('minutes')
   })
 
+  it('reads the journal from an absolute time, in UTC, when given one: a login before it is never in the window', () => {
+    const script = renderLoginsScript({since: '2026-12-09T17:04:05Z'})
+    expect(script).toContain('--since "2026-12-09 17:04:05 UTC"')
+    expect(script).not.toMatch(/-\d+ min/)
+    expect(script).not.toMatch(/\b(rm|mv|cp|tee|chmod|systemctl)\b/)
+  })
+
+  it.each([
+    '2026-12-09T17:04:05',
+    '2026-12-09 17:04:05 UTC',
+    '2026-12-09T17:04Z',
+    '2026-13-09T17:04:05Z',
+    '2026-12-32T17:04:05Z',
+    '2026-12-09T25:04:05Z',
+    '2026-12-09T17:04:05Z"; reboot; "',
+    '$(id)',
+    '',
+  ])('refuses a --since that is not an exact UTC timestamp: %p', since => {
+    expect(() => renderLoginsScript({since})).toThrow('--since')
+  })
+
   it('parses accepted logins into key type, fingerprint, id and serial, and ignores everything else', () => {
     const parsed = parseLogins({
       exitCode: 0,
@@ -1958,6 +2324,183 @@ describe('logins: proof that a deploy authenticated with a certificate', () => {
     await expect(main([...base, '--serial', SERIAL, '--minutes', 'x'], h.deps, h.print)).rejects.toThrow('--minutes')
   })
 
+  describe("--after-cursor: the host's own journal position, which a skewed clock cannot move", () => {
+    const CURSOR = 's=0a1b2c;i=1f4;b=9e8d7c;m=3c2b1a;t=5f3e;x=77aa'
+    const remoteOf = (h: ReturnType<typeof harness>) => h.calls.map(call => call.argv.at(-1) ?? '').join('\n')
+
+    it('renders journalctl --after-cursor, and no time at all', () => {
+      const script = renderLoginsScript({afterCursor: CURSOR})
+      expect(script).toContain(`--after-cursor "${CURSOR}"`)
+      expect(script).not.toContain('--since')
+      expect(script).not.toMatch(/\b(rm|mv|cp|tee|chmod|systemctl)\b/)
+    })
+
+    it.each(['', 'x', 's=1;"; reboot; "', '$(id)', 's=1;i=2\nrm', 'a'.repeat(400)])(
+      "refuses a cursor a shell would read or that is not systemd's: %p",
+      cursor => {
+        expect(() => renderLoginsScript({afterCursor: cursor})).toThrow('--after-cursor')
+      },
+    )
+
+    it('asks the host for the journal after the cursor and says so', async () => {
+      const h = harness({answers: answer(own, deploy)})
+      expect(await checkLogins('umami', 'h.example.test', {afterCursor: CURSOR}, SERIAL, h.deps, h.print)).toBe(true)
+      expect(remoteOf(h)).toContain(`--after-cursor "${CURSOR}"`)
+      expect(h.printed.join('\n')).toContain('after the journal cursor')
+    })
+
+    it('still fails when a static key logged in after the cursor', async () => {
+      const h = harness({answers: answer(own, deploy, staticLogin)})
+      expect(await checkLogins('umami', 'h.example.test', {afterCursor: CURSOR}, SERIAL, h.deps, h.print)).toBe(false)
+      expect(h.printed.join('\n')).toContain('static key')
+    })
+
+    it("regression: a workstation clock behind the host's no longer hides a static login next to the start", async () => {
+      // The host's journal, in the host's own order and time. The host runs 2 seconds AHEAD of the workstation.
+      const journal = [
+        {at: '2026-12-09T17:04:04Z', line: own}, // the deploy's reading login: the cursor names the position after it
+        {at: '2026-12-09T17:04:08Z', line: staticLogin}, // a static login just after the start
+        {at: '2026-12-09T17:04:09Z', line: deploy}, // the deploy's certificate login
+      ]
+      // The host answers for the window the command names: by its own time for `--since`, by position for a cursor.
+      const hostAnswer = (argv: string[]) => {
+        const remote = argv.at(-1) ?? ''
+        const since = /--since "(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) UTC"/.exec(remote)
+        const seen = remote.includes('--after-cursor')
+          ? journal.slice(1)
+          : journal.filter(entry => since !== null && Date.parse(entry.at) >= Date.parse(`${since[1]}T${since[2]}Z`))
+        return {
+          exitCode: 0,
+          stdout: `${seen.map(entry => `INFRA_LOGIN ${entry.line}`).join('\n')}\nINFRA_LOGINS_DONE\n`,
+        }
+      }
+      // The workstation read 17:04:07 as the start (the host's clock said 17:04:09 then): the static login of 17:04:08 is
+      // before it on the host's clock, so the old rule's window drops it and the check passes.
+      const oldRule = harness({answers: hostAnswer})
+      expect(
+        await checkLogins(
+          'umami',
+          'h.example.test',
+          {since: '2026-12-09T17:04:09Z'},
+          SERIAL,
+          oldRule.deps,
+          oldRule.print,
+        ),
+      ).toBe(true)
+      // The host's own position puts the static login after the start, and the check fails.
+      const cursor = harness({answers: hostAnswer})
+      expect(
+        await checkLogins('umami', 'h.example.test', {afterCursor: CURSOR}, SERIAL, cursor.deps, cursor.print),
+      ).toBe(false)
+      expect(cursor.printed.join('\n')).toContain('static key')
+    })
+
+    it('a preflight login that reaches the journal after the cursor does not prove the deploy connected', async () => {
+      // The preflight signed its own certificate (serial 111), so its delayed 'Accepted' line has a serial the deploy does
+      // not carry. The deploy (serial 222) never connected: the journal after the cursor holds only the preflight's line.
+      const preflight = login('111', `SHA256:${'P'.repeat(43)}`)
+      const h = harness({answers: answer(own, preflight)})
+      expect(await checkLogins('umami', 'h.example.test', {afterCursor: CURSOR}, '222', h.deps, h.print)).toBe(false)
+      const text = h.printed.join('\n')
+      expect(text).toContain('FAIL no login of the certificate with serial 222')
+      expect(text).toContain('111')
+      // Checked against the preflight's own serial the same journal would pass: the old shared-serial flow could not tell.
+      const old = harness({answers: answer(own, preflight)})
+      expect(await checkLogins('umami', 'h.example.test', {afterCursor: CURSOR}, '111', old.deps, old.print)).toBe(true)
+    })
+
+    it('is reached as `logins --serial N --after-cursor C`, and refuses combining it with --since or --minutes', async () => {
+      const h = harness({answers: answer(own, deploy)})
+      const base = ['logins', '--app', 'umami', '--host', 'h.example.test', '--serial', SERIAL]
+      expect(await main([...base, '--after-cursor', CURSOR], h.deps, h.print)).toBe(true)
+      expect(remoteOf(h)).toContain(`--after-cursor "${CURSOR}"`)
+      await expect(
+        main([...base, '--after-cursor', CURSOR, '--since', '2026-12-09T17:04:05Z'], h.deps, h.print),
+      ).rejects.toThrow('one window')
+      await expect(main([...base, '--after-cursor', CURSOR, '--minutes', '5'], h.deps, h.print)).rejects.toThrow(
+        'one window',
+      )
+      await expect(main([...base, '--after-cursor', 'bad cursor'], h.deps, h.print)).rejects.toThrow('--after-cursor')
+    })
+
+    it('--plan shows the cursor window and runs nothing', async () => {
+      const h = harness()
+      const base = [
+        'logins',
+        '--app',
+        'umami',
+        '--host',
+        'h.example.test',
+        '--serial',
+        SERIAL,
+        '--after-cursor',
+        CURSOR,
+      ]
+      expect(await main([...base, '--plan'], h.deps, h.print)).toBe(true)
+      expect(h.calls).toHaveLength(0)
+      expect(h.printed.join('\n')).toContain('--after-cursor')
+    })
+  })
+
+  describe('--since: the time the deploy started', () => {
+    const SINCE = '2026-12-09T17:04:05Z'
+    const remoteOf = (h: ReturnType<typeof harness>) => h.calls.map(call => call.argv.at(-1) ?? '').join('\n')
+
+    it('asks the host for the journal from that time, and says so', async () => {
+      const h = harness({answers: answer(own, deploy)})
+      expect(await checkLogins('umami', 'h.example.test', {since: SINCE}, SERIAL, h.deps, h.print)).toBe(true)
+      expect(remoteOf(h)).toContain('--since "2026-12-09 17:04:05 UTC"')
+      expect(remoteOf(h)).not.toMatch(/-\d+ min/)
+      expect(h.printed.join('\n')).toContain(`since ${SINCE}`)
+    })
+
+    it('still fails when a static key logged in after the deploy started (the host answers for that window only)', async () => {
+      const h = harness({answers: answer(own, deploy, staticLogin)})
+      expect(await checkLogins('umami', 'h.example.test', {since: SINCE}, SERIAL, h.deps, h.print)).toBe(false)
+      expect(h.printed.join('\n')).toContain('static key')
+    })
+
+    it('does not see the static login of a rotation that finished before the deploy started', async () => {
+      // The host's journal, cut at the window's start: the answer is a function of the requested window.
+      const journal = [
+        {at: '2026-12-09T16:58:00Z', line: staticLogin},
+        {at: '2026-12-09T17:04:30Z', line: deploy},
+      ]
+      const h = harness({
+        answers: argv => {
+          const since = /--since "(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) UTC"/.exec(argv.at(-1) ?? '')
+          const from = since === null ? 0 : Date.parse(`${since[1]}T${since[2]}Z`)
+          const seen = journal.filter(entry => Date.parse(entry.at) >= from).map(entry => entry.line)
+          return {
+            exitCode: 0,
+            stdout: `${[own, ...seen].map(line => `INFRA_LOGIN ${line}`).join('\n')}\nINFRA_LOGINS_DONE\n`,
+          }
+        },
+      })
+      expect(await checkLogins('umami', 'h.example.test', {since: SINCE}, SERIAL, h.deps, h.print)).toBe(true)
+      // Without it (the old ten-minute window) the same rotation's static login is in the window and fails the check.
+      const old = harness({answers: answer(own, staticLogin, deploy)})
+      expect(await run(old)).toBe(false)
+    })
+
+    it('is reached as `logins --serial N --since T`, refuses --minutes beside it, and bad values', async () => {
+      const h = harness({answers: answer(own, deploy)})
+      const base = ['logins', '--app', 'umami', '--host', 'h.example.test', '--serial', SERIAL]
+      expect(await main([...base, '--since', SINCE], h.deps, h.print)).toBe(true)
+      expect(remoteOf(h)).toContain('--since "2026-12-09 17:04:05 UTC"')
+      await expect(main([...base, '--since', SINCE, '--minutes', '5'], h.deps, h.print)).rejects.toThrow('--minutes')
+      await expect(main([...base, '--since', 'yesterday'], h.deps, h.print)).rejects.toThrow('--since')
+    })
+
+    it('--plan shows the since window and runs nothing', async () => {
+      const h = harness()
+      const base = ['logins', '--app', 'umami', '--host', 'h.example.test', '--serial', SERIAL, '--since', SINCE]
+      expect(await main([...base, '--plan'], h.deps, h.print)).toBe(true)
+      expect(h.calls).toHaveLength(0)
+      expect(h.printed.join('\n')).toContain('--since "2026-12-09 17:04:05 UTC"')
+    })
+  })
+
   it('works through the real argument path', async () => {
     const h = harness({answers: answer(deploy)})
     expect(
@@ -1967,57 +2510,433 @@ describe('logins: proof that a deploy authenticated with a certificate', () => {
 })
 
 describe('static-refused', () => {
-  const run = async (answer: {exitCode: number; stderr?: string; stdout?: string}) => {
-    const h = harness({answers: () => answer})
-    const passed = await checkStaticRefused('umami', 'h.example.test', h.deps, h.print)
-    return {h, passed}
-  }
+  const FP = (letter: string): string => `SHA256:${letter.repeat(43)}`
+  const AGENT = '/tmp/ws-agent.sock'
+  const PRIVATE_MARKER = 'PRIVATE-KEY-BYTES-MUST-NOT-APPEAR'
 
-  it('passes only when the host answers Permission denied (publickey)', async () => {
-    expect((await run({exitCode: 255, stderr: 'root@h: Permission denied (publickey).'})).passed).toBe(true)
+  /** What the host's authorized_keys holds, as `keys list` prints it. */
+  const listing = (...fingerprints: string[]): {exitCode: number; stdout: string} => ({
+    exitCode: 0,
+    stdout: `${fingerprints.map(fp => `INFRA_KEY 256 ${fp} comment (ED25519)`).join('\n')}${fingerprints.length > 0 ? '\n' : ''}INFRA_KEYS_DONE\n`,
   })
+  const isListing = (argv: string[]): boolean => (argv.at(-1) ?? '').includes('INFRA_KEYS_DONE')
+  const isAttempt = (argv: string[]): boolean => argv[0] === 'ssh' && argv.at(-1) === 'true'
+  const agentLines = (...fingerprints: string[]): string =>
+    `${fingerprints.map(fp => `256 ${fp} agent-key (ED25519)`).join('\n')}\n`
 
-  it('fails when a workstation key still logs in', async () => {
-    expect((await run({exitCode: 0, stdout: ''})).passed).toBe(false)
-  })
-
-  it('fails as inconclusive when the host was not reached', async () => {
-    const {passed, h} = await run({exitCode: 255, stderr: 'ssh: connect to host h port 22: Operation timed out'})
-    expect(passed).toBe(false)
-    expect(h.printed.join('\n')).toContain('inconclusive')
-  })
-
-  it('hands the workstation agent to the runner, and says what is offered', async () => {
-    const h = harness({answers: () => ({exitCode: 255, stderr: 'Permission denied (publickey).'})})
+  /** A workstation: an agent holding `agent` keys, ssh -G naming `identityFiles`, and a real HOME in the sandbox. */
+  const workstation = (options: {
+    agent?: string[] | 'unreachable' | 'none'
+    /** The agent's raw answer, for the cases the fixtures above do not cover. */
+    agentRaw?: {exitCode: number; stdout?: string; stderr?: string}
+    sources?: {exitCode: number; stdout?: string; stderr?: string}
+    identityFiles?: string[]
+    identityAgent?: string
+    host?: ReturnType<typeof listing>
+    attempt?: {exitCode: number; stderr?: string; stdout?: string}
+    keygen?: (argv: string[]) => {exitCode: number; stdout?: string; stderr?: string} | undefined
+    env?: Record<string, string>
+  }) => {
+    const sshAddSockets: (string | undefined)[] = []
+    const h = harness({
+      answers: (argv, _stdin) => {
+        if (argv[0] === 'ssh' && argv.includes('-G')) {
+          const lines = [
+            ...(options.identityFiles ?? []).map(file => `identityfile ${file}`),
+            ...(options.identityAgent === undefined ? [] : [`identityagent ${options.identityAgent}`]),
+          ]
+          return {exitCode: 0, stdout: `${lines.join('\n')}\n`}
+        }
+        if (argv[0] === 'ssh-add') {
+          return {exitCode: 99, stderr: 'ssh-add must be reached through its seam'}
+        }
+        // One script reads the host's key sources and its authorized_keys: the sources first, the listing only if clean.
+        if (isListing(argv)) {
+          const asked = withSources(() => options.host ?? listing(), options.sources ?? CLEAN_SOURCES)
+          return asked(argv, undefined)
+        }
+        if (isAttempt(argv)) return options.attempt ?? {exitCode: 255, stderr: 'root@h: Permission denied (publickey).'}
+        return {exitCode: 0}
+      },
+    })
+    const baseExec = h.deps.exec
+    if (baseExec === undefined) throw new Error('the harness has an exec')
+    h.deps.exec = async (argv, request) => {
+      if (argv[0] === 'ssh-add') {
+        h.calls.push({argv, stdin: request.stdin, env: request.env, timeoutMs: request.timeoutMs})
+        sshAddSockets.push(request.env.SSH_AUTH_SOCK)
+        const agent = options.agent ?? 'none'
+        if (options.agentRaw !== undefined) {
+          return {
+            exitCode: options.agentRaw.exitCode,
+            stdout: options.agentRaw.stdout ?? '',
+            stderr: options.agentRaw.stderr ?? '',
+          }
+        }
+        if (agent === 'unreachable')
+          return {exitCode: 2, stdout: '', stderr: 'Could not open a connection to your authentication agent.'}
+        if (agent === 'none' || agent.length === 0)
+          return {exitCode: 1, stdout: 'The agent has no identities.\n', stderr: ''}
+        return {exitCode: 0, stdout: agentLines(...agent), stderr: ''}
+      }
+      if (argv[0] === 'ssh-keygen' && options.keygen !== undefined) {
+        const replaced = options.keygen(argv)
+        if (replaced !== undefined) {
+          h.calls.push({argv, stdin: request.stdin, env: request.env, timeoutMs: request.timeoutMs})
+          return {exitCode: replaced.exitCode, stdout: replaced.stdout ?? '', stderr: replaced.stderr ?? ''}
+        }
+      }
+      return baseExec(argv, request)
+    }
     h.deps.env = {
       PATH: '/usr/bin:/bin',
-      HOME: '/home/op',
-      SSH_AUTH_SOCK: '/tmp/ws-agent.sock',
-      UMAMI_SSH_KEY: 'secret-bytes',
+      HOME: sandbox,
+      ...(options.agent === undefined || options.agent === 'none' ? {} : {SSH_AUTH_SOCK: AGENT}),
+      ...options.env,
     }
-    expect(await checkStaticRefused('umami', 'h.example.test', h.deps, h.print)).toBe(true)
-    expect(h.calls[0]?.env).toEqual({PATH: '/usr/bin:/bin', HOME: '/home/op', SSH_AUTH_SOCK: '/tmp/ws-agent.sock'})
+    return {h, sshAddSockets}
+  }
+
+  /** Real keys under the sandbox's ~/.ssh, as `ssh-keygen` made them. */
+  const homeKey = async (name: string, options: {pub?: boolean} = {}): Promise<TestKey & {path: string}> => {
+    mkdirSync(join(sandbox, '.ssh'), {recursive: true})
+    const path = join(sandbox, '.ssh', name)
+    await spawn(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', name, '-f', path])
+    const line = readFileSync(`${path}.pub`, 'utf8').trim()
+    const printed = await spawn(['ssh-keygen', '-lf', `${path}.pub`])
+    if (options.pub === false) rmSync(`${path}.pub`)
+    return {line, fingerprint: printed.stdout.split(/\s+/)[1] ?? '', path}
+  }
+  const run = (h: ReturnType<typeof harness>) => checkStaticRefused('umami', 'h.example.test', h.deps, h.print)
+
+  it('passes on a crowded agent: the comparison is the proof, and the login attempt that hit MaxAuthTries does not stand in the way', async () => {
+    const ws = await homeKey('id_ed25519')
+    const agent = Array.from({length: 15}, (_, i) => FP(String.fromCharCode(65 + i)))
+    const {h} = workstation({
+      agent,
+      host: listing(FP('Z'), FP('Y')),
+      attempt: {exitCode: 255, stderr: 'Received disconnect from 1.2.3.4 port 22:2: Too many authentication failures'},
+    })
+    expect(await run(h)).toBe(true)
     const text = h.printed.join('\n')
-    expect(text).toContain('/tmp/ws-agent.sock')
-    expect(text).toContain('ssh config')
-    expect(text).toContain('default identity')
+    expect(text).toContain('PASS')
+    expect(text).toContain(`${agent.length + 1} workstation key fingerprint(s)`)
+    expect(text).toContain('none is in')
+    expect(text).toContain('Too many authentication failures')
+    expect(text).toContain('not needed')
+    expect(ws.fingerprint).toStartWith('SHA256:')
   })
 
-  it('says so when the shell has no agent: the check then offers only the user ssh config and default identities', async () => {
-    const h = harness({answers: () => ({exitCode: 255, stderr: 'Permission denied (publickey).'})})
-    h.deps.env = {PATH: '/usr/bin:/bin', HOME: '/home/op'}
-    await checkStaticRefused('umami', 'h.example.test', h.deps, h.print)
-    expect(h.printed.join('\n')).toContain('no ssh-agent')
-    expect(h.calls[0]?.env).not.toHaveProperty('SSH_AUTH_SOCK')
+  it('fails and names the source when an ssh-agent key is authorized on the host', async () => {
+    const {h} = workstation({agent: [FP('A'), FP('B')], host: listing(FP('B'), FP('Z'))})
+    expect(await run(h)).toBe(false)
+    const text = h.printed.join('\n')
+    expect(text).toContain('FAIL')
+    expect(text).toContain(FP('B'))
+    expect(text).toContain(`ssh-agent ${AGENT}`)
+    expect(text).not.toContain(FP('A'))
   })
 
-  it('offers the workstation its own way in: no -i, no -F /dev/null, no issued identity', async () => {
-    const {h} = await run({exitCode: 255, stderr: 'Permission denied (publickey)'})
-    const argv = h.calls[0]?.argv ?? []
-    expect(argv).not.toContain('-i')
-    expect(argv).not.toContain('/dev/null')
-    expect(argv).not.toContain('CertificateFile')
-    expect(argv).toContain('BatchMode=yes')
+  it('fails and names the file when a default identity file is authorized on the host', async () => {
+    const ws = await homeKey('id_ed25519')
+    const {h} = workstation({agent: 'none', host: listing(ws.fingerprint)})
+    h.deps.env = {...h.deps.env, SSH_AUTH_SOCK: ''}
+    expect(await run(h)).toBe(false)
+    const text = h.printed.join('\n')
+    expect(text).toContain(ws.fingerprint)
+    expect(text).toContain(join(sandbox, '.ssh', 'id_ed25519'))
+  })
+
+  it('compares the public key beside a private key and never prints a private key', async () => {
+    const ws = await homeKey('id_ed25519')
+    writeFileSync(ws.path, `${PRIVATE_MARKER}\n`, {mode: 0o600})
+    const {h} = workstation({agent: [FP('A')], host: listing(ws.fingerprint)})
+    expect(await run(h)).toBe(false)
+    expect(h.printed.join('\n')).not.toContain(PRIVATE_MARKER)
+    expect(JSON.stringify(h.calls.map(call => call.argv))).not.toContain(PRIVATE_MARKER)
+    // The private file itself is never handed to ssh-keygen when its .pub is there.
+    expect(
+      h.calls.filter(call => call.argv[0] === 'ssh-keygen').every(call => call.argv.at(-1)?.endsWith('.pub')),
+    ).toBe(true)
+  })
+
+  it('reads the identity files and the agent the ssh config names, not only the defaults', async () => {
+    mkdirSync(join(sandbox, 'keys'), {recursive: true})
+    const path = join(sandbox, 'keys', 'work')
+    await spawn(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'work', '-f', path])
+    const fingerprint = (await spawn(['ssh-keygen', '-lf', `${path}.pub`])).stdout.split(/\s+/)[1] ?? ''
+    const {h, sshAddSockets} = workstation({
+      agent: [FP('A')],
+      identityFiles: [path],
+      identityAgent: '/tmp/config-agent.sock',
+      host: listing(fingerprint),
+    })
+    expect(await run(h)).toBe(false)
+    expect(h.printed.join('\n')).toContain(path)
+    // Both the shell's agent and the config's are asked.
+    expect(sshAddSockets).toEqual([AGENT, '/tmp/config-agent.sock'])
+  })
+
+  it('does not treat IdentityAgent none or the SSH_AUTH_SOCK keyword as an extra agent', async () => {
+    for (const identityAgent of ['none', 'SSH_AUTH_SOCK', '$SSH_AUTH_SOCK']) {
+      const {h, sshAddSockets} = workstation({agent: [FP('A')], identityAgent, host: listing(FP('Z'))})
+      expect(await run(h)).toBe(true)
+      expect(sshAddSockets).toEqual([AGENT])
+    }
+  })
+
+  it('fails as inconclusive when it finds no workstation key at all: nothing was compared', async () => {
+    const {h} = workstation({agent: 'none', host: listing(FP('Z'))})
+    expect(await run(h)).toBe(false)
+    const text = h.printed.join('\n')
+    expect(text).toContain('no workstation key')
+    expect(text).toContain('Load the keys you are about to delete')
+    expect(h.calls.some(call => isListing(call.argv))).toBe(false)
+  })
+
+  it('fails closed when an agent is set but cannot be reached', async () => {
+    const {h} = workstation({agent: 'unreachable', host: listing(FP('Z'))})
+    h.deps.env = {...h.deps.env, SSH_AUTH_SOCK: AGENT}
+    expect(await run(h)).toBe(false)
+    expect(h.printed.join('\n')).toContain('could not be read')
+  })
+
+  it('fails closed when a key file cannot be fingerprinted: it might be the authorized one', async () => {
+    await homeKey('id_ed25519', {pub: false})
+    writeFileSync(join(sandbox, '.ssh', 'id_ed25519'), `${PRIVATE_MARKER}\n`, {mode: 0o600})
+    const {h} = workstation({
+      agent: [FP('A')],
+      host: listing(FP('Z')),
+      keygen: argv => (argv.at(-1)?.endsWith('id_ed25519') ? {exitCode: 255, stderr: 'invalid format'} : undefined),
+    })
+    expect(await run(h)).toBe(false)
+    const text = h.printed.join('\n')
+    expect(text).toContain('could not be read')
+    expect(text).toContain(join(sandbox, '.ssh', 'id_ed25519'))
+    expect(text).not.toContain(PRIVATE_MARKER)
+  })
+
+  it('fails closed on an incomplete or partly unreadable listing from the host', async () => {
+    for (const host of [
+      {exitCode: 255, stdout: ''},
+      {exitCode: 0, stdout: `INFRA_KEY 256 ${FP('Z')} c (ED25519)\n`},
+      {exitCode: 0, stdout: `INFRA_KEY 256 ${FP('Z')} c (ED25519)\nINFRA_KEY_UNREADABLE\nINFRA_KEYS_DONE\n`},
+    ]) {
+      const {h} = workstation({agent: [FP('A')], host})
+      expect(await run(h)).toBe(false)
+      expect(h.printed.join('\n')).toContain('FAIL')
+    }
+  })
+
+  it('fails when the login attempt is accepted, whatever the comparison said', async () => {
+    const {h} = workstation({agent: [FP('A')], host: listing(FP('Z')), attempt: {exitCode: 0, stdout: ''}})
+    expect(await run(h)).toBe(false)
+    expect(h.printed.join('\n')).toContain('accepted a login')
+  })
+
+  it('reaches the host with a certificate for the listing, and offers the workstation its own way in for the attempt', async () => {
+    const {h} = workstation({agent: [FP('A')], host: listing(FP('Z'))})
+    await run(h)
+    expect(h.opens).toHaveLength(1)
+    expect(h.opens[0]?.forceCertificate).toBe(true)
+    expect(cleanups.count).toBe(1)
+    const attempt = h.calls.find(call => isAttempt(call.argv))
+    expect(attempt?.argv).not.toContain('-i')
+    expect(attempt?.argv).not.toContain('/dev/null')
+    expect(attempt?.argv).toContain('BatchMode=yes')
+    expect(attempt?.env.SSH_AUTH_SOCK).toBe(AGENT)
+    // Nothing the tool reads from the workstation reaches the host: only the listing script and the attempt do.
+    const remote = h.calls.filter(call => call.argv[0] === 'ssh' && !call.argv.includes('-G'))
+    // One connection reads the key sources and the listing; the other is the attempt.
+    expect(remote).toHaveLength(2)
+  })
+
+  it('says what it compared: counts and sources, never key material', async () => {
+    const ws = await homeKey('id_ed25519')
+    const {h} = workstation({agent: [FP('A'), FP('B')], host: listing(FP('Z'))})
+    await run(h)
+    const text = h.printed.join('\n')
+    expect(text).toContain('3 workstation key fingerprint(s)')
+    expect(text).toContain('2 from the ssh-agent')
+    expect(text).toContain('1 from key files')
+    expect(text).not.toContain('ssh-ed25519 ')
+    expect(text).not.toContain(ws.line)
+  })
+
+  describe('what counts as an empty workstation, and what is inconclusive', () => {
+    const TOO_MANY = {
+      exitCode: 255,
+      stderr: 'Received disconnect from 1.2.3.4 port 22:2: Too many authentication failures',
+    }
+    // Each case sits beside another readable key and a login attempt that proved nothing, so only the inconclusive
+    // source can be why the check failed.
+    const beside = async (options: Parameters<typeof workstation>[0]) => {
+      const ws = await homeKey('id_ed25519')
+      const {h} = workstation({host: listing(FP('Z')), attempt: TOO_MANY, ...options})
+      const passed = await run(h)
+      return {passed, text: h.printed.join('\n'), ws, h}
+    }
+
+    it('a missing ~/.ssh is empty, and the agent and the config files still count', async () => {
+      const {h} = workstation({agent: [FP('A')], host: listing(FP('Z')), attempt: TOO_MANY})
+      expect(await run(h)).toBe(true)
+    })
+
+    it('an unreadable ~/.ssh is inconclusive and named', async () => {
+      writeFileSync(join(sandbox, '.ssh'), 'not a directory')
+      const {h} = workstation({agent: [FP('A')], host: listing(FP('Z')), attempt: TOO_MANY})
+      expect(await run(h)).toBe(false)
+      const text = h.printed.join('\n')
+      expect(text).toContain('FAIL')
+      expect(text).toContain(join(sandbox, '.ssh'))
+    })
+
+    it('an agent that says it has no identities, exactly, is empty', async () => {
+      const {passed} = await beside({agent: 'none'})
+      expect(passed).toBe(true)
+    })
+
+    it('an exit 1 with any other message is inconclusive and names the agent', async () => {
+      const {passed, text} = await beside({
+        agent: [],
+        agentRaw: {exitCode: 1, stdout: '', stderr: 'agent refused to talk'},
+        env: {SSH_AUTH_SOCK: AGENT},
+      })
+      expect(passed).toBe(false)
+      expect(text).toContain(`ssh-agent ${AGENT}`)
+    })
+
+    it('an exit 0 listing with no fingerprint line is inconclusive', async () => {
+      const {passed, text} = await beside({
+        agent: ['x'],
+        agentRaw: {exitCode: 0, stdout: '\n'},
+        env: {SSH_AUTH_SOCK: AGENT},
+      })
+      expect(passed).toBe(false)
+      expect(text).toContain(`ssh-agent ${AGENT}`)
+    })
+
+    it('an exit 0 listing with a line that is not a fingerprint is inconclusive', async () => {
+      const {passed} = await beside({
+        agent: ['x'],
+        agentRaw: {exitCode: 0, stdout: 'garbage\n'},
+        env: {SSH_AUTH_SOCK: AGENT},
+      })
+      expect(passed).toBe(false)
+    })
+
+    it('any other exit from the agent is inconclusive', async () => {
+      const {passed} = await beside({
+        agent: ['x'],
+        agentRaw: {exitCode: 2, stderr: 'no agent'},
+        env: {SSH_AUTH_SOCK: AGENT},
+      })
+      expect(passed).toBe(false)
+    })
+  })
+
+  describe('an IdentityAgent it cannot resolve', () => {
+    const TOO_MANY = {exitCode: 255, stderr: 'Too many authentication failures'}
+    it.each(['agent.sock', '.ssh/agent', './agent', '$XDG_RUNTIME_DIR/agent', '/run/user/%i/agent'])(
+      'is inconclusive for %p, and names it',
+      async value => {
+        await homeKey('id_ed25519')
+        const {h} = workstation({agent: [FP('A')], identityAgent: value, host: listing(FP('Z')), attempt: TOO_MANY})
+        expect(await run(h)).toBe(false)
+        const text = h.printed.join('\n')
+        expect(text).toContain('FAIL')
+        expect(text).toContain(value)
+        expect(text).toContain('IdentityAgent')
+      },
+    )
+
+    it('still ignores none and the SSH_AUTH_SOCK keyword, and takes an absolute path and ~', async () => {
+      for (const identityAgent of ['none', 'SSH_AUTH_SOCK', '$SSH_AUTH_SOCK', '/tmp/a.sock', '~/a.sock']) {
+        const {h} = workstation({agent: [FP('A')], identityAgent, host: listing(FP('Z')), attempt: TOO_MANY})
+        expect(await run(h)).toBe(true)
+      }
+    })
+  })
+
+  describe('IdentityFile values the tool will not guess at', () => {
+    const TOO_MANY = {exitCode: 255, stderr: 'Too many authentication failures'}
+    const inconclusive = async (identityFiles: string[]) => {
+      await homeKey('id_ed25519')
+      const {h} = workstation({agent: [FP('A')], identityFiles, host: listing(FP('Z')), attempt: TOO_MANY})
+      const passed = await run(h)
+      return {passed, text: h.printed.join('\n')}
+    }
+
+    it.each(['~/.ssh/keys/%n', '~/.ssh/%d/id', '/keys/%h/id', ['$', '{HOME}/.ssh/work'].join(''), '~/.ssh/%r_key'])(
+      'is inconclusive for %p, and names it',
+      async value => {
+        const {passed, text} = await inconclusive([value])
+        expect(passed).toBe(false)
+        expect(text).toContain(value.replace(/^~/, sandbox))
+      },
+    )
+
+    it('is inconclusive for a named file that does not exist', async () => {
+      const {passed, text} = await inconclusive(['/nonexistent/keys/work'])
+      expect(passed).toBe(false)
+      expect(text).toContain('/nonexistent/keys/work')
+    })
+
+    it('expands only a leading ~ and then reads the file', async () => {
+      mkdirSync(join(sandbox, 'keys'), {recursive: true})
+      const path = join(sandbox, 'keys', 'work')
+      await spawn(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'work', '-f', path])
+      const fingerprint = (await spawn(['ssh-keygen', '-lf', `${path}.pub`])).stdout.split(/\s+/)[1] ?? ''
+      const {h} = workstation({
+        agent: [FP('A')],
+        identityFiles: ['~/keys/work'],
+        host: listing(fingerprint),
+        attempt: TOO_MANY,
+      })
+      expect(await run(h)).toBe(false)
+      expect(h.printed.join('\n')).toContain(path)
+    })
+
+    it('does not mind the identity files ssh always lists when they are absent', async () => {
+      const defaults = ['id_rsa', 'id_ecdsa', 'id_ecdsa_sk', 'id_ed25519', 'id_ed25519_sk', 'id_xmss', 'id_dsa'].map(
+        name => `~/.ssh/${name}`,
+      )
+      const {h} = workstation({agent: [FP('A')], identityFiles: defaults, host: listing(FP('Z')), attempt: TOO_MANY})
+      expect(await run(h)).toBe(true)
+    })
+  })
+
+  describe('the host reads keys from somewhere else', () => {
+    it.each([
+      [
+        'a non-empty authorized_keys2',
+        {exitCode: 0, stdout: 'INFRA_AKF_EXTRA /root/.ssh/authorized_keys2\nINFRA_AKSRC_DONE\n'},
+        '/root/.ssh/authorized_keys2',
+      ],
+      [
+        'an AuthorizedKeysCommand',
+        {exitCode: 0, stdout: 'INFRA_AKCMD /usr/bin/fetch\nINFRA_AKSRC_DONE\n'},
+        'AuthorizedKeysCommand',
+      ],
+      ['an answer it cannot read', {exitCode: 1, stdout: ''}, 'could not'],
+    ] as const)('fails on %s, even when no workstation fingerprint is authorized', async (_name, sources, text) => {
+      const {h} = workstation({agent: [FP('A')], host: listing(FP('Z')), sources})
+      expect(await run(h)).toBe(false)
+      expect(h.printed.join('\n')).toContain(text)
+    })
+  })
+
+  it('--plan runs, opens and reads nothing', async () => {
+    const {h} = workstation({agent: [FP('A')]})
+    expect(
+      await main(['static-refused', '--app', 'umami', '--host', 'h.example.test', '--plan'], h.deps, h.print),
+    ).toBe(true)
+    expect(h.calls).toHaveLength(0)
+    expect(h.opens).toHaveLength(0)
+    const text = h.printed.join('\n')
+    expect(text).toContain('ssh-add -l')
+    expect(text).toContain('ssh -G')
+    expect(text).toContain('keys list')
   })
 })
 

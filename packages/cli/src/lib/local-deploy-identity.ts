@@ -1,9 +1,24 @@
 import {join} from 'node:path'
 
-import {SSH_CERT_DIR_ENV} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
+import {certIdentityArgs, SSH_CERT_DIR_ENV} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
 
-import {certHostEnabled, type CertApp, type CertHostFlags} from './cert-hosts'
-import {openSshAccess, type SshAccessDeps, type SshAccessOutcome} from './ssh-identity'
+import {
+  certHostEnabled,
+  HOST_ENV_VAR,
+  loginUserFor,
+  VAULT_DEFAULT_HOST,
+  type CertApp,
+  type CertHostFlags,
+} from './cert-hosts'
+import {parseCursor, renderCursorScript} from './host-journal-cursor'
+import {buildKnownHostsArgs} from './known-hosts'
+import {
+  NO_MULTIPLEX_ARGS,
+  openSshAccess,
+  type SshAccess,
+  type SshAccessDeps,
+  type SshAccessOutcome,
+} from './ssh-identity'
 
 /**
  * The SSH identity of an `infra <app> deploy --local` run.
@@ -40,6 +55,76 @@ export interface LocalDeployIdentityDeps {
   describe?: ((certificateFile: string) => Promise<CertificateSummary>) | undefined
   /** Where the one line naming the certificate goes. Default: stdout. */
   log?: ((line: string) => void) | undefined
+  /** The environment the host's name is read from (`UMAMI_DOMAIN`, ...). Default `process.env`. */
+  env?: Record<string, string | undefined> | undefined
+  /** Reads the host's journal position over the issued certificate. Default: one `ssh` call (`run`, `pins`). */
+  readCursor?: ((request: {app: CertApp; host: string; access: SshAccess}) => Promise<string>) | undefined
+  /** Runs the one ssh call. Default: `Bun.spawn`, with a deadline. */
+  run?: ((argv: string[], env: Record<string, string>) => Promise<{exitCode: number; stdout: string}>) | undefined
+  /** The pinned host-key arguments. Default: the repo's known_hosts. */
+  pins?: (() => string[]) | undefined
+}
+
+const HOST_SHAPE = /^[a-z\d][a-z\d.-]*$/i
+const CURSOR_TIMEOUT_MS = 20_000
+
+/** The host this app's deploy connects to: its environment variable, or the store's public name. */
+export function deployHostFor(app: CertApp, env: Record<string, string | undefined>): string {
+  const name = HOST_ENV_VAR[app]
+  const host = (env[name] ?? (app === 'vault' ? VAULT_DEFAULT_HOST : '')).trim()
+  if (host === '') throw new Error(`No host to read the journal position from: set ${name}.`)
+  if (!HOST_SHAPE.test(host)) throw new Error(`Invalid host in ${name}: expected a DNS name or an IPv4 address.`)
+  return host
+}
+
+async function defaultRun(argv: string[], env: Record<string, string>): Promise<{exitCode: number; stdout: string}> {
+  const child = Bun.spawn(argv, {stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', env})
+  const timer = setTimeout(() => child.kill(), CURSOR_TIMEOUT_MS)
+  try {
+    const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited])
+    return {exitCode, stdout}
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * The host's own journal position, read over the certificate this run just signed. `logins` proves the deploy used a
+ * certificate from the journal after this position: a position the host wrote cannot be skewed by the workstation's clock,
+ * and the login that reads it is before the position, so it is never in the window.
+ */
+async function readHostCursor(
+  request: {app: CertApp; host: string; access: SshAccess},
+  deps: LocalDeployIdentityDeps,
+): Promise<string> {
+  const {access, host, app} = request
+  const directory = access.directory
+  if (directory === undefined) throw new Error('No certificate was signed.')
+  const pins = (deps.pins ?? (() => buildKnownHostsArgs()))()
+  const script = renderCursorScript()
+  const command = `sh -c '${script.replaceAll("'", String.raw`'\''`)}'`
+  const argv = [
+    'ssh',
+    ...certIdentityArgs(directory),
+    '-o',
+    'BatchMode=yes',
+    '-o',
+    'StrictHostKeyChecking=yes',
+    '-o',
+    'GlobalKnownHostsFile=/dev/null',
+    '-o',
+    'ConnectTimeout=10',
+    ...pins,
+    ...NO_MULTIPLEX_ARGS,
+    `${access.user}@${host}`,
+    loginUserFor(app) === 'root' ? command : `sudo -n ${command}`,
+  ]
+  // A certificate connection never carries the agent: only what ssh needs to run.
+  const {SSH_AUTH_SOCK: _agent, ...env} = access.env
+  const answer = await (deps.run ?? defaultRun)(argv, {PATH: process.env.PATH ?? '/usr/bin:/bin', ...env})
+  const cursor = parseCursor(answer)
+  if (cursor === undefined) throw new Error('the host gave no usable journal position')
+  return cursor
 }
 
 export interface CertificateSummary {
@@ -86,15 +171,43 @@ export async function openLocalDeployIdentity(
         {app, tier: 'operator', command, target: app},
         {...deps.ssh, ...(deps.flags ? {flags: deps.flags} : {})},
       ))
+  // 1. The preflight. It signs a certificate of its own, reads the host's journal position over it, and is removed. The
+  //    deploy never uses it, so its serial is never the deploy's: a journal that ingests the preflight's "Accepted" line
+  //    after the position was taken cannot be counted as the deploy having connected.
+  const preflight = await open(request.app, request.command)
+  if (!preflight.ok) throw new Error(preflight.message)
+  if (preflight.access.mode !== 'certificate' || preflight.access.directory === undefined) {
+    // Actions, or a flag read as off: the static identity is what the deploy was given.
+    preflight.access.cleanup()
+    return unchanged
+  }
+  let cursor: string
+  try {
+    // The cutoff comes from the host, before anything is deployed, and never from this machine's clock: a skewed clock
+    // cannot move it. If it cannot be read the run does not start.
+    const host = deployHostFor(request.app, deps.env ?? process.env)
+    cursor = await (deps.readCursor ?? (read => readHostCursor(read, deps)))({
+      app: request.app,
+      host,
+      access: preflight.access,
+    })
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : 'unknown error'
+    throw new Error(
+      `Could not read the host's journal position (${reason}), so the run cannot be proven to have used the certificate. Nothing was deployed.`,
+    )
+  } finally {
+    preflight.access.cleanup()
+  }
+
+  // 2. The deploy's certificate, signed after the position was taken. Only the deploy's connections use it.
   const opened = await open(request.app, request.command)
   if (!opened.ok) throw new Error(opened.message)
   const {access} = opened
   if (access.mode !== 'certificate' || access.directory === undefined) {
-    // Actions, or a flag read as off: the static identity is what the deploy was given.
     access.cleanup()
-    return unchanged
+    throw new Error('The deploy was not given a certificate after the preflight was. Nothing was deployed.')
   }
-
   const {directory} = access
   let summary: CertificateSummary
   try {
@@ -104,7 +217,7 @@ export async function openLocalDeployIdentity(
     throw error
   }
   ;(deps.log ?? console.log)(
-    `Operator certificate for this run: serial ${summary.serial}, key ID ${summary.keyId}. Prove the deploy used it: bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts logins --app ${request.app} --serial ${summary.serial}`,
+    `Operator certificate for this run: serial ${summary.serial}, key ID ${summary.keyId}, journal cursor ${cursor}. Prove the deploy used it: bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts logins --app ${request.app} --serial ${summary.serial} --after-cursor '${cursor}' (add "--host <the same host>" if this app's host comes from .env)`,
   )
   const keyName = `${request.app.toUpperCase()}_SSH_KEY`
   let cleaned = false

@@ -39,8 +39,15 @@
  *                      removes every other key. It refuses unless the connection is a certificate, every kept fingerprint
  *                      is in the file, and every line is readable; it writes nothing before those checks pass, and keeps
  *                      the old file as authorized_keys.retired-<time>.
- *   static-refused     Step 5, after. With the workstation's own agent and keys, a login is refused (no silent fallback).
+ *   static-refused     Step 5, after. None of the workstation's keys (every ssh-agent's, and the identity files the ssh config and
+ *                      ~/.ssh/id_* name) is in the host's authorized_keys: fingerprints compared over a certificate session.
+ *                      A crowded agent stops sshd at MaxAuthTries, so offering keys to sshd cannot conclude; a login attempt with
+ *                      the workstation's own way in is made too, and fails the check if it logs in.
  *   expired            Step 5, after. A certificate works, then, once past its expiry, is refused.
+ *   logins             Step 4. The host's sshd journal shows a login of the certificate with --serial N and no static key. The
+ *                      window is --after-cursor C (the journal position the local deploy read from the host before it deployed,
+ *                      so a static login made before it, such as a rotation's proof of the new CI key, is outside, and no clock
+ *                      decides the edge), --since <UTC time>, or --minutes M (default 10); one of them.
  *
  * Remote text, all of it: `sh -s` (`sudo -n sh -s` on a login that is not root) with the ssh-ca-trust script on stdin;
  * `sh -c '<fixed script>'` for the key scripts in this file, with the keep list or the new public key on stdin; `echo
@@ -48,7 +55,7 @@
  */
 
 import type {StatusHostType} from '@marcusrbrown/infra-shared/server/status-script'
-import {chmodSync, mkdtempSync, readFileSync, rmSync} from 'node:fs'
+import {chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync} from 'node:fs'
 import {join} from 'node:path'
 import {
   ensureCaTrust,
@@ -57,7 +64,16 @@ import {
   type RemoteRun,
 } from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
 
-import {CERT_APPS, CERT_HOSTS, loginUserFor, type CertApp, type CertHostFlags} from '../src/lib/cert-hosts'
+import {
+  CERT_APPS,
+  CERT_HOSTS,
+  HOST_ENV_VAR,
+  loginUserFor,
+  VAULT_DEFAULT_HOST,
+  type CertApp,
+  type CertHostFlags,
+} from '../src/lib/cert-hosts'
+import {isJournalCursor} from '../src/lib/host-journal-cursor'
 import {buildKnownHostsArgs, resolveKnownHostsPath} from '../src/lib/known-hosts'
 import {
   NO_MULTIPLEX_ARGS,
@@ -75,6 +91,7 @@ import {
   planStatusRestrictions,
   runSteps,
   sshBase,
+  validateHost,
   type RunResult,
   type Step,
   type Target,
@@ -89,18 +106,9 @@ declare const process: {
 
 // ─── Hosts ────────────────────────────────────────────────────────────────────
 
-const HOST_ENV: Record<CertApp, string> = {
-  gateway: 'GATEWAY_HOST',
-  umami: 'UMAMI_DOMAIN',
-  dashboard: 'DASHBOARD_DOMAIN',
-  cliproxy: 'CLIPROXY_DOMAIN',
-  broker: 'BROKER_HOST',
-  traces: 'TRACES_HOST',
-  vpn: 'VPN_HOST',
-  vault: 'VAULT_HOST',
-}
+const HOST_ENV = HOST_ENV_VAR
 
-const VAULT_DEFAULT = 'vault.fro.bot'
+const VAULT_DEFAULT = VAULT_DEFAULT_HOST
 const HOST_SHAPE = /^[a-z\d][a-z\d.-]*$/i
 
 export function parseApp(value: string | undefined): CertApp {
@@ -544,7 +552,7 @@ function sshArgvFor(
     'ssh',
     // A forced static run reads none of the user's ssh config: a `CertificateFile` or `IdentityFile` in it is never
     // offered, and what is left is the agent's keys and ssh's default identity files.
-    ...(staticRun === undefined ? [] : NO_USER_CONFIG_ARGS),
+    ...(staticRun === undefined ? [] : [...NO_USER_CONFIG_ARGS, '-o', 'GlobalKnownHostsFile=/dev/null']),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -699,6 +707,124 @@ export async function installTrust(
   )
 }
 
+// ─── the other places the host reads authorized keys from ─────────────────────
+
+const LOGIN_NAME = /^[a-z_][a-z\d_-]{0,31}$/
+
+/**
+ * Read-only. Asks sshd for the effective `authorizedkeysfile` and `authorizedkeyscommand` of the login user
+ * (`sshd -T -C user=...`, so Match blocks apply for that user and a loopback client).
+ *
+ * `authorizedkeysfile` must be, after collapsing blanks, exactly one of two values; anything else is named and refused:
+ * - `.ssh/authorized_keys .ssh/authorized_keys2`, sshd's default, where `.ssh/authorized_keys2` must be missing or empty;
+ * - `.ssh/authorized_keys` alone: sshd then reads strictly less than its default, so this can only remove a source (a
+ *   common hardening), never add one, and what `keys list` shows is all sshd reads.
+ * It is an allowlist, not a parse: `sshd -T` prints a path with a space in it without its quotes, so splitting the line on
+ * blanks would check two paths that do not exist and find nothing. `none`, `%h` and `%u` spellings, a third file and a
+ * different order are refused too. `authorizedkeyscommand` must be `none`.
+ */
+export function renderAuthorizedKeysSourcesScript(login: string, sudo = false): string {
+  if (!LOGIN_NAME.test(login)) throw new Error(`Unsafe login name: ${JSON.stringify(login)}`)
+  return String.raw`user=${login}
+home=$(getent passwd "$user" | cut -d: -f6)
+case "$home" in ''|*'|'*|*'&'*|*'\'*) echo INFRA_AKSRC_NO_HOME; exit 1 ;; esac
+sshd=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
+cfg=$(${sudo ? 'sudo -n ' : ''}"$sshd" -T -C "user=$user,host=localhost,addr=127.0.0.1" 2>/dev/null) || { echo INFRA_AKSRC_NO_SSHD; exit 1; }
+files=$(printf '%s\n' "$cfg" | sed -n 's/^authorizedkeysfile //p')
+cmd=$(printf '%s\n' "$cfg" | sed -n 's/^authorizedkeyscommand //p')
+if [ -z "$files" ] || [ -z "$cmd" ]; then echo INFRA_AKSRC_NO_CONFIG; exit 1; fi
+if [ "$cmd" != none ]; then echo "INFRA_AKCMD $cmd"; fi
+norm=$(printf '%s\n' "$files" | tr '\t' ' ' | tr -s ' ' | sed -e 's/^ //' -e 's/ $//')
+case "$norm" in
+  '.ssh/authorized_keys .ssh/authorized_keys2') if [ -s "$home/.ssh/authorized_keys2" ]; then echo "INFRA_AKF_EXTRA $home/.ssh/authorized_keys2"; fi ;;
+  '.ssh/authorized_keys') ;;
+  *) echo "INFRA_AKF_UNEXPECTED $norm" ;;
+esac
+echo INFRA_AKSRC_DONE`
+}
+
+export interface AuthorizedKeysSources {
+  /** Non-empty files other than the user's own `authorized_keys`. */
+  extra: string[]
+  /** `AuthorizedKeysCommand` values other than `none`. */
+  commands: string[]
+  /** The `authorizedkeysfile` line when it is not one of the two accepted values (blanks collapsed). */
+  unexpected: string[]
+}
+
+/** Exit 0 and `INFRA_AKSRC_DONE` as the last line, or `undefined`: a partial answer is never a clean one. */
+export function parseAuthorizedKeysSources(
+  result: {exitCode: number; stdout: string},
+  options: {partOfLonger?: boolean} = {},
+): AuthorizedKeysSources | undefined {
+  const lines = linesOf(result.stdout)
+  // Alone: exit 0 and the sentinel last. At the head of a longer script: the sentinel is printed only once the sources part
+  // finished, and the exit code and the rest are the body's.
+  if (options.partOfLonger === true) {
+    if (!lines.includes('INFRA_AKSRC_DONE')) return undefined
+  } else if (result.exitCode !== 0 || lines.at(-1) !== 'INFRA_AKSRC_DONE') {
+    return undefined
+  }
+  const after = (prefix: string): string[] =>
+    lines.filter(line => line.startsWith(`${prefix} `)).map(line => line.slice(prefix.length + 1))
+  return {extra: after('INFRA_AKF_EXTRA'), commands: after('INFRA_AKCMD'), unexpected: after('INFRA_AKF_UNEXPECTED')}
+}
+
+/**
+ * The sources part first, in a function so it runs in a subshell, then the body only if nothing is refused. One script is
+ * one connection: the host allows six new SSH connections per 30 seconds (`ufw limit 22/tcp`), and the step-5 commands
+ * would otherwise each open two. The sources part is the only privileged part (`sudo -n` on the VPN box): the body runs as
+ * the login user, whose `authorized_keys` it reads.
+ */
+function withAuthorizedKeysSources(login: string, sudo: boolean, body: string): string {
+  return `infra_sources() {
+${renderAuthorizedKeysSourcesScript(login, sudo)}
+}
+src=$(infra_sources) || { printf '%s\n' "$src"; exit 1; }
+printf '%s\n' "$src"
+case "$src" in *INFRA_AKF_EXTRA\\ *|*INFRA_AKCMD\\ *|*INFRA_AKF_UNEXPECTED\\ *) exit 3 ;; esac
+${body}`
+}
+
+export function renderKeysListWithSourcesScript(login: string, sudo: boolean): string {
+  return withAuthorizedKeysSources(login, sudo, renderKeysListScript())
+}
+
+export function renderRetireWithSourcesScript(login: string, sudo: boolean): string {
+  return withAuthorizedKeysSources(login, sudo, renderRetireScript())
+}
+
+/**
+ * Runs `script` (a `*WithSourcesScript`) over the session and reads its sources part. A refusal is the text to print when
+ * the host reads authorized keys from anywhere but the login user's `authorized_keys`, or when that could not be
+ * established; otherwise the whole answer is the body's, for the caller to read. A fingerprint list of that one file would
+ * say nothing about a key the host accepts from another.
+ */
+async function runWithSources(
+  session: Session,
+  script: string,
+  stdin?: string,
+): Promise<{refusal: string} | {result: RunResult}> {
+  const result = await session.run(remoteScript(script), stdin)
+  const parsed = parseAuthorizedKeysSources(result, {partOfLonger: true})
+  if (parsed === undefined) {
+    return {
+      refusal:
+        "the host's authorized-keys sources (sshd -T) could not be read, so a key accepted from somewhere other than authorized_keys might exist. Nothing was concluded.",
+    }
+  }
+  const parts = [
+    ...parsed.extra.map(path => `a non-empty ${path} (sshd reads it too)`),
+    ...parsed.commands.map(value => `an AuthorizedKeysCommand (${value})`),
+    ...parsed.unexpected.map(line => `an AuthorizedKeysFile value that is not sshd's default (${line})`),
+  ]
+  return parts.length === 0
+    ? {result}
+    : {
+        refusal: `the host accepts keys from more than authorized_keys: ${parts.join('; ')}. Empty or remove them (or the command) first. Nothing was changed.`,
+      }
+}
+
 // ─── keys ─────────────────────────────────────────────────────────────────────
 
 export async function listKeys(
@@ -708,7 +834,12 @@ export async function listKeys(
   print: (line: string) => void,
 ): Promise<boolean> {
   return withSession(app, host, {command: 'cert-cutover keys list', forceCertificate: false}, deps, async session => {
-    const listing = parseKeysList(await session.run(remoteScript(renderKeysListScript())))
+    const ran = await runWithSources(session, renderKeysListWithSourcesScript(session.access.user, needsSudo(app)))
+    if ('refusal' in ran) {
+      print(`FAIL ${ran.refusal}`)
+      return false
+    }
+    const listing = parseKeysList(ran.result)
     if (listing === undefined) {
       print('FAIL the host gave no complete listing. Nothing was concluded.')
       return false
@@ -744,7 +875,16 @@ export async function retireKeys(
   print(`Keep set (${keep.length}): ${keep.join(', ')}`)
   // A certificate session only: removing a static key over a connection that uses it would lock the operator out.
   return withSession(app, host, {command: 'cert-cutover keys retire', forceCertificate: true}, deps, async session => {
-    const result = interpretRetire(await session.run(remoteScript(renderRetireScript()), `${keep.join('\n')}\n`))
+    const ran = await runWithSources(
+      session,
+      renderRetireWithSourcesScript(session.access.user, needsSudo(app)),
+      `${keep.join('\n')}\n`,
+    )
+    if ('refusal' in ran) {
+      print(`FAIL ${ran.refusal}`)
+      return false
+    }
+    const result = interpretRetire(ran.result)
     if (!result.ok) {
       print(`FAIL ${result.reason}`)
       return false
@@ -1078,11 +1218,36 @@ export function planExpired(target: Target, files: {keyFile: string; certFile: s
  * key type (`ED25519-CERT` for a certificate, `ED25519` for a plain key), its fingerprint and, for a certificate, its ID
  * and serial. Nothing on the workstation can fake that line, which is why the cutover reads it as proof.
  */
-export function renderLoginsScript(minutes: number): string {
-  if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
-    throw new Error('--minutes must be a whole number from 1 to 1440')
+/**
+ * The journal window: the last N minutes, everything since an exact UTC time, or everything after a journal cursor. The
+ * cursor is the host's own position (the local deploy reads it from the host before it deploys), so no clock decides it.
+ */
+export type LoginsWindow = number | {since: string} | {afterCursor: string}
+
+/** `2026-12-09T17:04:05Z` as journalctl's `2026-12-09 17:04:05 UTC`. Exact shape, a real date, nothing else. */
+function journalSince(since: string): string {
+  const exact = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(since)
+  if (!exact || Number.isNaN(Date.parse(since)) || new Date(since).toISOString().slice(0, 19) !== since.slice(0, 19)) {
+    throw new Error('--since must be an exact UTC time like 2026-12-09T17:04:05Z')
   }
-  return String.raw`out=$(journalctl -u ssh -u sshd --since "-${minutes} min" --no-pager -o cat 2>/dev/null) || { echo INFRA_LOGINS_NO_JOURNAL; exit 1; }
+  return `${since.slice(0, 10)} ${since.slice(11, 19)} UTC`
+}
+
+export function renderLoginsScript(window: LoginsWindow): string {
+  let from: string
+  if (typeof window === 'number') {
+    if (!Number.isInteger(window) || window < 1 || window > 1440) {
+      throw new Error('--minutes must be a whole number from 1 to 1440')
+    }
+    from = `--since "-${window} min"`
+  } else if ('afterCursor' in window) {
+    if (!isJournalCursor(window.afterCursor))
+      throw new Error('--after-cursor must be a journal cursor like s=...;i=...')
+    from = `--after-cursor "${window.afterCursor}"`
+  } else {
+    from = `--since "${journalSince(window.since)}"`
+  }
+  return String.raw`out=$(journalctl -u ssh -u sshd ${from} --no-pager -o cat 2>/dev/null) || { echo INFRA_LOGINS_NO_JOURNAL; exit 1; }
 printf '%s\n' "$out" | grep -E '^Accepted publickey for ' | while IFS= read -r line; do echo "INFRA_LOGIN $line"; done
 echo INFRA_LOGINS_DONE`
 }
@@ -1115,8 +1280,13 @@ export function parseLogins(result: {exitCode: number; stdout: string}): {logins
   return {logins}
 }
 
-function loginsCommand(app: CertApp, minutes: number): string {
-  const command = remoteScript(renderLoginsScript(minutes))
+function describeWindow(window: LoginsWindow): string {
+  if (typeof window === 'number') return `in the last ${window} minute(s)`
+  return 'afterCursor' in window ? 'after the journal cursor' : `since ${window.since}`
+}
+
+function loginsCommand(app: CertApp, window: LoginsWindow): string {
+  const command = remoteScript(renderLoginsScript(window))
   return needsSudo(app) ? `sudo -n ${command}` : command
 }
 
@@ -1159,12 +1329,12 @@ async function defaultFingerprint(exec: Exec, publicKeyFile: string): Promise<st
 export async function checkLogins(
   app: CertApp,
   host: string,
-  minutes: number,
+  window: LoginsWindow,
   serial: string,
   deps: CutoverDeps,
   print: (line: string) => void,
 ): Promise<boolean> {
-  const remote = loginsCommand(app, minutes)
+  const remote = loginsCommand(app, window)
   return withSession(app, host, {command: 'cert-cutover logins', forceCertificate: true}, deps, async session => {
     const directory = session.access.directory
     if (directory === undefined) throw new Error('No certificate was signed.')
@@ -1181,7 +1351,7 @@ export async function checkLogins(
     const staticLogins = mine.filter(login => !login.certificate)
     const certificates = mine.filter(login => login.certificate && login.fingerprint !== own)
     const matched = certificates.filter(login => login.serial === serial)
-    print(`Accepted public-key logins for ${user} in the last ${minutes} minute(s), this command's own left out:`)
+    print(`Accepted public-key logins for ${user} ${describeWindow(window)}, this command's own left out:`)
     for (const login of [...staticLogins, ...certificates]) {
       print(
         `  ${login.certificate ? 'certificate' : 'STATIC KEY '}  ${login.type} ${login.fingerprint}${login.id === undefined ? '' : ` ID ${login.id} serial ${login.serial ?? '?'}`}  from ${login.from}`,
@@ -1284,6 +1454,158 @@ export async function verifyHost(
   }
 }
 
+// ─── static-refused: which workstation keys the host would accept ─────────────
+
+const FINGERPRINT_LINE = /^\d+ (SHA256:[A-Za-z\d+/]{43})(?: |$)/
+
+interface WorkstationKey {
+  fingerprint: string
+  /** Where the key came from: `ssh-agent <socket>` or the key file's path. Never the key itself. */
+  source: string
+  origin: 'agent' | 'file'
+}
+
+interface WorkstationScan {
+  keys: WorkstationKey[]
+  /** Sources whose fingerprint could not be read. A key that cannot be read might be the authorized one. */
+  unreadable: string[]
+}
+
+/** Expands a leading `~` only. */
+function expandTilde(path: string, home: string): string {
+  return path === '~' ? home : path.startsWith('~/') ? join(home, path.slice(2)) : path
+}
+
+/** What ssh lists as `identityfile` with no config at all: absent files among these are ordinary. */
+const DEFAULT_IDENTITY_FILES = ['id_rsa', 'id_ecdsa', 'id_ecdsa_sk', 'id_ed25519', 'id_ed25519_sk', 'id_xmss', 'id_dsa']
+
+/** The `identityfile` and `identityagent` lines of `ssh -G`: what this workstation's ssh config would offer. */
+function parseSshG(stdout: string, home: string): {files: string[]; agents: string[]; badAgents: string[]} {
+  const files: string[] = []
+  const agents: string[] = []
+  const badAgents: string[] = []
+  for (const line of stdout.split('\n')) {
+    const [keyword = '', ...rest] = line.trim().split(/\s+/)
+    const value = rest.join(' ')
+    if (value === '') continue
+    if (keyword === 'identityfile') files.push(expandTilde(value, home))
+    // `none`, and the SSH_AUTH_SOCK keyword or variable, name no agent beyond the shell's own.
+    if (keyword === 'identityagent' && value !== 'none' && !/^\$?SSH_AUTH_SOCK$/.test(value)) {
+      const socket = expandTilde(value, home)
+      // A relative path, a variable or a token names no socket this tool can ask: it is reported, never dropped.
+      if (socket.startsWith('/') && !socket.includes('%')) agents.push(socket)
+      else badAgents.push(value)
+    }
+  }
+  return {files, agents, badAgents}
+}
+
+/** The agent's own words for an agent with nothing in it: the only exit 1 that is "empty". */
+const AGENT_EMPTY = 'The agent has no identities.'
+
+/**
+ * Every key this workstation could offer the host, as fingerprints: the ssh-agents' keys (`ssh-add -l -E sha256`: the
+ * agent lists public keys only) and the identity files (the `.pub` beside a private key when there is one; a private key
+ * is only ever handed to `ssh-keygen -l`, which prints its fingerprint). Nothing but a fingerprint is read into a value.
+ *
+ * Only these are empty: a `~/.ssh` that does not exist (ENOENT) and an agent that says "The agent has no identities."
+ * Anything else that stops a source being read (an unreadable `~/.ssh`, an agent listing with no fingerprint line, any
+ * other exit, an `IdentityFile` with a `%` or `${` token or a file that is not there) is reported in `unreadable`, and
+ * the check fails naming it: a key that cannot be seen might be the authorized one.
+ */
+async function scanWorkstation(options: {
+  exec: Exec
+  env: Record<string, string | undefined>
+  target: Target
+}): Promise<WorkstationScan> {
+  const {exec, env, target} = options
+  const home = env.HOME ?? ''
+  if (home === '') throw new Error('HOME is not set, so the workstation key files cannot be found.')
+  const base = {PATH: env.PATH ?? '/usr/bin:/bin', HOME: home}
+  const keys: WorkstationKey[] = []
+  const unreadable: string[] = []
+
+  const config = await exec(['ssh', '-G', `${target.loginUser}@${target.host}`], {
+    env: {...base, ...(env.SSH_AUTH_SOCK ? {SSH_AUTH_SOCK: env.SSH_AUTH_SOCK} : {})},
+  })
+  const fromConfig = config.exitCode === 0 ? parseSshG(config.stdout, home) : {files: [], agents: [], badAgents: []}
+  for (const value of fromConfig.badAgents) {
+    unreadable.push(`${value} (an IdentityAgent that is not an absolute socket path, which this tool does not resolve)`)
+  }
+  if (config.exitCode !== 0) unreadable.push('the ssh config (`ssh -G` failed)')
+
+  const sockets = [...new Set([env.SSH_AUTH_SOCK ?? '', ...fromConfig.agents].filter(socket => socket !== ''))]
+  for (const socket of sockets) {
+    const listed = await exec(['ssh-add', '-l', '-E', 'sha256'], {env: {...base, SSH_AUTH_SOCK: socket}})
+    const said = `${listed.stdout}\n${listed.stderr}`
+    if (listed.exitCode === 1 && said.includes(AGENT_EMPTY)) continue
+    if (listed.exitCode !== 0) {
+      unreadable.push(`ssh-agent ${socket} (ssh-add exited ${listed.exitCode} without saying it has no identities)`)
+      continue
+    }
+    const before = keys.length
+    for (const line of listed.stdout.split('\n').filter(entry => entry.trim() !== '')) {
+      const fingerprint = FINGERPRINT_LINE.exec(line.trim())?.[1]
+      if (fingerprint === undefined) unreadable.push(`ssh-agent ${socket} (a line that is not a fingerprint)`)
+      else keys.push({fingerprint, source: `ssh-agent ${socket}`, origin: 'agent'})
+    }
+    if (keys.length === before && !unreadable.some(entry => entry.startsWith(`ssh-agent ${socket}`))) {
+      unreadable.push(`ssh-agent ${socket} (a listing with no fingerprint)`)
+    }
+  }
+
+  const sshDirectory = join(home, '.ssh')
+  let defaults: string[] = []
+  try {
+    defaults = readdirSync(sshDirectory)
+      .filter(name => name.startsWith('id_'))
+      .map(name => join(sshDirectory, name))
+  } catch (error) {
+    // Only a directory that is not there is empty. Anything else (permissions, a file where the directory is) hides keys.
+    if ((error as {code?: string}).code !== 'ENOENT') unreadable.push(`${sshDirectory} (it could not be listed)`)
+  }
+  const defaultPaths = new Set(DEFAULT_IDENTITY_FILES.map(name => join(sshDirectory, name)))
+  const candidates: {path: string; named: boolean}[] = [
+    ...fromConfig.files.map(path => ({
+      path,
+      named: !defaultPaths.has(path.endsWith('.pub') ? path.slice(0, -4) : path),
+    })),
+    ...defaults.map(path => ({path, named: false})),
+  ]
+  const seen = new Set<string>()
+  for (const {path: raw, named} of candidates) {
+    const path = raw.endsWith('.pub') ? raw.slice(0, -4) : raw
+    if (seen.has(path)) continue
+    seen.add(path)
+    // Tokens (`%n`, `%h`, `${VAR}`) are not expanded here: a path that still has one names no file this tool can read.
+    if (path.includes('%') || path.includes('${')) {
+      unreadable.push(`${path} (an IdentityFile with a token this tool does not expand)`)
+      continue
+    }
+    const readable = existsSync(`${path}.pub`) ? `${path}.pub` : existsSync(path) ? path : undefined
+    if (readable === undefined) {
+      if (named) unreadable.push(`${path} (an IdentityFile that does not exist)`)
+      continue
+    }
+    const printed = await exec(['ssh-keygen', '-lf', readable], {env: base})
+    const fingerprint = printed.exitCode === 0 ? FINGERPRINT_LINE.exec(printed.stdout.trim())?.[1] : undefined
+    if (fingerprint === undefined) unreadable.push(path)
+    else keys.push({fingerprint, source: path, origin: 'file'})
+  }
+  return {keys, unreadable}
+}
+
+/**
+ * Step 5, after the retire: no key this workstation holds is accepted by the host.
+ *
+ * The proof is a comparison. Offering the workstation's keys to sshd cannot conclude on a crowded agent: sshd stops at
+ * MaxAuthTries ("Too many authentication failures", no `Permission denied`) before every key is tried. So the tool reads
+ * the fingerprint of every key the workstation could offer (the agents' and the identity files', the ssh config's named
+ * ones included), reads the host's `authorized_keys` fingerprints over a certificate session (`keys list`), and passes
+ * only if none of the first is in the second. That is one certificate login and one comparison, not one connection per key
+ * under the host's `ufw limit 22/tcp`. A last login attempt with the workstation's own way in catches any other way the
+ * host might let a key in (it fails the check if it logs in), and says what it saw; it never decides a pass.
+ */
 export async function checkStaticRefused(
   app: CertApp,
   host: string,
@@ -1292,26 +1614,117 @@ export async function checkStaticRefused(
   options: {plan?: boolean} = {},
 ): Promise<boolean> {
   const target = targetOf(app, host, (deps.knownHostsFile ?? resolveKnownHostsPath)())
-  // This check proves the workstation's own static access is refused, so unlike every other step it offers what the
-  // workstation has: its ssh-agent, its ssh config and its default identity files.
+  validateHost(target.host)
   const env = deps.env ?? process.env
-  const agent = env.SSH_AUTH_SOCK
   const exec = deps.exec ?? defaultExec
-  const runner = (step: Step): Promise<RunResult> =>
-    exec(step.argv, {
-      stdin: step.stdin,
-      env: {
-        PATH: env.PATH ?? '/usr/bin:/bin',
-        HOME: env.HOME ?? '/tmp',
-        ...(agent === undefined || agent === '' ? {} : {SSH_AUTH_SOCK: agent}),
-      },
+
+  if (options.plan === true) {
+    print("  local:  ssh -G <login>@<host>  (the ssh config's identity files and agent; reads no host)")
+    print(
+      "  local:  ssh-add -l -E sha256  (for each agent: SSH_AUTH_SOCK and the config's IdentityAgent; public fingerprints only)",
+    )
+    print(
+      '  local:  ssh-keygen -lf <key file>  (each identity file the config names and each ~/.ssh/id_*; a .pub when there is one)',
+    )
+    print(
+      `  remote: ${remoteScript('<fixed script>')}  (certificate session: \`keys list\`, the host's authorized_keys fingerprints)`,
+    )
+    print(
+      "  then:   pass only if no workstation fingerprint is in that list; one more login attempt with the workstation's own ssh config and agent must not be accepted",
+    )
+    return runSteps([planStaticRefused(target)], () => Promise.resolve({exitCode: 0, stdout: '', stderr: ''}), print, {
+      plan: true,
     })
-  print(
-    agent === undefined || agent === ''
-      ? 'Offering: the user ssh config and default identity files. There is no ssh-agent in this shell, so no agent key is offered: load the workstation keys into an agent first for a full check.'
-      : `Offering: the ssh-agent at ${agent}, the user ssh config and the default identity files. A static key in any of them must be refused.`,
+  }
+
+  const scan = await scanWorkstation({exec, env, target})
+  if (scan.unreadable.length > 0) {
+    print(
+      `FAIL ${scan.unreadable.length} workstation key source(s) could not be read, so a key that is authorized might be among them: ${scan.unreadable.join('; ')}. Nothing was concluded.`,
+    )
+    return false
+  }
+  if (scan.keys.length === 0) {
+    print(
+      'FAIL no workstation key was found (the ssh-agent is empty or absent and there is no identity file), so there is nothing to compare: a pass would prove nothing. Load the keys you are about to delete into the agent, or leave their files in ~/.ssh, and run this again before deleting them.',
+    )
+    return false
+  }
+
+  const listing = await withSession(
+    app,
+    host,
+    {command: 'cert-cutover static-refused', forceCertificate: true},
+    deps,
+    async session => {
+      const ran = await runWithSources(session, renderKeysListWithSourcesScript(session.access.user, needsSudo(app)))
+      return {
+        user: session.access.user,
+        refusal: 'refusal' in ran ? ran.refusal : undefined,
+        parsed: 'result' in ran ? parseKeysList(ran.result) : undefined,
+      }
+    },
   )
-  return runSteps([planStaticRefused(target)], runner, print, {plan: options.plan})
+  if (listing.refusal !== undefined) {
+    print(`FAIL ${listing.refusal}`)
+    return false
+  }
+  if (listing.parsed === undefined || listing.parsed.unreadable > 0) {
+    print(
+      listing.parsed === undefined
+        ? 'FAIL the host gave no complete listing of its authorized_keys. Nothing was concluded.'
+        : `FAIL ${listing.parsed.unreadable} line(s) of the host's authorized_keys could not be read, so a workstation key might be among them. Nothing was concluded.`,
+    )
+    return false
+  }
+  const authorized = new Set(
+    listing.parsed.keys.flatMap(entry => {
+      const fingerprint = FINGERPRINT_LINE.exec(entry)?.[1]
+      return fingerprint === undefined ? [] : [fingerprint]
+    }),
+  )
+  const agentCount = scan.keys.filter(key => key.origin === 'agent').length
+  print(
+    `Compared ${scan.keys.length} workstation key fingerprint(s) (${agentCount} from the ssh-agent, ${scan.keys.length - agentCount} from key files) with the ${authorized.size} in ${listing.user}'s authorized_keys on ${app}.`,
+  )
+  const accepted = scan.keys.filter(key => authorized.has(key.fingerprint))
+  for (const key of accepted) print(`  AUTHORIZED  ${key.fingerprint}  (${key.source})`)
+
+  // The login attempt, as the workstation would make it: its ssh config, agent and default identities. It can only add
+  // a failure; a crowded agent makes it inconclusive, and the comparison does not depend on it.
+  const agent = env.SSH_AUTH_SOCK
+  const attempt = await exec(planStaticRefused(target).argv, {
+    env: {
+      PATH: env.PATH ?? '/usr/bin:/bin',
+      HOME: env.HOME ?? '/tmp',
+      ...(agent === undefined || agent === '' ? {} : {SSH_AUTH_SOCK: agent}),
+    },
+  })
+  if (attempt.exitCode === 0) {
+    print('FAIL the host accepted a login with the workstation keys.')
+    return false
+  }
+  if (/Permission denied \(publickey/.test(attempt.stderr)) {
+    print('Login attempt with the workstation keys: refused (Permission denied (publickey)).')
+  } else if (/Too many authentication failures/.test(attempt.stderr)) {
+    print(
+      'Login attempt with the workstation keys: sshd stopped at MaxAuthTries (Too many authentication failures) before trying every key. That is what a crowded agent does, and it is not needed: the comparison above is the proof.',
+    )
+  } else {
+    print(
+      `Login attempt with the workstation keys: no answer to read (exit ${attempt.exitCode}). The comparison above, made over a certificate session to the host, does not depend on it.`,
+    )
+  }
+  if (accepted.length > 0) {
+    print(
+      `FAIL ${accepted.length} workstation key(s) are still authorized on the host. Retire them (\`keys retire\`) and run this again.`,
+    )
+    return false
+  }
+  print(
+    `PASS ${scan.keys.length} workstation key fingerprint(s); none is in ${listing.user}'s authorized_keys on ${app}.`,
+  )
+  return true
 }
 
 export async function checkExpired(
@@ -1385,8 +1798,17 @@ export async function main(
   }
 
   const minutes = options.minutes === undefined ? 10 : Number(options.minutes)
+  const window: LoginsWindow =
+    options['after-cursor'] === undefined
+      ? options.since === undefined
+        ? minutes
+        : {since: options.since}
+      : {afterCursor: options['after-cursor']}
   if (first === 'logins') {
-    renderLoginsScript(minutes)
+    if ([options.since, options['after-cursor'], options.minutes].filter(value => value !== undefined).length > 1) {
+      throw new Error('--minutes, --since and --after-cursor cannot be combined: give one window.')
+    }
+    renderLoginsScript(window)
     if (options.serial === undefined || !/^\d{1,20}$/.test(options.serial)) {
       throw new Error('--serial is required: the serial the local deploy printed (digits only)')
     }
@@ -1422,7 +1844,7 @@ export async function main(
         "  remote: sh -c '<fixed script>'  (stdin: fingerprint and start; clears the marker only if it is still ours)",
       )
     } else if (first === 'logins') {
-      print(`  remote: ${loginsCommand(app, minutes)}  (reads sshd's journal; writes nothing)`)
+      print(`  remote: ${loginsCommand(app, window)}  (reads sshd's journal; writes nothing)`)
     } else {
       print(
         `  remote: ${remoteScript('<fixed script>')}  (stdin: ${keysSub === 'retire' ? 'the keep fingerprints' : 'nothing'}; see renderKeysListScript and renderRetireScript)`,
@@ -1456,7 +1878,7 @@ export async function main(
       return checkStaticRefused(app, host, deps, print, {plan})
     }
     case 'logins': {
-      return checkLogins(app, host, minutes, options.serial ?? '', deps, print)
+      return checkLogins(app, host, window, options.serial ?? '', deps, print)
     }
     default: {
       return checkExpired(app, host, deps, print, {plan})

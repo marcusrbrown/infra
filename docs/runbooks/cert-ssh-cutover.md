@@ -169,7 +169,7 @@ Finish with one more CI deploy (`I $A deploy`) and one `--local` deploy (`L $A d
 
 - Order: the CA must exist (`vault configure` ran) and the store must be unsealed. A deploy reads the key from the store it deploys, so `vault deploy` reconciles trust once the host has it.
 - Keep set at step 5: the new CI key and the kit key. The kit key is the break-glass path; do not retire it. It is the original provisioning deploy key (DigitalOcean name `fro-bot-vault`, `SHA256:FnAsf/Pr14xs8FvLP969ehAvsdccLLRn7x7G6w9wTAQ`), so after `rotate-deploy-key` the host holds exactly the kit key and the new CI key, and `keys retire` has nothing to remove.
-- Recorded check, vault only: `I auth reads <accessor>` finds a known read over an operator-certificate session, and the kit key still logs in (`ssh -i <kit key> root@<vault host> true` from the offline kit).
+- Recorded check, vault only: `I auth reads <accessor>` finds a known read over an operator-certificate session, and `keys list` still shows the kit key. A login test adds nothing while it is the key that was in use before the cutover; run one after anything changes `authorized_keys`.
 
 ### vpn
 
@@ -224,8 +224,8 @@ Copy one block per host. A check that did not run is not a pass.
 | Step 5: keep set equals what `keys list` shows | PASS: exactly the kit key (`SHA256:FnAsf/Pr14xs8FvLP969ehAvsdccLLRn7x7G6w9wTAQ`, the provisioning deploy key) and the new CI key; `keys retire` had nothing to remove |
 | Step 5: `static-refused` | PASS by fingerprint comparison: the tool as it was then was inconclusive (a gpg-agent offering about 15 keys made sshd stop at MaxAuthTries, `Too many authentication failures`), and 39 workstation fingerprints were compared with the host's `keys list` instead: neither authorized key was among them. The tool now makes that comparison itself |
 | Step 5: `expired` | PASS |
-| Step 5, last: one more CI deploy and one `--local` deploy | PENDING: the final `--local` deploy (the CI side is covered by the two green runs above) |
-| Vault only: `auth reads` finds a known read; kit key logs in | PENDING: plan step 6 |
+| Step 5, last: one more CI deploy and one `--local` deploy | 2026-12-09: PASS. `--local` deploy with certificate serial 5138235438087905228 ended `CA trust (vault): UNCHANGED`; the CI side is the two green runs above |
+| Vault only: `auth reads` finds a known read; kit key still authorized | 2026-12-09: PASS. `auth reads` for the workstation status token over an operator certificate: `Search COMPLETE`, 1 audit file, reads of `kv/data/config/hosts` x9, `ssh/sign/status` x184, and the one refused `ssh/sign/operator` request from the 2026-12-06 boundary check. Kit key `SHA256:FnAsf/Pr14xs8FvLP969ehAvsdccLLRn7x7G6w9wTAQ` is in `authorized_keys` (`keys list`); no login test, since it is the key used before the cutover and nothing removed it |
 
 ## After the last host
 

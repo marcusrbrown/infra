@@ -463,7 +463,9 @@ sequenceDiagram
 **Verification:**
 - A fresh store reaches the full configured state from one command, and the init root token is revoked by the separate `--revoke-root` step once a login works.
 
-- [ ] **Unit 5: Backups, monitoring, offline kit and restore rehearsal**
+- [x] **Unit 5: Backups, monitoring, offline kit and restore rehearsal**
+
+A restore rehearsal passed on 2026-12-10, recorded in the runbook's rehearsal table. Its scope is set by the acceptance criteria below.
 
 **Goal:** The store can be recovered from the offline kit alone.
 
@@ -507,11 +509,12 @@ sequenceDiagram
 - Happy path: the service writes the marker only after the snapshot succeeds, and a failed snapshot leaves the old marker.
 - Error path: a marker older than the threshold raises the daily report alert even though the volume snapshot step succeeded. A missing marker raises it too.
 - Happy path: `vault status` shows the snapshot age from the marker, including while the store is sealed.
-- Test expectation: workflow logic is covered by conventions tests (SHA pins, permissions parity, and no OpenBao or deploy credential among the workflow's inputs). The restore is proven by a rehearsal recorded in the runbook, which includes a TOTP login and ends with revoke-all.
+- Test expectation: workflow logic is covered by conventions tests (SHA pins, permissions parity, and no OpenBao or deploy credential among the workflow's inputs). The restore is proven by a rehearsal recorded in the runbook. The rehearsal runs beside production and reaches the copy by address only, so it covers the snapshot restore, the restore-mode safeguards and the kit (unseal share, root recovery, root self-revoke), not the hostname paths below.
 - Integration (rehearsal): run the no-authenticator branch, recovering a root token from the unseal share alone. The recovered root token revokes itself, and a follow-up request with it returns 403 before ingress reopens.
 
 **Verification:**
-- A rehearsed restore onto a fresh droplet, using only the kit, reaches a working login with a TOTP code, signing and audit.
+- A rehearsed restore onto a fresh droplet, using only the kit, restores the snapshot, passes the restore-mode safeguards and recovers a root token from the unseal share that then revokes itself (403 on a follow-up request). Done 2026-12-10.
+- TOTP login, certificate signing, audit through the hostname and revoke-all go through `vault.fro.bot`, which a rehearsal beside production cannot reach. They are proven live on production (`infra login` with MFA and revoke-all: Unit 7; signing: Unit 8 and the vault host's cutover in Unit 9), and a real restore checks them again per the runbook's Restore section.
 
 ### Phase D: CLI sign-in and tiers
 

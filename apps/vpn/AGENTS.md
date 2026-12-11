@@ -161,11 +161,11 @@ Reprovisioning creates a fresh disk, which destroys the server private key at `/
 
 Two recovery paths:
 
-1. **Backup/restore for continuity** — before reprovisioning, back up `/etc/wireguard/server.key` from the old box (operator-manual, `scp` or `ssh cat`). After reprovisioning and first deploy, restore the key to `/etc/wireguard/server.key` (mode `0600`) and restart `wg-quick@wg0`. Existing client configs continue to work.
+1. **Backup/restore for continuity** — before reprovisioning, back up `/etc/wireguard/server.key` from the old box (operator-manual, as `ubuntu` with `sudo`). After reprovisioning and first deploy, restore the key to `/etc/wireguard/server.key` (mode `0600`) and restart `wg-quick@wg0`. Existing client configs continue to work. After cutover step 5 no workstation key reaches the old box; the runbook says how to take the backup.
 
 2. **Regenerate and reissue** — let the new box generate a fresh server key on first deploy. Run `vpn client add` for every peer to generate new client configs. Distribute the new configs to each peer.
 
-The runbook in `docs/runbooks/vpn-egress-box.md` covers the full reprovision sequence.
+The host's certificate flag is on, and a fresh disk trusts no CA, so the replacement also needs a fresh bootstrap key and an `install-trust --app vpn --static` before `vpn status`, `vpn logs` or `vpn deploy --local` work. The Lightsail key pair name is fixed (`wg-egress-key`) and the import is skipped when it exists, so delete the old key pair before provisioning or the box boots with the retired key. The runbook's [certificate recovery](../../docs/runbooks/vpn-egress-box.md#certificate-ssh-on-the-replacement-box) covers all of it, and `docs/runbooks/vpn-egress-box.md` covers the full reprovision sequence.
 
 ## ANTI-PATTERNS
 

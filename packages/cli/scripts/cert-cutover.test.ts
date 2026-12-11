@@ -7,6 +7,7 @@ import {afterEach, beforeEach, describe, expect, it, setDefaultTimeout} from 'bu
 
 import {createSessionStore} from '../src/lib/auth/session-store'
 import {certHostsOn, NO_CERT_HOSTS} from '../src/lib/cert-hosts-fixture'
+import {renderCursorScript} from '../src/lib/host-journal-cursor'
 import {fakeStore, fakeTouchIdHelper} from '../src/lib/vault/__fixtures__/fakes'
 import {
   checkExpired,
@@ -2194,6 +2195,10 @@ describe('the logins script and parser', () => {
     expect(script).toContain('-10 min')
     // A host whose machine-id changed after journald started writes under the old ID; --merge reads every journal.
     expect(script).toContain('journalctl --merge ')
+    // The local deploy's cursor and `logins --after-cursor` must read the same journals, or one finds what the other cannot.
+    const scope = 'journalctl --merge -u ssh -u sshd '
+    expect(script).toContain(scope)
+    expect(renderCursorScript()).toContain(scope)
     expect(script).not.toMatch(/\b(rm|mv|cp|tee|chmod|systemctl)\b/)
     expect(script.replace('2>/dev/null', '')).not.toContain('>')
     expect(() => renderLoginsScript(0)).toThrow('minutes')

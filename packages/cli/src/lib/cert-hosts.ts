@@ -14,7 +14,7 @@ export type CertApp = (typeof CERT_APPS)[number]
 export type CertHostFlags = Readonly<Record<CertApp, boolean>>
 
 export const CERT_HOSTS: CertHostFlags = {
-  gateway: false,
+  gateway: true,
   umami: true,
   dashboard: false,
   cliproxy: false,

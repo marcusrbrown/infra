@@ -287,6 +287,21 @@ Copy one block per host. A check that did not run is not a pass.
 | Step 5: `expired` | PASS |
 | Step 5, last: one more CI deploy and one `--local` deploy | PASS: CI run 48702243904, ingest open, `CA trust (traces): UNCHANGED`, with `TRACES_SSH_KEY` removed from `.env`. The `--local` deploy is not run, as in step 4 |
 
+### gateway (2026-12-11)
+
+| Check | Result |
+| --- | --- |
+| Step 1: trust installed, second run UNCHANGED | PASS: `install-trust --static` through a throwaway agent holding only `GATEWAY_SSH_KEY`; applied, then UNCHANGED. Gateway, mitmproxy and workspace stayed healthy, with no container restart |
+| Step 2: operator login, status login runs only the status script | PASS: every `verify` step passed, including the sshd journal showing `ED25519-CERT SHA256:J0dg3Xp1CyTPAxTX/BZEgv1tQPPk3O00m8y44YTfLls` for the key it signed |
+| Step 2: status login refused agent, X11, Unix-socket and TCP forwarding and a pty | PASS: the same `verify` run |
+| Step 3: `rotate-deploy-key` sets the secret and the new key logs in | |
+| Step 4: CI deploy with the rotated key | |
+| Step 4: `--local` deploy with an operator certificate | |
+| Step 4: `logins` shows a certificate login and no static key | |
+| Step 5: keep set equals what `keys list` shows | |
+| Step 5: `static-refused` | |
+| Step 5: `expired` | |
+| Step 5, last: one more CI deploy and one `--local` deploy | |
 ## After the last host
 
 Delete the per-host flag and the static-key code path that picks a workstation key (`packages/cli/src/lib/cert-hosts.ts`, `staticAccess` in `ssh-identity.ts`, and the workstation-key picks in `packages/shared/server/droplet-helpers.ts`). Two static-key uses stay: the Actions-injected deploy key CI deploys connect with, and the provider-registered key provisioning uses on a new droplet.

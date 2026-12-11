@@ -330,15 +330,15 @@ Copy one block per host. A check that did not run is not a pass.
 | Step 1: trust installed, second run UNCHANGED | PASS: `install-trust --static` through a throwaway agent holding only `BROKER_SSH_KEY`; applied, then UNCHANGED. The host's machine-id matches its journal directory |
 | Step 2: operator login, status login runs only the status script | PASS: every `verify` step passed, including the sshd journal showing `ED25519-CERT SHA256:K19tbD/ZT/CBIw6dmKNWJckRdonXrFmibz3nbOZa0Es` for the key it signed |
 | Step 2: status login refused agent, X11, Unix-socket and TCP forwarding and a pty | PASS: the same `verify` run |
-| Step 3: `rotate-deploy-key` sets the secret and the new key logs in | |
-| Step 4: CI deploy with the rotated key | |
-| Step 4: `--local` deploy with an operator certificate | |
-| Step 4: `logins` shows a certificate login and no static key | |
-| Step 5: keep set equals what `keys list` shows | |
-| Step 5: `static-refused` | |
-| Step 5: `expired` | |
-| Step 5, last: one more CI deploy | |
-| Step 5, last: one more `--local` deploy | |
+| Step 3: `rotate-deploy-key` sets the secret and the new key logs in | PASS: new CI key `SHA256:fiBTVar27umZ+IrEPHU2WL2WkYbvJqBYzILj52BI/1c`, GitHub `BROKER_SSH_KEY` set |
+| Step 4: CI deploy with the rotated key | PASS: run 48759359490, health check passed, `CA trust (broker): UNCHANGED` |
+| Step 4: `--local` deploy with an operator certificate | PASS: serial 1188305699576608567, saved with `tee` under `pipefail`, exit 0, health check passed, `CA trust (broker): UNCHANGED` |
+| Step 4: `logins` shows a certificate login and no static key | PASS: `logins --serial 1188305699576608567 --after-cursor '<cursor>'` showed one certificate login and no static key; the first live run of the cursor read with `journalctl --merge` |
+| Step 5: keep set equals what `keys list` shows | PASS: only `SHA256:fiBTVar27umZ+IrEPHU2WL2WkYbvJqBYzILj52BI/1c` is left. `keys retire` removed `SHA256:BgbTlxjOF/23PhLbFNPXFMAnn9yHPcFkFmHR3YCb79c` (`fro-bot-broker`); the old file is `authorized_keys.retired-20261211T100152Z` |
+| Step 5: `static-refused` | PASS, run twice. Default workstation: 45 fingerprints compared, login stopped at MaxAuthTries, so the comparison is the proof. A throwaway agent holding only the retired key from `.env`: 31 compared, and a login with it was refused (`Permission denied (publickey)`) |
+| Step 5: `expired` | PASS |
+| Step 5, last: one more CI deploy | PASS: CI run 48761044211, health check passed, `CA trust (broker): UNCHANGED` |
+| Step 5, last: one more `--local` deploy | PASS: certificate serial 16850193351661628430, exit 0, with `BROKER_SSH_KEY` removed from `.env` |
 ## After the last host
 
 Delete the per-host flag and the static-key code path that picks a workstation key (`packages/cli/src/lib/cert-hosts.ts`, `staticAccess` in `ssh-identity.ts`, and the workstation-key picks in `packages/shared/server/droplet-helpers.ts`). Two static-key uses stay: the Actions-injected deploy key CI deploys connect with, and the provider-registered key provisioning uses on a new droplet.

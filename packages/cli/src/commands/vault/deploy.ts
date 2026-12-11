@@ -204,7 +204,9 @@ export function registerVaultDeploy(cli: ReturnType<typeof goke>): void {
     .example('infra vault deploy')
     .example('# Validate local deploy preconditions and planned command')
     .example('infra vault deploy --local --dry-run')
-    .example('# Run local deploy with the SSH agent and deploy inputs in the environment')
+    .example(
+      '# Run local deploy over a store certificate (infra login first; one Touch ID), deploy inputs in the environment',
+    )
     .example('infra vault deploy --local')
     .action(async options => {
       try {

@@ -199,7 +199,7 @@ export function registerDashboardDeploy(cli: CliInstance): void {
     .example('infra dashboard deploy --image-version 2026.06.47 --digest sha256:<64 hex>')
     .example('# Validate local deploy preconditions and planned command')
     .example('infra dashboard deploy --local --dry-run')
-    .example('# Run local deploy with explicit SSH agent context')
+    .example('# Run local deploy over a store certificate (infra login first; one Touch ID)')
     .example('infra dashboard deploy --local')
     .action(async options => {
       validateReleaseFlags({imageVersion: options.imageVersion, digest: options.digest, local: options.local})

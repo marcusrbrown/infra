@@ -130,7 +130,7 @@ export function registerGatewayDeploy(cli: CliInstance): void {
     .example('infra gateway deploy')
     .example('# Validate local deploy preconditions and planned command')
     .example('infra gateway deploy --local --dry-run')
-    .example('# Run local deploy with explicit SSH agent context')
+    .example('# Run local deploy over a store certificate (infra login first; one Touch ID)')
     .example('infra gateway deploy --local')
     .action(async options => {
       if (options.local) {

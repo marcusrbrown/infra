@@ -150,9 +150,9 @@ A busy lock at any step means another retire or rotation is running: wait for it
 
 **Connection budget.** `rotate-deploy-key`, then the local deploy's preflight and its deploy, back to back can exceed `ufw limit 22/tcp` (6 new connections per 30 s), which shows up as `Connection refused`. Wait 30 seconds after step 3 before the `--local` deploy, and save the deploy's full output so the serial and cursor line is not lost: `(set -o pipefail; L "$A" deploy --local 2>&1 | tee <file>)`, with the file outside the repo. Go on only if that exits 0: without `pipefail`, `tee` hides a deploy that printed the line, logged in and then failed. A rerun signs a new certificate and needs another Touch ID.
 
-**Deploy secrets outside `.env`.** Some apps (traces, gateway) keep their deploy secrets only in the GitHub Environment, so their `--local` deploy stops at input validation. Others (dashboard) have only some of their optional inputs in `.env`, so a `--local` deploy would run and switch features off in production. Do not run either from a workstation. For such an app, record the step 4 `--local` deploy and its `logins` check as not run with that reason, and do not copy Environment secrets into `.env` for them. The gate before step 5 is then the step 2 operator-certificate login proof plus the step 4 CI deploy.
+**Deploy secrets outside `.env`.** Some apps (traces, gateway, dashboard) do not have every required deploy input in the workstation `.env`: the rest live only in the GitHub Environment, so their `--local` deploy stops at input validation, before it changes the host. For such an app, record the step 4 `--local` deploy and its `logins` check as not run with that reason, and do not copy Environment secrets into `.env` for them. The gate before step 5 is then the step 2 operator-certificate login proof plus the step 4 CI deploy.
 
-Do not go on until all three pass (for an app whose deploy secrets live only in its Environment, the two checks named in the note above). They are the proof that the new key and the certificate path each work before the old key goes.
+Do not go on until all three pass (for an app the deploy-secrets note above covers, the two checks it names). They are the proof that the new key and the certificate path each work before the old key goes.
 
 ### Step 5: retire the static keys
 
@@ -191,7 +191,7 @@ C expired --app $A
 
 Pass: a certificate logs in while valid and is refused about 5 minutes later, and ssh does not fall back to a workstation key. `expired` waits about 5 minutes.
 
-Finish with one more CI deploy (`I $A deploy`) and one `--local` deploy (`L $A deploy --local`), or only the CI deploy for an app whose deploy secrets live only in its Environment.
+Finish with one more CI deploy (`I $A deploy`) and one `--local` deploy (`L $A deploy --local`), or only the CI deploy for an app the step 4 deploy-secrets note covers.
 
 ## Host notes
 
@@ -315,7 +315,7 @@ Copy one block per host. A check that did not run is not a pass.
 | Step 2: status login refused agent, X11, Unix-socket and TCP forwarding and a pty | PASS: the same `verify` run |
 | Step 3: `rotate-deploy-key` sets the secret and the new key logs in | PASS: new CI key `SHA256:2Zkx/w58ozBrQUQLzfwFLoQYW707elH7yBIgZRN4bb0`, GitHub `DASHBOARD_SSH_KEY` set. Before it, `dashboard status` with no `.env` returned the service table over a status certificate |
 | Step 4: CI deploy with the rotated key | PASS: run 48752506192, `CA trust (dashboard): UNCHANGED` |
-| Step 4: `--local` deploy with an operator certificate | Not run: the workstation `.env` lacks some deploy inputs (the Fro Bot App credential, the push switch), so a local deploy would turn those features off in production |
+| Step 4: `--local` deploy with an operator certificate | Not run: the workstation `.env` lacks the required Fro Bot App ID and key, which live only in the `dashboard` Environment, so the deploy stops at input validation |
 | Step 4: `logins` shows a certificate login and no static key | Not run (no local deploy) |
 | Step 5: keep set equals what `keys list` shows | PASS: only `SHA256:2Zkx/w58ozBrQUQLzfwFLoQYW707elH7yBIgZRN4bb0` is left. `keys retire` removed `SHA256:ZU2ernvJwQ9XCCieX/Q8vzZjXFsomjHkV1c+GvQz66s` (`fro-bot-dashboard`); the old file is `authorized_keys.retired-20261211T091824Z` |
 | Step 5: `static-refused` | PASS, run twice. Default workstation: 45 fingerprints compared, login stopped at MaxAuthTries, so the comparison is the proof. A throwaway agent holding only the retired key from `.env`: 31 compared, and a login with it was refused (`Permission denied (publickey)`) |

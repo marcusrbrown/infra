@@ -347,15 +347,15 @@ Copy one block per host. A check that did not run is not a pass.
 | Step 1: trust installed, second run UNCHANGED | PASS: `install-trust --static` through a throwaway agent holding only `CLIPROXY_SSH_KEY`; applied, then UNCHANGED. The host's machine-id matches its journal directory |
 | Step 2: operator login, status login runs only the status script | PASS: every `verify` step passed, including the sshd journal showing `ED25519-CERT SHA256:Y+1/yY7amXCFYY/V3vRbmMpAI/Oyitrxl0ddAKxxqaU` for the key it signed |
 | Step 2: status login refused agent, X11, Unix-socket and TCP forwarding and a pty | PASS: the same `verify` run |
-| Step 3: `rotate-deploy-key` sets the secret and the new key logs in | |
-| Step 4: CI deploy with the rotated key | |
-| Step 4: `--local` deploy with an operator certificate | |
-| Step 4: `logins` shows a certificate login and no static key | |
-| Step 5: keep set equals what `keys list` shows | |
-| Step 5: `static-refused` | |
-| Step 5: `expired` | |
-| Step 5, last: one more CI deploy | |
-| Step 5, last: one more `--local` deploy | |
+| Step 3: `rotate-deploy-key` sets the secret and the new key logs in | PASS: new CI key `SHA256:T9xbs847tFD+eOqQ+vrYdbVFjRNNxu8kWITH0amwTX0`, GitHub `CLIPROXY_SSH_KEY` set |
+| Step 4: CI deploy with the rotated key | PASS: run 48765746429, `CA trust (cliproxy): UNCHANGED` |
+| Step 4: `--local` deploy with an operator certificate | PASS: serial 433797408348459938, saved with `tee` under `pipefail`, exit 0; `config.yaml` skipped as it exists on the server; `CA trust (cliproxy): UNCHANGED`; `cliproxy status` 6 checks, 0 errors |
+| Step 4: `logins` shows a certificate login and no static key | PASS: `logins --serial 433797408348459938 --after-cursor '<cursor>'` showed one certificate login and no static key |
+| Step 5: keep set equals what `keys list` shows | PASS: only `SHA256:T9xbs847tFD+eOqQ+vrYdbVFjRNNxu8kWITH0amwTX0` is left. `keys retire` removed two keys: the old deploy key `SHA256:nUwcYxDTiGpwdyKQeKGBN/GDWO7xkpWVe9yZ9qWze5w` (`cliproxy-deploy`) and the operator's personal key `SHA256:/GlEnP9bO6ekciWnj9ujzYnYji+MlTm6fC3L9KdQ1KI`; the old file is `authorized_keys.retired-20261211T104226Z` |
+| Step 5: `static-refused` | PASS, run twice. Default workstation, with both retired keys still in the agent and `~/.ssh`: 45 fingerprints compared, login stopped at MaxAuthTries, so the comparison is the proof. A throwaway agent holding only the old deploy key from `.env`: 31 compared, and a login with it was refused (`Permission denied (publickey)`) |
+| Step 5: `expired` | PASS |
+| Step 5, last: one more CI deploy | PASS: CI run 48768823333, `CA trust (cliproxy): UNCHANGED` |
+| Step 5, last: one more `--local` deploy | PASS: certificate serial 16882852930994925076, exit 0, with `CLIPROXY_SSH_KEY` and `~/.ssh/cliproxy_deploy` removed; `cliproxy status` 6 checks, 0 errors, 20 Go models served as before |
 ## After the last host
 
 Delete the per-host flag and the static-key code path that picks a workstation key (`packages/cli/src/lib/cert-hosts.ts`, `staticAccess` in `ssh-identity.ts`, and the workstation-key picks in `packages/shared/server/droplet-helpers.ts`). Two static-key uses stay: the Actions-injected deploy key CI deploys connect with, and the provider-registered key provisioning uses on a new droplet.

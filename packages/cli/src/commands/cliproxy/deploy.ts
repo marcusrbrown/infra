@@ -105,7 +105,7 @@ export function registerCliproxyDeploy(cli: CliInstance): void {
     .example('infra cliproxy deploy')
     .example('# Validate local deploy preconditions and planned command')
     .example('infra cliproxy deploy --local --dry-run')
-    .example('# Run local deploy with explicit SSH agent context')
+    .example('# Run local deploy over a store certificate (infra login first; one Touch ID)')
     .example('infra cliproxy deploy --local')
     .action(async options => {
       if (options.local) {

@@ -269,6 +269,22 @@ Copy one block per host. A check that did not run is not a pass.
 | Step 5: `expired` | PASS (2026-12-11) |
 | Step 5, last: one more CI deploy and one `--local` deploy | PASS (2026-12-11): CI run 48692031212 ended `CA trust (umami): UNCHANGED`. The `--local` deploy used certificate serial 4563932491768553104 and ran with `UMAMI_SSH_KEY` removed from `.env` |
 
+### traces (2026-12-11)
+
+| Check | Result |
+| --- | --- |
+| Step 1: trust installed, second run UNCHANGED | PASS: `install-trust --static` through a throwaway agent holding only `TRACES_SSH_KEY`; applied, then UNCHANGED |
+| Step 2: operator login, status login runs only the status script | PASS: every `verify` step passed, including the sshd journal showing `ED25519-CERT SHA256:aNSIkn3KojAGSp5wTplmiS0rBxyhPeaRWVGCr8HHeZ0` for the key it signed |
+| Step 2: status login refused agent, X11, Unix-socket and TCP forwarding and a pty | PASS: the same `verify` run |
+| Step 3: `rotate-deploy-key` sets the secret and the new key logs in | |
+| Step 4: CI deploy with the rotated key | |
+| Step 4: `--local` deploy with an operator certificate | |
+| Step 4: `logins` shows a certificate login and no static key | |
+| Step 5: keep set equals what `keys list` shows | |
+| Step 5: `static-refused` | |
+| Step 5: `expired` | |
+| Step 5, last: one more CI deploy and one `--local` deploy | |
+
 ## After the last host
 
 Delete the per-host flag and the static-key code path that picks a workstation key (`packages/cli/src/lib/cert-hosts.ts`, `staticAccess` in `ssh-identity.ts`, and the workstation-key picks in `packages/shared/server/droplet-helpers.ts`). Two static-key uses stay: the Actions-injected deploy key CI deploys connect with, and the provider-registered key provisioning uses on a new droplet.

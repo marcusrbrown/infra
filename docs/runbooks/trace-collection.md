@@ -206,13 +206,15 @@ A missing `TRACES_DISCORD_WEBHOOK_URL` never gets this far: the deploy refuses i
 
 ### Deploying from a checkout
 
-1. Use the root wrapper so the repo-root `.env` loads:
+1. Run the checkout's CLI with the repo-root `.env` loaded:
 
    ```bash
-   bun run deploy:traces
+   bun packages/cli/src/cli.ts traces deploy --local
    ```
 
-2. The `.env` must hold the inputs listed in `TRACES_DEPLOY_SECRETS`, `TRACES_DEPLOY_VARS` and `TRACES_DEPLOY_BUILD_INPUTS` in `apps/traces/src/deploy.ts`, and either an SSH agent or `TRACES_SSH_KEY`. `TRACES_COLLECTOR_IMAGE` must be a GHCR reference pinned to a digest that a `build-collector` run pushed. No sender token, `TRACES_SNAPSHOT_DO_TOKEN` or `DIGITALOCEAN_ACCESS_TOKEN` is read.
+   The host uses certificate SSH, so this signs an operator certificate (Touch ID, store unsealed) and hands the deploy the issued key and certificate. `bun run deploy:traces` runs the app script directly, without a certificate: that is the path CI takes with its Actions-injected key, and a workstation has no key for it once the static keys are retired.
+
+2. The `.env` must hold the inputs listed in `TRACES_DEPLOY_SECRETS`, `TRACES_DEPLOY_VARS` and `TRACES_DEPLOY_BUILD_INPUTS` in `apps/traces/src/deploy.ts`. No SSH key or agent is needed. `TRACES_COLLECTOR_IMAGE` must be a GHCR reference pinned to a digest that a `build-collector` run pushed. No sender token, `TRACES_SNAPSHOT_DO_TOKEN` or `DIGITALOCEAN_ACCESS_TOKEN` is read.
 3. `bunx @marcusrbrown/infra traces deploy --local --dry-run` validates the preconditions and prints the planned command and the input names that are set, never their values.
 4. Never run a local deploy while the workflow's run is in flight. The second deploy waits up to 15 minutes for the first one's step, then takes the host, and the first stops at its next step.
 
@@ -226,7 +228,7 @@ A missing `TRACES_DISCORD_WEBHOOK_URL` never gets this far: the deploy refuses i
 bunx @marcusrbrown/infra traces ingest hold
 ```
 
-Success: `Ingest is held: every ingest path answered 503 from outside the host`. If it prints `Ingest hold NOT confirmed`, run `bunx @marcusrbrown/infra traces logs caddy`. If it prints `Could not set the ingest state on the host`, ingest may still be open: retry, and if the host is unreachable, go to step 4 below.
+Success: `Ingest is held: every ingest path answered 503 from outside the host`. If it prints `Ingest hold NOT confirmed`, run `bunx @marcusrbrown/infra traces logs caddy`. If it prints `Could not set the ingest state on the host`, ingest may still be open: retry once, and if the hold still cannot be applied for any reason (the host is unreachable, the store is sealed or unreachable, the certificate cannot be signed, or Touch ID cannot complete), close ports 80 and 443 at the cloud firewall as in step 4 below. `doctl` needs no certificate. Keep the block until a hold has been written on the host and verified as in step 5.
 
 A hold does not stop a deploy that is running or waiting at its gate, and a deploy can undo it:
 
@@ -251,7 +253,7 @@ So a hold lasts only if no deploy can reach its final step. In an emergency, in 
 
    A run that is `queued`, `waiting` (at the `traces` gate) or `in_progress` is live. Reject a waiting run at its gate in the Actions UI, or cancel it: `gh run cancel <run-id> --repo marcusrbrown/infra`. If any traces deploy is already past its gate, go to step 4 first and close the ports before cancelling it: until it reaches a terminal state it can still write `open`. Cancelling a run that is past its gate stops it mid-step and may leave services half-updated; its deploy marker stays, so `ingest open` refuses and the next deploy holds an open route first, until a deploy completes.
 
-4. If a deploy is past its gate, close ports 80 and 443 at the cloud firewall until it ends. Find the firewall (`traces-fw`), remove the two web rules, and read the rules back. Only the SSH rule (port 22) may remain:
+4. If a deploy is past its gate, or the hold cannot be applied (above), close ports 80 and 443 at the cloud firewall until it ends or the hold is written. Find the firewall (`traces-fw`), remove the two web rules, and read the rules back. Only the SSH rule (port 22) may remain:
 
    ```bash
    doctl compute firewall list --format ID,Name

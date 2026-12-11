@@ -231,7 +231,9 @@ export function registerTracesDeploy(cli: ReturnType<typeof goke>): void {
     .example('infra traces deploy')
     .example('# Validate local deploy preconditions and planned command')
     .example('infra traces deploy --local --dry-run')
-    .example('# Run local deploy with the SSH agent and deploy inputs in the environment')
+    .example(
+      '# Run local deploy over a store certificate (infra login first; one Touch ID), deploy inputs in the environment',
+    )
     .example('infra traces deploy --local')
     .action(async options => {
       try {

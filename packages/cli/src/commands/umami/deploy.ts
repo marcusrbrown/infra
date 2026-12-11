@@ -88,7 +88,7 @@ export function registerUmamiDeploy(cli: CliInstance): void {
     .example('infra umami deploy')
     .example('# Validate local deploy preconditions and planned command')
     .example('infra umami deploy --local --dry-run')
-    .example('# Run local deploy with explicit SSH agent context')
+    .example('# Run local deploy over a store certificate (infra login first; one Touch ID)')
     .example('infra umami deploy --local')
     .action(async options => {
       if (options.local) {

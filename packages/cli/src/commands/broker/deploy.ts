@@ -96,7 +96,7 @@ export function registerBrokerDeploy(cli: CliInstance): void {
     .example('infra broker deploy')
     .example('# Validate local deploy preconditions and planned command')
     .example('infra broker deploy --local --dry-run')
-    .example('# Run local deploy with explicit SSH agent context')
+    .example('# Run local deploy over a store certificate (infra login first; one Touch ID)')
     .example('infra broker deploy --local')
     .action(async options => {
       if (options.local) {

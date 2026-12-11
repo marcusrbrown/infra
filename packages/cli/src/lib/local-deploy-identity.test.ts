@@ -1,5 +1,5 @@
 import type {SshAccess, SshAccessOutcome} from './ssh-identity'
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync} from 'node:fs'
+import {chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {certIdentityArgs, SSH_CERT_DIR_ENV} from '@marcusrbrown/infra-shared/server/ssh-cert-policy'
@@ -51,10 +51,13 @@ async function signedIdentity(serial = 4242, name = 'identity'): Promise<{direct
   expect((await run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'test-ca', '-f', authority])).exitCode).toBe(
     0,
   )
+  // Some CI sandboxes give the generated private files broader modes than OpenSSH accepts.
+  chmodSync(authority, 0o600)
   const directory = join(sandbox, name)
   mkdirSync(directory, {mode: 0o700})
   const key = join(directory, 'id')
   expect((await run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'infra-test', '-f', key])).exitCode).toBe(0)
+  chmodSync(key, 0o600)
   const signed = await run([
     'ssh-keygen',
     '-q',

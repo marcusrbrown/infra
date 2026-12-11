@@ -4,8 +4,8 @@ import type {StatusHostType} from '@marcusrbrown/infra-shared/server/status-scri
  * The per-host certificate flag. A host whose flag is off keeps today's static-key path exactly. A host whose flag is on
  * connects with a short-lived certificate from the store and never reads a static key.
  *
- * Every flag ships off. Unit 9 flips a host's flag as part of that host's cutover, once the host trusts the CA and has
- * the `infra-status` account, and deletes this file with the last static-key code path.
+ * All eight flags are on: every host has been cut over, and a host's flag decides whether its workstation commands use
+ * store certificates. The flag and the workstation static-key path are deleted after the last host (a follow-up).
  */
 
 export const CERT_APPS = ['gateway', 'umami', 'dashboard', 'cliproxy', 'broker', 'traces', 'vpn', 'vault'] as const

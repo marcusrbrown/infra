@@ -667,7 +667,9 @@ A restore rehearsal passed on 2026-12-10, recorded in the runbook's rehearsal ta
 
 ### Phase E: Hosts and migration
 
-- [ ] **Unit 9: Per-host cutover to certificate trust**
+- [x] **Unit 9: Per-host cutover to certificate trust**
+
+All eight hosts were cut over by 2026-12-11. The per-host evidence is in the recorded checks of `docs/runbooks/cert-ssh-cutover.md`. The last clean-up bullet (delete the flag and the workstation static-key code path) is a follow-up.
 
 **Goal:** Every host `infra` connects to, except KeeWeb, trusts the CA. Status logins are restricted, and stale keys are retired.
 
@@ -702,7 +704,7 @@ A restore rehearsal passed on 2026-12-10, recorded in the runbook's rehearsal ta
 - Integration (vault host, recorded): `infra auth reads` finds a known read over an operator-cert session, and the kit key still logs in.
 
 **Verification:**
-- Each host accepts certificates. No workstation static key remains, the flag and the workstation static-key code are gone, and CI deploys and local deploys pass.
+- Each host accepts certificates. No workstation static key remains and CI deploys pass on every host, as recorded per host in `docs/runbooks/cert-ssh-cutover.md`. Local deploys pass on every host whose deploy inputs are local; traces, gateway and dashboard keep their inputs only in the GitHub Environment, so their gate is the operator-certificate login proof plus the CI deploy. The flag and the workstation static-key code are deleted in the follow-up above.
 
 - [ ] **Unit 10: Secret migration, provision and deploy resolver, `.env` retirement**
 

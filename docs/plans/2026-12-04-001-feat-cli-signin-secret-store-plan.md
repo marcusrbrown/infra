@@ -205,7 +205,7 @@ See origin. In short: 78 keys live in one `.env` that Bun loads into every Bun p
     - Verify the restored volume's filesystem UUID matches the source before starting any service.
     - Unseal with the kit share. Tokens revoked after the snapshot return after a restore, so the procedure ends with revoke-all from a fresh operator login (a TOTP login, or a recovered root token when no authenticator entry is left).
     - A recovered root token retires itself. Revoke-all's accessor sweep skips the caller, and revoking the `auth/oidc` prefix does not cover a root token. Once recovery work is complete, the recovered root token revokes itself (`auth/token/revoke-self`), and a follow-up request with it must return 403 before ingress (443) reopens.
-- **Secret layout:** one KV v2 mount, with paths per app and secret named as in today's `.env`. Host addresses (`GATEWAY_HOST`, `VPN_HOST`, `UMAMI_DOMAIN` and the like) live at the non-secret path `config/hosts`, which the status token may read. The VPN address is never written to a tracked file. Commands and scripts declare the paths they read.
+- **Secret layout:** one KV v2 mount, with paths per app and secret named as in today's `.env`. Host names (`GATEWAY_HOST`, `UMAMI_DOMAIN` and the like) live at the non-secret path `config/hosts`, which the status token may read. The VPN address is never written to a tracked file or to `config/hosts`; Unit 10a gives it its own record. Commands and scripts declare the paths they read.
   - A single resolver selects its source explicitly. In GitHub Actions (`GITHUB_ACTIONS=true`) it uses the Actions-injected env, as today. Locally it reads the store with the operator token. It never falls back from one to the other.
   - It hands values to a child process by explicit env map with `--no-env-file`.
 - **Bootstrap:**
@@ -716,7 +716,7 @@ All eight hosts were cut over by 2026-12-11. The per-host evidence is in the rec
 
 **Files:**
 - Create: `apps/vault/config/inputs.json`, a checked-in names-only manifest. Each input name maps to its record, its readers (operator, a CI app role, a service token), whether it is required, optional or derived, and its recovery source. Test: `apps/vault/config/configuration.test.ts`.
-- Modify: `apps/vault/config/policies/operator.hcl` (create and update on the reader-scoped records, `kv/data/<app>/{deploy,provision}` and the shared records), `apps/vault/src/configure.ts` (validate the manifest against the policies) and their tests and recordings.
+- Modify: `apps/vault/config/policies/operator.hcl` (create and update on the reader-scoped records, `kv/data/<app>/{deploy,provision}` and the shared records), `apps/vault/config/policies/status.hcl` (read `kv/data/vpn/address`), `apps/vault/src/configure.ts` (validate the manifest against the policies) and their tests and recordings.
 - Modify: `packages/cli/src/lib/vault/secrets.ts` (add a create-only and a version-checked write beside `readSecret`), `packages/cli/src/lib/vault/client.ts`.
 - Create: `packages/cli/src/commands/vault/inputs.ts` and its test: `infra vault inputs import|set|status`. `import` reads the repo `.env` by name, `set` takes one value at a hidden prompt, and `status` lists names and coverage only. All are CLI-only and denied over MCP.
 - Modify: `packages/cli/src/commands/*/deploy.ts` (each `get*DeployEnv` takes a resolved source), `packages/cli/src/lib/local-deploy*.ts`, `packages/cli/src/lib/local-deploy-identity.ts` (the certificate preflight takes the resolved host instead of `process.env`), and the per-app `src/deploy.ts` files that export their input lists.
@@ -726,7 +726,7 @@ All eight hosts were cut over by 2026-12-11. The per-host evidence is in the rec
 - Create: a changeset for the CLI.
 
 **Approach:**
-- **Records are scoped by reader, not by app alone.** An app's deploy inputs, provision inputs and any shared inputs live in separate records, so a future CI deploy role never reads a provisioning token. `CLIPROXY_MANAGEMENT_KEY` and `GATEWAY_VPC_IP` are shared records with exact readers. Host names go to `config/hosts`. The VPN address stays out of every tracked file.
+- **Records are scoped by reader, not by app alone.** An app's deploy inputs, provision inputs and any shared inputs live in separate records, so a future CI deploy role never reads a provisioning token. `CLIPROXY_MANAGEMENT_KEY` and `GATEWAY_VPC_IP` are shared records with exact readers. Host names go to `config/hosts`. The VPN address goes to its own record, `kv/data/vpn/address`, readable only by the operator, the status tier (which SSHes to it for `vpn status` and `infra status`) and, later, the vpn CI role; it stays out of every tracked file and out of `config/hosts`.
 - **The CLI resolves at its own boundary.** The store client, session and Touch ID helper live in `packages/cli`, and `packages/shared` cannot import them, so there is no shared resolver. A command opens the operator session once, reads its declared records, and hands a child exactly the declared names under `--env-file=/dev/null`. Locally there is no fallback to `process.env`. Under Actions nothing changes in this plan.
 - **Import is create-only and resumable.** Each record is written with KV v2 check-and-set so an existing record is never overwritten. The report lists names only: created, already present, conflict, absent at source, skipped. After a lost response the command reads back before retrying. The six unread keys are skipped and named.
 - **Inputs that exist only in GitHub cannot be imported from `.env`.** They come from the host that holds them (the traces host `.env`, the gateway and dashboard secret files, read over an operator certificate into memory and written straight to the store) or are re-entered with `set`. Nothing is read back from GitHub.
@@ -743,7 +743,8 @@ All eight hosts were cut over by 2026-12-11. The per-host evidence is in the rec
 
 **Test scenarios:**
 - Happy path: `inputs import` writes each name to its manifest record and prints names and counts only.
-- Happy path: host names land in `config/hosts`, shared inputs in their shared records, and the six unread keys are reported as skipped.
+- Happy path: host names land in `config/hosts`, the VPN address in `kv/data/vpn/address`, shared inputs in their shared records, and the six unread keys are reported as skipped.
+- Edge case: the VPN address is refused in `config/hosts`, and a status token reads `kv/data/vpn/address` but no other record beyond `config/hosts`.
 - Edge case: an existing record is reported as already present or conflict and is not overwritten. A second import changes nothing.
 - Error path: a lost write response is followed by a read-back, and the retry does not duplicate or overwrite.
 - Happy path: `set` updates one field with a version check and keeps the record's other fields.
@@ -777,7 +778,7 @@ All eight hosts were cut over by 2026-12-11. The per-host evidence is in the rec
 - The Discord MCP gets one origin-bound, orphan, expiring service token that reads only its record. The launcher keeps the store token out of the container. The record holds a dedicated least-privilege Discord credential, not the gateway bot's token.
 - A missing, expired or revoked token, or a sealed store, fails the launch promptly on stderr with the next step. Replacement reuses the status-token flow: prove the new token, swap it in, revoke the old one, restart.
 - Revoking the store token blocks the next launch, not a running bot. Containment means stopping the container and revoking the Discord credential.
-- **Deletion gate:** a names-only coverage record shows every `.env` name as migrated, recovered elsewhere, deliberately dropped, or CI-only. Every consumer then passes with a scrubbed environment and a decoy `.env`, including `provision:agent`, the certificate tools, both MCP servers and the vault restore runbook. The operator deletes `.env`.
+- **Deletion gate:** a names-only coverage record shows every `.env` name as migrated, recovered elsewhere, deliberately dropped, or CI-only. Every consumer then passes with a scrubbed environment and a decoy `.env`, including `provision:agent`, the certificate tools, both MCP servers and the vault restore runbook. The operator deletes `.env` and any `.env.bak` or other plaintext copy of it (R20).
 
 **Test scenarios:**
 - Happy path: the launcher starts the container with exactly the two Discord names, and a real MCP handshake succeeds.
@@ -788,7 +789,7 @@ All eight hosts were cut over by 2026-12-11. The per-host evidence is in the rec
 
 **Verification:**
 - Both MCP servers start from OpenCode with no `.env` present.
-- The coverage record is complete, the decoy run passes, and `.env` is gone.
+- The coverage record is complete, the decoy run passes, and `.env` and `.env.bak` are gone.
 
 ## System-Wide Impact
 

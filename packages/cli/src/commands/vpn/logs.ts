@@ -93,6 +93,8 @@ export async function streamVpnLogs(
     '-o',
     'StrictHostKeyChecking=yes',
     ...knownHostsArgs,
+    // A certificate connection trusts the repo pin alone: the system known_hosts files do not count.
+    ...(ssh.mode === 'certificate' ? ['-o', 'GlobalKnownHostsFile=/dev/null'] : []),
     ...ssh.args,
     `${ssh.user}@${opts.host}`,
     `sudo journalctl -u wg-quick@wg0 --no-pager -n ${opts.tail}`,

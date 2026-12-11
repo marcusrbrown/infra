@@ -285,6 +285,15 @@ describe('streamVpnLogs — certificate access', () => {
     return {access, store, session}
   }
 
+  // The same fakes as certAccess, with the environment Actions injects: the helper and the store are never reached.
+  function actionsAccess() {
+    const t = certAccess()
+    const env = {...CERT_ENV, GITHUB_ACTIONS: 'true'}
+    t.access.env = env
+    t.access.client = {...t.access.client, env}
+    return t
+  }
+
   it('uses the issued key and certificate as ubuntu, with the hardened argv, and removes the key directory', async () => {
     const t = certAccess()
     let capturedCmd: string[] = []
@@ -325,6 +334,10 @@ describe('streamVpnLogs — certificate access', () => {
       expect(capturedCmd).toContain(option)
     }
     expect(capturedCmd.some(arg => /^UserKnownHostsFile=.*known_hosts$/.test(arg))).toBe(true)
+    // The repo pin is the only host-key source: the system known_hosts files do not count.
+    const globalIdx = capturedCmd.indexOf('GlobalKnownHostsFile=/dev/null')
+    expect(globalIdx).toBeGreaterThan(0)
+    expect(capturedCmd[globalIdx - 1]).toBe('-o')
     expect(capturedCmd.at(-2)).toBe('ubuntu@vpn.example.com')
     expect(capturedCmd.at(-1)).toBe('sudo journalctl -u wg-quick@wg0 --no-pager -n 25')
     expect(capturedEnv.SSH_AUTH_SOCK).toBeUndefined()
@@ -420,7 +433,73 @@ describe('streamVpnLogs — certificate access', () => {
     expect(t.store.calls).toEqual([])
     expect(capturedCmd).not.toContain('-F')
     expect(capturedCmd).not.toContain('IdentityAgent=none')
+    expect(capturedCmd).not.toContain('GlobalKnownHostsFile=/dev/null')
     expect(capturedCmd.at(-2)).toBe('ubuntu@vpn.example.com')
     expect(capturedEnv.SSH_AUTH_SOCK).toBe('/tmp/agent.sock')
+  })
+
+  describe('under GitHub Actions with the flag on', () => {
+    let originalCI: string | undefined
+
+    beforeEach(() => {
+      originalCI = process.env.CI
+      process.env.CI = 'true'
+    })
+
+    afterEach(() => {
+      if (originalCI === undefined) {
+        delete process.env.CI
+      } else {
+        process.env.CI = originalCI
+      }
+    })
+
+    it('with --allow-ci uses the injected static access: no signing request, no store contact, the agent kept', async () => {
+      const t = actionsAccess()
+      let capturedCmd: string[] = []
+      let capturedEnv: Record<string, string> = {}
+      const spawn: SpawnFn = (cmd, opts) => {
+        capturedCmd = cmd
+        capturedEnv = opts.env
+        return {exited: Promise.resolve(0)}
+      }
+
+      const result = await streamVpnLogs(
+        {host: 'vpn.example.com', tail: 100, allowCi: true},
+        spawn,
+        undefined,
+        () => {},
+        t.access,
+      )
+
+      expect(result).toEqual({refused: false, exitCode: 0})
+      // No Touch ID, no sign request, no request to the store of any kind.
+      expect(t.session.calls).toEqual([])
+      expect(t.store.calls).toEqual([])
+      // The static path: no isolated config, no certificate, no identity override, the agent as it is.
+      expect(capturedCmd).not.toContain('-F')
+      expect(capturedCmd).not.toContain('-i')
+      expect(capturedCmd).not.toContain('IdentityAgent=none')
+      expect(capturedCmd.some(arg => arg.startsWith('CertificateFile='))).toBe(false)
+      expect(capturedCmd.at(-2)).toBe('ubuntu@vpn.example.com')
+      expect(capturedEnv.SSH_AUTH_SOCK).toBe('/tmp/agent.sock')
+      expect(readdirSync(base)).toEqual(['home'])
+    })
+
+    it('without --allow-ci still refuses before any store contact', async () => {
+      const t = actionsAccess()
+
+      const result = await streamVpnLogs(
+        {host: 'vpn.example.com', tail: 100, allowCi: false},
+        makeNeverSpawn(),
+        () => {},
+        () => {},
+        t.access,
+      )
+
+      expect(result.refused).toBe(true)
+      expect(t.session.calls).toEqual([])
+      expect(t.store.calls).toEqual([])
+    })
   })
 })

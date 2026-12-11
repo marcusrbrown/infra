@@ -20,7 +20,7 @@ export function isJournalCursor(value: string): boolean {
  * always has the cursor to print. The entry itself is never shown.
  */
 export function renderCursorScript(): string {
-  return String.raw`out=$(journalctl -u ssh -u sshd -n 1 --show-cursor --no-pager -o cat 2>/dev/null) || { echo INFRA_CURSOR_NO_JOURNAL; exit 1; }
+  return String.raw`out=$(journalctl --merge -u ssh -u sshd -n 1 --show-cursor --no-pager -o cat 2>/dev/null) || { echo INFRA_CURSOR_NO_JOURNAL; exit 1; }
 printf '%s\n' "$out" | sed -n 's/^-- cursor: //p' | while IFS= read -r cursor; do echo "INFRA_CURSOR $cursor"; done
 echo INFRA_CURSOR_DONE`
 }

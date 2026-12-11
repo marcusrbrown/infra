@@ -1247,7 +1247,7 @@ export function renderLoginsScript(window: LoginsWindow): string {
   } else {
     from = `--since "${journalSince(window.since)}"`
   }
-  return String.raw`out=$(journalctl -u ssh -u sshd ${from} --no-pager -o cat 2>/dev/null) || { echo INFRA_LOGINS_NO_JOURNAL; exit 1; }
+  return String.raw`out=$(journalctl --merge -u ssh -u sshd ${from} --no-pager -o cat 2>/dev/null) || { echo INFRA_LOGINS_NO_JOURNAL; exit 1; }
 printf '%s\n' "$out" | grep -E '^Accepted publickey for ' | while IFS= read -r line; do echo "INFRA_LOGIN $line"; done
 echo INFRA_LOGINS_DONE`
 }

@@ -1,5 +1,29 @@
 # @marcusrbrown/infra
 
+## 0.33.1
+
+### Patch Changes
+
+- `infra auth reads <accessor>` now runs. It always refused before, because its remote runner was never wired. The runner opens an operator-certificate SSH session to the vault host (`VAULT_HOST`, default `vault.fro.bot`), runs the read-only audit search with the accessor hash on stdin (never in argv), and removes the key afterwards. It signs through the same operator session the command already opened, so the whole command asks for Touch ID once. There is no static-key fallback: with the vault host's certificate flag off, the command refuses before it asks for Touch ID, and the message says so. An SSH failure now shows its stderr in the error. ([#2274](https://github.com/marcusrbrown/infra/pull/2274))
+
+- `infra <app> deploy --local` runs on an operator certificate when the host's flag is on (all flags still ship off, so nothing changes until a host is cut over). The deploy signs the certificate, then every ssh and scp of the deploy runs with `-F /dev/null`, only the issued key and certificate, `IdentitiesOnly=yes`, `IdentityAgent=none` and the repo's pinned host keys; no agent and no `<APP>_SSH_KEY` or `SSH_AUTH_SOCK` is needed. If the certificate cannot be signed the run stops; it never falls back to a static key. `infra auth reads` now reports PARTIAL when a rotated audit file is missing from the weekly sequence, including when only the newest one is lost. `infra auth status-token issue --help` no longer names an `mcp` consumer: `infra mcp` uses the default status token. ([#2262](https://github.com/marcusrbrown/infra/pull/2262))
+
+- The vault host uses certificate SSH. Two commands connect to it over SSH, and both now sign a short-lived operator certificate from the store instead of using a static key: `vault deploy --local` and `vault snapshot-token` (with or without `--address`). `vault status` is tokenless HTTPS and is unchanged, and the CLI has no `vault logs`. The Touch ID helper is never run under `bun test`. ([#2266](https://github.com/marcusrbrown/infra/pull/2266))
+  
+  Because the host refuses a certificate until it trusts the store's current CA, a replacement droplet in a restore and every host after a CA rotation need trust installed over the kit key first: `cert-cutover.ts install-trust --app vault --static` (operator script, not in the published CLI). See the Restore and CA rotation sections of `docs/runbooks/vault.md`.
+- A certificate `--local` deploy reads the host's sshd journal position before it deploys and prints it with the certificate serial, so `cert-cutover logins --after-cursor` can prove the deploy logged in with that certificate whatever the workstation clock says. If the position cannot be read, nothing is deployed. ([#2276](https://github.com/marcusrbrown/infra/pull/2276))
+
+- A command that needs the operator session now asks for Touch ID once, however many sessions it opens. Before, every session asked again: `cert-cutover.ts rotate-deploy-key` opened four and prompted four times. The released session is kept in the process's memory only (never a file or the environment), so the next command prompts again, with no grace window between commands. A refused or cancelled Touch ID is not kept. If the store refuses the kept token (HTTP 403), it is dropped and the error is reported, with no automatic retry or new prompt. The session is renewed once per process, and the recorded vault origin is still checked on every open. ([#2273](https://github.com/marcusrbrown/infra/pull/2273))
+  
+  A `clear` or `save` that finishes while a Touch ID release is still pending now ends that release: its token is not kept, and its callers are told to run the command again. A failed session renewal is retried by a later open in the same process, with no new prompt, and a 403 from the renewal drops the kept session.
+  
+  A `save` that finishes between a release and the renewal after it now fails that open with "run the command again" before anything is sent, instead of renewing the old token and filing the result under the new session.
+- Refresh the bundled OpenCode Go privacy snapshot to upstream commit `4ef2688` of `anomalyco/opencode`. ([#2265](https://github.com/marcusrbrown/infra/pull/2265))
+
+- Refresh the bundled OpenCode Go privacy snapshot to upstream commit `959af89` of `anomalyco/opencode`. ([#2260](https://github.com/marcusrbrown/infra/pull/2260))
+
+- Refresh the bundled OpenCode Go privacy snapshot to upstream commit `b8c9daf` of `anomalyco/opencode`. ([#2281](https://github.com/marcusrbrown/infra/pull/2281))
+
 ## 0.33.0
 
 ### Minor Changes

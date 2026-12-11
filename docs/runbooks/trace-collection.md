@@ -253,7 +253,7 @@ So a hold lasts only if no deploy can reach its final step. In an emergency, in 
 
    A run that is `queued`, `waiting` (at the `traces` gate) or `in_progress` is live. Reject a waiting run at its gate in the Actions UI, or cancel it: `gh run cancel <run-id> --repo marcusrbrown/infra`. If any traces deploy is already past its gate, go to step 4 first and close the ports before cancelling it: until it reaches a terminal state it can still write `open`. Cancelling a run that is past its gate stops it mid-step and may leave services half-updated; its deploy marker stays, so `ingest open` refuses and the next deploy holds an open route first, until a deploy completes.
 
-4. If a deploy is past its gate, or the hold cannot be applied (above), close ports 80 and 443 at the cloud firewall until it ends or the hold is written. Find the firewall (`traces-fw`), remove the two web rules, and read the rules back. Only the SSH rule (port 22) may remain:
+4. If a deploy is past its gate, or the hold cannot be applied (above), close ports 80 and 443 at the cloud firewall, and leave the block in place until step 5 verifies the host-side hold. Find the firewall (`traces-fw`), remove the two web rules, and read the rules back. Only the SSH rule (port 22) may remain:
 
    ```bash
    doctl compute firewall list --format ID,Name

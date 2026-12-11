@@ -148,6 +148,8 @@ A busy lock at any step means another retire or rotation is running: wait for it
 
 **Connection budget.** `rotate-deploy-key`, then the local deploy's preflight and its deploy, back to back can exceed `ufw limit 22/tcp` (6 new connections per 30 s), which shows up as `Connection refused`. Wait 30 seconds after step 3 before the `--local` deploy, and save the deploy's full output so the serial and cursor line is not lost: `(set -o pipefail; L "$A" deploy --local 2>&1 | tee <file>)`, with the file outside the repo. Go on only if that exits 0: without `pipefail`, `tee` hides a deploy that printed the line, logged in and then failed. A rerun signs a new certificate and needs another Touch ID.
 
+**Deploy secrets outside `.env`.** The traces deploy reads 19 secrets that exist only in its GitHub Environment, so its `--local` deploy stops at input validation and cannot run from a workstation. For such an app, record the local deploy and its `logins` check as not run with that reason; step 2 already proved the operator certificate logs in. Do not copy Environment secrets into `.env` for this check.
+
 Do not go on until all three pass. They are the proof that the new key and the certificate path each work before the old key goes.
 
 ### Step 5: retire the static keys
@@ -226,13 +228,13 @@ Copy one block per host. A check that did not run is not a pass.
 | Step 1: trust installed, second run UNCHANGED | |
 | Step 2: operator login, status login runs only the status script | |
 | Step 2: status login refused agent, X11, Unix-socket and TCP forwarding and a pty | |
-| Step 3: `rotate-deploy-key` sets the secret and the new key logs in | |
-| Step 4: CI deploy with the rotated key | |
-| Step 4: `--local` deploy with an operator certificate | |
-| Step 4: `logins` shows a certificate login and no static key | |
-| Step 5: keep set equals what `keys list` shows | |
-| Step 5: `static-refused` | |
-| Step 5: `expired` | |
+| Step 3: `rotate-deploy-key` sets the secret and the new key logs in | PASS: new CI key `SHA256:aKEdvYHi5EbcnXJB1zHBDyckbflNH3x5LT6E96IJ5UQ`, GitHub `TRACES_SSH_KEY` set |
+| Step 4: CI deploy with the rotated key | PASS: run 48700514094 (collector build, deploy), ingest open on all three paths, `CA trust (traces): UNCHANGED` |
+| Step 4: `--local` deploy with an operator certificate | Not run: 17 of the deploy's 19 secrets exist only in the `traces` Environment, so a checkout deploy stops at input validation before touching the host. The operator certificate's login is proven by step 2 |
+| Step 4: `logins` shows a certificate login and no static key | Not run (no local deploy) |
+| Step 5: keep set equals what `keys list` shows | PASS: only `SHA256:aKEdvYHi5EbcnXJB1zHBDyckbflNH3x5LT6E96IJ5UQ` is left. `keys retire` removed the provisioning key `SHA256:N+L/ASwojv2xe0ZG6ZQon1USz1ktHe2TYnUQQTETWTk` (`fro-bot-traces`); the old file is `authorized_keys.retired-20261211T024940Z` |
+| Step 5: `static-refused` | PASS, run twice. Default workstation: 45 fingerprints compared (15 from the agent, 30 from files), login stopped at MaxAuthTries, so the comparison is the proof. A throwaway agent holding only the retired key from `.env`: 31 compared, and a login with it was refused (`Permission denied (publickey)`) |
+| Step 5: `expired` | PASS |
 | Step 5, last: one more CI deploy and one `--local` deploy | |
 | Vault only: `auth reads` finds a known read; kit key logs in | |
 
@@ -283,7 +285,7 @@ Copy one block per host. A check that did not run is not a pass.
 | Step 5: keep set equals what `keys list` shows | |
 | Step 5: `static-refused` | |
 | Step 5: `expired` | |
-| Step 5, last: one more CI deploy and one `--local` deploy | |
+| Step 5, last: one more CI deploy and one `--local` deploy | PASS: CI run 48702243904, ingest open, `CA trust (traces): UNCHANGED`, with `TRACES_SSH_KEY` removed from `.env`. The `--local` deploy is not run, as in step 4 |
 
 ## After the last host
 

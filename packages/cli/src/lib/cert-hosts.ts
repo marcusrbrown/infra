@@ -18,7 +18,7 @@ export const CERT_HOSTS: CertHostFlags = {
   umami: true,
   dashboard: true,
   cliproxy: false,
-  broker: false,
+  broker: true,
   traces: true,
   vpn: false,
   vault: true,

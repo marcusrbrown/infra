@@ -161,7 +161,7 @@ Reprovisioning creates a fresh disk, which destroys the server private key at `/
 
 Two recovery paths:
 
-1. **Backup/restore for continuity** — restore the offline backup of `/etc/wireguard/server.key` (taken 2026-12-11, kept in the operator's password manager; server public key `5iUG73a6g0YxycgPJnNmWBU8BIZViEyM1ouq6kqfjh0=`) to the replacement after its first deploy, mode `0600`, then restart `wg-quick@wg0`. Existing client configs continue to work. The backup is good until `vpn deploy --force-server-key`; after cutover step 5 no new backup can be taken from the box, so after a forced rotation use path 2.
+1. **Backup/restore for continuity** — restore the offline backup of `/etc/wireguard/server.key` (taken 2026-12-11, kept in the operator's password manager; server public key `5iUG73a6g0YxycgPJnNmWBU8BIZViEyM1ouq6kqfjh0=`) to the replacement after its first deploy (mode `0600`, `server.pub` regenerated with `wg pubkey`), then rerun the CI deploy without `--force-server-key`: the deploy renders `wg0.conf` from `server.key`, so a restart alone keeps the generated key. Check `sudo wg show wg0 public-key` prints the key above. Existing client configs continue to work. The backup is good until `vpn deploy --force-server-key`; after cutover step 5 no new backup can be taken from the box, so after a forced rotation use path 2.
 
 2. **Regenerate and reissue** — let the new box generate a fresh server key on first deploy. Run `vpn client add` for every peer to generate new client configs. Distribute the new configs to each peer.
 

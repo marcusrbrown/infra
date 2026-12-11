@@ -249,11 +249,15 @@ VPN_SSH() { ssh -i "$BOOT/wg-egress" -o IdentitiesOnly=yes -o StrictHostKeyCheck
 VPN_SSH 'sudo sh -c "cat > /etc/wireguard/server.key && chmod 600 /etc/wireguard/server.key"' < <backup file>
 # Regenerate server.pub from the restored key
 VPN_SSH 'sudo sh -c "wg pubkey < /etc/wireguard/server.key > /etc/wireguard/server.pub"'
-# Restart the service
-VPN_SSH 'sudo systemctl restart wg-quick@wg0'
 ```
 
-Verify with `vpn status` once the certificate recovery below has installed trust (before that it cannot connect): the server public key must match the pre-reprovision value. Existing client configs continue to work.
+The running interface still uses the key in `wg0.conf`, which the deploy renders box-side from `server.key`. Rerun the CI deploy without `--force-server-key` (`I vpn deploy`, approve the gate): it keeps the restored `server.key`, keeps the roster, and renders `wg0.conf` from the restored key. Then check the running interface, still before step 8:
+
+```bash
+VPN_SSH 'sudo wg show wg0 public-key'   # must print 5iUG73a6g0YxycgPJnNmWBU8BIZViEyM1ouq6kqfjh0=
+```
+
+Once step 9 of the recovery is done, `vpn status` shows the same server public key. Existing client configs continue to work.
 
 ### Option B: Regenerate and reissue
 
@@ -271,7 +275,7 @@ Distribute the new client configs to each peer device. The old configs are perma
 
 The VPN host's certificate flag is on (`vpn: true` in `packages/cli/src/lib/cert-hosts.ts`). A fresh disk trusts no CA, and a deploy's reconcile leaves a host that does not trust the CA alone, so `vpn status`, `vpn logs` and `vpn deploy --local` all fail on the replacement until trust is installed. Cutover step 5 also retired every workstation static key, so nothing on the workstation reaches the new box. Give it a fresh bootstrap key, install trust through that key, then rotate the key away. This is the Lightsail form of the replacement-droplet recovery in [cert-ssh-cutover.md](cert-ssh-cutover.md#a-host-that-does-not-trust-the-current-ca).
 
-Run every command from the repository root. `C`, `I` and `L` are the shell functions defined in [cert-ssh-cutover.md](cert-ssh-cutover.md#the-tool). Use the checkout CLI (`I`, that is `bun packages/cli/src/cli.ts`), never `bunx @marcusrbrown/infra`, until the next release: only the checkout reads the `known_hosts` that provisioning updates.
+Run every command from the repository root. `C`, `I` and `L` are the shell functions defined in [cert-ssh-cutover.md](cert-ssh-cutover.md#the-tool). `C` and `I` run with `--env-file=/dev/null`, so a `VPN_HOST` that is only in `.env` is invisible to them: in this shell run `export VPN_HOST=<the retained static IP>` before using them, and never print or commit it. Use the checkout CLI (`I`, that is `bun packages/cli/src/cli.ts`), never `bunx @marcusrbrown/infra`, until the next release: only the checkout reads the `known_hosts` that provisioning updates.
 
 1. **Make a fresh key.** Never reuse the retired `VPN_SSH_KEY`:
 
@@ -289,16 +293,16 @@ Run every command from the repository root. `C`, `I` and `L` are the shell funct
    bun run provision:vpn
    ```
 
-   The static IP is re-attached, so `VPN_HOST` and `VPN_PROBE_HOST` do not change. Provisioning pins the new box's host key in `.github/known_hosts`: copy that file over `packages/cli/src/resources/known_hosts` (the two must stay byte-identical) and commit both.
+   The static IP is re-attached, so `VPN_HOST` and `VPN_PROBE_HOST` do not change. Provisioning pins the new box's host key in `.github/known_hosts`: copy that file over `packages/cli/src/resources/known_hosts` (the two must stay byte-identical), commit both, and open a PR. Merge it before step 5: the CI deploy runs only on `main` and copies `.github/known_hosts` from the checkout (`.github/workflows/deploy-vpn.yaml`), so until the new pins are on `main` it rejects the replacement. The checkout CLI (`I`, `C`) reads the local commit, so steps 6 and 7 do not wait for the merge.
 
-5. **Let CI deploy.** Set the private half as the Environment secret, then run the first deploy and approve the `vpn` gate:
+5. **Let CI deploy**, once the pins are on `main`. Set the private half as the Environment secret, then run the first deploy and approve the `vpn` gate:
 
    ```bash
    gh secret set VPN_SSH_KEY --env vpn --repo marcusrbrown/infra < "$BOOT/wg-egress"
    I vpn deploy
    ```
 
-   The deploy uses the injected key. It generates the new server key, and leaves trust alone because the host does not trust the CA yet. If you chose Option A, restore the old server key now (above), with this same key.
+   The deploy uses the injected key. It generates the new server key, and leaves trust alone because the host does not trust the CA yet. If you chose Option A, restore the old server key now, redeploy and check the running key (all in Option A above), with this same key.
 
 6. **Install trust** through a throwaway agent that holds only the bootstrap key (the pattern from step 1 of the cutover sequence). `--static` ignores the host's flag and uses the agent's keys, never a certificate:
 
@@ -320,7 +324,7 @@ Run every command from the repository root. `C`, `I` and `L` are the shell funct
 
 7. **Verify:** `C verify --app vpn`. Every step prints `PASS`.
 
-8. **Rotate the bootstrap key away.** Run cutover steps 3 to 5 again for `A=vpn`: `C rotate-deploy-key --app vpn`, the two deploy paths (`L vpn deploy --local`, `C logins --app vpn --serial N --after-cursor 'X'`, `I vpn deploy`), then `C keys retire --app vpn --keep SHA256:<new CI key>`, `C static-refused --app vpn` and `C expired --app vpn`. The retire removes the bootstrap key, so Option A's restore must already be done. Then remove the `VPN_SSH_KEY` line from `.env` and run `rm -rf "$BOOT"`.
+8. **Rotate the bootstrap key away.** Run cutover steps 3 to 5 again for `A=vpn`: `C rotate-deploy-key --app vpn`, the two deploy paths (`L vpn deploy --local`, `C logins --app vpn --serial N --after-cursor 'X'`, `I vpn deploy`), then `C keys retire --app vpn --keep SHA256:<new CI key>`, `C static-refused --app vpn` and `C expired --app vpn`. The retire removes the bootstrap key, so Option A's restore, redeploy and key check must already be done. Then remove the `VPN_SSH_KEY` line from `.env` and run `rm -rf "$BOOT"`.
 
 9. **Check:** `I vpn status` connects with a status certificate and shows the server public key (compare it with the value from before the reprovision when you restored the old key).
 

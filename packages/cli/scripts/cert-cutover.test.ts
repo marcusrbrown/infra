@@ -2192,6 +2192,8 @@ describe('the logins script and parser', () => {
     const script = renderLoginsScript(10)
     expect(script).toContain('journalctl')
     expect(script).toContain('-10 min')
+    // A host whose machine-id changed after journald started writes under the old ID; --merge reads every journal.
+    expect(script).toContain('journalctl --merge ')
     expect(script).not.toMatch(/\b(rm|mv|cp|tee|chmod|systemctl)\b/)
     expect(script.replace('2>/dev/null', '')).not.toContain('>')
     expect(() => renderLoginsScript(0)).toThrow('minutes')

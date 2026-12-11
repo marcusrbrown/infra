@@ -92,7 +92,7 @@ export function registerVpnDeploy(cli: CliInstance): void {
     .example('infra vpn deploy')
     .example('# Validate local deploy preconditions and planned command')
     .example('infra vpn deploy --local --dry-run')
-    .example('# Run local deploy with explicit SSH agent context')
+    .example('# Run local deploy over a store certificate (infra login first; one Touch ID)')
     .example('infra vpn deploy --local')
     .action(async options => {
       if (options.local) {

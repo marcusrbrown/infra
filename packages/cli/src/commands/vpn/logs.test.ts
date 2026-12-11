@@ -1,5 +1,11 @@
+import type {SshAccessDeps} from '../../lib/ssh-identity'
+import {existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
+import {certHostsOn, NO_CERT_HOSTS} from '../../lib/cert-hosts-fixture'
+import {fakeSessionStore, fakeStore, refusal} from '../../lib/vault/__fixtures__/fakes'
 import {streamVpnLogs} from './logs'
 
 // ─── SpawnFn type ─────────────────────────────────────────────────────────────
@@ -230,5 +236,191 @@ describe('streamVpnLogs — SSH command includes UserKnownHostsFile', () => {
     const strictIdx = capturedCmd.findIndex(arg => arg.startsWith('StrictHostKeyChecking='))
     expect(strictIdx).toBeGreaterThan(-1)
     expect(capturedCmd[strictIdx]).toBe('StrictHostKeyChecking=yes')
+  })
+})
+
+// ─── Certificate access (the vpn flag on) ────────────────────────────────────
+
+const PUBLIC_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl infra-test'
+const CERTIFICATE = 'ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29t'
+const CERT_ENV = {
+  VAULT_HOST: 'vault.example.test',
+  PATH: '/usr/bin:/bin',
+  HOME: '/home/op',
+  SSH_AUTH_SOCK: '/tmp/agent.sock',
+}
+
+describe('streamVpnLogs — certificate access', () => {
+  let base: string
+  let home: string
+
+  beforeEach(() => {
+    delete process.env.CI
+    base = mkdtempSync(join(tmpdir(), 'vpn-logs-'))
+    home = join(base, 'home')
+    mkdirSync(home)
+  })
+
+  afterEach(() => {
+    rmSync(base, {recursive: true, force: true})
+  })
+
+  function certAccess(overrides: Partial<SshAccessDeps> = {}, sessionRefusal?: ReturnType<typeof refusal>) {
+    const store = fakeStore({'POST ssh/sign/operator': {status: 200, body: {data: {signed_key: CERTIFICATE}}}})
+    const session = fakeSessionStore(sessionRefusal === undefined ? {} : {release: sessionRefusal})
+    const access: SshAccessDeps = {
+      flags: certHostsOn('vpn'),
+      env: CERT_ENV,
+      root: base,
+      keygen: async path => {
+        writeFileSync(path, '-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n-----END OPENSSH PRIVATE KEY-----\n', {
+          mode: 0o600,
+        })
+        writeFileSync(`${path}.pub`, `${PUBLIC_KEY}\n`)
+        return {ok: true}
+      },
+      client: {env: CERT_ENV, fetch: store.fetch, session: session.store, home},
+      ...overrides,
+    }
+    return {access, store, session}
+  }
+
+  it('uses the issued key and certificate as ubuntu, with the hardened argv, and removes the key directory', async () => {
+    const t = certAccess()
+    let capturedCmd: string[] = []
+    let capturedEnv: Record<string, string> = {}
+    let directoryDuringRun = false
+    const spawn: SpawnFn = (cmd, opts) => {
+      capturedCmd = cmd
+      capturedEnv = opts.env
+      const keyPath = cmd[cmd.indexOf('-i') + 1] ?? ''
+      directoryDuringRun = existsSync(keyPath) && existsSync(`${keyPath}-cert.pub`)
+      return {exited: Promise.resolve(0)}
+    }
+
+    const result = await streamVpnLogs(
+      {host: 'vpn.example.com', tail: 25, allowCi: false},
+      spawn,
+      undefined,
+      () => {},
+      t.access,
+    )
+
+    expect(result).toEqual({refused: false, exitCode: 0})
+    expect(t.session.calls).toEqual(['release'])
+    expect(t.session.reasons).toEqual(['vpn logs on vpn.example.com'])
+    expect(t.store.calls.map(call => call.path)).toEqual(['ssh/sign/operator'])
+
+    const keyPath = capturedCmd[capturedCmd.indexOf('-i') + 1] ?? ''
+    expect(keyPath).toMatch(/infra-ssh-[^/]+\/id$/)
+    expect(capturedCmd).toContain(`CertificateFile=${keyPath}-cert.pub`)
+    expect(capturedCmd.slice(capturedCmd.indexOf('-F'), capturedCmd.indexOf('-F') + 2)).toEqual(['-F', '/dev/null'])
+    for (const option of [
+      'IdentitiesOnly=yes',
+      'IdentityAgent=none',
+      'StrictHostKeyChecking=yes',
+      'ControlMaster=no',
+      'ControlPath=none',
+    ]) {
+      expect(capturedCmd).toContain(option)
+    }
+    expect(capturedCmd.some(arg => /^UserKnownHostsFile=.*known_hosts$/.test(arg))).toBe(true)
+    expect(capturedCmd.at(-2)).toBe('ubuntu@vpn.example.com')
+    expect(capturedCmd.at(-1)).toBe('sudo journalctl -u wg-quick@wg0 --no-pager -n 25')
+    expect(capturedEnv.SSH_AUTH_SOCK).toBeUndefined()
+    expect(directoryDuringRun).toBe(true)
+    // The key directory is gone once the command is done.
+    expect(existsSync(keyPath)).toBe(false)
+    expect(readdirSync(base)).toEqual(['home'])
+  })
+
+  it('removes the key directory when ssh itself throws', async () => {
+    const t = certAccess()
+    const spawn: SpawnFn = () => {
+      throw new Error('spawn failed')
+    }
+
+    await expect(
+      streamVpnLogs({host: 'vpn.example.com', tail: 100, allowCi: false}, spawn, undefined, () => {}, t.access),
+    ).rejects.toThrow('spawn failed')
+    expect(readdirSync(base)).toEqual(['home'])
+  })
+
+  it('refuses with the login remediation and spawns no ssh when there is no operator session', async () => {
+    const t = certAccess({}, refusal('no-session', 'There is no operator session. Run `infra login`.'))
+    const errors: string[] = []
+
+    const result = await streamVpnLogs(
+      {host: 'vpn.example.com', tail: 100, allowCi: false},
+      makeNeverSpawn(),
+      undefined,
+      msg => errors.push(msg),
+      t.access,
+    )
+
+    expect(result.refused).toBe(true)
+    expect(errors.join('\n')).toContain('infra login')
+    expect(readdirSync(base)).toEqual(['home'])
+  })
+
+  it('refuses with the store remediation and spawns no ssh when signing is denied', async () => {
+    const t = certAccess()
+    t.store.set('POST ssh/sign/operator', {status: 403})
+    const errors: string[] = []
+
+    const result = await streamVpnLogs(
+      {host: 'vpn.example.com', tail: 100, allowCi: false},
+      makeNeverSpawn(),
+      undefined,
+      msg => errors.push(msg),
+      t.access,
+    )
+
+    expect(result.refused).toBe(true)
+    expect(errors.join('\n')).toContain('Run `infra login`')
+    expect(readdirSync(base)).toEqual(['home'])
+  })
+
+  it('still validates the host before opening any access', async () => {
+    const t = certAccess()
+
+    await expect(
+      streamVpnLogs(
+        {host: '-oProxyCommand=evil', tail: 100, allowCi: false},
+        makeNeverSpawn(),
+        undefined,
+        undefined,
+        t.access,
+      ),
+    ).rejects.toThrow('Invalid VPN_HOST')
+    expect(t.session.calls).toEqual([])
+    expect(t.store.calls).toEqual([])
+  })
+
+  it('keeps the static path with the flag off: no store request, no Touch ID, the agent kept', async () => {
+    const t = certAccess({flags: NO_CERT_HOSTS})
+    let capturedCmd: string[] = []
+    let capturedEnv: Record<string, string> = {}
+    const spawn: SpawnFn = (cmd, opts) => {
+      capturedCmd = cmd
+      capturedEnv = opts.env
+      return {exited: Promise.resolve(0)}
+    }
+
+    const result = await streamVpnLogs(
+      {host: 'vpn.example.com', tail: 100, allowCi: false},
+      spawn,
+      undefined,
+      () => {},
+      t.access,
+    )
+
+    expect(result.refused).toBe(false)
+    expect(t.session.calls).toEqual([])
+    expect(t.store.calls).toEqual([])
+    expect(capturedCmd).not.toContain('-F')
+    expect(capturedCmd).not.toContain('IdentityAgent=none')
+    expect(capturedCmd.at(-2)).toBe('ubuntu@vpn.example.com')
+    expect(capturedEnv.SSH_AUTH_SOCK).toBe('/tmp/agent.sock')
   })
 })

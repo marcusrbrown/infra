@@ -356,6 +356,23 @@ Copy one block per host. A check that did not run is not a pass.
 | Step 5: `expired` | PASS |
 | Step 5, last: one more CI deploy | PASS: CI run 48768823333, `CA trust (cliproxy): UNCHANGED` |
 | Step 5, last: one more `--local` deploy | PASS: certificate serial 16882852930994925076, exit 0, with `CLIPROXY_SSH_KEY` and `~/.ssh/cliproxy_deploy` removed; `cliproxy status` 6 checks, 0 errors, 20 Go models served as before |
+
+### vpn (2026-12-11)
+
+| Check | Result |
+| --- | --- |
+| Step 1: trust installed, second run UNCHANGED | PASS: `install-trust --static` as `ubuntu` with `sudo -n`, through a throwaway agent holding only `VPN_SSH_KEY`; applied, then UNCHANGED. The host's machine-id matches its journal directory; WireGuard kept its peer |
+| Step 2: operator login, status login runs only the status script | PASS: every `verify` step passed, including the sshd journal showing `ED25519-CERT SHA256:HusmMrDGMViaNf6PVVfCRd84B44iXwdSZVnOXNbwER4` for the key it signed |
+| Step 2: status login refused agent, X11, Unix-socket and TCP forwarding and a pty | PASS: the same `verify` run |
+| Step 3: `rotate-deploy-key` sets the secret and the new key logs in | |
+| Step 4: CI deploy with the rotated key | |
+| Step 4: `--local` deploy with an operator certificate | |
+| Step 4: `logins` shows a certificate login and no static key | |
+| Step 5: keep set equals what `keys list` shows | |
+| Step 5: `static-refused` | |
+| Step 5: `expired` | |
+| Step 5, last: one more CI deploy | |
+| Step 5, last: one more `--local` deploy | |
 ## After the last host
 
 Delete the per-host flag and the static-key code path that picks a workstation key (`packages/cli/src/lib/cert-hosts.ts`, `staticAccess` in `ssh-identity.ts`, and the workstation-key picks in `packages/shared/server/droplet-helpers.ts`). Two static-key uses stay: the Actions-injected deploy key CI deploys connect with, and the provider-registered key provisioning uses on a new droplet.

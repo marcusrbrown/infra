@@ -244,6 +244,7 @@ sequenceDiagram
 - Integration (live): with the store sealed, the deploy fails before SSH, and the vault status check and status snapshot still report.
 - Integration (live): `infra auth reads` finds the pilot read from the accessor in the run log after the token is gone.
 - Integration (live): reverting the umami workflow PR deploys from the GitHub copies; re-applying it deploys from the store.
+- Integration (live): before the umami copies are deleted, a protected umami deploy authenticates and reads its records against a store restored from a snapshot taken after Unit 1 (the 2026-12-10 rehearsal predates the JWT mount), without the GitHub copies.
 
 **Verification:**
 - Umami deploys from the store on both router paths, every denial case is refused, the revert rehearsal passed, and the umami GitHub copies are deleted.
@@ -265,7 +266,7 @@ sequenceDiagram
 **Approach:**
 - Same shape as the pilot, one app per PR, each with its own claim capture. Order: cliproxy, broker, vpn, keeweb, dashboard, traces. Each PR changes that app's daily-report check in `fro-bot.yaml` to "the last deploy ran from the store".
 - Shared records: `CLIPROXY_MANAGEMENT_KEY` is read by the cliproxy and broker roles, and its GitHub copy is deleted once both have migrated. `GATEWAY_VPC_IP` is read by the dashboard and gateway roles. `CLIPROXY_API_KEY` stays in GitHub for the monitor (see Scope Boundaries).
-- VPN roster: the roster record lives at `kv/data/vpn/deploy`. Before cutover it is seeded from `apps/vpn/config/peers.json` and compared with the live `wg show` peers; a mismatch stops the cutover. `vpn client add|remove` then writes the record with a version check. A failed add keeps the generated key pair in a 0600 pending file that a retry reuses without new keys; a failed remove changes nothing and is rerun. A missing roster record is an error, never an empty roster. When the store is sealed, the runbook removes a peer on the host directly, then runs `vpn client remove` in the store before any VPN deploy. After a store restore, removals made since the snapshot are re-applied before any VPN deploy. The no-overlap rule covers a deploy already in flight.
+- VPN roster: the roster record lives at `kv/data/vpn/deploy`. Before cutover it is seeded from `apps/vpn/config/peers.json` and compared with the live `wg show` peers; a mismatch stops the cutover. `vpn client add|remove` then writes the record with a version check. A failed add keeps the generated key pair in a 0600 pending file that a retry reuses without new keys; a failed remove changes nothing and is rerun. A missing roster record is an error, never an empty roster. Emergency removal is a runbook gate: cancel any queued or running VPN deploy, CI or local, and confirm it has stopped; then remove the peer (on the host directly if the store is sealed); then run `vpn client remove` in the store; only then deploy again. After a store restore, removals made since the snapshot are re-applied before any VPN deploy.
 - KeeWeb: the build and the SSH setup are separate steps; each runs through `ci exec` with only its own names.
 - Dashboard and traces: multi-job workflows; only the deploy job gets `id-token: write`. Build and scan jobs never do. Derived values such as `TRACES_COLLECTOR_IMAGE` pass through `ci exec`.
 - Dashboard: `cancel-superseded-dashboard-deploys.yaml` watches direct dashboard dispatches. The cutover moves it to router runs that target the dashboard, without cancelling router runs for other apps, or retires it explicitly.
@@ -278,6 +279,8 @@ sequenceDiagram
 - VPN: a failed roster write keeps the pending key pair and a retry publishes it without new keys.
 - VPN: a seeded roster that differs from the live peers stops the cutover.
 - VPN: a peer removed on the host while the store is sealed stays removed after unseal, `vpn client remove` and a CI deploy; the same holds after a restore from a snapshot taken before the removal.
+- VPN: a deploy that had already read the old roster is cancelled by the gate before the removal, and the next deploy reads the reconciled roster.
+- Per app: a CI role for another app is refused `kv/data/vpn/address`.
 - Per app: a role refuses a login from a run whose caller is not the router.
 
 **Verification:**

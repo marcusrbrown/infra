@@ -263,7 +263,7 @@ So a hold lasts only if no deploy can reach its final step. In an emergency, in 
 
    Cancel the run or let it finish, and wait until it is in a terminal state (`gh run watch <run-id> --repo marcusrbrown/infra`), then hold again: `bunx @marcusrbrown/infra traces ingest hold`. With the firewall closed it prints `Ingest hold NOT confirmed`, because the public check cannot reach the host. The state is still written on the host.
 
-5. Verify, whether or not the ports were closed. Without a firewall block, run only check 3 below, after every traces deploy found in step 3 is in a terminal state. With a block, do all three before lifting it:
+5. Verify, whether or not the ports were closed. Without a firewall block, run only check 3 below, after every traces deploy found in step 3 is in a terminal state. With a block, confirm check 1 before lifting it, lift it with check 2, then run check 3 at once:
 
    1. `bunx @marcusrbrown/infra traces ingest status` prints `Configured on the host: held`. While the block is in place it also prints `unreachable` for each path under `Seen from outside` and exits 1; that is expected.
    2. Restore the rules:

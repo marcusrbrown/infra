@@ -237,21 +237,16 @@ Reprovisioning creates a fresh disk, which destroys the server private key at `/
 
 ### Option A: Backup/restore for continuity
 
-Before reprovisioning, back up the server private key from the old box. The login user is `ubuntu` (the box refuses root), so the read goes through `sudo`:
+The WireGuard server private key was backed up on 2026-12-11, before the certificate cutover's step 5, and is kept in the operator's password manager. The server public key it matches is `5iUG73a6g0YxycgPJnNmWBU8BIZViEyM1ouq6kqfjh0=`. Check a backup before relying on it: `wg pubkey < <backup file>` must print that value, and `vpn status` shows the same server public key while the box still runs it. The key changes only with `vpn deploy --force-server-key`, so the backup stays good until then.
 
-```bash
-ssh ubuntu@<VPN_HOST> 'sudo cat /etc/wireguard/server.key' > /tmp/server.key.bak
-chmod 600 /tmp/server.key.bak
-```
+After step 5 no new backup can be taken from the box. No workstation key reaches it, and no supported command runs an arbitrary command over a certificate: `vpn logs` runs a fixed `journalctl`, and `packages/cli/scripts/cert-cutover.ts` has only `install-trust`, `verify`, `rotate-deploy-key`, `keys`, `static-refused`, `expired` and `logins`. Lightsail browser SSH does not work either: it logs in with certificates from Lightsail's CA, and the box trusts only the infra CA. After a `--force-server-key`, use Option B.
 
-This needs a login that reaches the old box. After the certificate cutover's step 5 no workstation key does, and no supported command runs an arbitrary command over a certificate: `vpn logs` runs a fixed `journalctl`, and `packages/cli/scripts/cert-cutover.ts` has only `install-trust`, `verify`, `rotate-deploy-key`, `keys`, `static-refused`, `expired` and `logins`. The way back in is the Lightsail console ([cert-ssh-cutover.md](cert-ssh-cutover.md#what-cannot-lock-you-out)). Take the backup there while the old box still exists, or use Option B.
-
-Store the backup securely (1Password, encrypted storage). Restore it on the replacement in step 5 of [the certificate recovery below](#certificate-ssh-on-the-replacement-box), after the first deploy and before step 8 retires the replacement's fresh bootstrap key (`$BOOT/wg-egress`, made in that section's step 1). That is the only window in which a login with a workstation-held key reaches the new box. Run it from the repository root, so the pinned host key is the one checked:
+Restore the backup on the replacement in step 5 of [the certificate recovery below](#certificate-ssh-on-the-replacement-box), after the first deploy and before step 8 retires the replacement's fresh bootstrap key (`$BOOT/wg-egress`, made in that section's step 1). That is the only window in which a login with a workstation-held key reaches the new box. Run it from the repository root, so the pinned host key is the one checked:
 
 ```bash
 VPN_SSH() { ssh -i "$BOOT/wg-egress" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=.github/known_hosts ubuntu@<VPN_HOST> "$@"; }
 # Restore the server key
-VPN_SSH 'sudo sh -c "cat > /etc/wireguard/server.key && chmod 600 /etc/wireguard/server.key"' < /tmp/server.key.bak
+VPN_SSH 'sudo sh -c "cat > /etc/wireguard/server.key && chmod 600 /etc/wireguard/server.key"' < <backup file>
 # Regenerate server.pub from the restored key
 VPN_SSH 'sudo sh -c "wg pubkey < /etc/wireguard/server.key > /etc/wireguard/server.pub"'
 # Restart the service

@@ -146,6 +146,8 @@ A busy lock at any step means another retire or rotation is running: wait for it
 - Proof it authenticated with that certificate, from the host's own journal, right after it: `C logins --app $A --serial N --after-cursor 'X'`. Pass: a `certificate` login with that serial is listed and no `STATIC KEY` login after the cursor. The cursor is the point: `rotate-deploy-key` proves the new CI key with a static login a few minutes before this deploy, which the default 10-minute window would include and fail on, and a time from this machine would be off by the clock skew between it and the host, enough to let a static login next to the start through. A static login after the cursor still fails the check, so a CI deploy before this check would fail it too: run the check before the next bullet.
 - Then CI: `I $A deploy`, then approve the Environment in GitHub. Pass: the run is green and its log ends with `CA trust (<app>): UNCHANGED`.
 
+**Connection budget.** `rotate-deploy-key`, then the local deploy's preflight and its deploy, back to back can exceed `ufw limit 22/tcp` (6 new connections per 30 s), which shows up as `Connection refused`. Wait 30 seconds after step 3 before the `--local` deploy, and save the deploy's full output so the serial and cursor line is not lost: `(set -o pipefail; L "$A" deploy --local 2>&1 | tee <file>)`, with the file outside the repo. Go on only if that exits 0: without `pipefail`, `tee` hides a deploy that printed the line, logged in and then failed. A rerun signs a new certificate and needs another Touch ID.
+
 Do not go on until all three pass. They are the proof that the new key and the certificate path each work before the old key goes.
 
 ### Step 5: retire the static keys
@@ -174,6 +176,8 @@ The tool fails, naming the source, rather than pass on anything it could not see
 **Operator constraint.** The key-source check reads `sshd -T -C user=<login>,host=localhost,addr=127.0.0.1`, so it sees only the `Match` blocks that apply to that user and a loopback client. Verify by hand, in `sshd_config` and every file it includes (`sshd_config.d`), that the global `AuthorizedKeysFile` is unset or one of the two values below written as plain unquoted paths, and that no `Match` block changes `AuthorizedKeysFile` or `AuthorizedKeysCommand` for the **operator** account on `User`, `Address`, `Host`, `LocalAddress` or `LocalPort`. `sshd -T` prints a quoted path without its quotes, so the tool cannot tell a single quoted path from two plain ones that print the same. The trust drop-in's `Match User infra-status` with `AuthorizedKeysFile none` is expected: it applies to the status account, not the operator. The hosts this repo provisions set nothing else. The check also requires `authorizedkeysfile` to be exactly sshd's default, `.ssh/authorized_keys .ssh/authorized_keys2` (the second file missing or empty), or `.ssh/authorized_keys` alone (sshd then reads strictly less, so it can only drop a source). Any other printed value and any `AuthorizedKeysCommand` other than `none` refuses the command before it lists or retires anything.
 
 **Connections.** `keys list`, `keys retire` and `static-refused` each read the key sources and the key list over one connection, and `static-refused` makes one login attempt besides. The host allows six new connections per 30 seconds (`ufw limit 22/tcp`). This step opens `keys list` (1), `keys retire` (1), `keys list` (1) and `static-refused` (2) before you delete the workstation keys: 5 in a row, one under the limit. `expired` (2, five minutes apart) comes after. If you ran `verify` or any other check just before this step, wait 30 seconds first.
+
+**Keys outside the agent.** `static-refused` compares the keys loaded in an agent and the identity files ssh would use (`~/.ssh` and any configured `IdentityFile`). A key that is neither, such as an `<APP>_SSH_KEY` line in the repo `.env`, is not compared. Before deleting anything, wait 30 seconds, then load it into a throwaway agent and run `static-refused` once more, using the subshell pattern from the step 1 note (`unset SSH_AUTH_SOCK SSH_AGENT_PID`, a start-checked agent, the trap, the key piped from `.env` into `ssh-add -`). That run opens two more connections after the five above, so the wait is what lets its login attempt reach sshd.
 
 Only then delete the workstation copies of the dropped keys: the files under `~/.ssh`, and any agent or password-manager entries. Then:
 
@@ -249,21 +253,21 @@ Copy one block per host. A check that did not run is not a pass.
 | Step 5, last: one more CI deploy and one `--local` deploy | 2026-12-09: PASS. `--local` deploy with certificate serial 5138235438087905228 ended `CA trust (vault): UNCHANGED`; the CI side is the two green runs above |
 | Vault only: `auth reads` finds a known read; kit key still authorized | 2026-12-09: PASS. `auth reads` for the workstation status token over an operator certificate: `Search COMPLETE`, 1 audit file, reads of `kv/data/config/hosts` x9, `ssh/sign/status` x184, and the one refused `ssh/sign/operator` request from the 2026-12-06 boundary check. Kit key `SHA256:FnAsf/Pr14xs8FvLP969ehAvsdccLLRn7x7G6w9wTAQ` is in `authorized_keys` (`keys list`); no login test, since it is the key used before the cutover and nothing removed it |
 
-### umami (2026-12-10)
+### umami (2026-12-10 unless noted)
 
 | Check | Result |
 | --- | --- |
 | Step 1: trust installed, second run UNCHANGED | PASS (2026-12-10): applied, then UNCHANGED |
 | Step 2: operator login, status login runs only the status script | PASS (2026-12-10): every `verify` step passed, including the sshd journal showing `ED25519-CERT SHA256:jwFECy66DobAlZZ7IIGgpTAd5824bLDsQouS0Y/xPl4` for the key it signed |
 | Step 2: status login refused agent, X11, Unix-socket and TCP forwarding and a pty | PASS (2026-12-10): the same `verify` run |
-| Step 3: `rotate-deploy-key` sets the secret and the new key logs in | |
-| Step 4: CI deploy with the rotated key | |
-| Step 4: `--local` deploy with an operator certificate | |
-| Step 4: `logins` shows a certificate login and no static key | |
-| Step 5: keep set equals what `keys list` shows | |
-| Step 5: `static-refused` | |
-| Step 5: `expired` | |
-| Step 5, last: one more CI deploy and one `--local` deploy | |
+| Step 3: `rotate-deploy-key` sets the secret and the new key logs in | PASS (2026-12-11): new CI key `SHA256:Lctd3+3Z35ZSuqFgFlZgjMvbIPqOqT0T4jZJ4lSSpDw`, GitHub `UMAMI_SSH_KEY` set |
+| Step 4: CI deploy with the rotated key | PASS (2026-12-11): run 48690623350, `CA trust (umami): UNCHANGED` |
+| Step 4: `--local` deploy with an operator certificate | PASS (2026-12-11): certificate serial 17351210017403490990. The first attempt failed with `Connection refused` on port 22 (`ufw limit` after the rotation's connections); a retry after the window worked |
+| Step 4: `logins` shows a certificate login and no static key | PASS (2026-12-11): `logins --serial 17351210017403490990 --after-cursor '<cursor>'` showed one certificate login and no static key. First live run of the cursor proof |
+| Step 5: keep set equals what `keys list` shows | PASS (2026-12-11): only `SHA256:Lctd3+3Z35ZSuqFgFlZgjMvbIPqOqT0T4jZJ4lSSpDw` is left. `keys retire` removed the provisioning key `SHA256:PTc4tMqdjMNB8qCQ7gLyzhRc1/h/RyfAVpMH5ylLUis` (`fro-bot-umami`); the old file was kept as `authorized_keys.retired-20261211T013218Z` |
+| Step 5: `static-refused` | PASS (2026-12-11), run twice. Default workstation: 45 fingerprints compared (15 from the agent, 30 from files); the login attempt stopped at MaxAuthTries, so the comparison is the proof. Throwaway agent holding only the retired key (which lived in the repo `.env`, not in the agent or `~/.ssh`): 31 compared, and a real login with it was refused with `Permission denied (publickey)` |
+| Step 5: `expired` | PASS (2026-12-11) |
+| Step 5, last: one more CI deploy and one `--local` deploy | PASS (2026-12-11): CI run 48692031212 ended `CA trust (umami): UNCHANGED`. The `--local` deploy used certificate serial 4563932491768553104 and ran with `UMAMI_SSH_KEY` removed from `.env` |
 
 ## After the last host
 

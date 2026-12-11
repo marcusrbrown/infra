@@ -376,7 +376,7 @@ Copy one block per host. A check that did not run is not a pass.
 | Step 5: `static-refused` | PASS, run twice. Default workstation: 44 fingerprints compared. A throwaway agent holding only the retired key: a login with it was refused (`Permission denied (publickey)`) |
 | Step 5: `expired` | PASS |
 | Step 5, last: one more CI deploy | PASS: CI run 48858125256, with `VPN_SSH_KEY` removed from `.env` |
-| Step 5, last: one more `--local` deploy | Not run: `vpn status` with `--env-file=/dev/null` and no agent returned over the status certificate (server public key `5iUG73a6g0YxycgPJnNmWBU8BIZViEyM1ouq6kqfjh0=`, 1 peer) |
+| Step 5, last: one more `--local` deploy | PASS: `L vpn deploy --local` after `VPN_SSH_KEY` left `.env`, operator certificate serial 14919209567859219932, `wg0` up, 1 peer, `CA trust (vpn): UNCHANGED`. `vpn status` with `--env-file=/dev/null` and no agent also returns over the status certificate (server public key `5iUG73a6g0YxycgPJnNmWBU8BIZViEyM1ouq6kqfjh0=`, 1 peer) |
 ## After the last host
 
 Delete the per-host flag and the static-key code path that picks a workstation key (`packages/cli/src/lib/cert-hosts.ts`, `staticAccess` in `ssh-identity.ts`, and the workstation-key picks in `packages/shared/server/droplet-helpers.ts`). Two static-key uses stay: the Actions-injected deploy key CI deploys connect with, and the provider-registered key provisioning uses on a new droplet.

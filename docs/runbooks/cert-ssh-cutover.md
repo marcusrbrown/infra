@@ -93,14 +93,18 @@ Pass: `PASS the host trusts the CA, and a second run changes nothing.` The stati
 ```sh
 (
   set -e
-  T=$(mktemp -d); trap 'ssh-agent -k >/dev/null 2>&1; rm -rf "$T"' EXIT
-  eval "$(ssh-agent -s -a "$T/agent.sock")" >/dev/null
+  unset SSH_AUTH_SOCK SSH_AGENT_PID              # never fall back to, or kill, your own agent
+  T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+  out=$(ssh-agent -s -a "$T/agent.sock")         # a failed start stops the block here
+  eval "$out" >/dev/null
+  [ -S "${SSH_AUTH_SOCK:-}" ] && [ -n "${SSH_AGENT_PID:-}" ]
+  trap 'ssh-agent -k >/dev/null 2>&1; rm -rf "$T"' EXIT
   bun -e 'process.stdout.write((process.env.UMAMI_SSH_KEY ?? "").trim() + "\n")' | ssh-add -   # Bun loads the repo .env
   C install-trust --app $A --static
 )
 ```
 
-The subshell keeps the throwaway agent out of your shell, and its trap kills the agent on any exit. The key goes from `.env` to the agent through a pipe and is never written to disk. A failed `ssh-add` stops the block before `install-trust`, and the block's exit status is `install-trust`'s. `--static` matters: it reads none of your ssh config (so no `IdentityAgent` there can replace the throwaway socket), and it works whatever the host's flag says. Use your app's `<APP>_SSH_KEY` name.
+The subshell keeps the throwaway agent out of your shell. It drops your agent's variables first, checks that the new agent started, and only then arms the trap that kills it on any exit. The key goes from `.env` to the agent through a pipe and is never written to disk. A failed `ssh-add` stops the block before `install-trust`, and the block's exit status is `install-trust`'s. `--static` matters: it reads none of your ssh config (so no `IdentityAgent` there can replace the throwaway socket), and it works whatever the host's flag says. Use your app's `<APP>_SSH_KEY` name.
 
 ### Step 2: verify, then flip the flag
 

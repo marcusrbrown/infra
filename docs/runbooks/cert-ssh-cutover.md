@@ -146,7 +146,7 @@ A busy lock at any step means another retire or rotation is running: wait for it
 - Proof it authenticated with that certificate, from the host's own journal, right after it: `C logins --app $A --serial N --after-cursor 'X'`. Pass: a `certificate` login with that serial is listed and no `STATIC KEY` login after the cursor. The cursor is the point: `rotate-deploy-key` proves the new CI key with a static login a few minutes before this deploy, which the default 10-minute window would include and fail on, and a time from this machine would be off by the clock skew between it and the host, enough to let a static login next to the start through. A static login after the cursor still fails the check, so a CI deploy before this check would fail it too: run the check before the next bullet.
 - Then CI: `I $A deploy`, then approve the Environment in GitHub. Pass: the run is green and its log ends with `CA trust (<app>): UNCHANGED`.
 
-**Connection budget.** `rotate-deploy-key`, then the local deploy's preflight and its deploy, back to back can exceed `ufw limit 22/tcp` (6 new connections per 30 s), which shows up as `Connection refused`. Wait 30 seconds after step 3 before the `--local` deploy, and save the deploy's full output so the serial and cursor line is not lost: `L $A deploy --local 2>&1 | tee <file>`, with the file outside the repo. A rerun signs a new certificate and needs another Touch ID.
+**Connection budget.** `rotate-deploy-key`, then the local deploy's preflight and its deploy, back to back can exceed `ufw limit 22/tcp` (6 new connections per 30 s), which shows up as `Connection refused`. Wait 30 seconds after step 3 before the `--local` deploy, and save the deploy's full output so the serial and cursor line is not lost: `(set -o pipefail; L "$A" deploy --local 2>&1 | tee <file>)`, with the file outside the repo. Go on only if that exits 0: without `pipefail`, `tee` hides a deploy that printed the line, logged in and then failed. A rerun signs a new certificate and needs another Touch ID.
 
 Do not go on until all three pass. They are the proof that the new key and the certificate path each work before the old key goes.
 
@@ -177,6 +177,8 @@ The tool fails, naming the source, rather than pass on anything it could not see
 
 **Connections.** `keys list`, `keys retire` and `static-refused` each read the key sources and the key list over one connection, and `static-refused` makes one login attempt besides. The host allows six new connections per 30 seconds (`ufw limit 22/tcp`). This step opens `keys list` (1), `keys retire` (1), `keys list` (1) and `static-refused` (2) before you delete the workstation keys: 5 in a row, one under the limit. `expired` (2, five minutes apart) comes after. If you ran `verify` or any other check just before this step, wait 30 seconds first.
 
+**Keys outside the agent.** `static-refused` compares the keys loaded in an agent and the identity files ssh would use (`~/.ssh` and any configured `IdentityFile`). A key that is neither, such as an `<APP>_SSH_KEY` line in the repo `.env`, is not compared. Before deleting anything, wait 30 seconds, then load it into a throwaway agent and run `static-refused` once more, using the subshell pattern from the step 1 note (`unset SSH_AUTH_SOCK SSH_AGENT_PID`, a start-checked agent, the trap, the key piped from `.env` into `ssh-add -`). That run opens two more connections after the five above, so the wait is what lets its login attempt reach sshd.
+
 Only then delete the workstation copies of the dropped keys: the files under `~/.ssh`, and any agent or password-manager entries. Then:
 
 ```sh
@@ -184,8 +186,6 @@ C expired --app $A
 ```
 
 Pass: a certificate logs in while valid and is refused about 5 minutes later, and ssh does not fall back to a workstation key. `expired` waits about 5 minutes.
-
-**Keys outside the agent.** `static-refused` compares the agent's keys and the `~/.ssh` files only. A key that lives somewhere else, such as an `<APP>_SSH_KEY` line in the repo `.env`, is not compared. Load it into a throwaway agent and run `static-refused` once more, using the subshell pattern from the step 1 note (`unset SSH_AUTH_SOCK SSH_AGENT_PID`, a start-checked agent, the trap, the key piped from `.env` into `ssh-add -`).
 
 Finish with one more CI deploy (`I $A deploy`) and one `--local` deploy (`L $A deploy --local`).
 

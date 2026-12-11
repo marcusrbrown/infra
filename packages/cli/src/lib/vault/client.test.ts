@@ -258,11 +258,11 @@ describe('openSession: a credential is bound to the vault that issued it', () =>
       })
 
       it('names the consumer in the issue command when it is not the default', async () => {
-        legacy('mcp')
-        const outcome = await open('status', fakeStore({}), fakeSessionStore(), {consumer: 'mcp'})
+        legacy('laptop')
+        const outcome = await open('status', fakeStore({}), fakeSessionStore(), {consumer: 'laptop'})
         const message = outcome.ok ? '' : outcome.message
-        expect(message).toContain(`then delete ${statusTokenPath(home, 'mcp')}`)
-        expect(message).toContain('Then run `infra auth status-token issue --consumer mcp`.')
+        expect(message).toContain(`then delete ${statusTokenPath(home, 'laptop')}`)
+        expect(message).toContain('Then run `infra auth status-token issue --consumer laptop`.')
         expect(message).not.toContain('--replace')
       })
     })

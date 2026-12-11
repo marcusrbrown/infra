@@ -509,7 +509,7 @@ export function registerStatusToken(cli: ReturnType<typeof goke>): void {
     )
     .option('--replace', 'Rotate an existing token file: the old token is revoked only after the new one is proven.')
     .example('infra auth status-token issue')
-    .example('infra auth status-token issue --consumer mcp --replace')
+    .example('infra auth status-token issue --consumer workstation --replace')
     .action((options, ctx) => statusTokenIssueAction({consumer: options.consumer, replace: options.replace}, ctx))
 
   cli

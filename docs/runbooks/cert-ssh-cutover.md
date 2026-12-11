@@ -43,6 +43,8 @@ Once a host's flag is on, `install-trust` signs a certificate from the store, an
 
 `C install-trust --app $A --host <ip-or-name> --static` installs trust over the static path whatever the flag says: `ssh -F /dev/null`, so no user ssh config is read and what is offered is the ssh-agent's keys (where the kit key is loaded) plus ssh's default identity files, never a certificate; the repo's `known_hosts`, `StrictHostKeyChecking=yes`, and `HostKeyAlias=<the app's name>` when `--host` is an address. It still fetches the CA public key from `https://vault.fro.bot/v1/ssh/public_key`, so the store must be unsealed and `vault.fro.bot` must lead to it (in a restore, through the ssh forward and the hosts entry). It prints that it used the static path, runs the script twice and passes only when the second run changes nothing. Only `install-trust` takes it, and only this script: the published CLI has no such option.
 
+A replacement for any host other than vault has no workstation key that reaches it: the old provisioning key was deleted at step 5. Generate a fresh `<APP>_SSH_KEY` and import its public half into DigitalOcean as at first bring-up, provision with it, set it as the Environment's `<APP>_SSH_KEY` so CI can deploy, and install trust with `--static` through a throwaway agent holding it (the step 1 pattern). Then run steps 3 to 5 again to rotate it away.
+
 Only the vault host keeps a static key on the workstation (the kit key). Every other host's static keys were retired at its step 5, so after a CA rotation reach it with its CI deploy (`I $A deploy`), whose reconcile writes the store's current key, then `C verify --app $A`. The old CA's certificates stop working on a host the moment it takes the new key: the file holds the current key alone, with no overlap. The step-by-step procedures are in [vault.md](vault.md) (Restore step 6, CA rotation step 3).
 
 ## What cannot lock you out
@@ -294,14 +296,14 @@ Copy one block per host. A check that did not run is not a pass.
 | Step 1: trust installed, second run UNCHANGED | PASS: `install-trust --static` through a throwaway agent holding only `GATEWAY_SSH_KEY`; applied, then UNCHANGED. Gateway, mitmproxy and workspace stayed healthy, with no container restart |
 | Step 2: operator login, status login runs only the status script | PASS: every `verify` step passed, including the sshd journal showing `ED25519-CERT SHA256:J0dg3Xp1CyTPAxTX/BZEgv1tQPPk3O00m8y44YTfLls` for the key it signed |
 | Step 2: status login refused agent, X11, Unix-socket and TCP forwarding and a pty | PASS: the same `verify` run |
-| Step 3: `rotate-deploy-key` sets the secret and the new key logs in | |
-| Step 4: CI deploy with the rotated key | |
-| Step 4: `--local` deploy with an operator certificate | |
-| Step 4: `logins` shows a certificate login and no static key | |
-| Step 5: keep set equals what `keys list` shows | |
-| Step 5: `static-refused` | |
-| Step 5: `expired` | |
-| Step 5, last: one more CI deploy and one `--local` deploy | |
+| Step 3: `rotate-deploy-key` sets the secret and the new key logs in | PASS: new CI key `SHA256:Z4eJpVRxYlQLiflBdBrOlt+3B9sKSM7xqj/pRM5L6/k`, GitHub `GATEWAY_SSH_KEY` set. Before it, `gateway status` with no `.env` returned the service table and workspace memory over a status certificate |
+| Step 4: CI deploy with the rotated key | PASS: run 48705631916 (build, scan, deploy), `CA trust (gateway): UNCHANGED` |
+| Step 4: `--local` deploy with an operator certificate | Not run: the deploy's secrets exist only in the `gateway` Environment |
+| Step 4: `logins` shows a certificate login and no static key | Not run (no local deploy) |
+| Step 5: keep set equals what `keys list` shows | PASS: only `SHA256:Z4eJpVRxYlQLiflBdBrOlt+3B9sKSM7xqj/pRM5L6/k` is left. `keys retire` removed `SHA256:M7ED8XbEtID2SBSeHXchv9nvDH9I6w9Ol5oWG9TVhiQ` (`fro-bot-gateway-marcusrbrown-infra-20260519`); the old file is `authorized_keys.retired-20261211T033611Z` |
+| Step 5: `static-refused` | PASS, run twice. Default workstation: 45 fingerprints compared, login stopped at MaxAuthTries, so the comparison is the proof. A throwaway agent holding only the retired key from `.env`: 31 compared, and a login with it was refused (`Permission denied (publickey)`) |
+| Step 5: `expired` | PASS |
+| Step 5, last: one more CI deploy and one `--local` deploy | PASS: CI run 48708002651, `CA trust (gateway): UNCHANGED`, with `GATEWAY_SSH_KEY` removed from `.env`. The `--local` deploy is not run, as in step 4 |
 ## After the last host
 
 Delete the per-host flag and the static-key code path that picks a workstation key (`packages/cli/src/lib/cert-hosts.ts`, `staticAccess` in `ssh-identity.ts`, and the workstation-key picks in `packages/shared/server/droplet-helpers.ts`). Two static-key uses stay: the Actions-injected deploy key CI deploys connect with, and the provider-registered key provisioning uses on a new droplet.

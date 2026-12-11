@@ -88,6 +88,24 @@ C install-trust --app $A
 
 Pass: `PASS the host trusts the CA, and a second run changes nothing.` The static keys still work.
 
+**When the workstation's agent holds many keys.** The static path of `install-trust` offers only the agent's keys plus ssh's default identity files. It never reads `<APP>_SSH_KEY`. With a gpg-agent that holds about 15 keys, sshd stops at `MaxAuthTries` and the tool reports "inconclusive". Give it a throwaway agent that holds only the app's key (shown for umami; run from the repo root, where `.env` lives):
+
+```sh
+(
+  set -e
+  unset SSH_AUTH_SOCK SSH_AGENT_PID              # never fall back to, or kill, your own agent
+  T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+  out=$(ssh-agent -s -a "$T/agent.sock")         # a failed start stops the block here
+  eval "$out" >/dev/null
+  [ -S "${SSH_AUTH_SOCK:-}" ] && [ -n "${SSH_AGENT_PID:-}" ]
+  trap 'ssh-agent -k >/dev/null 2>&1; rm -rf "$T"' EXIT
+  bun -e 'process.stdout.write((process.env.UMAMI_SSH_KEY ?? "").trim() + "\n")' | ssh-add -   # Bun loads the repo .env
+  C install-trust --app $A --static
+)
+```
+
+The subshell keeps the throwaway agent out of your shell. It drops your agent's variables first, checks that the new agent started, and only then arms the trap that kills it on any exit. The key goes from `.env` to the agent through a pipe and is never written to disk. A failed `ssh-add` stops the block before `install-trust`, and the block's exit status is `install-trust`'s. `--static` matters: it reads none of your ssh config (so no `IdentityAgent` there can replace the throwaway socket), and it works whatever the host's flag says. Use your app's `<APP>_SSH_KEY` name.
+
 ### Step 2: verify, then flip the flag
 
 ```sh
@@ -230,6 +248,22 @@ Copy one block per host. A check that did not run is not a pass.
 | Step 5: `expired` | PASS |
 | Step 5, last: one more CI deploy and one `--local` deploy | 2026-12-09: PASS. `--local` deploy with certificate serial 5138235438087905228 ended `CA trust (vault): UNCHANGED`; the CI side is the two green runs above |
 | Vault only: `auth reads` finds a known read; kit key still authorized | 2026-12-09: PASS. `auth reads` for the workstation status token over an operator certificate: `Search COMPLETE`, 1 audit file, reads of `kv/data/config/hosts` x9, `ssh/sign/status` x184, and the one refused `ssh/sign/operator` request from the 2026-12-06 boundary check. Kit key `SHA256:FnAsf/Pr14xs8FvLP969ehAvsdccLLRn7x7G6w9wTAQ` is in `authorized_keys` (`keys list`); no login test, since it is the key used before the cutover and nothing removed it |
+
+### umami (2026-12-10)
+
+| Check | Result |
+| --- | --- |
+| Step 1: trust installed, second run UNCHANGED | PASS (2026-12-10): applied, then UNCHANGED |
+| Step 2: operator login, status login runs only the status script | PASS (2026-12-10): every `verify` step passed, including the sshd journal showing `ED25519-CERT SHA256:jwFECy66DobAlZZ7IIGgpTAd5824bLDsQouS0Y/xPl4` for the key it signed |
+| Step 2: status login refused agent, X11, Unix-socket and TCP forwarding and a pty | PASS (2026-12-10): the same `verify` run |
+| Step 3: `rotate-deploy-key` sets the secret and the new key logs in | |
+| Step 4: CI deploy with the rotated key | |
+| Step 4: `--local` deploy with an operator certificate | |
+| Step 4: `logins` shows a certificate login and no static key | |
+| Step 5: keep set equals what `keys list` shows | |
+| Step 5: `static-refused` | |
+| Step 5: `expired` | |
+| Step 5, last: one more CI deploy and one `--local` deploy | |
 
 ## After the last host
 

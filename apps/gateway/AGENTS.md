@@ -657,12 +657,12 @@ The CLI validates the archive locally first — it must contain exactly the two 
 
 **Restore — full disaster recovery (droplet destroyed):**
 
-1. Generate a fresh `GATEWAY_SSH_KEY` (the old provisioning key was retired at the certificate cutover), import its public half into DigitalOcean, set `GATEWAY_HOST` locally and run `bun run provision:gateway` to create a replacement droplet.
+1. Generate a fresh ed25519 key (the old provisioning key was retired at the certificate cutover). Import its public half into DigitalOcean under a new name, and set locally `GATEWAY_SSH_KEY_NAME` to that name, `GATEWAY_SSH_KEY` to the private half and `GATEWAY_HOST`. The provisioner picks the droplet's key by name (default `fro-bot-gateway`, which still holds the retired key), so without `GATEWAY_SSH_KEY_NAME` the replacement gets a key nobody holds. Then run `bun run provision:gateway`.
 2. Commit and push the updated `.github/known_hosts`.
 3. Set the fresh `GATEWAY_SSH_KEY` (and `GATEWAY_HOST` if it changed) in the `gateway` GitHub Environment, and install CA trust on the replacement with `install-trust --static` as in [cert-ssh-cutover.md](../../docs/runbooks/cert-ssh-cutover.md#a-host-that-does-not-trust-the-current-ca). Until then `restore`, `status` and `logs` cannot reach it.
-4. Trigger a deploy (`bunx @marcusrbrown/infra gateway deploy`) and approve the environment gate. This creates `/opt/gateway/deploy/` on the new droplet.
-5. `bunx @marcusrbrown/infra gateway restore --include-ca --input ./gateway-ca.tar` — restores the CA into the named volume.
-6. Verify: `bunx @marcusrbrown/infra gateway status` and `bunx @marcusrbrown/infra gateway logs gateway --tail 100`.
+4. Trigger a deploy (`bun packages/cli/src/cli.ts gateway deploy`) and approve the environment gate. This creates `/opt/gateway/deploy/` on the new droplet.
+5. `bun packages/cli/src/cli.ts gateway restore --include-ca --input ./gateway-ca.tar` — restores the CA into the named volume. Run the checkout CLI for every step that reaches the host: it reads the `.github/known_hosts` that provisioning just updated, while the published CLI carries its own copy, which still pins the old host's keys until the next release.
+6. Verify: `bun packages/cli/src/cli.ts gateway status` and `bun packages/cli/src/cli.ts gateway logs gateway --tail 100`.
 7. Rotate the fresh key away with cutover steps 3 to 5 in [cert-ssh-cutover.md](../../docs/runbooks/cert-ssh-cutover.md).
 
 ## SECRET ROTATION

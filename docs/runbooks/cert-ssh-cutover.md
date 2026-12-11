@@ -91,15 +91,16 @@ Pass: `PASS the host trusts the CA, and a second run changes nothing.` The stati
 **When the workstation's agent holds many keys.** The static path of `install-trust` offers only the agent's keys plus ssh's default identity files. It never reads `<APP>_SSH_KEY`. With a gpg-agent that holds about 15 keys, sshd stops at `MaxAuthTries` and the tool reports "inconclusive". Give it a throwaway agent that holds only the app's key (shown for umami; run from the repo root, where `.env` lives):
 
 ```sh
-T=$(mktemp -d) && chmod 700 "$T"
-ssh-agent -a "$T/agent.sock" > "$T/env" && . "$T/env"
-(umask 077; bun -e 'process.stdout.write((process.env.UMAMI_SSH_KEY ?? "").trim() + "\n")' > "$T/key")   # Bun loads the repo .env
-ssh-add "$T/key" && rm -f "$T/key"
-C install-trust --app $A
-ssh-agent -k && rm -rf "$T"
+(
+  set -e
+  T=$(mktemp -d); trap 'ssh-agent -k >/dev/null 2>&1; rm -rf "$T"' EXIT
+  eval "$(ssh-agent -s -a "$T/agent.sock")" >/dev/null
+  bun -e 'process.stdout.write((process.env.UMAMI_SSH_KEY ?? "").trim() + "\n")' | ssh-add -   # Bun loads the repo .env
+  C install-trust --app $A --static
+)
 ```
 
-The key file exists only between the `bun -e` and the `rm`, and the agent dies at `ssh-agent -k`. The point is that the agent holds that one key and no others.
+The subshell keeps the throwaway agent out of your shell, and its trap kills the agent on any exit. The key goes from `.env` to the agent through a pipe and is never written to disk. A failed `ssh-add` stops the block before `install-trust`, and the block's exit status is `install-trust`'s. `--static` matters: it reads none of your ssh config (so no `IdentityAgent` there can replace the throwaway socket), and it works whatever the host's flag says. Use your app's `<APP>_SSH_KEY` name.
 
 ### Step 2: verify, then flip the flag
 

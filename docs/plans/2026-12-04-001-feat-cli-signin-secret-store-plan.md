@@ -769,7 +769,7 @@ A restore rehearsal passed on 2026-12-10, recorded in the runbook's rehearsal ta
 | --- | --- |
 | The Touch ID helper can't keep the keychain item away from other same-user readers | Unit 2 showed a direct `security` read raises the Keychain dialog and returns nothing when denied. The residual exposure is the operator approving a prompt he did not start. |
 | An SSH session into the Mac raises a Touch ID prompt on the local screen | The helper refuses without graphic access (Unit 6), with an SSH-session test. It is fail-safe either way, because nothing releases without a touch at the sensor. |
-| Host lockout during CA cutover | One host at a time with existing keys kept until verified, an `sshd -t` gate, and DigitalOcean console or Lightsail access as recovery |
+| Host lockout during CA cutover | One host at a time with existing keys kept until verified, an `sshd -t` gate, and DigitalOcean console access as recovery (the vpn box: reprovision; Lightsail browser SSH stops working once trust is installed) |
 | Store or GitHub outage blocks privileged work | Offline kit recovery path. Status tier and public probes still report. |
 | Sealed after an unattended reboot | Sealed alert through the deploy-health and daily report path, and `infra vault unseal` |
 | OpenBao lacks login MFA at the pinned version | Login MFA is enforced and verified on 2.7.3 (Unit 2). The Unit 4 apply test fails if enforcement is missing, and a version bump re-runs the sign-in checks. |

@@ -43,7 +43,7 @@ Once a host's flag is on, `install-trust` signs a certificate from the store, an
 
 `C install-trust --app $A --host <ip-or-name> --static` installs trust over the static path whatever the flag says: `ssh -F /dev/null`, so no user ssh config is read and what is offered is the ssh-agent's keys (where the kit key is loaded) plus ssh's default identity files, never a certificate; the repo's `known_hosts`, `StrictHostKeyChecking=yes`, and `HostKeyAlias=<the app's name>` when `--host` is an address. It still fetches the CA public key from `https://vault.fro.bot/v1/ssh/public_key`, so the store must be unsealed and `vault.fro.bot` must lead to it (in a restore, through the ssh forward and the hosts entry). It prints that it used the static path, runs the script twice and passes only when the second run changes nothing. Only `install-trust` takes it, and only this script: the published CLI has no such option.
 
-A replacement for a cut-over DigitalOcean droplet other than vault has no workstation key that reaches it: the old provisioning key was deleted at step 5. Generate a fresh key, import its public half into DigitalOcean under a new name, set `<APP>_SSH_KEY_NAME` to that name (the provisioner picks the key by name, and the default name still holds the retired key) and `<APP>_SSH_KEY` to the private half, provision with it, set it as the Environment's `<APP>_SSH_KEY` so CI can deploy, and install trust with `--static` through a throwaway agent holding it (the step 1 pattern). Use the checkout CLI (`bun packages/cli/src/cli.ts`) until the next release, since only the checkout reads the `known_hosts` that provisioning updated. Then run steps 3 to 5 again to rotate it away. The VPN host is on Lightsail and is provisioned with `VPN_PUBLIC_KEY`; its replacement follows `apps/vpn/AGENTS.md`.
+A replacement for a cut-over DigitalOcean droplet other than vault has no workstation key that reaches it: the old provisioning key was deleted at step 5. Generate a fresh key, import its public half into DigitalOcean under a new name, set `<APP>_SSH_KEY_NAME` to that name (the provisioner picks the key by name, and the default name still holds the retired key) and `<APP>_SSH_KEY` to the private half, provision with it, set it as the Environment's `<APP>_SSH_KEY` so CI can deploy, and install trust with `--static` through a throwaway agent holding it (the step 1 pattern). Use the checkout CLI (`bun packages/cli/src/cli.ts`) until the next release, since only the checkout reads the `known_hosts` that provisioning updated. Then run steps 3 to 5 again to rotate it away. The VPN host is on Lightsail, not DigitalOcean: it is provisioned with `VPN_PUBLIC_KEY` and a fixed key pair name, so its replacement follows [the certificate recovery in vpn-egress-box.md](vpn-egress-box.md#certificate-ssh-on-the-replacement-box) (delete the old key pair first, or the import is skipped and the box boots with the retired key).
 
 Only the vault host keeps a static key on the workstation (the kit key). Every other host's static keys were retired at its step 5, so after a CA rotation reach it with its CI deploy (`I $A deploy`), whose reconcile writes the store's current key, then `C verify --app $A`. The old CA's certificates stop working on a host the moment it takes the new key: the file holds the current key alone, with no overlap. The step-by-step procedures are in [vault.md](vault.md) (Restore step 6, CA rotation step 3).
 
@@ -53,7 +53,7 @@ Only the vault host keeps a static key on the workstation (the kit key). Every o
 - Every deploy ends with the same script in reconcile mode, but only on a host that already trusts the CA. A host that does not is left alone, and a store that is away or sealed skips the step before any SSH. CI deploys keep using the injected deploy key throughout.
 - `rotate-deploy-key` writes a marker on the host, under the lock and before it appends the new key: `~/.ssh/.infra-rotation-pending` (0600), one line, the new key's fingerprint and the host's clock in seconds. While it exists `keys retire` refuses, naming the fingerprint, so a retire can never remove the new key before the CI secret is set, whatever happens to the workstation or its connection in between. Nothing expires the marker and no command deletes it. A rotation is bound by a deadline instead: it may reach `gh secret set` only while its marker is at most **10 minutes** old (checked on the host under the lock, and on the workstation's clock before that check, after it and immediately before `gh` starts), and `gh secret set` is killed after **2 minutes** or at that 10-minute deadline, whichever comes first, and is not started at all with less than 10 seconds left; a new rotation may **supersede** a pending marker only once it is more than **15 minutes** old, so the rotation that wrote it can no longer publish. The marker is removed, under the lock again, only if it still holds this rotation's fingerprint and start time; if it is gone or belongs to another rotation the rotation reports FAIL, never PASS. Each step is a short `flock -n`: a step that finds it busy says so and changes nothing.
 - `keys retire` refuses unless the connection is a certificate, every `--keep` fingerprint is in the file, every line is readable and the keep set is not empty. It takes the host's `authorized_keys` lock (`flock -n` on `.infra-authorized-keys.lock` beside the file, shared with the deploy-key rotation, so no `sudo` and a busy lock stops the run with a message), works on a snapshot, and refuses if the file's hash changed before the move. It writes nothing before those checks pass, and it keeps the old file as `authorized_keys.retired-<time>`.
-- Before step 5, flipping the host's flag back restores the static path. After step 5, the way back in is the provider console (DigitalOcean, Lightsail), or on the vault host the kit key.
+- Before step 5, flipping the host's flag back restores the static path. After step 5, the way back in is the DigitalOcean console, or on the vault host the kit key. Lightsail browser SSH stops working once trust is installed: it logs in with certificates from Lightsail's CA, and the trust drop-in's `TrustedUserCAKeys` comes first and replaces `lightsail_instance_ca.pub`. The vpn box's way back after step 5 is reprovision ([the recovery](vpn-egress-box.md#certificate-ssh-on-the-replacement-box)).
 
 ## Who does what
 
@@ -207,6 +207,7 @@ Finish with one more CI deploy (`I $A deploy`) and one `--local` deploy (`L $A d
 - No store change is needed. The store signs operator certificates for the principal `root` only; the host's principals file for `ubuntu` lists `root`, so the same certificate logs in as `ubuntu`. A test in `packages/shared/server/ssh-ca-trust.test.ts` pins it.
 - The pinned host key stays in `.github/known_hosts` and the CLI resource copy. The status snapshot's TCP probe of port 22 is unchanged.
 - Step 5 drops the key pair the provider injected at create (the Lightsail default key), unless it is the CI key.
+- Lightsail browser SSH is off from step 1. The WireGuard server private key was backed up on 2026-12-11, before step 5, and is in the operator's password manager; its public key is `5iUG73a6g0YxycgPJnNmWBU8BIZViEyM1ouq6kqfjh0=`. After step 5 no new backup can be taken from the box.
 
 ### gateway
 
@@ -356,6 +357,23 @@ Copy one block per host. A check that did not run is not a pass.
 | Step 5: `expired` | PASS |
 | Step 5, last: one more CI deploy | PASS: CI run 48768823333, `CA trust (cliproxy): UNCHANGED` |
 | Step 5, last: one more `--local` deploy | PASS: certificate serial 16882852930994925076, exit 0, with `CLIPROXY_SSH_KEY` and `~/.ssh/cliproxy_deploy` removed; `cliproxy status` 6 checks, 0 errors, 20 Go models served as before |
+
+### vpn (2026-12-11)
+
+| Check | Result |
+| --- | --- |
+| Step 1: trust installed, second run UNCHANGED | PASS: `install-trust --static` as `ubuntu` with `sudo -n`, through a throwaway agent holding only `VPN_SSH_KEY`; applied, then UNCHANGED. The host's machine-id matches its journal directory; WireGuard kept its peer |
+| Step 2: operator login, status login runs only the status script | PASS: every `verify` step passed, including the sshd journal showing `ED25519-CERT SHA256:HusmMrDGMViaNf6PVVfCRd84B44iXwdSZVnOXNbwER4` for the key it signed |
+| Step 2: status login refused agent, X11, Unix-socket and TCP forwarding and a pty | PASS: the same `verify` run |
+| Step 3: `rotate-deploy-key` sets the secret and the new key logs in | |
+| Step 4: CI deploy with the rotated key | |
+| Step 4: `--local` deploy with an operator certificate | |
+| Step 4: `logins` shows a certificate login and no static key | |
+| Step 5: keep set equals what `keys list` shows | |
+| Step 5: `static-refused` | |
+| Step 5: `expired` | |
+| Step 5, last: one more CI deploy | |
+| Step 5, last: one more `--local` deploy | |
 ## After the last host
 
 Delete the per-host flag and the static-key code path that picks a workstation key (`packages/cli/src/lib/cert-hosts.ts`, `staticAccess` in `ssh-identity.ts`, and the workstation-key picks in `packages/shared/server/droplet-helpers.ts`). Two static-key uses stay: the Actions-injected deploy key CI deploys connect with, and the provider-registered key provisioning uses on a new droplet.

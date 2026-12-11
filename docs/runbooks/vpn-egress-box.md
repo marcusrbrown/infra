@@ -237,25 +237,27 @@ Reprovisioning creates a fresh disk, which destroys the server private key at `/
 
 ### Option A: Backup/restore for continuity
 
-Before reprovisioning, back up the server private key from the old box:
+The WireGuard server private key was backed up on 2026-12-11, before the certificate cutover's step 5, and is kept in the operator's password manager. The server public key it matches is `5iUG73a6g0YxycgPJnNmWBU8BIZViEyM1ouq6kqfjh0=`. Check a backup before relying on it: `wg pubkey < <backup file>` must print that value, and `vpn status` shows the same server public key while the box still runs it. The key changes only with `vpn deploy --force-server-key`, so the backup stays good until then.
+
+After step 5 no new backup can be taken from the box. No workstation key reaches it, and no supported command runs an arbitrary command over a certificate: `vpn logs` runs a fixed `journalctl`, and `packages/cli/scripts/cert-cutover.ts` has only `install-trust`, `verify`, `rotate-deploy-key`, `keys`, `static-refused`, `expired` and `logins`. Lightsail browser SSH does not work either: it logs in with certificates from Lightsail's CA, and the box trusts only the infra CA. After a `--force-server-key`, use Option B.
+
+Restore the backup on the replacement in step 5 of [the certificate recovery below](#certificate-ssh-on-the-replacement-box), after the first deploy and before step 8 retires the replacement's fresh bootstrap key (`$BOOT/wg-egress`, made in that section's step 1). That is the only window in which a login with a workstation-held key reaches the new box. Run it from the repository root, so the pinned host key is the one checked:
 
 ```bash
-ssh root@<VPN_HOST> 'cat /etc/wireguard/server.key' > /tmp/server.key.bak
-chmod 600 /tmp/server.key.bak
-```
-
-Store the backup securely (1Password, encrypted storage). After reprovisioning and the first deploy:
-
-```bash
+VPN_SSH() { ssh -i "$BOOT/wg-egress" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=.github/known_hosts ubuntu@<VPN_HOST> "$@"; }
 # Restore the server key
-cat /tmp/server.key.bak | ssh root@<VPN_HOST> 'cat > /etc/wireguard/server.key && chmod 600 /etc/wireguard/server.key'
+VPN_SSH 'sudo sh -c "cat > /etc/wireguard/server.key && chmod 600 /etc/wireguard/server.key"' < <backup file>
 # Regenerate server.pub from the restored key
-ssh root@<VPN_HOST> 'wg pubkey < /etc/wireguard/server.key > /etc/wireguard/server.pub'
-# Restart the service
-ssh root@<VPN_HOST> 'systemctl restart wg-quick@wg0'
+VPN_SSH 'sudo sh -c "wg pubkey < /etc/wireguard/server.key > /etc/wireguard/server.pub"'
 ```
 
-Verify with `vpn status` — the server public key must match the pre-reprovision value. Existing client configs continue to work.
+The running interface still uses the key in `wg0.conf`, which the deploy renders box-side from `server.key`. Rerun the CI deploy without `--force-server-key` (`I vpn deploy`, approve the gate): it keeps the restored `server.key`, keeps the roster, and renders `wg0.conf` from the restored key. Then check the running interface, still before step 8:
+
+```bash
+VPN_SSH 'sudo wg show wg0 public-key'   # must print 5iUG73a6g0YxycgPJnNmWBU8BIZViEyM1ouq6kqfjh0=
+```
+
+Once step 9 of the recovery is done, `vpn status` shows the same server public key. Existing client configs continue to work.
 
 ### Option B: Regenerate and reissue
 
@@ -268,6 +270,63 @@ bunx @marcusrbrown/infra vpn client add <name>
 ```
 
 Distribute the new client configs to each peer device. The old configs are permanently invalid.
+
+### Certificate SSH on the replacement box
+
+The VPN host's certificate flag is on (`vpn: true` in `packages/cli/src/lib/cert-hosts.ts`). A fresh disk trusts no CA, and a deploy's reconcile leaves a host that does not trust the CA alone, so `vpn status`, `vpn logs` and `vpn deploy --local` all fail on the replacement until trust is installed. Cutover step 5 also retired every workstation static key, so nothing on the workstation reaches the new box. Give it a fresh bootstrap key, install trust through that key, then rotate the key away. This is the Lightsail form of the replacement-droplet recovery in [cert-ssh-cutover.md](cert-ssh-cutover.md#a-host-that-does-not-trust-the-current-ca).
+
+Run every command from the repository root. `C`, `I` and `L` are the shell functions defined in [cert-ssh-cutover.md](cert-ssh-cutover.md#the-tool). `C` and `I` run with `--env-file=/dev/null`, so a `VPN_HOST` that is only in `.env` is invisible to them: in this shell run `export VPN_HOST=<the retained static IP>` before using them, and never print or commit it. Use the checkout CLI (`I`, that is `bun packages/cli/src/cli.ts`), never `bunx @marcusrbrown/infra`, until the next release: only the checkout reads the `known_hosts` that provisioning updates.
+
+1. **Make a fresh key.** Never reuse the retired `VPN_SSH_KEY`:
+
+   ```bash
+   BOOT=$(mktemp -d) && ssh-keygen -t ed25519 -f "$BOOT/wg-egress" -C wg-egress -N ''
+   ```
+
+2. **Set the provisioning inputs** in the repo-root `.env`: `VPN_PUBLIC_KEY` is the public half (`$BOOT/wg-egress.pub`, one line), and `VPN_SSH_KEY` is the private half (`$BOOT/wg-egress`). Provisioning logs in with `VPN_SSH_KEY` to install WireGuard.
+
+3. **Delete the old Lightsail key pair first.** `provision:vpn` imports `VPN_PUBLIC_KEY` as a key pair with the fixed name `wg-egress-key`, skips the import when that name already exists (`already exists — skipping import`), and creates the instance with the pair by name. The retired key's pair still holds the name, so without this the replacement boots with the retired key and `VPN_SSH_KEY` cannot log in. The provisioning IAM user can import key pairs but not delete them: in the Lightsail console (Ireland) open Account, SSH keys, and delete `wg-egress-key`.
+
+4. **Provision.**
+
+   ```bash
+   bun run provision:vpn
+   ```
+
+   The static IP is re-attached, so `VPN_HOST` and `VPN_PROBE_HOST` do not change. Provisioning pins the new box's host key in `.github/known_hosts`: copy that file over `packages/cli/src/resources/known_hosts` (the two must stay byte-identical), commit both, and open a PR. Merge it before step 5: the CI deploy runs only on `main` and copies `.github/known_hosts` from the checkout (`.github/workflows/deploy-vpn.yaml`), so until the new pins are on `main` it rejects the replacement. The checkout CLI (`I`, `C`) reads the local commit, so steps 6 and 7 do not wait for the merge.
+
+5. **Let CI deploy**, once the pins are on `main`. Set the private half as the Environment secret, then run the first deploy and approve the `vpn` gate:
+
+   ```bash
+   gh secret set VPN_SSH_KEY --env vpn --repo marcusrbrown/infra < "$BOOT/wg-egress"
+   I vpn deploy
+   ```
+
+   The deploy uses the injected key. It generates the new server key, and leaves trust alone because the host does not trust the CA yet. If you chose Option A, restore the old server key now, redeploy and check the running key (all in Option A above), with this same key.
+
+6. **Install trust** through a throwaway agent that holds only the bootstrap key (the pattern from step 1 of the cutover sequence). `--static` ignores the host's flag and uses the agent's keys, never a certificate:
+
+   ```bash
+   (
+     set -e
+     unset SSH_AUTH_SOCK SSH_AGENT_PID              # never fall back to, or kill, your own agent
+     T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+     out=$(ssh-agent -s -a "$T/agent.sock")
+     eval "$out" >/dev/null
+     [ -S "${SSH_AUTH_SOCK:-}" ] && [ -n "${SSH_AGENT_PID:-}" ]
+     trap 'ssh-agent -k >/dev/null 2>&1; rm -rf "$T"' EXIT
+     ssh-add "$BOOT/wg-egress"
+     C install-trust --app vpn --static
+   )
+   ```
+
+   Pass: `PASS the host trusts the CA, and a second run changes nothing.` The store must be unsealed (`I vault status`) and you must be signed in (`I login`).
+
+7. **Verify:** `C verify --app vpn`. Every step prints `PASS`.
+
+8. **Rotate the bootstrap key away.** Run cutover steps 3 to 5 again for `A=vpn`: `C rotate-deploy-key --app vpn`, the two deploy paths (`L vpn deploy --local`, `C logins --app vpn --serial N --after-cursor 'X'`, `I vpn deploy`), then `C keys retire --app vpn --keep SHA256:<new CI key>`, `C static-refused --app vpn` and `C expired --app vpn`. The retire removes the bootstrap key, so Option A's restore, redeploy and key check must already be done. Then remove the `VPN_SSH_KEY` line from `.env` and run `rm -rf "$BOOT"`.
+
+9. **Check:** `I vpn status` connects with a status certificate and shows the server public key (compare it with the value from before the reprovision when you restored the old key).
 
 ---
 

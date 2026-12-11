@@ -3,6 +3,7 @@ import type {goke} from 'goke'
 import {z} from 'zod'
 
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
+import {openSshAccess, type SshAccessDeps} from '../../lib/ssh-identity'
 import {validateVpnHost} from './host'
 
 declare const process: {
@@ -46,6 +47,7 @@ export async function streamVpnLogs(
   spawn: LogsSpawnFn = defaultLogsSpawn,
   printOut?: (msg: string) => void,
   printErr?: (msg: string) => void,
+  access?: SshAccessDeps,
 ): Promise<StreamVpnLogsResult> {
   const isCI = process.env.CI === 'true'
 
@@ -69,25 +71,42 @@ export async function streamVpnLogs(
 
   validateVpnHost(opts.host)
 
+  // The operator tier: with the host's certificate flag on, this is where Touch ID is asked.
+  // The host pins come first: with none, nothing is signed and no key is made.
+  const knownHostsArgs = buildKnownHostsArgs()
+  const opened = await openSshAccess({app: 'vpn', tier: 'operator', command: 'vpn logs', target: opts.host}, access)
+  if (!opened.ok) {
+    if (printErr) {
+      printErr(opened.message)
+    } else {
+      console.error(opened.message)
+    }
+
+    return {refused: true}
+  }
+  const ssh = opened.access
+
   const sshCmd = [
     'ssh',
     '-o',
     'BatchMode=yes',
     '-o',
     'StrictHostKeyChecking=yes',
-    ...buildKnownHostsArgs(),
-    `ubuntu@${opts.host}`,
+    ...knownHostsArgs,
+    // A certificate connection trusts the repo pin alone: the system known_hosts files do not count.
+    ...(ssh.mode === 'certificate' ? ['-o', 'GlobalKnownHostsFile=/dev/null'] : []),
+    ...ssh.args,
+    `${ssh.user}@${opts.host}`,
     `sudo journalctl -u wg-quick@wg0 --no-pager -n ${opts.tail}`,
   ]
 
-  const env: Record<string, string> = {
-    PATH: process.env.PATH ?? '/usr/bin:/bin',
-    HOME: process.env.HOME ?? '/tmp',
-    ...(process.env.SSH_AUTH_SOCK ? {SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK} : {}),
+  let exitCode: number
+  try {
+    const child = spawn(sshCmd, {env: ssh.env, stdout: 'inherit', stderr: 'inherit'})
+    exitCode = await child.exited
+  } finally {
+    ssh.cleanup()
   }
-
-  const child = spawn(sshCmd, {env, stdout: 'inherit', stderr: 'inherit'})
-  const exitCode = await child.exited
 
   return {refused: false, exitCode}
 }

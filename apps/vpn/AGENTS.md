@@ -161,11 +161,13 @@ Reprovisioning creates a fresh disk, which destroys the server private key at `/
 
 Two recovery paths:
 
-1. **Backup/restore for continuity** — before reprovisioning, back up `/etc/wireguard/server.key` from the old box (operator-manual, `scp` or `ssh cat`). After reprovisioning and first deploy, restore the key to `/etc/wireguard/server.key` (mode `0600`) and restart `wg-quick@wg0`. Existing client configs continue to work.
+1. **Backup/restore for continuity** — restore the offline backup of `/etc/wireguard/server.key` (taken 2026-12-11, kept in the operator's password manager; server public key `5iUG73a6g0YxycgPJnNmWBU8BIZViEyM1ouq6kqfjh0=`) to the replacement after its first deploy (mode `0600`, `server.pub` regenerated with `wg pubkey`), then rerun the CI deploy without `--force-server-key`: the deploy renders `wg0.conf` from `server.key`, so a restart alone keeps the generated key. Check `sudo wg show wg0 public-key` prints the key above. Existing client configs continue to work. The backup is good until `vpn deploy --force-server-key`; after cutover step 5 no new backup can be taken from the box, so after a forced rotation use path 2.
 
 2. **Regenerate and reissue** — let the new box generate a fresh server key on first deploy. Run `vpn client add` for every peer to generate new client configs. Distribute the new configs to each peer.
 
-The runbook in `docs/runbooks/vpn-egress-box.md` covers the full reprovision sequence.
+Lightsail browser SSH does not work on this box: it logs in with certificates from Lightsail's CA, and the box trusts only the infra CA. Reprovision is the break-glass.
+
+The host's certificate flag is on, and a fresh disk trusts no CA, so the replacement also needs a fresh bootstrap key and an `install-trust --app vpn --static` before `vpn status`, `vpn logs` or `vpn deploy --local` work. The Lightsail key pair name is fixed (`wg-egress-key`) and the import is skipped when it exists, so delete the old key pair before provisioning or the box boots with the retired key. The runbook's [certificate recovery](../../docs/runbooks/vpn-egress-box.md#certificate-ssh-on-the-replacement-box) covers all of it, and `docs/runbooks/vpn-egress-box.md` covers the full reprovision sequence.
 
 ## ANTI-PATTERNS
 

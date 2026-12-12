@@ -797,6 +797,39 @@ export async function verifySingleWorkflowResources(
   return {activeAccessKeyIds}
 }
 
+const COMMIT_SHA = /^[0-9a-f]{40}$/i
+
+/**
+ * Resolves the default branch head once, so the workflow and every composite in its chain are read
+ * at the same revision rather than at whatever each request finds.
+ */
+async function resolveDefaultBranchHead(repo: string, gh: typeof runGh): Promise<{branch: string; sha: string}> {
+  const refusal = (reason: string): Error =>
+    new Error(`Could not resolve the default branch head of ${repo}: ${reason} Nothing was written.`)
+  const repoResult = await gh(['api', `/repos/${repo}`])
+  if (repoResult.exitCode !== 0)
+    throw refusal(repoResult.stderr.trim() || `gh exited with code ${repoResult.exitCode}.`)
+  let branch: unknown
+  try {
+    branch = (JSON.parse(repoResult.stdout) as {default_branch?: unknown}).default_branch
+  } catch {
+    throw refusal('the repository response was not valid JSON.')
+  }
+  if (typeof branch !== 'string' || branch.length === 0) throw refusal('the repository has no default_branch.')
+
+  const commit = await gh(['api', `/repos/${repo}/commits/${encodeURIComponent(branch)}`])
+  if (commit.exitCode !== 0) throw refusal(commit.stderr.trim() || `gh exited with code ${commit.exitCode}.`)
+  let sha: unknown
+  try {
+    sha = (JSON.parse(commit.stdout) as {sha?: unknown}).sha
+  } catch {
+    throw refusal('the commit response was not valid JSON.')
+  }
+  if (typeof sha !== 'string' || !COMMIT_SHA.test(sha))
+    throw refusal(`the head of ${branch} did not return a commit SHA.`)
+  return {branch, sha: sha.toLowerCase()}
+}
+
 async function verifyRepoIdentity(repo: string, manifest: AnyStorageManifest, gh: typeof runGh): Promise<void> {
   const result = await gh(['api', `/repos/${repo}`])
   if (result.exitCode !== 0) {
@@ -938,9 +971,10 @@ async function formatWorkflowFailure(
   workflowPath: string,
   violations: readonly string[],
   fetcher: FileFetcher,
+  revision: string,
 ): Promise<string> {
   const report = [
-    `Workflow single-workflow verification failed for ${repo} (${workflowPath}, as on the default branch).`,
+    `Workflow single-workflow verification failed for ${repo} (${workflowPath}, as on the default branch at ${revision}).`,
     ...violations.map(violation => `- ${violation}`),
   ]
   try {
@@ -1004,14 +1038,17 @@ async function prepareSingleWorkflowSetup(
   // run unsafe) otherwise, so verify what GitHub holds, never a local checkout.
   const workflowPath = options.workflow ?? DEFAULT_WORKFLOW_PATH
   const gh = deps.runGh ?? runGh
-  const remote = createFileFetcher(repo, undefined, gh)
+  const head = await resolveDefaultBranchHead(repo, gh)
+  const remote = createFileFetcher(repo, head.sha, gh)
+  const revision = `${repo}@${head.sha} (${head.branch})`
   const violations = await verifySingleWorkflowFiles(remote, workflowPath, {
     resolveAgentRelease: createAgentReleaseResolver(gh),
     repo,
   })
   if (violations.length > 0) {
-    throw new Error(await formatWorkflowFailure(repo, workflowPath, violations, remote))
+    throw new Error(await formatWorkflowFailure(repo, workflowPath, violations, remote, revision))
   }
+  ;(deps.log ?? (message => log.info(message)))(`Verified ${workflowPath} and its composite actions at ${revision}.`)
 
   return {
     profile: 'single-workflow',

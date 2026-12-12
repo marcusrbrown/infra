@@ -8,6 +8,7 @@ import {log as clackLog} from '@clack/prompts'
 import {buildAgentStoragePolicy} from '@marcusrbrown/infra-shared/agent/storage-policy'
 import {afterEach, beforeEach, describe, expect, it, mock, spyOn} from 'bun:test'
 
+import {planSingleWorkflowEdits} from './single-workflow'
 import {
   buildKeyProofEnv,
   buildProvisionerChildEnv,
@@ -128,6 +129,8 @@ afterEach(() => {
   rmSync(fixture.dir, {recursive: true, force: true})
 })
 
+const HEAD_SHA = 'abcdef0123456789abcdef0123456789abcdef01'
+
 const RELEASED_AT_FLOOR = [{name: 'v0.164.1', commit: {sha: SHA}}]
 
 function makeDeps(
@@ -141,7 +144,9 @@ function makeDeps(
     if (target.startsWith('/repos/fro-bot/agent/tags')) {
       return ghResult(JSON.stringify(target.endsWith('&page=1') ? agentTags : []))
     }
-    const contents = /\/contents\/(.+)$/.exec(target)?.[1]
+    if (target === `/repos/${manifest.owner}/${manifest.repo}/commits/main`)
+      return ghResult(JSON.stringify({sha: HEAD_SHA}))
+    const contents = /\/contents\/([^?]+)(?:\?.*)?$/.exec(target)?.[1]
     if (contents !== undefined) {
       const content = files[contents]
       return content === undefined ? ghResult('', 1, 'gh: Not Found (HTTP 404)') : ghResult(content)
@@ -150,6 +155,7 @@ function makeDeps(
       JSON.stringify({
         id: Number(manifest.repository_id),
         name: manifest.repo,
+        default_branch: 'main',
         owner: {login: manifest.owner, id: Number(manifest.repository_owner_id)},
       }),
     )
@@ -489,6 +495,93 @@ describe('single-workflow workflow verification', () => {
       runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps),
     ).rejects.toThrow(/isolate-agent/)
     expect(fixture.writes).toEqual([])
+  })
+
+  describe('one consistent revision', () => {
+    const CHECKOUT_COMPOSITE_WORKFLOW = `name: Fro Bot
+on:
+  workflow_dispatch:
+jobs:
+  fro-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@${SHA}
+      - uses: ./.github/actions/fro-bot
+        with:
+          prompt: hello
+`
+    const COMPOSITE_PATH = '.github/actions/fro-bot/action.yaml'
+    const COMPOSITE_ACTION = `name: Fro Bot action
+description: Runs the agent
+inputs:
+  prompt:
+    description: Prompt
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - uses: fro-bot/agent@${SHA} # v0.164.1
+      with:
+        prompt: \${{ inputs.prompt }}
+        isolate-agent: 'true'
+`
+
+    async function compliantComposite(): Promise<Record<string, string>> {
+      const before: Record<string, string> = {
+        [WORKFLOW]: CHECKOUT_COMPOSITE_WORKFLOW,
+        [COMPOSITE_PATH]: COMPOSITE_ACTION,
+      }
+      const edits = await planSingleWorkflowEdits(
+        async path => (before[path] === undefined ? {kind: 'missing'} : {kind: 'ok', content: before[path]}),
+        WORKFLOW,
+      )
+      return {...before, ...Object.fromEntries(edits.map(edit => [edit.path, edit.after]))}
+    }
+
+    const contentsTargets = (deps: StorageSetupDeps): string[] =>
+      (deps.runGh as ReturnType<typeof mock>).mock.calls
+        .map(call => String((call[0] as string[]).at(-1)))
+        .filter(target => target.includes('/contents/'))
+
+    it('resolves the default branch head once and fetches the workflow and every composite at that SHA', async () => {
+      const deps = makeDeps(await compliantComposite())
+      await runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps)
+
+      const targets = contentsTargets(deps)
+      expect(targets.some(target => target.includes(WORKFLOW))).toBe(true)
+      expect(targets.some(target => target.includes('.github/actions/fro-bot/'))).toBe(true)
+      for (const target of targets) expect(target.endsWith(`?ref=${HEAD_SHA}`)).toBe(true)
+      expect(fixture.logs.join('\n')).toContain(HEAD_SHA)
+      expect(fixture.writes.filter(write => write.kind === 'secret')).toHaveLength(2)
+    })
+
+    it('names the SHA in the failure report too', async () => {
+      const deps = makeDeps({[WORKFLOW]: WORKFLOW_BEFORE})
+      await expect(
+        runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps),
+      ).rejects.toThrow(new RegExp(HEAD_SHA))
+    })
+
+    it.each([
+      ['a failed lookup', ghResult('', 1, 'HTTP 502')],
+      ['a response without a sha', ghResult(JSON.stringify({}))],
+      ['a malformed sha', ghResult(JSON.stringify({sha: 'main'}))],
+      ['junk', ghResult('not json')],
+    ])('refuses before any write on %s', async (_name, response) => {
+      const base = makeDeps()
+      const baseGh = base.runGh as NonNullable<StorageSetupDeps['runGh']>
+      const deps = makeDeps(undefined, {
+        runGh: mock(async (args: string[]) =>
+          String(args.at(-1)).endsWith('/commits/main') ? response : baseGh(args),
+        ) as NonNullable<StorageSetupDeps['runGh']>,
+      })
+      await expect(
+        runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps),
+      ).rejects.toThrow(/default branch/i)
+      expect(fixture.writes).toEqual([])
+      expect(existsSync(fixture.keyFile)).toBe(true)
+    })
   })
 
   it('honours a --workflow override', async () => {

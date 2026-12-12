@@ -816,12 +816,31 @@ export function overlayFetcher(base: FileFetcher, edits: readonly WorkflowEdit[]
   }
 }
 
+/**
+ * Writes the planned edits only if every file still holds the content the plan was made from. On any
+ * mismatch nothing is written: the plan is stale and must be regenerated.
+ */
 export async function writeWorkflowEdits(dir: string, edits: readonly WorkflowEdit[]): Promise<void> {
   const targets = edits.map(edit => {
     const target = insideDir(dir, edit.path)
     if (target === undefined) throw new Error(`Refusing to write ${edit.path}: it is outside the checkout.`)
     return {target, edit}
   })
+  const stale: string[] = []
+  for (const {target, edit} of targets) {
+    let current: string | undefined
+    try {
+      current = await readFile(target, 'utf8')
+    } catch {
+      current = undefined
+    }
+    if (current !== edit.before) stale.push(edit.path)
+  }
+  if (stale.length > 0) {
+    throw new Error(
+      `${stale.join(', ')} changed since the plan was made; nothing was written. Regenerate the plan and review the new diff.`,
+    )
+  }
   for (const {target, edit} of targets) {
     await mkdir(dirname(target), {recursive: true})
     await writeFile(target, edit.after)

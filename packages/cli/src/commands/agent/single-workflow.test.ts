@@ -555,6 +555,31 @@ describe('unified diff and local files', () => {
       expect(await verifySingleWorkflowFiles(localDirFetcher(dir), WORKFLOW)).toEqual([])
     })
 
+    it('writes nothing when any file changed since the plan was made', async () => {
+      const files = {[WORKFLOW]: COMPOSITE_WORKFLOW_BEFORE, [COMPOSITE]: COMPOSITE_ACTION_BEFORE}
+      for (const [path, content] of Object.entries(files)) {
+        await mkdir(dirname(join(dir, path)), {recursive: true})
+        await writeFile(join(dir, path), content)
+      }
+      const edits = await planSingleWorkflowEdits(localDirFetcher(dir), WORKFLOW)
+      expect(edits).toHaveLength(2)
+
+      const concurrent = `${COMPOSITE_ACTION_BEFORE}# edited by someone else\n`
+      await writeFile(join(dir, COMPOSITE), concurrent)
+
+      await expect(writeWorkflowEdits(dir, edits)).rejects.toThrow(/changed since the plan.*regenerate the plan/is)
+      expect(await readFile(join(dir, WORKFLOW), 'utf8')).toBe(COMPOSITE_WORKFLOW_BEFORE)
+      expect(await readFile(join(dir, COMPOSITE), 'utf8')).toBe(concurrent)
+    })
+
+    it('refuses to write over a file that disappeared since the plan', async () => {
+      await mkdir(dirname(join(dir, WORKFLOW)), {recursive: true})
+      await writeFile(join(dir, WORKFLOW), DIRECT_BEFORE)
+      const edits = await planSingleWorkflowEdits(localDirFetcher(dir), WORKFLOW)
+      await rm(join(dir, WORKFLOW))
+      await expect(writeWorkflowEdits(dir, edits)).rejects.toThrow(/regenerate the plan/i)
+    })
+
     it('reports missing files and refuses paths that leave the checkout', async () => {
       const fetcher = localDirFetcher(dir)
       expect(await fetcher('nope.yaml')).toEqual({kind: 'missing'})

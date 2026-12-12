@@ -3,7 +3,7 @@
   "source": {
     "repo": "anomalyco/opencode",
     "path": "services/site/src/docs/content/console/go.mdx",
-    "commit": "b8c9dafa77fadf69307244ac8c0f887a4558b43b"
+    "commit": "2f7773037bee39775b9e071342a68f83664b06fd"
   },
   "models": {
     "beam-contributor": {
@@ -29,6 +29,12 @@
       "trainsOnData": false,
       "regionGated": false,
       "agreementExpiry": "2026-12-31"
+    },
+    "deepseek-v4.1-flash-fast": {
+      "zeroRetention": true,
+      "trainsOnData": false,
+      "regionGated": false,
+      "agreementExpiry": null
     },
     "gemini-4-argon": {
       "zeroRetention": false,

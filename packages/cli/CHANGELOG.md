@@ -1,5 +1,17 @@
 # @marcusrbrown/infra
 
+## 0.34.0
+
+### Minor Changes
+
+- `agent storage` gains a `--profile` option and `single-workflow` becomes the default. It wires a per-repository IAM user for `fro-bot/agent` runs that use `isolate-agent: true`: four `FRO_BOT_S3_*` variables, plus the two secrets `FRO_BOT_S3_ACCESS_KEY_ID` and `FRO_BOT_S3_SECRET_ACCESS_KEY`, which it reads from the provisioner's 0600 key file (`--key-file`) and then deletes. It verifies the Fro Bot workflow (`--workflow`), including one behind a local composite action, and can edit a local checkout in place (`--write-workflow`, a local-only step; wiring verifies the default-branch workflow and an audited `fro-bot/agent` release first). Use `--profile fro-bot-storage` for the existing OIDC role; a manifest for the other profile is refused. `agent storage teardown` reads the profile from the manifest and also removes the two secrets. The provisioner child process now runs with `--env-file=/dev/null` and an allowlisted environment. ([#2307](https://github.com/marcusrbrown/infra/pull/2307))
+
+### Patch Changes
+
+- The `fro-bot-storage` (OIDC) workflow verifier now requires `s3-sse-encryption: AES256` on the `fro-bot/agent` step, and the pasteable workflow snippet includes it. The action defaults to `aws:kms` on AWS S3, which does not match the bucket's SSE-S3 default. ([#2314](https://github.com/marcusrbrown/infra/pull/2314))
+
+- Refresh the bundled OpenCode Go privacy snapshot to upstream commit `2f77730` of `anomalyco/opencode`. ([#2315](https://github.com/marcusrbrown/infra/pull/2315))
+
 ## 0.33.2
 
 ### Patch Changes

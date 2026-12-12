@@ -54,6 +54,7 @@ jobs:
       - uses: fro-bot/agent@${SHA} # v0.164.1
         with:
           prompt: hello
+          isolate-agent: 'true'
 `
 
 const WORKFLOW_COMPLIANT = `name: Fro Bot
@@ -73,13 +74,13 @@ jobs:
           AWS_SECRET_ACCESS_KEY: \${{ secrets.FRO_BOT_S3_SECRET_ACCESS_KEY }}
         with:
           prompt: hello
+          isolate-agent: 'true'
           s3-backup: 'true'
           s3-bucket: \${{ vars.FRO_BOT_S3_BUCKET }}
           aws-region: \${{ vars.FRO_BOT_S3_REGION }}
           s3-prefix: \${{ vars.FRO_BOT_S3_PREFIX }}
           s3-expected-bucket-owner: \${{ vars.FRO_BOT_S3_EXPECTED_BUCKET_OWNER }}
           s3-sse-encryption: AES256
-          isolate-agent: 'true'
 `
 
 function ghResult(stdout: string, exitCode = 0, stderr = '') {

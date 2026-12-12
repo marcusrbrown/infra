@@ -7,6 +7,7 @@ import {dirname, join} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
 import {
+  createAgentReleaseResolver,
   formatUnifiedDiff,
   localDirFetcher,
   overlayFetcher,
@@ -39,6 +40,7 @@ jobs:
         with:
           github-token: \${{ secrets.FRO_BOT_PAT }}
           prompt: Do the daily thing
+          isolate-agent: 'true'
 `
 
 const DIRECT_AFTER = `# Fro Bot workflow
@@ -67,13 +69,13 @@ jobs:
         with:
           github-token: \${{ secrets.FRO_BOT_PAT }}
           prompt: Do the daily thing
+          isolate-agent: 'true'
           s3-backup: 'true'
           s3-bucket: \${{ vars.FRO_BOT_S3_BUCKET }}
           aws-region: \${{ vars.FRO_BOT_S3_REGION }}
           s3-prefix: \${{ vars.FRO_BOT_S3_PREFIX }}
           s3-expected-bucket-owner: \${{ vars.FRO_BOT_S3_EXPECTED_BUCKET_OWNER }}
           s3-sse-encryption: AES256
-          isolate-agent: 'true'
 `
 
 const COMPOSITE_WORKFLOW_BEFORE = `name: Fro Bot
@@ -102,6 +104,7 @@ runs:
     - uses: fro-bot/agent@${SHA} # v0.164.1
       with:
         prompt: \${{ inputs.prompt }}
+        isolate-agent: 'true'
 `
 
 const COMPOSITE_WORKFLOW_AFTER = `name: Fro Bot
@@ -117,9 +120,6 @@ jobs:
     steps:
       - uses: actions/checkout@${SHA}
       - uses: ./.github/actions/fro-bot
-        env:
-          AWS_ACCESS_KEY_ID: \${{ secrets.FRO_BOT_S3_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: \${{ secrets.FRO_BOT_S3_SECRET_ACCESS_KEY }}
         with:
           prompt: hello
           s3-backup: 'true'
@@ -128,30 +128,35 @@ jobs:
           s3-prefix: \${{ vars.FRO_BOT_S3_PREFIX }}
           s3-expected-bucket-owner: \${{ vars.FRO_BOT_S3_EXPECTED_BUCKET_OWNER }}
           s3-sse-encryption: AES256
-          isolate-agent: 'true'
+          s3-access-key-id: \${{ secrets.FRO_BOT_S3_ACCESS_KEY_ID }}
+          s3-secret-access-key: \${{ secrets.FRO_BOT_S3_SECRET_ACCESS_KEY }}
 `
 
+const FORWARDED_INPUTS = [
+  's3-backup',
+  's3-bucket',
+  'aws-region',
+  's3-prefix',
+  's3-expected-bucket-owner',
+  's3-sse-encryption',
+]
+const KEY_INPUT_NAMES = ['s3-access-key-id', 's3-secret-access-key']
+
 function compositeActionAfter(): string {
-  const inputs = [
-    's3-backup',
-    's3-bucket',
-    'aws-region',
-    's3-prefix',
-    's3-expected-bucket-owner',
-    's3-sse-encryption',
-    'isolate-agent',
-  ]
-  const declared = inputs
-    .map(name => {
-      const defaultValue = name === 's3-backup' || name === 'isolate-agent' ? "'false'" : "''"
-      return `  ${name}:\n    description: Forwarded to fro-bot/agent (set by the calling workflow).\n    required: false\n    default: ${defaultValue}\n`
-    })
-    .join('')
-  const forwarded = inputs.map(name => `        ${name}: \${{ inputs.${name} }}\n`).join('')
-  return COMPOSITE_ACTION_BEFORE.replace("    default: ''\nruns:", `    default: ''\n${declared}runs:`).replace(
-    '        prompt: ${{ inputs.prompt }}\n',
-    `        prompt: \${{ inputs.prompt }}\n${forwarded}`,
-  )
+  const declare = (name: string, defaultValue: string): string =>
+    `  ${name}:\n    description: Forwarded to fro-bot/agent (set by the calling workflow).\n    required: false\n    default: ${defaultValue}\n`
+  const declared =
+    FORWARDED_INPUTS.map(name => declare(name, name === 's3-backup' ? "'false'" : "''")).join('') +
+    KEY_INPUT_NAMES.map(name => declare(name, "''")).join('')
+  const forwarded = FORWARDED_INPUTS.map(name => `        ${name}: \${{ inputs.${name} }}\n`).join('')
+  return COMPOSITE_ACTION_BEFORE.replace("    default: ''\nruns:", `    default: ''\n${declared}runs:`)
+    .replace(
+      `    - uses: fro-bot/agent@${SHA} # v0.164.1\n      with:\n`,
+      `    - uses: fro-bot/agent@${
+        SHA
+      } # v0.164.1\n      env:\n        AWS_ACCESS_KEY_ID: \${{ inputs.s3-access-key-id }}\n        AWS_SECRET_ACCESS_KEY: \${{ inputs.s3-secret-access-key }}\n      with:\n`,
+    )
+    .replace("        isolate-agent: 'true'\n", `        isolate-agent: 'true'\n${forwarded}`)
 }
 
 function memoryFetcher(files: Record<string, string>): (path: string) => Promise<FetchOutcome> {
@@ -234,7 +239,7 @@ describe('verifySingleWorkflowFiles', () => {
       '    runs-on: ubuntu-latest\n    env:\n      AWS_ACCESS_KEY_ID: ${{ secrets.FRO_BOT_S3_ACCESS_KEY_ID }}\n',
     )
     expect((await verifySingleWorkflowFiles(memoryFetcher({[WORKFLOW]: jobLevel}), WORKFLOW)).join('\n')).toMatch(
-      /job-level|outside the agent step/i,
+      /outside the one place/i,
     )
 
     const workflowLevel = DIRECT_AFTER.replace(
@@ -242,7 +247,7 @@ describe('verifySingleWorkflowFiles', () => {
       'env:\n  AWS_SECRET_ACCESS_KEY: ${{ secrets.FRO_BOT_S3_SECRET_ACCESS_KEY }}\njobs:\n',
     )
     expect((await verifySingleWorkflowFiles(memoryFetcher({[WORKFLOW]: workflowLevel}), WORKFLOW)).join('\n')).toMatch(
-      /workflow-level|outside the agent step/i,
+      /outside the one place/i,
     )
 
     const otherStep = DIRECT_AFTER.replace(
@@ -250,7 +255,7 @@ describe('verifySingleWorkflowFiles', () => {
       '      - run: echo ${{ secrets.FRO_BOT_S3_SECRET_ACCESS_KEY }}\n      - uses: actions/checkout',
     )
     expect((await verifySingleWorkflowFiles(memoryFetcher({[WORKFLOW]: otherStep}), WORKFLOW)).join('\n')).toMatch(
-      /outside the agent step/i,
+      /outside the one place/i,
     )
   })
 
@@ -263,25 +268,84 @@ describe('verifySingleWorkflowFiles', () => {
     expect(violations.join('\n')).toMatch(/s3-backup.*(?:forward|hard-coded)/i)
   })
 
-  it('rejects composite inputs that default to the real value', async () => {
+  it('rejects composite inputs that default to a real value', async () => {
     const defaulted = compositeActionAfter().replace(
-      /(isolate-agent:\n {4}description:.*\n {4}required: false\n {4}default: )'false'/,
+      /(s3-backup:\n {4}description:.*\n {4}required: false\n {4}default: )'false'/,
       "$1'true'",
     )
-    const violations = await verifySingleWorkflowFiles(
-      memoryFetcher({[WORKFLOW]: COMPOSITE_WORKFLOW_AFTER, [COMPOSITE]: defaulted}),
-      WORKFLOW,
+    expect(
+      (
+        await verifySingleWorkflowFiles(
+          memoryFetcher({[WORKFLOW]: COMPOSITE_WORKFLOW_AFTER, [COMPOSITE]: defaulted}),
+          WORKFLOW,
+        )
+      ).join('\n'),
+    ).toMatch(/s3-backup.*default/i)
+
+    const keyDefault = compositeActionAfter().replace(
+      /(s3-access-key-id:\n {4}description:.*\n {4}required: false\n {4}default: )''/,
+      "$1'AKIAREAL'",
     )
-    expect(violations.join('\n')).toMatch(/isolate-agent.*default/i)
+    expect(
+      (
+        await verifySingleWorkflowFiles(
+          memoryFetcher({[WORKFLOW]: COMPOSITE_WORKFLOW_AFTER, [COMPOSITE]: keyDefault}),
+          WORKFLOW,
+        )
+      ).join('\n'),
+    ).toMatch(/s3-access-key-id.*default/i)
   })
 
-  it('requires the credentials on the workflow step that calls the composite', async () => {
-    const noEnv = COMPOSITE_WORKFLOW_AFTER.replace(/ {8}env:\n(?: {10}.+\n)+/, '')
-    const violations = await verifySingleWorkflowFiles(
-      memoryFetcher({[WORKFLOW]: noEnv, [COMPOSITE]: compositeActionAfter()}),
-      WORKFLOW,
-    )
-    expect(violations.join('\n')).toMatch(/AWS_ACCESS_KEY_ID/)
+  describe('composite key handling', () => {
+    const verifyComposite = async (workflow: string, composite: string): Promise<string> =>
+      (await verifySingleWorkflowFiles(memoryFetcher({[WORKFLOW]: workflow, [COMPOSITE]: composite}), WORKFLOW)).join(
+        '\n',
+      )
+
+    it('requires the keys as composite inputs on the calling step', async () => {
+      const missing = COMPOSITE_WORKFLOW_AFTER.replace(/ {10}s3-access-key-id:.*\n/, '')
+      expect(await verifyComposite(missing, compositeActionAfter())).toMatch(/s3-access-key-id/)
+      const wrong = COMPOSITE_WORKFLOW_AFTER.replace('secrets.FRO_BOT_S3_ACCESS_KEY_ID', 'secrets.OTHER')
+      expect(await verifyComposite(wrong, compositeActionAfter())).toMatch(/FRO_BOT_S3_ACCESS_KEY_ID/)
+    })
+
+    it('refuses AWS env on the outer composite step', async () => {
+      const outer = COMPOSITE_WORKFLOW_AFTER.replace(
+        '        with:\n          prompt: hello',
+        '        env:\n          AWS_ACCESS_KEY_ID: ${{ secrets.FRO_BOT_S3_ACCESS_KEY_ID }}\n        with:\n          prompt: hello',
+      )
+      expect(await verifyComposite(outer, compositeActionAfter())).toMatch(/outside the one place/i)
+    })
+
+    it('refuses the keys in the env of any other inner step, or hard-coded in the composite', async () => {
+      const otherStep = compositeActionAfter().replace(
+        'runs:\n  using: composite\n  steps:\n',
+        'runs:\n  using: composite\n  steps:\n    - run: ./notify.sh\n      env:\n        AWS_SECRET_ACCESS_KEY: ${{ inputs.s3-secret-access-key }}\n',
+      )
+      expect(await verifyComposite(COMPOSITE_WORKFLOW_AFTER, otherStep)).toMatch(/outside the one place/i)
+
+      const notForwarded = compositeActionAfter().replace(
+        'AWS_ACCESS_KEY_ID: ${{ inputs.s3-access-key-id }}',
+        'AWS_ACCESS_KEY_ID: literal',
+      )
+      expect(await verifyComposite(COMPOSITE_WORKFLOW_AFTER, notForwarded)).toMatch(/hard-coded/)
+    })
+
+    it('refuses job-level and workflow-level credentials in a composite workflow', async () => {
+      const jobLevel = COMPOSITE_WORKFLOW_AFTER.replace(
+        '    runs-on: ubuntu-latest\n',
+        '    runs-on: ubuntu-latest\n    env:\n      AWS_ACCESS_KEY_ID: ${{ secrets.FRO_BOT_S3_ACCESS_KEY_ID }}\n',
+      )
+      expect(await verifyComposite(jobLevel, compositeActionAfter())).toMatch(/outside the one place/i)
+    })
+
+    it('never accepts isolate-agent forwarded from a caller input', async () => {
+      const forwarded = compositeActionAfter().replace(
+        "isolate-agent: 'true'",
+        'isolate-agent: ${{ inputs.isolate-agent }}',
+      )
+      expect(await verifyComposite(COMPOSITE_WORKFLOW_AFTER, forwarded)).toMatch(/isolate-agent.*literal/i)
+    })
   })
 
   it('reports an unreadable composite instead of passing', async () => {
@@ -294,6 +358,69 @@ describe('verifySingleWorkflowFiles', () => {
     expect((await verifySingleWorkflowFiles(memoryFetcher({[WORKFLOW]: two}), WORKFLOW)).join('\n')).toMatch(
       /exactly one job/i,
     )
+  })
+})
+
+describe('agent release resolution', () => {
+  const tag = (name: string, sha: string) => ({name, commit: {sha}})
+  const ghWith =
+    (pages: unknown[][], calls: string[] = []) =>
+    async (args: string[]) => {
+      calls.push(args.join(' '))
+      const page = Number(/&page=(\d+)/.exec(args.at(-1) ?? '')?.[1] ?? '1')
+      return {stdout: JSON.stringify(pages[page - 1] ?? []), stderr: '', exitCode: 0}
+    }
+
+  it('resolves a SHA to the highest plain release tag across pages and ignores moving and pre-release tags', async () => {
+    const calls: string[] = []
+    const resolve = createAgentReleaseResolver(
+      ghWith(
+        [
+          [tag('v0', SHA), tag('v0.163.0', 'other')],
+          [tag('v0.164.1', SHA), tag('v0.165.0-rc.1', SHA)],
+        ],
+        calls,
+      ),
+    )
+    expect(await resolve(SHA)).toEqual({version: 'v0.164.1'})
+    await resolve(SHA)
+    expect(calls.filter(call => call.endsWith('&page=1'))).toHaveLength(1)
+    expect(calls[0]).toContain('/repos/fro-bot/agent/tags')
+  })
+
+  it('explains an unreleased SHA and a failed lookup', async () => {
+    const unreleased = createAgentReleaseResolver(ghWith([[tag('v0', SHA)]]))
+    expect(await unreleased(SHA)).toMatchObject({problem: expect.stringMatching(/not a published vX\.Y\.Z release/)})
+    const failing = createAgentReleaseResolver(async () => ({stdout: '', stderr: 'HTTP 502', exitCode: 1}))
+    expect(await failing(SHA)).toMatchObject({problem: expect.stringMatching(/HTTP 502/)})
+  })
+
+  it('refuses a pin older than the audited release, naming the version found', async () => {
+    const older = createAgentReleaseResolver(ghWith([[tag('v0.163.9', SHA)]]))
+    const violations = await verifySingleWorkflowFiles(memoryFetcher({[WORKFLOW]: DIRECT_AFTER}), WORKFLOW, {
+      resolveAgentRelease: older,
+    })
+    expect(violations.join('\n')).toMatch(/v0\.163\.9.*v0\.164\.1/)
+    const current = createAgentReleaseResolver(ghWith([[tag('v0.164.1', SHA)]]))
+    expect(
+      await verifySingleWorkflowFiles(memoryFetcher({[WORKFLOW]: DIRECT_AFTER}), WORKFLOW, {
+        resolveAgentRelease: current,
+      }),
+    ).toEqual([])
+    const newer = createAgentReleaseResolver(ghWith([[tag('v0.170.0', SHA)]]))
+    expect(
+      await verifySingleWorkflowFiles(memoryFetcher({[WORKFLOW]: DIRECT_AFTER}), WORKFLOW, {
+        resolveAgentRelease: newer,
+      }),
+    ).toEqual([])
+  })
+
+  it('refuses an unresolvable pin', async () => {
+    const none = createAgentReleaseResolver(ghWith([[]]))
+    const violations = await verifySingleWorkflowFiles(memoryFetcher({[WORKFLOW]: DIRECT_AFTER}), WORKFLOW, {
+      resolveAgentRelease: none,
+    })
+    expect(violations.join('\n')).toMatch(/not a published/)
   })
 })
 
@@ -335,6 +462,45 @@ describe('planSingleWorkflowEdits', () => {
     )
   })
 
+  it('refuses to add or rewrite isolate-agent', async () => {
+    const without = DIRECT_BEFORE.replace("          isolate-agent: 'true'\n", '')
+    await expect(planSingleWorkflowEdits(memoryFetcher({[WORKFLOW]: without}), WORKFLOW)).rejects.toThrow(
+      /isolate-agent.*never adds or rewrites/is,
+    )
+    const off = DIRECT_BEFORE.replace("isolate-agent: 'true'", "isolate-agent: 'false'")
+    await expect(planSingleWorkflowEdits(memoryFetcher({[WORKFLOW]: off}), WORKFLOW)).rejects.toThrow(/isolate-agent/)
+  })
+
+  it('does not un-isolate a composite shared with another workflow', async () => {
+    const forwardedComposite = COMPOSITE_ACTION_BEFORE.replace(
+      "isolate-agent: 'true'",
+      'isolate-agent: ${{ inputs.isolate-agent }}',
+    )
+    const files = {[WORKFLOW]: COMPOSITE_WORKFLOW_BEFORE, [COMPOSITE]: forwardedComposite}
+    await expect(planSingleWorkflowEdits(memoryFetcher(files), WORKFLOW)).rejects.toThrow(/isolate-agent/)
+
+    // With the literal in the composite, editing this workflow leaves every other caller isolated and S3-free.
+    const isolated = {[WORKFLOW]: COMPOSITE_WORKFLOW_BEFORE, [COMPOSITE]: COMPOSITE_ACTION_BEFORE}
+    const edited = await applyEdits(isolated)
+    expect(edited[COMPOSITE]).toContain("isolate-agent: 'true'")
+    expect(edited[COMPOSITE]).not.toContain('inputs.isolate-agent')
+    expect(edited[COMPOSITE]).toMatch(/s3-backup:\n {4}description:.*\n {4}required: false\n {4}default: 'false'/)
+    const other = `name: Other\non: push\njobs:\n  j:\n    runs-on: x\n    steps:\n      - uses: ./.github/actions/fro-bot\n        with:\n          prompt: hi\n`
+    const otherFiles = {'.github/workflows/other.yaml': other, [COMPOSITE]: edited[COMPOSITE] ?? ''}
+    const otherViolations = await verifySingleWorkflowFiles(memoryFetcher(otherFiles), '.github/workflows/other.yaml')
+    expect(otherViolations.join('\n')).not.toMatch(/isolate-agent/)
+  })
+
+  it('refuses AWS env on the outer composite step instead of keeping it', async () => {
+    const outer = COMPOSITE_WORKFLOW_BEFORE.replace(
+      '        with:\n          prompt: hello',
+      '        env:\n          AWS_ACCESS_KEY_ID: ${{ secrets.FRO_BOT_S3_ACCESS_KEY_ID }}\n        with:\n          prompt: hello',
+    )
+    await expect(
+      planSingleWorkflowEdits(memoryFetcher({[WORKFLOW]: outer, [COMPOSITE]: COMPOSITE_ACTION_BEFORE}), WORKFLOW),
+    ).rejects.toThrow(/every step inside it/i)
+  })
+
   it('refuses to overwrite a different AWS credential env on the agent step', async () => {
     const withEnv = DIRECT_BEFORE.replace(
       '        with:\n',
@@ -362,7 +528,7 @@ describe('unified diff and local files', () => {
     expect(diff).toContain(`--- a/${WORKFLOW}`)
     expect(diff).toContain(`+++ b/${WORKFLOW}`)
     expect(diff).toContain('+    concurrency:')
-    expect(diff).toContain("+          isolate-agent: 'true'")
+    expect(diff).toContain('+          s3-backup:')
     expect(diff).not.toContain('-name: Fro Bot')
     expect(formatUnifiedDiff([])).toBe('')
   })

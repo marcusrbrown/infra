@@ -1,9 +1,10 @@
 import type {Document} from 'yaml'
 
+import type {CommandResult} from './setup-core/gh'
 import {mkdir, readFile, writeFile} from 'node:fs/promises'
 import {dirname, resolve, sep} from 'node:path'
-import {isMap, isScalar, Pair, parseDocument, Scalar, YAMLMap} from 'yaml'
 
+import {isMap, isScalar, Pair, parseDocument, Scalar, YAMLMap} from 'yaml'
 import {localAction, type FetchOutcome, type FileFetcher} from './setup-core/workflow-analyzer'
 
 /**
@@ -22,6 +23,10 @@ type NodePath = readonly (string | number)[]
 
 export const SESSION_STORE_CONCURRENCY_GROUP = 'fro-bot-action-session-store'
 const MAX_COMPOSITE_DEPTH = 4
+/** The fro-bot/agent release whose sandbox isolation (UID separation, env filtering) was audited. */
+export const MIN_ISOLATED_AGENT_VERSION = 'v0.164.1'
+const RELEASE_TAG = /^v(\d+)\.(\d+)\.(\d+)$/
+const MAX_TAG_PAGES = 40
 const SHA_PATTERN = /^[0-9a-f]{40}$/i
 
 const ENV_ACCESS_KEY = 'AWS_ACCESS_KEY_ID'
@@ -46,11 +51,23 @@ const INPUT_REQUIREMENTS: readonly (readonly [string, InputRequirement])[] = [
   ['s3-prefix', {variable: 'FRO_BOT_S3_PREFIX'}],
   ['s3-expected-bucket-owner', {variable: 'FRO_BOT_S3_EXPECTED_BUCKET_OWNER'}],
   ['s3-sse-encryption', {literal: 'AES256'}],
-  ['isolate-agent', {literal: 'true'}],
 ]
 
+/** Never forwarded: a composite shared with other workflows must not be isolated or un-isolated by a caller. */
+const ISOLATE_INPUT = 'isolate-agent'
+const ISOLATE_REQUIREMENT: InputRequirement = {literal: 'true'}
+
+/**
+ * The two key secrets. With a composite action they travel as composite inputs and only the inner
+ * `fro-bot/agent` step turns them into env, so no other inner step can read them.
+ */
+const KEY_INPUTS = [
+  {input: 's3-access-key-id', env: ENV_ACCESS_KEY, secret: SECRET_ACCESS_KEY_ID},
+  {input: 's3-secret-access-key', env: ENV_SECRET_KEY, secret: SECRET_SECRET_ACCESS_KEY},
+] as const
+
 /** Booleans whose composite default must be 'false'; every other forwarded input defaults to empty. */
-const BOOLEAN_INPUTS = new Set(['s3-backup', 'isolate-agent'])
+const BOOLEAN_INPUTS = new Set(['s3-backup'])
 
 export class SingleWorkflowEditRefusal extends Error {
   constructor(message: string) {
@@ -82,6 +99,70 @@ interface StepRef {
 interface AgentLocation {
   jobId: string
   chain: readonly StepRef[]
+}
+
+function parseRelease(tag: string): [number, number, number] | undefined {
+  const match = RELEASE_TAG.exec(tag)
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : undefined
+}
+
+function compareVersions(left: string, right: string): number {
+  const a = parseRelease(left) ?? [0, 0, 0]
+  const b = parseRelease(right) ?? [0, 0, 0]
+  for (let index = 0; index < 3; index += 1) {
+    const difference = (a[index] ?? 0) - (b[index] ?? 0)
+    if (difference !== 0) return difference
+  }
+  return 0
+}
+
+/**
+ * Resolves a pinned commit SHA to fro-bot/agent release tags through `gh api` (the tag list reports
+ * the dereferenced commit for annotated tags). Only plain `vX.Y.Z` tags count; the highest wins.
+ */
+export function createAgentReleaseResolver(gh: (args: string[]) => Promise<CommandResult>): AgentReleaseResolver {
+  const cache = new Map<string, Promise<{version: string} | {problem: string}>>()
+
+  async function lookup(sha: string): Promise<{version: string} | {problem: string}> {
+    const releases: string[] = []
+    for (let page = 1; page <= MAX_TAG_PAGES; page += 1) {
+      const result = await gh(['api', `/repos/fro-bot/agent/tags?per_page=100&page=${page}`])
+      if (result.exitCode !== 0) {
+        return {
+          problem: `Could not resolve fro-bot/agent@${sha.slice(0, 12)} to a release: ${result.stderr.trim() || `gh exited with code ${result.exitCode}`}.`,
+        }
+      }
+      let tags: unknown
+      try {
+        tags = JSON.parse(result.stdout)
+      } catch {
+        return {problem: `Could not resolve fro-bot/agent@${sha.slice(0, 12)} to a release: malformed tag list.`}
+      }
+      if (!Array.isArray(tags) || tags.length === 0) break
+      for (const tag of tags) {
+        if (!isMapping(tag) || typeof tag.name !== 'string' || !isMapping(tag.commit)) continue
+        if (typeof tag.commit.sha === 'string' && tag.commit.sha.toLowerCase() === sha && parseRelease(tag.name)) {
+          releases.push(tag.name)
+        }
+      }
+    }
+    const [highest] = releases.toSorted((left, right) => compareVersions(right, left))
+    if (highest === undefined) {
+      return {
+        problem: `fro-bot/agent pin ${sha.slice(0, 12)} is not a published vX.Y.Z release tag; pin a release commit at or above ${MIN_ISOLATED_AGENT_VERSION}.`,
+      }
+    }
+    return {version: highest}
+  }
+
+  return sha => {
+    const key = sha.toLowerCase()
+    const cached = cache.get(key)
+    if (cached) return cached
+    const pending = lookup(key)
+    cache.set(key, pending)
+    return pending
+  }
 }
 
 function isMapping(value: unknown): value is Mapping {
@@ -220,16 +301,70 @@ function concurrencySatisfied(value: unknown): boolean {
   )
 }
 
-function compositeInputDefaultProblem(file: ParsedFile, name: string): string | undefined {
+function compositeInputDefaultProblem(file: ParsedFile, name: string, allowFalse: boolean): string | undefined {
   const declared = isMapping(file.js.inputs) ? file.js.inputs[name] : undefined
   if (!isMapping(declared)) return `composite ${file.path} must declare input '${name}'`
   if (declared.required === true) return `composite input '${name}' in ${file.path} must not be required`
   const fallback = declared.default
-  if (fallback === undefined || fallback === '' || fallback === 'false' || fallback === false) return undefined
-  return `composite input '${name}' in ${file.path} must default to empty or 'false', not ${JSON.stringify(fallback)}; its default must not carry the real value`
+  if (fallback === undefined || fallback === '' || (allowFalse && (fallback === 'false' || fallback === false))) {
+    return undefined
+  }
+  return `composite input '${name}' in ${file.path} must default to ${allowFalse ? "empty or 'false'" : 'empty'}, not ${JSON.stringify(fallback)}; its default must not carry the real value`
 }
 
-function checkLocation(location: AgentLocation, violations: string[]): void {
+/** One value the verifier follows from the agent step up to the workflow step that calls the composite. */
+interface TraceResult {
+  value?: unknown
+  problem?: string
+  /** The workflow-step `with` key the value came from (composite case only). */
+  topKey?: string
+}
+
+/**
+ * Follows `${{ inputs.x }}` references from the agent step's value up through each composite to the
+ * calling workflow step. A value that is not forwarded (missing or hard-coded) is a problem.
+ */
+function traceThroughComposites(location: AgentLocation, start: unknown, input: string, hint: string): TraceResult {
+  let level = location.chain.length - 1
+  let value = start
+  let topKey: string | undefined
+  while (level > 0) {
+    const composite = location.chain[level]
+    const name = forwardedInputName(value)
+    if (composite === undefined) break
+    if (name === undefined) {
+      return {
+        problem:
+          value === undefined
+            ? `Composite ${composite.file.path} does not forward '${input}' to fro-bot/agent; ${hint}.`
+            : `Composite ${composite.file.path} has '${input}' hard-coded; it must forward \${{ inputs.${input} }} so other callers are not forced into S3.`,
+      }
+    }
+    const problem = compositeInputDefaultProblem(composite.file, name, !KEY_INPUTS.some(key => key.input === name))
+    if (problem) return {problem: `${problem} (input '${name}' for '${input}' default).`}
+    level -= 1
+    const caller = location.chain[level]
+    value = isMapping(caller?.step.with) ? caller.step.with[name] : undefined
+    topKey = name
+  }
+  return {value, topKey}
+}
+
+function isolateProblem(agent: StepRef, where: string): string | undefined {
+  const value = isMapping(agent.step.with) ? agent.step.with[ISOLATE_INPUT] : undefined
+  if (matchesRequirement(value, ISOLATE_REQUIREMENT)) return undefined
+  return `${where} must set '${ISOLATE_INPUT}' to 'true' as a literal on the fro-bot/agent step itself (${agent.file.path}); it is never forwarded from a caller, and the static keys are only safe when the agent runs isolated.`
+}
+
+/** A credential location the verifier allows: the agent step's env keys and the workflow step's key inputs. */
+interface AllowedCredential {
+  file: ParsedFile
+  stepPath: NodePath
+  section: 'with' | 'env'
+  key: string
+}
+
+function checkLocation(location: AgentLocation, violations: string[], allowed: AllowedCredential[]): void {
   const [workflowStep] = location.chain
   const agent = location.chain.at(-1)
   if (!workflowStep || !agent) return
@@ -250,33 +385,17 @@ function checkLocation(location: AgentLocation, violations: string[]): void {
     )
   }
 
-  for (const [input, requirement] of INPUT_REQUIREMENTS) {
-    let level = location.chain.length - 1
-    let value: unknown = isMapping(agent.step.with) ? agent.step.with[input] : undefined
-    let stopped = false
-    while (level > 0) {
-      const composite = location.chain[level]
-      const name = forwardedInputName(value)
-      if (composite === undefined) break
-      if (name === undefined) {
-        violations.push(
-          value === undefined
-            ? `Composite ${composite.file.path} does not forward '${input}' to fro-bot/agent; add '${input}: \${{ inputs.${input} }}'.`
-            : `Composite ${composite.file.path} has '${input}' hard-coded; it must forward \${{ inputs.${input} }} so other callers are not forced into S3.`,
-        )
-        stopped = true
-        break
-      }
-      const problem = compositeInputDefaultProblem(composite.file, name)
-      if (problem) {
-        violations.push(`${problem} (input '${name}' for '${input}' default).`)
-      }
-      level -= 1
-      const caller = location.chain[level]
-      value = isMapping(caller?.step.with) ? caller.step.with[name] : undefined
-    }
-    if (stopped) continue
+  const isolation = isolateProblem(agent, where)
+  if (isolation) violations.push(isolation)
 
+  for (const [input, requirement] of INPUT_REQUIREMENTS) {
+    const start = isMapping(agent.step.with) ? agent.step.with[input] : undefined
+    const traced = traceThroughComposites(location, start, input, `add '${input}: \${{ inputs.${input} }}'`)
+    if (traced.problem) {
+      violations.push(traced.problem)
+      continue
+    }
+    const {value} = traced
     if (value === undefined || value === null || value === '') {
       violations.push(
         `${where} must set '${input}' to ${describeRequirement(requirement)} on the step that runs the agent.`,
@@ -284,43 +403,85 @@ function checkLocation(location: AgentLocation, violations: string[]): void {
     } else if (!matchesRequirement(value, requirement)) {
       violations.push(
         'literal' in requirement
-          ? `${where} must set '${input}' to ${describeRequirement(requirement)}${input === 'isolate-agent' ? ' (required: the static keys are only safe when the agent runs isolated)' : ''}.`
+          ? `${where} must set '${input}' to ${describeRequirement(requirement)}.`
           : `${where} must map '${input}' from vars.${requirement.variable}.`,
       )
     }
   }
 
-  const env = isMapping(workflowStep.step.env) ? workflowStep.step.env : {}
-  for (const [name, secret] of [
-    [ENV_ACCESS_KEY, SECRET_ACCESS_KEY_ID],
-    [ENV_SECRET_KEY, SECRET_SECRET_ACCESS_KEY],
-  ] as const) {
-    const value = env[name]
-    if (typeof value !== 'string' || !expressionPattern('secrets', secret).test(value.trim())) {
+  const agentEnv = isMapping(agent.step.env) ? agent.step.env : {}
+  for (const key of KEY_INPUTS) {
+    const traced = traceThroughComposites(
+      location,
+      agentEnv[key.env],
+      key.input,
+      `set ${key.env}: \${{ inputs.${key.input} }} in the env of the fro-bot/agent step only`,
+    )
+    if (traced.problem) {
+      violations.push(traced.problem)
+      continue
+    }
+    const text = typeof traced.value === 'string' ? traced.value.trim() : ''
+    if (!expressionPattern('secrets', key.secret).test(text)) {
       violations.push(
-        `${where} must set ${name}: \${{ secrets.${secret} }} in the env of the step that runs the agent.`,
+        location.chain.length === 1
+          ? `${where} must set ${key.env}: \${{ secrets.${key.secret} }} in the env of the step that runs the agent.`
+          : `${where} must pass ${traced.topKey ?? key.input}: \${{ secrets.${key.secret} }} to the composite action; only the fro-bot/agent step inside it sets ${key.env}.`,
       )
+    }
+    allowed.push({file: agent.file, stepPath: agent.path, section: 'env', key: key.env})
+    if (traced.topKey !== undefined) {
+      allowed.push({file: workflowStep.file, stepPath: workflowStep.path, section: 'with', key: traced.topKey})
     }
   }
 }
 
-function stripAgentEnv(workflow: ParsedFile, locations: readonly AgentLocation[]): Mapping {
-  const copy = structuredClone(workflow.js)
-  for (const location of locations) {
-    const [workflowStep] = location.chain
-    if (!workflowStep) continue
-    const job = jobsOf(copy).find(([id]) => id === location.jobId)?.[1]
-    const step = Array.isArray(job?.steps) ? job.steps[workflowStep.path.at(-1) as number] : undefined
-    if (isMapping(step)) delete step.env
+function stepAt(js: Mapping, path: NodePath): Mapping | undefined {
+  let current: unknown = js
+  for (const part of path) {
+    if (Array.isArray(current)) current = current[Number(part)]
+    else if (isMapping(current)) current = current[String(part)]
+    else return undefined
   }
-  return copy
+  return isMapping(current) ? current : undefined
+}
+
+/** Credential names or key secrets anywhere except the allowed spots leak the keys to more than the agent step. */
+function credentialLeakViolations(files: readonly ParsedFile[], allowed: readonly AllowedCredential[]): string[] {
+  const violations: string[] = []
+  for (const file of files) {
+    const copy = structuredClone(file.js)
+    for (const entry of allowed.filter(item => item.file === file)) {
+      const step = stepAt(copy, entry.stepPath)
+      const section = step?.[entry.section]
+      if (isMapping(section)) delete section[entry.key]
+    }
+    if (CREDENTIAL_NAMES.some(name => JSON.stringify(copy).includes(name))) {
+      violations.push(
+        `${file.path} references AWS credential names or the FRO_BOT_S3 key secrets outside the one place they belong (the env of the fro-bot/agent step; with a composite, the two key inputs on the calling step). Remove them from job or workflow level, from the outer composite step, and from every other step.`,
+      )
+    }
+  }
+  return violations
+}
+
+/** Resolves a pinned fro-bot/agent commit to its highest release version (e.g. `v0.164.1`), or says why not. */
+export type AgentReleaseResolver = (sha: string) => Promise<{version: string} | {problem: string}>
+
+export interface VerifySingleWorkflowOptions {
+  /** When given, every pinned agent SHA must resolve to a release at or above MIN_ISOLATED_AGENT_VERSION. */
+  resolveAgentRelease?: AgentReleaseResolver
 }
 
 /**
  * Checks the Fro Bot workflow (and any local composite it calls) against the
  * single-workflow shape. Returns violations; an empty list means compliant.
  */
-export async function verifySingleWorkflowFiles(fetchFile: FileFetcher, workflowPath: string): Promise<string[]> {
+export async function verifySingleWorkflowFiles(
+  fetchFile: FileFetcher,
+  workflowPath: string,
+  options: VerifySingleWorkflowOptions = {},
+): Promise<string[]> {
   const loaded = await loadYaml(fetchFile, workflowPath)
   if ('problem' in loaded) return [`Workflow ${loaded.problem}.`]
 
@@ -334,13 +495,28 @@ export async function verifySingleWorkflowFiles(fetchFile: FileFetcher, workflow
   if (jobIds.length > 1) {
     violations.push(`Expected exactly one job that runs fro-bot/agent; found ${jobIds.join(', ')}.`)
   }
-  for (const location of locations) checkLocation(location, violations)
+  const allowed: AllowedCredential[] = []
+  for (const location of locations) checkLocation(location, violations, allowed)
 
-  const serialized = JSON.stringify(stripAgentEnv(loaded.file, locations))
-  if (CREDENTIAL_NAMES.some(name => serialized.includes(name))) {
-    violations.push(
-      'AWS credential names or FRO_BOT_S3 key secrets appear outside the agent step env (job-level, workflow-level or another step); keep them on the step that runs the agent only.',
+  const files = [...new Set([loaded.file, ...locations.flatMap(location => location.chain.map(step => step.file))])]
+  violations.push(...credentialLeakViolations(files, allowed))
+
+  if (options.resolveAgentRelease) {
+    const shas = new Set(
+      locations.flatMap(location => {
+        const ref = String(location.chain.at(-1)?.step.uses).split('@').at(-1) ?? ''
+        return SHA_PATTERN.test(ref) ? [ref.toLowerCase()] : []
+      }),
     )
+    for (const sha of shas) {
+      const release = await options.resolveAgentRelease(sha)
+      if ('problem' in release) violations.push(release.problem)
+      else if (compareVersions(release.version, MIN_ISOLATED_AGENT_VERSION) < 0) {
+        violations.push(
+          `fro-bot/agent is pinned to ${release.version} (${sha.slice(0, 12)}); isolation was audited from ${MIN_ISOLATED_AGENT_VERSION}. Pin ${MIN_ISOLATED_AGENT_VERSION} or newer.`,
+        )
+      }
+    }
   }
   return violations
 }
@@ -399,28 +575,72 @@ function stepLabel(ref: StepRef): string {
   return `${ref.file.path} ${ref.path.join('.')}`
 }
 
+/** Direct workflow: the keys go in the env of the agent step. */
 function ensureCredentialEnv(doc: Document, ref: StepRef): boolean {
   const current = isMapping(ref.step.env) ? ref.step.env : {}
-  const wanted = [
-    [ENV_ACCESS_KEY, SECRET_ACCESS_KEY_ID],
-    [ENV_SECRET_KEY, SECRET_SECRET_ACCESS_KEY],
-  ] as const
-  const missing = wanted.filter(([name]) => current[name] === undefined)
-  for (const [name, secret] of wanted) {
-    const value = current[name]
+  const missing = KEY_INPUTS.filter(key => current[key.env] === undefined)
+  for (const key of KEY_INPUTS) {
+    const value = current[key.env]
     if (
       value !== undefined &&
-      !(typeof value === 'string' && expressionPattern('secrets', secret).test(value.trim()))
+      !(typeof value === 'string' && expressionPattern('secrets', key.secret).test(value.trim()))
     ) {
       throw new SingleWorkflowEditRefusal(
-        `${stepLabel(ref)} already sets ${name} to a different value; refusing to overwrite it. Set it to \${{ secrets.${secret} }} by hand.`,
+        `${stepLabel(ref)} already sets ${key.env} to a different value; refusing to overwrite it. Set it to \${{ secrets.${key.secret} }} by hand.`,
       )
     }
   }
   if (missing.length === 0) return false
   const env = ensureMap(doc, [...ref.path, 'env'], 'with')
-  for (const [name, secret] of missing) setScalarKey(env, name, plain(`\${{ secrets.${secret} }}`))
+  for (const key of missing) setScalarKey(env, key.env, plain(`\${{ secrets.${key.secret} }}`))
   return true
+}
+
+/** Composite: the agent step inside it maps the key inputs to env; the outer step must carry none. */
+function ensureCompositeKeyWiring(
+  workflowDoc: Document,
+  workflowStep: StepRef,
+  composite: StepRef,
+): {workflow: boolean; composite: boolean} {
+  const outerEnv = isMapping(workflowStep.step.env) ? workflowStep.step.env : {}
+  if (CREDENTIAL_NAMES.some(name => name in outerEnv)) {
+    throw new SingleWorkflowEditRefusal(
+      `${stepLabel(workflowStep)} sets AWS credential env on the step that calls the composite action, which exposes the keys to every step inside it. Remove it; the keys are passed as composite inputs instead.`,
+    )
+  }
+  let touchedWorkflow = false
+  let touchedComposite = false
+  const agentEnv = isMapping(composite.step.env) ? composite.step.env : {}
+  for (const key of KEY_INPUTS) {
+    const current = agentEnv[key.env]
+    let inputName: string = key.input
+    if (current === undefined) {
+      const env = ensureMap(composite.file.doc, [...composite.path, 'env'], 'with')
+      setScalarKey(env, key.env, plain(`\${{ inputs.${key.input} }}`))
+      touchedComposite = true
+    } else {
+      const forwarded = forwardedInputName(current)
+      if (forwarded === undefined) {
+        throw new SingleWorkflowEditRefusal(
+          `${stepLabel(composite)} already sets ${key.env} to a different value; refusing to overwrite it. Set it to \${{ inputs.${key.input} }} by hand.`,
+        )
+      }
+      inputName = forwarded
+    }
+    if (ensureCompositeInput(composite.file.doc, composite.file, inputName, false)) touchedComposite = true
+
+    const existing = isMapping(workflowStep.step.with) ? workflowStep.step.with[inputName] : undefined
+    if (existing === undefined) {
+      const withMap = ensureMap(workflowDoc, [...workflowStep.path, 'with'])
+      setScalarKey(withMap, inputName, plain(`\${{ secrets.${key.secret} }}`))
+      touchedWorkflow = true
+    } else if (!(typeof existing === 'string' && expressionPattern('secrets', key.secret).test(existing.trim()))) {
+      throw new SingleWorkflowEditRefusal(
+        `${stepLabel(workflowStep)} already sets '${inputName}' to a different value; refusing to overwrite it. Set it to \${{ secrets.${key.secret} }} by hand.`,
+      )
+    }
+  }
+  return {workflow: touchedWorkflow, composite: touchedComposite}
 }
 
 function ensureWithValue(doc: Document, ref: StepRef, key: string, requirement: InputRequirement): boolean {
@@ -431,7 +651,12 @@ function ensureWithValue(doc: Document, ref: StepRef, key: string, requirement: 
   return true
 }
 
-function ensureCompositeInput(doc: Document, file: ParsedFile, name: string): boolean {
+function ensureCompositeInput(
+  doc: Document,
+  file: ParsedFile,
+  name: string,
+  booleanInput = BOOLEAN_INPUTS.has(name),
+): boolean {
   if (isMapping(file.js.inputs) && isMapping(file.js.inputs[name])) return false
   if (!isMap(doc.get('inputs', true))) {
     const inputs = new Pair(new Scalar('inputs'), new YAMLMap())
@@ -447,7 +672,7 @@ function ensureCompositeInput(doc: Document, file: ParsedFile, name: string): bo
   declaration.items.push(
     new Pair(new Scalar('description'), plain('Forwarded to fro-bot/agent (set by the calling workflow).')),
     new Pair(new Scalar('required'), new Scalar(false)),
-    new Pair(new Scalar('default'), quoted(BOOLEAN_INPUTS.has(name) ? 'false' : '')),
+    new Pair(new Scalar('default'), quoted(booleanInput ? 'false' : '')),
   )
   inputs.items.push(new Pair(new Scalar(name), declaration))
   return true
@@ -522,7 +747,12 @@ export async function planSingleWorkflowEdits(fetchFile: FileFetcher, workflowPa
     const agent = location.chain.at(-1)
     if (!workflowStep || !agent) continue
 
-    if (ensureCredentialEnv(workflow.doc, workflowStep)) touched.add(workflow)
+    const isolation = isolateProblem(agent, `Job '${location.jobId}'`)
+    if (isolation) {
+      throw new SingleWorkflowEditRefusal(
+        `${isolation} The editor never adds or rewrites it; set \`${ISOLATE_INPUT}: 'true'\` on that step by hand and re-run.`,
+      )
+    }
 
     for (const [input, requirement] of INPUT_REQUIREMENTS) {
       if (composite === undefined) {
@@ -533,6 +763,14 @@ export async function planSingleWorkflowEdits(fetchFile: FileFetcher, workflowPa
       if (forwarding.changed) touched.add(composite.file)
       if (ensureCompositeInput(composite.file.doc, composite.file, forwarding.name)) touched.add(composite.file)
       if (ensureWithValue(workflow.doc, workflowStep, forwarding.name, requirement)) touched.add(workflow)
+    }
+
+    if (composite === undefined) {
+      if (ensureCredentialEnv(workflow.doc, workflowStep)) touched.add(workflow)
+    } else {
+      const wired = ensureCompositeKeyWiring(workflow.doc, workflowStep, composite)
+      if (wired.workflow) touched.add(workflow)
+      if (wired.composite) touched.add(composite.file)
     }
   }
 

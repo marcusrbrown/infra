@@ -2257,6 +2257,43 @@ async function remoteGitExists(
   )
 }
 
+/**
+ * Whether the host already holds any of the operator push files, read-only and before anything on the host changes. With
+ * the four push inputs empty, the deploy removes those files (`stalePushCleanup`): that is right for a gateway that never
+ * had push, and a silent push outage for one that did and whose inputs simply were not supplied (the first deploy that
+ * resolves them from the store). So an empty set over a host that has the files is a stop. A probe that is inconclusive
+ * (an ssh failure, an unrecognised answer) is a stop too: guessing "no files" would delete them.
+ */
+async function remotePushFilesExist(
+  host: string,
+  deployEnv: DeployEnv,
+  spawnFn: SpawnFn,
+  keyPath?: string,
+  controlPath?: string,
+): Promise<boolean> {
+  const tests = OPERATOR_PUSH_VAPID_SECRET_SPECS.map(spec => `test -e '${SECRETS_DIR}/${spec.hostFile}'`).join(' || ')
+  const proc = spawnFn(
+    sshCommand(
+      host,
+      `if ${tests}; then echo PUSH_PRESENT; else echo PUSH_ABSENT; fi # PUSH_FILES_PROBE`,
+      keyPath,
+      controlPath,
+    ),
+    {env: deployEnv, stdout: 'pipe', stderr: 'pipe'},
+  )
+  const stdout = (await new Response(proc.stdout).text()).trim()
+  const stderr = (await new Response(proc.stderr).text()).trim()
+  const exitCode = await proc.exited
+
+  if (exitCode === 0 && stdout === 'PUSH_PRESENT') return true
+  if (exitCode === 0 && stdout === 'PUSH_ABSENT') return false
+  throw new Error(
+    `Could not determine whether the host holds the operator push files (exit code: ${exitCode}${
+      stderr ? `, stderr: ${stderr}` : ''
+    }). Nothing was changed: treating an inconclusive probe as "no push files" would delete them.`,
+  )
+}
+
 async function readRemoteChecksum(
   host: string,
   deployEnv: DeployEnv,
@@ -2988,6 +3025,15 @@ async function runMain(opts: MainOpts): Promise<void> {
     // %C expands to a hash of the connection tuple.
     const controlPath = join(controlTmpDir, 'cm-%C')
     closePath = controlPath
+
+    // Phase 3j: the push inputs are empty, so this deploy would remove the push files. Read the host first, before any
+    // command that changes it, and stop if it still has them.
+    if (pushState === 'disabled' && (await remotePushFilesExist(host, deployEnv, spawnFn, keyPath, controlPath))) {
+      throw new Error(
+        'The host already holds the operator push files, but none of the four push inputs was supplied, so this deploy would remove them and turn push off. Nothing was changed. ' +
+          `Supply all four (${OPERATOR_PUSH_VAPID_SECRET_SPECS.map(spec => spec.envKey).join(', ')}): store each with \`infra vault inputs set <NAME>\`, then deploy again.`,
+      )
+    }
 
     // Phase 4: Ensure droplet workspace
     await runCommand(

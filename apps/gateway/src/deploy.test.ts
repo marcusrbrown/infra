@@ -174,6 +174,11 @@ function makeSpawnMock(handler?: (cmd: string[]) => SpawnResult | undefined): {s
     if (last.includes('ip route get')) {
       return makeSpawnResult({stdout: '10.116.0.5 via 10.116.0.1 dev eth1 src 10.116.0.3 uid 0\n    cache'})
     }
+    // Default push-files probe (before any remote mutation): the host holds none. Tests exercising a host that still has
+    // them, or an inconclusive probe, override via handler.
+    if (cmdStr.includes('PUSH_FILES_PROBE')) {
+      return makeSpawnResult({stdout: 'PUSH_ABSENT'})
+    }
     // Default git-checkout-exists sentinel probe: report EXISTS so the default happy-path
     // flow takes the fetch/reset/clean branch. Tests exercising the clone or throw paths
     // override via handler.
@@ -734,6 +739,118 @@ describe('main', () => {
     expect(composeCall).toBeDefined()
   })
 
+  describe('a host that already has the operator push files', () => {
+    const PUSH_INPUTS = [
+      'GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY',
+      'GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY',
+      'GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT',
+      'GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION',
+    ]
+    const MUTATING = ['mkdir', 'git fetch', 'git reset', 'git clean', 'git clone', 'rm -f', 'docker compose']
+    const mutations = (calls: string[][]): string[][] =>
+      calls.filter(cmd => MUTATING.some(word => (cmd.at(-1) ?? '').includes(word)))
+
+    test('stops before any remote mutation when the inputs are all empty but the files are there, naming all four', async () => {
+      const {main} = await import('./deploy')
+      const {spawnFn, calls} = makeSpawnMock(cmd =>
+        (cmd.at(-1) ?? '').includes('PUSH_FILES_PROBE') ? makeSpawnResult({stdout: 'PUSH_PRESENT'}) : undefined,
+      )
+      const run = main({
+        env: makeEnv(),
+        args: [],
+        fetch: makeDiscordFetch([{name: 'ping'}]),
+        sleep: async () => {},
+        spawn: spawnFn,
+      })
+      await expect(run).rejects.toThrow('infra vault inputs set')
+      for (const name of PUSH_INPUTS) await expect(run).rejects.toThrow(name)
+      expect(mutations(calls)).toEqual([])
+    })
+
+    test('the probe is read-only and runs before the first command that changes the host', async () => {
+      const {main} = await import('./deploy')
+      const {spawnFn, calls} = makeSpawnMock()
+      await main({
+        env: makeEnv(),
+        args: [],
+        fetch: makeDiscordFetch([{name: 'ping'}]),
+        sleep: async () => {},
+        spawn: spawnFn,
+      })
+      const probe = calls.findIndex(cmd => (cmd.at(-1) ?? '').includes('PUSH_FILES_PROBE'))
+      const firstMutation = calls.findIndex(cmd => MUTATING.some(word => (cmd.at(-1) ?? '').includes(word)))
+      expect(probe).toBeGreaterThanOrEqual(0)
+      expect(probe).toBeLessThan(firstMutation)
+      const probeCommand = calls[probe]?.at(-1) ?? ''
+      expect(probeCommand).not.toMatch(/\brm\b|mkdir|>|\btee\b/)
+    })
+
+    test('fails closed on a probe that is inconclusive: an ssh failure and an unrecognised answer both stop it', async () => {
+      const {main} = await import('./deploy')
+      for (const answer of [
+        makeSpawnResult({exitCode: 255, stderr: 'ssh: connect to host: Connection refused'}),
+        makeSpawnResult({stdout: 'something else'}),
+        makeSpawnResult({stdout: ''}),
+      ]) {
+        const {spawnFn, calls} = makeSpawnMock(cmd =>
+          (cmd.at(-1) ?? '').includes('PUSH_FILES_PROBE') ? answer : undefined,
+        )
+        await expect(
+          main({
+            env: makeEnv(),
+            args: [],
+            fetch: makeDiscordFetch([{name: 'ping'}]),
+            sleep: async () => {},
+            spawn: spawnFn,
+          }),
+        ).rejects.toThrow(/push files/i)
+        expect(mutations(calls)).toEqual([])
+      }
+    })
+
+    test('with the four inputs set the probe is not needed and the files are kept', async () => {
+      const {main} = await import('./deploy')
+      const {spawnFn, calls} = makeSpawnMock(cmd =>
+        (cmd.at(-1) ?? '').includes('PUSH_FILES_PROBE') ? makeSpawnResult({stdout: 'PUSH_PRESENT'}) : undefined,
+      )
+      await main({
+        env: makePushEnv(),
+        args: [],
+        fetch: makeDiscordFetch([{name: 'ping'}]),
+        sleep: async () => {},
+        spawn: spawnFn,
+      })
+      expect(calls.some(cmd => (cmd.at(-1) ?? '').includes('PUSH_FILES_PROBE'))).toBe(false)
+      expect(calls.some(cmd => (cmd.at(-1) ?? '').includes('git clean -xfd &&'))).toBe(false)
+    })
+
+    test('with the inputs empty and no files on the host, the deploy goes ahead and still clears nothing it must keep', async () => {
+      const {main} = await import('./deploy')
+      const {spawnFn, calls} = makeSpawnMock()
+      await main({
+        env: makeEnv(),
+        args: [],
+        fetch: makeDiscordFetch([{name: 'ping'}]),
+        sleep: async () => {},
+        spawn: spawnFn,
+      })
+      expect(calls.some(cmd => (cmd.at(-1) ?? '').includes('git clean -xfd'))).toBe(true)
+    })
+
+    test('a dry run contacts no host, so it does not probe', async () => {
+      const {main} = await import('./deploy')
+      const {spawnFn, calls} = makeSpawnMock()
+      await main({
+        env: makeEnv(),
+        args: ['--dry-run'],
+        fetch: makeDiscordFetch([{name: 'ping'}]),
+        sleep: async () => {},
+        spawn: spawnFn,
+      })
+      expect(calls).toEqual([])
+    })
+  })
+
   test('edge case (first deploy): .git absent → clone step invoked', async () => {
     const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock(cmd => {
@@ -989,7 +1106,7 @@ describe('main', () => {
 
     await expect(
       main({env: makeEnv(), args: [], fetch: makeDiscordFetch([]), sleep: async () => {}, spawn: spawnFn}),
-    ).rejects.toThrow(/Command failed with exit code 255/)
+    ).rejects.toThrow(/exit code:? 255/)
   })
 
   test('error path (compose up fails): docker compose exits non-zero → deploy fails', async () => {
@@ -12524,7 +12641,9 @@ describe('operator push VAPID enabled-to-absent cleanup', () => {
     })
 
     const remoteCmds = calls.filter(cmd => cmd[0] === 'ssh').map(cmd => cmd.at(-1) ?? '')
-    const cleanupCmd = remoteCmds.find(cmd => cmd.includes('gateway-operator-push-vapid-public-key'))
+    const cleanupCmd = remoteCmds.find(
+      cmd => cmd.includes('gateway-operator-push-vapid-public-key') && cmd.includes('rm -f'),
+    )
     expect(cleanupCmd).toBeDefined()
     expect(cleanupCmd).toContain('rm -f')
     expect(cleanupCmd).not.toContain('*')

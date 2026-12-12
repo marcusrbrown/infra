@@ -43,6 +43,15 @@ function assertPathSegment(value: string, label: string): string {
   return segment
 }
 
+/** Strips leading and trailing slashes with an index scan; a regex here is a polynomial-ReDoS risk. */
+function trimSlashes(value: string): string {
+  let start = 0
+  let end = value.length
+  while (start < end && value[start] === '/') start += 1
+  while (end > start && value[end - 1] === '/') end -= 1
+  return value.slice(start, end)
+}
+
 function canonicalizePrefix(prefix: string): string {
   const trimmed = prefix.trim()
   if (trimmed.length === 0) throw new Error('S3 key-layout prefixes must not be empty')
@@ -50,7 +59,7 @@ function canonicalizePrefix(prefix: string): string {
     throw new Error('S3 key-layout prefixes must not contain wildcard characters')
   }
 
-  const segments = trimmed.replace(/^\/+/, '').replace(/\/+$/, '').split('/')
+  const segments = trimSlashes(trimmed).split('/')
   if (segments.some(segment => segment.length === 0 || segment === '.' || segment === '..')) {
     throw new Error('S3 key-layout prefixes must contain non-empty, non-relative path segments')
   }

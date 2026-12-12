@@ -67,4 +67,24 @@ describe('agent S3 key layout', () => {
       ],
     })
   })
+
+  describe('prefix slash trimming', () => {
+    it('strips any number of leading and trailing slashes', () => {
+      const layout = buildAgentKeyLayout('o', 'r', `${'/'.repeat(5000)}state/sub${'/'.repeat(5000)}`)
+      expect(layout.sessionPrefix).toBe('state/sub/github/o/r/')
+    })
+
+    it('still rejects an all-slashes prefix and empty inner segments', () => {
+      expect(() => buildAgentKeyLayout('o', 'r', '/'.repeat(50_000))).toThrow(/non-empty/)
+      expect(() => buildAgentKeyLayout('o', 'r', 'a//b')).toThrow(/non-empty/)
+      expect(() => buildAgentKeyLayout('o', 'r', '/a/../b/')).toThrow(/non-relative/)
+    })
+
+    it('stays linear on adversarial input (many slashes that never reach the end)', () => {
+      const hostile = `${'/'.repeat(100_000)}a${'/'.repeat(100_000)}b`
+      const started = performance.now()
+      expect(() => buildAgentKeyLayout('o', 'r', hostile)).toThrow(/non-empty/)
+      expect(performance.now() - started).toBeLessThan(500)
+    })
+  })
 })

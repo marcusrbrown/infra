@@ -1,7 +1,7 @@
 ---
 title: "OpenCode Go privacy terms: a fail-closed snapshot built from two sources, a review PR and fixture-pinned tests"
 date: 2026-11-05
-last_updated: 2026-12-03
+last_updated: 2026-12-12
 module: packages/shared/opencode-go
 problem_type: architecture_pattern
 component: tooling
@@ -11,7 +11,8 @@ applies_when:
   - "Some of those terms exist only as prose or tables in a docs page, and any machine-readable source covers only part of them"
   - "A parser of third-party markup decides what the deploy may expose"
   - "A committed data file is rewritten by an automated refresh and tests must not break when it changes"
-tags: [opencode-go, privacy, fail-closed, parser, snapshot, refresh-pr, fixtures, codeql, redos]
+  - "Upstream docs gain a new informational sentence and the refresh fails"
+tags: [opencode-go, privacy, fail-closed, parser, snapshot, refresh-pr, fixtures, codeql]
 related_components:
   - development_workflow
 ---
@@ -59,7 +60,7 @@ const entry = {
 A row, column, marker, footnote sentence, label or rule the parser cannot map throws `PrivacyTableError`. A format change upstream stops the refresh instead of marking a model safe by accident.
 
 - **Whole sentences and names.** A footnote sentence must match one known form from its first character to its last. A "starts with" or "contains" branch discards the rest of the sentence: `Requests are retained for 0 days, and permission to use your prompts … is granted.` read as plain retention. A label resolves by exact normalized name or a reviewed group, never by prefix or suffix. The one exception is a footnote whose whole label is a single name that is no row and no reviewed group. The parser returns it unread as an orphan footnote, and `buildSnapshot` accepts it only when the label exactly names a live model (the join's own name match, including its reviewed aliases) that no Privacy row claims. The footnote's text must also name no Privacy-table model, family label or alias, by the same check as unstructured prose, because the orphan text is never read as a rule and a restriction on a row would otherwise be dropped. That model is left out and reported as `footnote only, no Privacy row`; a footnote never adds a model, and never relaxes one. Any other such label throws the same `does not name a model` error: a name that is no live model, a label for a model that has a row, or a list (`A / B`, `A and B`) in which any name fails. The restricted-models bullets and usage notices have no such exception.
-- **Extending a sentence form.** When the page adds a sentence, add it as exact text to its set (`TRAINING_SENTENCES`, `INFORMATIONAL_SENTENCES`) or widen one regex by a bounded piece. `NAME_WITH_OF` (`packages/shared/opencode-go/parse-privacy-table.ts:349`) allows a lowercase ` of` only between two capitalized words, for names such as "Reflection's Terms of Service". Only the retention sentence uses it; the hosting and availability sentences keep the strict `NAME`, and retention days are still checked against the table row.
+- **Extending a sentence form.** When the page adds a sentence, add it as exact text to its set (`TRAINING_SENTENCES`, `INFORMATIONAL_SENTENCES`) or widen one regex by a bounded piece. `NAME_WITH_OF` (`packages/shared/opencode-go/parse-privacy-table.ts:349`) allows a lowercase ` of` only between two capitalized words, for names such as "Reflection's Terms of Service". Only the retention sentence uses it; the hosting and availability sentences keep the strict `NAME`, and retention days are still checked against the table row. The informational sentences added so far are exact constants, never patterns: `RETAINED_NO_TRAINING_SENTENCE` (footnote; throws on a `0 days` row, #2258), the "No data training: … not used to train models." sentence (footnote, #2280), and `TEMPORARY_AVAILABILITY_SENTENCE` (usage notice, #2313). `AVAILABILITY_SENTENCE` (#2280 added it to usage notices) is not informational: it is an anchored regex, `Availability is limited to regions permitted by <Name>.`, and it sets `availabilityLimited`, so it is a recognised restricting form. Never widen an informational constant to a keyword: the usage-notice path fires on `AVAILABILITY_WORDS` (for example "only available"), so a keyword match would also pass a real restriction.
 - **Unstructured prose.** Prose that names a Privacy-table model, in the restricted-models section or before the table, throws. Prose that restricts a model without naming it cannot be detected.
 - **Bullets are strict.** `bulletsOf` requires this exact shape for every list item it sees:
 
@@ -80,9 +81,20 @@ A first version threw when only one source knew a model. A new list model with n
 
 A Privacy footnote with no table row is the same failure in another form. A row alias or reviewed group cannot absorb it, because both need a row to point at. The footnote is accepted only when its label names exactly one live model that no row claims; otherwise the refresh throws (`buildSnapshot`, `packages/shared/opencode-go/build-snapshot.ts:185-190`). That model is left out and reported. The footnote's text still goes through the prose check (`packages/shared/opencode-go/parse-privacy-table.ts:392`), so it cannot silently change another model's terms.
 
+### Recurring fix: a new informational sentence
+
+Most refresh failures are an upstream sentence the parser does not know. The fix is the same each time:
+
+1. Read the failing line in the workflow log and the upstream diff in the compare link. Confirm the sentence limits nothing. If it restricts a model, it is a restricting change and takes the normal path, not an informational constant.
+2. Add the exact text as a constant in `packages/shared/opencode-go/parse-privacy-table.ts`. Add tests for the real upstream text and for near-misses (reworded, extra clause, added place) that still throw.
+3. Run the parser on the live upstream doc before pushing.
+4. Add no changeset. The refresh PR adds its own.
+5. After the fix merges, dispatch the refresh once. The alert issue closes itself on the next successful refresh.
+6. Merge the snapshot PR, approve the cliproxy gate, then verify `cliproxy status` and `cliproxy models opencode-go`.
+
 ### Attribute by content when markup rules keep multiplying
 
-The Usage limits section holds pricing sentences that change weekly, so it is the one place where unrecognised sentences are tolerated. The rule: recognise availability statements (`Not available in <places>.`), fail on any other availability sentence, and attribute each statement to exactly one recognised name in its paragraph. A name is a Privacy row or a reviewed family label, which limits every row it maps to. A mention strictly inside a longer one is dropped (`Hy4 preview` is not also `Hy4`); overlapping or tied mentions each count, so unclear text fails. `applyUsageNotices` holds the exact paragraph and sentence boundaries.
+The Usage limits section holds pricing sentences that change weekly, so it is the one place where unrecognised sentences are tolerated. The rule: recognise availability statements (`Not available in <places>.`), fail on any other availability sentence, and attribute each statement to exactly one recognised name in its paragraph. Two other forms are accepted: the licensor sentence `AVAILABILITY_SENTENCE` (`Availability is limited to regions permitted by <Name>.`, an anchored regex and a restricting form: it limits the one model its paragraph names), and `TEMPORARY_AVAILABILITY_SENTENCE` ("This fast version is temporary and only available for a limited time."), accepted bare or after a `**Label:** ` prefix whose label holds no availability word. The temporary sentence is informational and limits no model: `applyUsageNotices` skips it when it picks the sentence that restricts, so a paragraph with only that sentence names no model and throws nothing. A name is a Privacy row or a reviewed family label, which limits every row it maps to. A mention strictly inside a longer one is dropped (`Hy4 preview` is not also `Hy4`); overlapping or tied mentions each count, so unclear text fails. `applyUsageNotices` holds the exact paragraph and sentence boundaries.
 
 The rule replaced parsing the `**Model:**` label. Three review rounds each found Markdown that defeated it (the wrong section; `**Beam Free**:` with the colon outside the bold; a hard line break that glued an unreadable label line onto a `**GLM-5.3:**` paragraph, so the restriction landed on GLM-5.3 and Beam was cleared), and each fix added another markup rule. Attribution by the names in the text depends on no markup.
 
@@ -117,19 +129,23 @@ When the notice links the PR, look it up by same-repository head. `gh pr list --
 - Parser failure cases are built by mutating the fixture. The `mutate` helper asserts the replaced text occurs exactly once, so a drifted fixture fails loudly instead of silently testing nothing.
 - Tests on the committed files assert invariants only: the snapshot passes the schema, records a 40-hex source commit and leaves at least one model eligible, and re-serializes to identical bytes. The settings test requires that `settings.json` parses whether Go is enabled or disabled, so an emergency-disable PR cannot fail CI by flipping `enabled`.
 
-## Evidence: the snapshot went stale three times in a month
+## Evidence: refresh failures and stale snapshots
 
 - **2026-11-10 to 11-12:** the scheduled refresh failed on an unmapped footnote (fixed by #1901).
 - **2026-12-02 to 12-03:** a new Beam Contributor footnote ("Free in exchange for permission to use your prompts and completions to train models. Data is retained for 30 days in accordance with Reflection's Terms of Service.") failed both sentences (#2182). #2189 added the training sentence and the `Data is … NAME_WITH_OF` retention form. No exposure followed: the footnote added a restriction to a model that was not in the snapshot.
 - **2026-11-17 to 11-19:** on 11-17 upstream removed the page's Endpoints table and its training column, then changed Gemini 4 Argon from 0 to 55 days retention. The scheduled refresh failed from 11-17 to 11-19 (`Endpoints: no table found`, #1973), so the committed snapshot still marked Argon zero-retention and the proxy kept offering it.
-- **Exposure:** the proxy offered Argon for about 41 hours after the upstream page said 55 days. #1976 marked Argon not zero-retention; containment took effect at the gated deploy that followed, not at the merge.
+- **2026-12-06 (#2258):** upstream added SubQ Savant 1.4 Free with a `Not ZDR` row and a footnote of "Free for a limited time." plus a no-training sentence that also says requests are retained. Both became informational (the second as `RETAINED_NO_TRAINING_SENTENCE`).
+- **2026-12-10 (#2280):** upstream added Muse Ember 1.1 Free (anomalyco/opencode 53c20559) with a plain no-training footnote and a usage notice of the licensor form. Both became recognised; the model parses as 30 days retention, region-gated, so it stays excluded.
+- **2026-12-12 (#2310, fixed by #2313):** upstream anomalyco/opencode 233559e0 (#70292) added DeepSeek V4.1 Flash Fast with the usage notice "This fast version is temporary and only available for a limited time." The snapshot PR #2315 then added `deepseek-v4.1-flash-fast`: zero retention, no training, not region-gated.
+- **No exposure from these three:** each break was a refresh failure, and the proxy kept serving the last approved snapshot.
+- **Exposure (2026-11-17 to 11-19):** the proxy offered Argon for about 41 hours after the upstream page said 55 days. #1976 marked Argon not zero-retention; containment took effect at the gated deploy that followed, not at the merge.
 - **Not established:** whether any request used Argon in that window. The proxy's container log does not record model names, and the container was recreated later that day. The authoritative record is the provider's usage view for the account.
 
 ## Known limits
 
 - Prose that restricts a model without naming it is not detected, and prose outside the sections the parser reads is not inspected. Read the page diff in the PR's compare link for new sentences.
 - The two sources are read at different moments: the page at a pinned commit, the live list at refresh time. The snapshot records only the page commit.
-- A reworded informational sentence fails the refresh.
+- A reworded informational sentence fails the refresh. It is the most common failure: #2182, #2258, #2280 and #2313 were all new or reworded informational sentences.
 - A list or table of usage notices with no blank lines between items is one paragraph. It names several models, so it fails the refresh.
 - A paragraph that names one model but carries a restriction meant for another, unnamed one, is attributed to the named model.
 
@@ -159,3 +175,4 @@ When the notice links the PR, look it up by same-repository head. `gh pr list --
 - `apps/cliproxy/AGENTS.md` — "OPENCODE GO UPSTREAM".
 - #2085 — the refresh PR that restricted two models and sat unnoticed. #2099 — the restriction notice.
 - #2182, #2189 — the Beam Contributor footnote failure and its parser fix. #2192 — hosting-region statements became informational, so only country and availability limits gate.
+- #2258 — SubQ Savant footnote sentences. #2280 — Muse Ember footnote and usage notice. #2313 — temporary-model usage notice. #2315 — the snapshot refresh that added `deepseek-v4.1-flash-fast`.

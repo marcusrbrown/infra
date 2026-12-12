@@ -214,6 +214,8 @@ export interface AgentTeardownDeps {
   client?: IAMClientLike
   s3Client?: S3ClientLike
   purgeState?: boolean
+  /** Remove only this profile's IAM identity; leave locks and session objects. Incompatible with purgeState. */
+  identityOnly?: boolean
   plan?: boolean
   env?: Partial<Record<string, string | undefined>>
   log?: (message: string) => void
@@ -2035,7 +2037,21 @@ async function deleteTeardownState(
  * objects. The shared bucket and GitHub OIDC provider are read-only resources
  * here: their presence is verified before and after the scoped cleanup.
  */
+const EMPTY_TEARDOWN_STATE = {
+  lockDeleted: false,
+  sessionObjectsPurged: false,
+  statePurgeImpossible: false,
+  errors: [] as string[],
+}
+
+function assertIdentityOnlyOptions(options: {identityOnly?: boolean; purgeState?: boolean}): void {
+  if (options.identityOnly && options.purgeState) {
+    throw new Error('--identity-only cannot be combined with --purge-state: identity-only leaves all state untouched.')
+  }
+}
+
 export async function performTeardown(options: AgentTeardownDeps): Promise<AgentTeardownResult> {
+  assertIdentityOnlyOptions(options)
   const env = options.env ?? process.env
   const secrets = options.redactionSecrets ?? [
     {name: 'agent-aws-access-key-id', content: env[AGENT_AWS_ACCESS_KEY_ID] ?? ''},
@@ -2061,14 +2077,21 @@ export async function performTeardown(options: AgentTeardownDeps): Promise<Agent
   const policy = await readAgentStoragePolicy(client, identity.roleName, identity.policyName, secrets)
 
   if (options.plan) {
-    teardownLog(
-      options,
-      `Plan: would delete ${identity.layout.lockKey} and ${identity.layout.actionLockKey} from ${manifest.bucket}.`,
-    )
-    if (options.purgeState) {
-      teardownLog(options, `Plan: would purge session objects under ${manifest.session_prefix}.`)
+    if (options.identityOnly) {
+      teardownLog(
+        options,
+        `Plan: would retain ${identity.layout.lockKey} and ${identity.layout.actionLockKey} (lock objects) and session objects under ${manifest.session_prefix}; identity-only touches no S3 object.`,
+      )
     } else {
-      teardownLog(options, `Plan: would retain session objects under ${manifest.session_prefix}.`)
+      teardownLog(
+        options,
+        `Plan: would delete ${identity.layout.lockKey} and ${identity.layout.actionLockKey} from ${manifest.bucket}.`,
+      )
+      if (options.purgeState) {
+        teardownLog(options, `Plan: would purge session objects under ${manifest.session_prefix}.`)
+      } else {
+        teardownLog(options, `Plan: would retain session objects under ${manifest.session_prefix}.`)
+      }
     }
     teardownLog(options, `Plan: would delete IAM inline policy ${identity.policyName} and role ${identity.roleName}.`)
     teardownLog(options, 'Plan: would preserve the shared S3 bucket and GitHub OIDC provider.')
@@ -2088,14 +2111,16 @@ export async function performTeardown(options: AgentTeardownDeps): Promise<Agent
   let lockDeleted = false
   let sessionObjectsPurged = false
   let statePurgeImpossible = false
-  const state = await deleteTeardownState(
-    s3Client,
-    manifest,
-    [identity.layout.lockKey, identity.layout.actionLockKey],
-    identity.layout.sessionPrefix,
-    options.purgeState ?? false,
-    secrets,
-  )
+  const state = options.identityOnly
+    ? EMPTY_TEARDOWN_STATE
+    : await deleteTeardownState(
+        s3Client,
+        manifest,
+        [identity.layout.lockKey, identity.layout.actionLockKey],
+        identity.layout.sessionPrefix,
+        options.purgeState ?? false,
+        secrets,
+      )
   lockDeleted = state.lockDeleted
   sessionObjectsPurged = state.sessionObjectsPurged
   statePurgeImpossible = state.statePurgeImpossible
@@ -2572,6 +2597,8 @@ export interface SingleWorkflowTeardownDeps {
   client?: IAMClientLike
   s3Client?: S3ClientLike
   purgeState?: boolean
+  /** Remove only the IAM user, its keys and inline policy; leave locks and session objects. */
+  identityOnly?: boolean
   plan?: boolean
   env?: Partial<Record<string, string | undefined>>
   log?: (message: string) => void
@@ -3309,6 +3336,7 @@ function validateSingleWorkflowManifest(
 export async function performSingleWorkflowTeardown(
   options: SingleWorkflowTeardownDeps,
 ): Promise<SingleWorkflowTeardownResult> {
+  assertIdentityOnlyOptions(options)
   const env = options.env ?? process.env
   const secrets = options.redactionSecrets ?? defaultRedactionSecrets(env)
   const log = (message: string): void => teardownLog(options, message)
@@ -3348,12 +3376,18 @@ export async function performSingleWorkflowTeardown(
 
   if (options.plan) {
     log(`Plan: would delete ${keys.length} access key(s) of IAM user ${identity.userName}.`)
-    log(`Plan: would delete ${identity.layout.lockKey} and ${identity.layout.actionLockKey} from ${manifest.bucket}.`)
-    log(
-      options.purgeState
-        ? `Plan: would purge session objects under ${manifest.session_prefix}.`
-        : `Plan: would retain session objects under ${manifest.session_prefix}.`,
-    )
+    if (options.identityOnly) {
+      log(
+        `Plan: would retain ${identity.layout.lockKey} and ${identity.layout.actionLockKey} (lock objects) and session objects under ${manifest.session_prefix}; identity-only touches no S3 object.`,
+      )
+    } else {
+      log(`Plan: would delete ${identity.layout.lockKey} and ${identity.layout.actionLockKey} from ${manifest.bucket}.`)
+      log(
+        options.purgeState
+          ? `Plan: would purge session objects under ${manifest.session_prefix}.`
+          : `Plan: would retain session objects under ${manifest.session_prefix}.`,
+      )
+    }
     log(`Plan: would delete IAM inline policy ${manifest.policy_name} and user ${identity.userName}.`)
     log('Plan: would preserve the shared S3 bucket.')
     return {
@@ -3381,14 +3415,16 @@ export async function performSingleWorkflowTeardown(
     }
   }
 
-  const state = await deleteTeardownState(
-    s3Client,
-    manifest,
-    [identity.layout.lockKey, identity.layout.actionLockKey],
-    identity.layout.sessionPrefix,
-    options.purgeState ?? false,
-    secrets,
-  )
+  const state = options.identityOnly
+    ? EMPTY_TEARDOWN_STATE
+    : await deleteTeardownState(
+        s3Client,
+        manifest,
+        [identity.layout.lockKey, identity.layout.actionLockKey],
+        identity.layout.sessionPrefix,
+        options.purgeState ?? false,
+        secrets,
+      )
   for (const error of state.errors) log(`state purge impossible: ${error}`)
 
   let policyDeleted = false
@@ -3483,7 +3519,7 @@ export function reportTeardownResult(result: {incomplete: readonly string[]}, ou
 const AGENT_USAGE = `Usage:
   bun run apps/agent/server/provision.ts [--profile single-workflow|fro-bot-storage] [--force] [--plan|--dry-run]
       [--rotate-key] [--key-file <path>]
-  bun run apps/agent/server/provision.ts --teardown --manifest <path|-> [--purge-state] [--plan]
+  bun run apps/agent/server/provision.ts --teardown --manifest <path|-> [--purge-state | --identity-only] [--plan]
 
 Profiles (default single-workflow):
   single-workflow   One IAM user per repository with the storage policy and one static access key,
@@ -3514,6 +3550,7 @@ Examples:
   Teardown plan:   bun run apps/agent/server/provision.ts --teardown --manifest handoff.json --plan
   Stdin manifest:  cat handoff.json | bun run apps/agent/server/provision.ts --teardown --manifest -
   Purge state:     bun run apps/agent/server/provision.ts --teardown --manifest handoff.json --purge-state
+  Identity only:   bun run apps/agent/server/provision.ts --teardown --manifest handoff.json --identity-only   (role/user, keys and policy only; locks and sessions untouched)
 `
 
 interface ProvisionArguments {
@@ -3565,14 +3602,18 @@ export async function main(
   }
 
   if (args.includes('--teardown')) {
+    assertIdentityOnlyOptions({
+      identityOnly: args.includes('--identity-only'),
+      purgeState: args.includes('--purge-state'),
+    })
     const unknown = args.filter(
       (argument: string, index: number) =>
-        !['--teardown', '--purge-state', '--plan', '--dry-run', '--manifest'].includes(argument) &&
+        !['--teardown', '--purge-state', '--identity-only', '--plan', '--dry-run', '--manifest'].includes(argument) &&
         (index === 0 || args[index - 1] !== '--manifest'),
     )
     if (unknown.length > 0) {
       throw new Error(
-        `Unknown teardown argument(s): ${unknown.join(', ')}. Supported: --teardown --manifest <path> [--purge-state] [--plan]`,
+        `Unknown teardown argument(s): ${unknown.join(', ')}. Supported: --teardown --manifest <path> [--purge-state | --identity-only] [--plan]`,
       )
     }
 
@@ -3580,6 +3621,7 @@ export async function main(
     if (!manifestSource) throw new Error('Teardown requires --manifest <path> or --manifest - for stdin')
     const manifestSourceValue = await readTeardownManifest(manifestSource)
     const purgeState = args.includes('--purge-state')
+    const identityOnly = args.includes('--identity-only')
     const plan = args.includes('--plan') || args.includes('--dry-run')
 
     // A manifest without a profile is the original OIDC handoff.
@@ -3590,6 +3632,7 @@ export async function main(
         manifest: manifestSourceValue,
         repository,
         purgeState,
+        identityOnly,
         plan,
         env,
         log: line => console.error(line),
@@ -3609,6 +3652,7 @@ export async function main(
       manifest,
       repository,
       purgeState,
+      identityOnly,
       plan,
       env,
     })

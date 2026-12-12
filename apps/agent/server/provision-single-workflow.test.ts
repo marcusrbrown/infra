@@ -717,6 +717,73 @@ describe('performSingleWorkflowTeardown', () => {
     expect(s3.calls.some(call => call.name === 'ListObjectVersionsCommand')).toBe(false)
   })
 
+  it('identity-only deletes keys, policy and user, and touches no lock or session object', async () => {
+    const iam = provisionedIam()
+    const s3 = makeS3()
+    const result = await performSingleWorkflowTeardown({
+      client: iam.client,
+      s3Client: s3.client,
+      manifest: teardownManifest(),
+      repository,
+      identityOnly: true,
+      env: {},
+      log: () => {},
+    })
+    expect(result).toMatchObject({
+      planned: false,
+      userDeleted: true,
+      policyDeleted: true,
+      accessKeysDeleted: 1,
+      lockDeleted: false,
+      sessionObjectsPurged: false,
+      stateRetained: true,
+      incomplete: [],
+    })
+    expect(iam.state.user).toBeUndefined()
+    expect(s3.calls.some(call => /^(?:DeleteObject|DeleteObjects|ListObjectVersions)Command$/.test(call.name))).toBe(
+      false,
+    )
+  })
+
+  it('identity-only plan names the identity and says locks and sessions are retained', async () => {
+    const iam = provisionedIam()
+    const s3 = makeS3()
+    const logs: string[] = []
+    const result = await performSingleWorkflowTeardown({
+      client: iam.client,
+      s3Client: s3.client,
+      manifest: teardownManifest(),
+      repository,
+      identityOnly: true,
+      plan: true,
+      env: {},
+      log: line => logs.push(line),
+    })
+    const text = logs.join('\n')
+    expect(result.planned).toBe(true)
+    expect(text).toMatch(/would delete IAM inline policy .* and user/i)
+    expect(text).toMatch(/would retain.*lock/i)
+    expect(text).not.toMatch(/would delete .*locks\//i)
+    expect(iam.calls.some(call => call.name.startsWith('Delete'))).toBe(false)
+  })
+
+  it('identity-only with purgeState is an error before any call', async () => {
+    const iam = provisionedIam()
+    await expect(
+      performSingleWorkflowTeardown({
+        client: iam.client,
+        s3Client: makeS3().client,
+        manifest: teardownManifest(),
+        repository,
+        identityOnly: true,
+        purgeState: true,
+        env: {},
+        log: () => {},
+      }),
+    ).rejects.toThrow(/identity-only.*purge-state|purge-state.*identity-only/i)
+    expect(iam.calls).toHaveLength(0)
+  })
+
   it('purges session objects only with purgeState', async () => {
     const iam = provisionedIam()
     const s3 = makeS3()

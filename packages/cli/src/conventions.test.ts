@@ -4625,6 +4625,23 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
     expect(agent.with?.timeout).toBe(0)
   })
 
+  it('allows egress to every fro.bot host the daily prompt probes', async () => {
+    const {parsed} = await loadFroBotWorkflow()
+    const prompt = String(parsed.env?.SCHEDULE_PROMPT ?? '')
+    const probed = [...new Set([...prompt.matchAll(/https:\/\/([a-z0-9-]+\.fro\.bot)\b/g)].map(match => match[1]))]
+    expect(probed.length, 'the daily prompt names no fro.bot hosts').toBeGreaterThan(0)
+
+    const harden = requireStep(storageSteps(parsed), 'Harden runner')
+    const allowed = String(harden.with?.['allowed-endpoints'] ?? '')
+      .split(/\s+/)
+      .filter(Boolean)
+    for (const host of probed) {
+      expect(allowed, `the storage job's egress allowlist blocks ${host}, which the daily prompt probes`).toContain(
+        `${host}:443`,
+      )
+    }
+  })
+
   it('preserves the storage-job safety envelope and the hardened egress allowlist', async () => {
     const {parsed, text} = await loadFroBotWorkflow()
     const storage = parsed.jobs?.['fro-bot-storage']

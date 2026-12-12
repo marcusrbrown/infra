@@ -1,16 +1,30 @@
 # Agent S3 Durable Storage
 
-This runbook covers provisioning, main-only environment setup, repository wiring, workflow rollout, live verification, monitoring, rollback, and teardown for `fro-bot/agent` durable S3 storage. The provisioner is operator-run and creates AWS resources; the `agent` CLI configures GitHub and verifies the consumer workflow. It does not edit the consumer workflow automatically, and no deploy pipeline is part of this operation.
+This runbook covers provisioning, repository wiring, workflow rollout, live verification, monitoring, rollback, and teardown for `fro-bot/agent` durable S3 storage, in two profiles: `single-workflow` (default) and `fro-bot-storage` (GitHub OIDC). The provisioner is operator-run and creates AWS resources; the `agent` CLI configures GitHub and verifies the consumer workflow, and for `single-workflow` can edit a local checkout of it (`--write-workflow`). No deploy pipeline is part of this operation.
 
 For package-level details, see [`apps/agent/AGENTS.md`](../../apps/agent/AGENTS.md).
 
 ---
 
-## Security model
+## Profiles and decision record
 
-Durable storage is intentionally available only to trusted scheduled or manually dispatched runs on `main`. The storage job is bound to the `fro-bot-storage` GitHub Environment (main-only deployment; no required reviewer, so the scheduled run is unattended) and receives `id-token: write` at job level. Pull-request, comment, issue, discussion, `pull_request_target`, and `workflow_run` paths remain content-triggered paths with no OIDC token and no AWS storage access.
+| | `single-workflow` (default) | `fro-bot-storage` |
+| --- | --- | --- |
+| AWS identity | One IAM user per repository, canonical inline policy, one static access key | One IAM role per repository, OIDC trust policy, canonical inline policy |
+| Credentials | Long-lived key in two Actions secrets (`FRO_BOT_S3_ACCESS_KEY_ID`, `FRO_BOT_S3_SECRET_ACCESS_KEY`) | Short-lived STS credentials via `id-token: write` |
+| Workflow | One Fro Bot job; keys in the env of the `fro-bot/agent` step; `isolate-agent: 'true'` required | Separate storage job bound to the main-only `fro-bot-storage` Environment |
+| Repository variables | Four: bucket, region, prefix, expected bucket owner | Five: the four plus `FRO_BOT_S3_ROLE_TO_ASSUME` |
+| Rotation | `--rotate-key` (IAM allows two keys), update secrets, delete the old key | None (nothing long-lived) |
 
-The workflow uses native GitHub OIDC → AWS STS. No static AWS credentials are written to the repository. Each consumer repository has its own IAM role and delimiter-bounded S3 prefix. The dedicated bucket is separate from the gateway bucket. The session prefix cannot be deleted by the storage role, and object version deletion is denied. This limits cross-repository access and reduces the impact of prompt-injected content, but it does not make untrusted content safe to run with AWS credentials; the content job must remain outside the storage path.
+**Decision (operator-approved, supersedes the earlier "no static AWS credentials" rule).** Every consumer repository runs the published Action with `isolate-agent: true`. At `fro-bot/agent` v0.164.1 the agent's bash then runs as `fro-bot-sandbox` with UID separation (no access to the parent's `/proc/<pid>/environ`), the Action's `_temp` is ACL-protected, and `filterAgentEnv` passes no `AWS_*`, OIDC or runtime-token variables to it. Static keys in the step env are therefore out of the agent's reach. The residual risk is bounded by making each key per repository and least privilege: the policy allows only the repository's session prefix and its two lock objects, denies session deletes and version reads, and is the same policy the OIDC role gets. `agent storage` refuses to wire a workflow that lacks `isolate-agent: 'true'`, that sets the keys at job or workflow level, or that hard-codes the S3 inputs in a shared composite action. What `fro-bot-storage` still adds is short-lived credentials and the main-plus-Environment trust boundary; use it where a repository cannot guarantee isolation or must restrict storage to scheduled or main-dispatched runs. Do not run a repository on both profiles at once; tear one down before provisioning the other.
+
+---
+
+## Security model (`fro-bot-storage` profile)
+
+Durable storage under this profile is intentionally available only to trusted scheduled or manually dispatched runs on `main`. The storage job is bound to the `fro-bot-storage` GitHub Environment (main-only deployment; no required reviewer, so the scheduled run is unattended) and receives `id-token: write` at job level. Pull-request, comment, issue, discussion, `pull_request_target`, and `workflow_run` paths remain content-triggered paths with no OIDC token and no AWS storage access.
+
+The workflow uses native GitHub OIDC → AWS STS. No static AWS credentials are written to the repository under this profile. Each consumer repository has its own IAM role and delimiter-bounded S3 prefix. The dedicated bucket is separate from the gateway bucket. The session prefix cannot be deleted by the storage role, and object version deletion is denied. This limits cross-repository access and reduces the impact of prompt-injected content, but it does not make untrusted content safe to run with AWS credentials; the content job must remain outside the storage path.
 
 ---
 
@@ -45,7 +59,84 @@ The `AGENT_*` values are operator-local. They are not GitHub Environment values,
 
 ---
 
-## Corrected rollout sequence
+## `single-workflow` profile
+
+### Provision
+
+From the repository root (the default profile; `--plan` previews, `--force` only after reviewing reported managed drift):
+
+```bash
+bun run provision:agent > handoff.json
+```
+
+The manifest (stdout) has `"profile": "single-workflow"`, `user_name`, `user_arn`, `policy_name` and a non-secret `access_key_fingerprint`; it never carries key material. Progress lines go to stderr. On first run the provisioner mints the user's only access key into a new 0600 file and prints its path (default `~/.config/infra/agent-storage/<user>.key.json`; `--key-file PATH` to choose). It never overwrites an existing file and never prints the key. A user with an unexpected extra grant or foreign tags is foreign drift and halts even with `--force`. Re-running mints nothing while a key exists.
+
+`AGENT_WORKFLOW_NAME` is not needed for this profile.
+
+### Wire
+
+```bash
+bunx @marcusrbrown/infra agent storage \
+  --repo OWNER/REPO --manifest handoff.json \
+  --key-file ~/.config/infra/agent-storage/fro-bot-agent-storage-OWNER-REPO.key.json \
+  --write-workflow ~/src/github.com/OWNER/REPO --plan
+```
+
+Run with `--plan` first: it verifies everything (live identity, IAM user/policy/key by metadata, bucket, key file, workflow), prints the unified diff of the edits it would make, and writes nothing. Then drop `--plan`. The command edits the checkout, re-verifies it from disk, writes the four variables, sets the two secrets over stdin, and deletes the key file. Commit and push the workflow edits to the default branch afterwards; the run cannot use the secrets until they land. Omit `--write-workflow` to verify the repository's current default-branch workflow instead; a failing check then prints the diff and changes nothing. Use `--workflow PATH` when the Fro Bot workflow is not `.github/workflows/fro-bot.yaml`.
+
+The required workflow shape (the verifier reports each deviation):
+
+```yaml
+jobs:
+  fro-bot:
+    concurrency:
+      group: fro-bot-action-session-store
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: fro-bot/agent@<40-hex-sha> # vX.Y.Z
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.FRO_BOT_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.FRO_BOT_S3_SECRET_ACCESS_KEY }}
+        with:
+          s3-backup: 'true'
+          s3-bucket: ${{ vars.FRO_BOT_S3_BUCKET }}
+          aws-region: ${{ vars.FRO_BOT_S3_REGION }}
+          s3-prefix: ${{ vars.FRO_BOT_S3_PREFIX }}
+          s3-expected-bucket-owner: ${{ vars.FRO_BOT_S3_EXPECTED_BUCKET_OWNER }}
+          s3-sse-encryption: AES256
+          isolate-agent: 'true'
+```
+
+If the agent step sits behind a local composite action, the workflow step that calls it carries the same `with:` values and `env:`; the composite declares optional `s3-*` and `isolate-agent` inputs defaulting to empty or `'false'` and forwards them (`${{ inputs.* }}`). Never hard-code the S3 values or `isolate-agent` inside the composite: another workflow could call it without isolation. The credentials must not appear at job or workflow level or in any other step. An existing job `concurrency` that differs is refused, not overwritten; merge by hand.
+
+### Verify
+
+Run the workflow once with `workflow_dispatch`, then confirm session objects appear under the repository's `session_prefix` and the action lock `locks/action.json` is released. Run the Go/No-Go negative probes below that apply (a different repository's prefix is denied; session deletes are denied; the key cannot read other prefixes).
+
+### Rotate the key
+
+```bash
+bun run provision:agent -- --rotate-key        # new key file; the old key stays active
+# generate a manifest if you no longer have it, then:
+bunx @marcusrbrown/infra agent storage --repo OWNER/REPO --manifest handoff.json --key-file <new key file>
+aws iam list-access-keys --user-name <user_name>   # then delete the older key with delete-access-key
+```
+
+The provisioner refuses `--rotate-key` when the user already has two keys. Wire the new key before deleting the old one so scheduled runs never see a dead key. A lost or leaked key: delete it in IAM immediately, then `--rotate-key` and rewire.
+
+### Teardown
+
+```bash
+bunx @marcusrbrown/infra agent storage teardown --repo OWNER/REPO --manifest handoff.json --plan
+bunx @marcusrbrown/infra agent storage teardown --repo OWNER/REPO --manifest handoff.json
+```
+
+Teardown reads the profile from the manifest. It removes the four variables and two secrets, then (through a provisioner child run with `--env-file=/dev/null` and an allowlisted environment) deletes the user's access keys, both locks, the inline policy and the user. Session objects are retained unless you add `--purge-state`; the shared bucket is preserved. If GitHub is unwired but AWS teardown fails, the error says so; re-run, the operation is idempotent. Remove the `agent` workflow edits from the repository separately.
+
+---
+
+## `fro-bot-storage` rollout sequence
 
 The order is significant. GitHub auto-creates an environment without protection when a workflow first references it, so the environment must exist with its main-only deployment-branch policy before the workflow change is applied.
 
@@ -170,7 +261,7 @@ Run the Go/No-Go probes below. Do not onboard a second repository until every pr
 
 ## Handoff manifest shape
 
-The provisioner emits a JSON object with these fields:
+The `single-workflow` manifest has `profile` (`single-workflow`), `user_name`, `user_arn`, `policy_name` and optionally `access_key_fingerprint` in place of the role and provider fields (see [`apps/agent/AGENTS.md`](../../apps/agent/AGENTS.md)). The `fro-bot-storage` provisioner emits a JSON object with these fields:
 
 ```text
 owner, repo, repository_id, repository_owner_id,
@@ -292,7 +383,7 @@ If a content job received `id-token`, cross-repository or gateway access succeed
 
 ## Routine teardown
 
-The CLI teardown unwires only the five `FRO_BOT_S3_*` variables and leaves model credential configuration untouched. It then calls the provisioner teardown for the matching manifest:
+This section describes the `fro-bot-storage` profile; the `single-workflow` teardown is above. The CLI teardown unwires only the five `FRO_BOT_S3_*` variables and leaves model credential configuration untouched. It then calls the provisioner teardown for the matching manifest:
 
 ```bash
 # Preview; retains state by default
@@ -316,10 +407,13 @@ The operation is idempotent and order-tolerant. It preserves the shared S3 bucke
 
 | Command | Purpose |
 | --- | --- |
-| `bun run provision:agent` | Create or verify AWS OIDC, bucket, role, and policy; print manifest |
+| `bun run provision:agent` | `single-workflow` (default): create or verify bucket, IAM user, policy and (once) a key file; print manifest |
+| `bun run provision:agent -- --profile fro-bot-storage` | Create or verify AWS OIDC, bucket, role, and policy; print manifest |
+| `bun run provision:agent -- --rotate-key` | `single-workflow`: mint a second key into a new key file |
 | `bun run provision:agent -- --force` | Reapply managed drift after review |
 | `bunx @marcusrbrown/infra agent setup` | Configure model credentials; generalized replacement for `cliproxy setup` |
-| `bunx @marcusrbrown/infra agent storage --repo OWNER/REPO --manifest handoff.json` | Preflight, wire non-secret S3 variables, and verify workflow/environment |
-| `bunx @marcusrbrown/infra agent storage teardown --repo OWNER/REPO --manifest handoff.json` | Unwire variables and remove repo-scoped storage resources |
+| `bunx @marcusrbrown/infra agent storage --repo OWNER/REPO --manifest handoff.json --key-file KEYFILE` | `single-workflow` (default): preflight, wire four variables and two secrets, verify or edit (`--write-workflow DIR`) the workflow |
+| `bunx @marcusrbrown/infra agent storage --repo OWNER/REPO --manifest handoff.json --profile fro-bot-storage` | OIDC profile: preflight, wire five non-secret variables, verify workflow/environment |
+| `bunx @marcusrbrown/infra agent storage teardown --repo OWNER/REPO --manifest handoff.json` | Unwire variables (and secrets) and remove repo-scoped storage resources |
 
 All `agent` setup/storage commands are mutating or environment-sensitive and are CLI-only; they are excluded from the MCP allowlist.

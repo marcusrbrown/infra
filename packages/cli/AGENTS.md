@@ -14,8 +14,8 @@ Published to npm as [`@marcusrbrown/infra`](https://www.npmjs.com/package/@marcu
 | Write public status history | `src/commands/status-snapshot.ts` | `status snapshot`; registered through `registerStatus(cli)` |
 | Locate usable status history | `src/commands/status-history-locate.ts` | `status history-locate`; registered through `registerStatus(cli)` |
 | Onboard new repo | `bunx @marcusrbrown/infra agent setup` | Generalized interactive wizard or `--key --repo --harness` flags; `cliproxy setup` remains a compatibility wrapper |
-| Configure durable S3 storage | `bunx @marcusrbrown/infra agent storage` | Provision-first readback, non-secret `FRO_BOT_S3_*` variables, workflow/environment verification |
-| Teardown durable S3 storage | `bunx @marcusrbrown/infra agent storage teardown` | Unwire S3 variables and remove repo-scoped AWS resources; retain state by default |
+| Configure durable S3 storage | `bunx @marcusrbrown/infra agent storage` | `--profile single-workflow` (default): IAM-user readback, `FRO_BOT_S3_*` variables plus the two key secrets from `--key-file`, workflow verify/edit (`single-workflow.ts`, `--write-workflow DIR`); `--profile fro-bot-storage`: role readback, five variables, OIDC and Environment checks |
+| Teardown durable S3 storage | `bunx @marcusrbrown/infra agent storage teardown` | Unwire variables (and secrets) and remove repo-scoped AWS resources; profile read from the manifest; retain state by default |
 | Publish a Systematic routing profile | `bunx @marcusrbrown/infra agent plugin systematic --repo OWNER/REPO --profile NAME` | `src/commands/agent/plugin/`; publishes `FRO_BOT_SYSTEMATIC_CONFIG` from the user's `systematic.jsonc` to the named repositories; both flags are required; reports wiring via `checkSystematicWiring` in `setup-core/workflow-analyzer.ts` and checks the profile against the Systematic version each pinned `fro-bot/agent` loads (`plugin/systematic-version-check.ts`); runbook `docs/runbooks/agent-plugin-systematic.md` |
 | Monitor provider routes | `bunx @marcusrbrown/infra cliproxy monitor` | Live probes of the Anthropic and OpenCode Go routes, each with its own GitHub issue and Discord transition alerts; CLI-only |
 | Touch ID helper | `native/touchid-helper/main.swift`, `src/lib/auth/helper.ts` | Swift source shipped beside `dist/`; the wrapper builds it on first use and maps exit codes to a discriminated union |
@@ -57,13 +57,14 @@ src/commands/
 ├── agent/
 │   ├── index.ts      → registerAgentCommands(cli)
 │   ├── setup.ts      → registerAgentSetup(cli) (generalized model-credential setup)
-│   ├── storage.ts    → registerAgentStorageCommand(cli) (S3 variable wiring + teardown)
+│   ├── storage.ts    → registerAgentStorageCommand(cli) (S3 variable/secret wiring + teardown, both profiles)
 │   ├── plugin/       → registerAgentPluginCommands(cli)
 │   │   ├── index.ts           → barrel for the plugin group
 │   │   ├── systematic.ts      → registerAgentPluginSystematic(cli) (profile sync + wiring report)
 │   │   ├── systematic-profile.ts → profile payload build and validation
 │   │   └── systematic-version-check.ts → per-repository check against the Systematic the pinned agent loads
-│   ├── workflow-verify.ts → effective workflow/environment contract verifier
+│   ├── single-workflow.ts → single-workflow profile: workflow/composite verifier, in-place YAML editor, unified diff
+│   ├── workflow-verify.ts → effective workflow/environment contract verifier (fro-bot-storage profile)
 │   └── setup-core/   → shared setup implementation used by agent and cliproxy
 ├── auth/
 │   ├── index.ts      → registerAuthCommands(cli)
@@ -225,11 +226,13 @@ GitHub's secrets API is write-only, so the CLI cannot verify `--key` matches the
 
 `agent setup` is the generalized `fro-bot/agent` configuration command. It owns the model-credential setup previously exposed as `cliproxy setup`; the legacy command remains a compatibility wrapper. S3 durable storage is explicit and separate:
 
-- `agent storage --repo OWNER/REPO --manifest FILE` performs fail-closed repository/resource/OIDC prechecks, writes only the five non-secret `FRO_BOT_S3_*` repository variables, and verifies the workflow/environment storage contract.
-- `agent storage teardown --repo OWNER/REPO --manifest FILE` removes those five variables and the repository-scoped AWS resources. It retains session state by default; `--purge-state` is explicit, and `--plan` previews the operation.
-- The storage command shells out to the local `aws` CLI for provision-first resource readback. It never accepts or writes static AWS credentials.
+- `agent storage --repo OWNER/REPO --manifest FILE [--profile single-workflow|fro-bot-storage]` performs fail-closed repository/resource prechecks and verifies the workflow storage contract. `--profile` defaults to `single-workflow`; a manifest for the other profile is refused (a manifest with no `profile` is the OIDC one and needs `--profile fro-bot-storage`).
+  - `single-workflow` also requires `--key-file PATH` (the 0600 file the provisioner wrote). It checks the IAM user and key by metadata, then the workflow (`--workflow PATH`, default `.github/workflows/fro-bot.yaml`, through a local composite if needed), and only then writes four variables (no `FRO_BOT_S3_ROLE_TO_ASSUME`) and the two secrets `FRO_BOT_S3_ACCESS_KEY_ID` / `FRO_BOT_S3_SECRET_ACCESS_KEY` over `gh secret set` stdin, then deletes the key file. `--write-workflow DIR` edits a local checkout in place (comments preserved; refuses to overwrite a different `concurrency` or AWS env) and re-verifies it; without it a failing check prints the unified diff. `isolate-agent: 'true'` is required.
+  - `fro-bot-storage` writes the five non-secret variables after the OIDC subject and Environment checks; its workflow check stays diff-only.
+- `agent storage teardown --repo OWNER/REPO --manifest FILE` unwires the profile's variables (and, for `single-workflow`, the two secrets) and then runs the repository-scoped AWS teardown through a hermetic provisioner spawn (`--env-file=/dev/null`, allowlisted environment). It retains session state by default; `--purge-state` is explicit, and `--plan` previews the operation. A failure after the GitHub side is removed is reported as such and is safe to re-run.
+- The storage command shells out to the local `aws` CLI for provision-first resource readback. It never accepts credentials as options; the only credential it handles is the key file, whose bytes it pipes to `gh secret set` over stdin and never prints.
 
-The workflow verifier is diff-only: it does not edit a consumer's `.github/workflows/fro-bot.yaml`. Storage remains limited to the `fro-bot-storage` environment (exact main-only deployment-branch policy, no required reviewer) on schedule or main-branch dispatch runs; content jobs must not receive `id-token: write`.
+Storage for `fro-bot-storage` remains limited to the `fro-bot-storage` environment (exact main-only deployment-branch policy, no required reviewer) on schedule or main-branch dispatch runs; content jobs must not receive `id-token: write`. The `single-workflow` profile has no Environment or OIDC permission; its safety rests on `isolate-agent: 'true'` plus the keys living only in the env of the step that runs the agent (decision record in `apps/agent/AGENTS.md`).
 
 `cliproxy setup` drives its ack-key-reuse and collision gates off a pre-write list of the repo's existing GitHub secret/variable names. Two limitations follow from how GitHub exposes that data:
 

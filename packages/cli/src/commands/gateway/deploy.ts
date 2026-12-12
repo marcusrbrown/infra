@@ -4,6 +4,7 @@ import {z} from 'zod'
 
 import {getAppLocalDeployCommand, type LocalDeployCommand} from '../../lib/local-deploy'
 import {runLocalDeploy, type LocalDeployPlan} from '../../lib/local-deploy-run'
+import {assertLocalOnlyFlags} from '../../lib/local-only-flags'
 
 const REPO = 'marcusrbrown/infra'
 const WORKFLOW_NAME = 'Deploy Gateway'
@@ -171,6 +172,10 @@ export function registerGatewayDeploy(cli: CliInstance): void {
     .example('# Run local deploy over a store certificate (infra login first; one Touch ID)')
     .example('infra gateway deploy --local')
     .action(async options => {
+      assertLocalOnlyFlags(options.local, [
+        {flag: '--gateway-image-digest', given: options.gatewayImageDigest !== undefined},
+        {flag: '--workspace-image-digest', given: options.workspaceImageDigest !== undefined},
+      ])
       if (options.local) {
         const {argv: command, cwd} = getGatewayLocalDeployCommand({forceRecreate: options.forceRecreate})
 

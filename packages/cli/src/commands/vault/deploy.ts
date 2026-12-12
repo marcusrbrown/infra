@@ -7,6 +7,7 @@ import {join} from 'node:path'
 import {z} from 'zod'
 import {getScriptLocalDeployArgv} from '../../lib/local-deploy'
 import {runLocalDeploy} from '../../lib/local-deploy-run'
+import {assertLocalOnlyFlags} from '../../lib/local-only-flags'
 import {findRepoRoot} from '../../lib/repo-root'
 import {loadInputManifest} from '../../lib/vault/input-manifest'
 import {
@@ -156,6 +157,10 @@ export function validateRemotePreconditions(which: DeployDeps['which']): void {
 
 /** Remote (default): dispatch the workflow. Local: run the deploy script with the operator's own SSH context. */
 export async function vaultDeployAction(options: DeployOptions, deps: DeployDeps): Promise<void> {
+  assertLocalOnlyFlags(options.local, [
+    {flag: '--kit-file', given: options.kitFile !== undefined},
+    {flag: '--kit-prompt', given: options.kitPrompt === true},
+  ])
   if (options.local) {
     const deployScriptPath = resolveLocalDeployScriptPath(deps.repoRoot())
     if (!deps.exists(deployScriptPath)) {

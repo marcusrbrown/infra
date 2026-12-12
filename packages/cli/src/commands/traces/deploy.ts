@@ -9,6 +9,7 @@ import {inputsForCommand} from '@marcusrbrown/infra-shared/vault/input-manifest'
 import {z} from 'zod'
 import {getScriptLocalDeployArgv} from '../../lib/local-deploy'
 import {runLocalDeploy, type DeploySource} from '../../lib/local-deploy-run'
+import {assertLocalOnlyFlags} from '../../lib/local-only-flags'
 import {findRepoRoot} from '../../lib/repo-root'
 import {loadInputManifest} from '../../lib/vault/input-manifest'
 
@@ -166,6 +167,7 @@ export function validateRemotePreconditions(which: DeployDeps['which']): void {
 
 /** Remote (default): dispatch the workflow. Local: run the deploy script with the operator's own SSH context. */
 export async function tracesDeployAction(options: DeployOptions, deps: DeployDeps): Promise<void> {
+  assertLocalOnlyFlags(options.local, [{flag: '--collector-image', given: options.collectorImage !== undefined}])
   if (options.local) {
     const deployScriptPath = resolveLocalDeployScriptPath(deps.repoRoot())
     if (!deps.exists(deployScriptPath)) {

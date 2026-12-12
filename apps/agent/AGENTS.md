@@ -27,6 +27,49 @@ It does not deploy an application or publish a package. The provisioner never wr
 - The bucket is separate from the gateway bucket. Each repository receives its own role and prefix-scoped policy; the session prefix has an explicit delete deny and each coordination lock (`locks/action.json` for the Action, `locks/repo.json` for the gateway's shared checkout) is a separate exact object ARN.
 - **`fro-bot-storage` only:** content-triggered jobs must not reach the storage job. Only the `fro-bot-storage` environment on scheduled or main-branch dispatched runs may receive `id-token: write`. That environment requires the exact main-only deployment-branch policy and deliberately has no required reviewer, because the scheduled daily run must run unattended; the boundary is main-only deployment plus the environment-pinned OIDC trust.
 
+### Provisioner IAM policy
+
+The `AGENT_AWS_*` identity is the IAM user `infra-agent-provisioner`. The policy below is the minimum `server/provision.ts` calls; keep it in step with the `*Command` imports.
+
+- **Role, OIDC provider (both profiles):** `iam:CreateRole`, `iam:GetRole`, `iam:ListRoles`, `iam:UpdateRole`, `iam:UpdateAssumeRolePolicy`, `iam:TagRole`, `iam:PutRolePolicy`, `iam:GetRolePolicy`, `iam:DeleteRolePolicy`, `iam:DeleteRole`, `iam:CreateOpenIDConnectProvider`, `iam:GetOpenIDConnectProvider`, `iam:ListOpenIDConnectProviders`, `iam:AddClientIDToOpenIDConnectProvider`.
+- **S3 bucket and objects (both profiles):** `s3:CreateBucket`, `s3:ListBucket` (also covers `HeadBucket`), `s3:GetBucketPublicAccessBlock`, `s3:PutBucketPublicAccessBlock`, `s3:GetBucketVersioning`, `s3:PutBucketVersioning`, `s3:GetEncryptionConfiguration`, `s3:PutEncryptionConfiguration`, `s3:GetBucketPolicy`, `s3:PutBucketPolicy`, `s3:GetLifecycleConfiguration`, `s3:PutLifecycleConfiguration`, `s3:ListBucketVersions`, `s3:ListBucketMultipartUploads`, `s3:DeleteObject`, `s3:DeleteObjectVersion`.
+- **IAM users and access keys (`single-workflow` only):** needed in addition to the above. Without them the first `single-workflow` run fails with `not authorized to perform: iam:GetUser`. Attach as an inline policy, replacing `<account-id>`:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AgentStorageUsers",
+      "Effect": "Allow",
+      "Action": [
+        "iam:GetUser",
+        "iam:CreateUser",
+        "iam:DeleteUser",
+        "iam:TagUser",
+        "iam:ListUserTags",
+        "iam:GetUserPolicy",
+        "iam:PutUserPolicy",
+        "iam:DeleteUserPolicy",
+        "iam:ListUserPolicies",
+        "iam:ListAttachedUserPolicies",
+        "iam:ListGroupsForUser",
+        "iam:ListAccessKeys",
+        "iam:CreateAccessKey",
+        "iam:DeleteAccessKey"
+      ],
+      "Resource": "arn:aws:iam::<account-id>:user/fro-bot-agent-storage-*"
+    },
+    {
+      "Sid": "AgentStorageUserAudit",
+      "Effect": "Allow",
+      "Action": "iam:ListUsers",
+      "Resource": "*"
+    }
+  ]
+}
+```
+
 ## PROVISIONER INPUTS
 
 Run the provisioner from the repository root so Bun loads the root `.env`. The following values are operator-local and must never be copied into a GitHub Environment or committed:

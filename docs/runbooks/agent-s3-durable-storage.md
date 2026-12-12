@@ -75,14 +75,24 @@ The manifest (stdout) has `"profile": "single-workflow"`, `user_name`, `user_arn
 
 ### Wire
 
+Wiring is two separate steps, in this order, so the secrets never exist before the workflow that can safely use them:
+
 ```bash
+# 1. Local only: edit the workflow in a checkout. Touches no GitHub or AWS state.
+bunx @marcusrbrown/infra agent storage --repo OWNER/REPO --write-workflow ~/src/github.com/OWNER/REPO --plan
+bunx @marcusrbrown/infra agent storage --repo OWNER/REPO --write-workflow ~/src/github.com/OWNER/REPO
+#    Review the diff, commit, and merge it to the default branch.
+
+# 2. After the workflow is on the default branch: verify it there, then write variables and secrets.
 bunx @marcusrbrown/infra agent storage \
   --repo OWNER/REPO --manifest handoff.json \
-  --key-file ~/.config/infra/agent-storage/fro-bot-agent-storage-OWNER-REPO.key.json \
-  --write-workflow ~/src/github.com/OWNER/REPO --plan
+  --key-file ~/.config/infra/agent-storage/fro-bot-agent-storage-OWNER-REPO.key.json --plan
+bunx @marcusrbrown/infra agent storage \
+  --repo OWNER/REPO --manifest handoff.json \
+  --key-file ~/.config/infra/agent-storage/fro-bot-agent-storage-OWNER-REPO.key.json
 ```
 
-Run with `--plan` first: it verifies everything (live identity, IAM user/policy/key by metadata, bucket, key file, workflow), prints the unified diff of the edits it would make, and writes nothing. Then drop `--plan`. The command edits the checkout, re-verifies it from disk, writes the four variables, sets the two secrets over stdin, and deletes the key file. Commit and push the workflow edits to the default branch afterwards; the run cannot use the secrets until they land. Omit `--write-workflow` to verify the repository's current default-branch workflow instead; a failing check then prints the diff and changes nothing. Use `--workflow PATH` when the Fro Bot workflow is not `.github/workflows/fro-bot.yaml`.
+`--write-workflow DIR` only edits and re-verifies local files, prints what to commit, and exits; it reads no manifest and writes nothing to GitHub or AWS. The wiring run fetches the workflow (and any local composite) from the repository's default branch through `gh api` and refuses, writing no variable or secret, when it lacks the shape below. A local checkout that already has the shape does not help: only what is on the default branch counts. Both modes resolve the pinned `fro-bot/agent` commit to its release tags and require a `vX.Y.Z` tag at or above `v0.164.1` (the revision whose sandbox isolation was audited). Then the wiring run writes the four variables, sets the two secrets over stdin, and deletes the key file. If the key file cannot be deleted the command exits nonzero saying both secrets are set and the file must be deleted by hand; do not re-run it. Use `--workflow PATH` when the Fro Bot workflow is not `.github/workflows/fro-bot.yaml`.
 
 The required workflow shape (the verifier reports each deviation):
 
@@ -99,16 +109,37 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.FRO_BOT_S3_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.FRO_BOT_S3_SECRET_ACCESS_KEY }}
         with:
+          isolate-agent: 'true'
           s3-backup: 'true'
           s3-bucket: ${{ vars.FRO_BOT_S3_BUCKET }}
           aws-region: ${{ vars.FRO_BOT_S3_REGION }}
           s3-prefix: ${{ vars.FRO_BOT_S3_PREFIX }}
           s3-expected-bucket-owner: ${{ vars.FRO_BOT_S3_EXPECTED_BUCKET_OWNER }}
           s3-sse-encryption: AES256
-          isolate-agent: 'true'
 ```
 
-If the agent step sits behind a local composite action, the workflow step that calls it carries the same `with:` values and `env:`; the composite declares optional `s3-*` and `isolate-agent` inputs defaulting to empty or `'false'` and forwards them (`${{ inputs.* }}`). Never hard-code the S3 values or `isolate-agent` inside the composite: another workflow could call it without isolation. The credentials must not appear at job or workflow level or in any other step. An existing job `concurrency` that differs is refused, not overwritten; merge by hand.
+If the agent step sits behind a local composite action, the keys travel as composite inputs so no other step in the composite can read them:
+
+```yaml
+# workflow: the calling step
+- uses: ./.github/actions/fro-bot
+  with:
+    s3-backup: 'true' # plus the five other s3-* / aws-region inputs, as above
+    s3-access-key-id: ${{ secrets.FRO_BOT_S3_ACCESS_KEY_ID }}
+    s3-secret-access-key: ${{ secrets.FRO_BOT_S3_SECRET_ACCESS_KEY }}
+
+# composite action.yml: optional inputs (default '' / 'false'); only the agent step sets env
+- uses: fro-bot/agent@<40-hex-sha> # vX.Y.Z
+  env:
+    AWS_ACCESS_KEY_ID: ${{ inputs.s3-access-key-id }}
+    AWS_SECRET_ACCESS_KEY: ${{ inputs.s3-secret-access-key }}
+  with:
+    isolate-agent: 'true' # literal in the composite; never forwarded from a caller
+    s3-backup: ${{ inputs.s3-backup }}
+    # ...the other s3-* inputs forwarded the same way
+```
+
+The S3 values and key inputs must only be forwarded in the composite (empty or `'false'` defaults, never the real value), so another workflow that calls it is not forced onto S3. `isolate-agent` is the literal `'true'` on the agent step and is never an input: the editor refuses, rather than adds or rewrites it. The verifier refuses `AWS_*` env on the outer composite step, at job or workflow level, and on any other step. An existing job `concurrency` that differs is refused, not overwritten; merge by hand. If an edit is planned and a file changes before it is written, nothing is written; regenerate the plan.
 
 ### Verify
 
@@ -116,14 +147,23 @@ Run the workflow once with `workflow_dispatch`, then confirm session objects app
 
 ### Rotate the key
 
+The two secrets are written one after the other, so a Fro Bot run that starts between the writes sees a mismatched pair and fails to authenticate. Before rotating, confirm no run is in progress or queued, and keep the repository quiet until the second write finishes:
+
 ```bash
-bun run provision:agent -- --rotate-key        # new key file; the old key stays active
-# generate a manifest if you no longer have it, then:
-bunx @marcusrbrown/infra agent storage --repo OWNER/REPO --manifest handoff.json --key-file <new key file>
-aws iam list-access-keys --user-name <user_name>   # then delete the older key with delete-access-key
+gh run list --repo OWNER/REPO --workflow fro-bot.yaml --status in_progress
+gh run list --repo OWNER/REPO --workflow fro-bot.yaml --status queued
 ```
 
-The provisioner refuses `--rotate-key` when the user already has two keys. Wire the new key before deleting the old one so scheduled runs never see a dead key. A lost or leaked key: delete it in IAM immediately, then `--rotate-key` and rewire.
+```bash
+# 1. New key file and a NEW manifest (the old manifest carries the old key's fingerprint)
+bun run provision:agent -- --rotate-key > handoff-rotated.json   # old key stays active until you delete it
+# 2. Wire the new key with the new manifest
+bunx @marcusrbrown/infra agent storage --repo OWNER/REPO --manifest handoff-rotated.json --key-file <new key file>
+# 3. After the run that uses the new key succeeds, delete the older key
+aws iam list-access-keys --user-name <user_name>   # then delete-access-key for the older entry
+```
+
+Redirect the provisioner's stdout to a new file in step 1; reusing the previous `handoff.json` fails the fingerprint check. If the second secret write fails the CLI says the repository now holds a mismatched pair, names which secret was updated, and prints the exact retry command; the key file is kept, so run that command. The provisioner refuses `--rotate-key` when the user already has two keys. A lost or leaked key: delete it in IAM immediately, then `--rotate-key` and rewire.
 
 ### Teardown
 
@@ -132,7 +172,7 @@ bunx @marcusrbrown/infra agent storage teardown --repo OWNER/REPO --manifest han
 bunx @marcusrbrown/infra agent storage teardown --repo OWNER/REPO --manifest handoff.json
 ```
 
-Teardown reads the profile from the manifest. It removes the four variables and two secrets, then (through a provisioner child run with `--env-file=/dev/null` and an allowlisted environment) deletes the user's access keys, both locks, the inline policy and the user. Session objects are retained unless you add `--purge-state`; the shared bucket is preserved. If GitHub is unwired but AWS teardown fails, the error says so; re-run, the operation is idempotent. Remove the `agent` workflow edits from the repository separately.
+Teardown reads the profile from the manifest. It removes the four variables and two secrets, then (through a provisioner child run with `--env-file=/dev/null` and an allowlisted environment) deletes the user's access keys, both locks, the inline policy and the user. Session objects are retained unless you add `--purge-state`; the shared bucket is preserved. If GitHub is unwired but AWS teardown fails, or a requested purge or a lock deletion could not finish, the provisioner completes the scoped IAM cleanup and exits nonzero naming what remains, and the CLI reports the teardown incomplete (nonzero); re-run, the operation is idempotent. `--plan` lists each GitHub variable and secret it would delete. Remove the `agent` workflow edits from the repository separately.
 
 ---
 

@@ -682,6 +682,57 @@ describe('parsePrivacyDocs on the Muse Ember 1.1 Free footnote', () => {
   })
 })
 
+describe('parsePrivacyDocs on the DeepSeek V4.1 Flash Fast usage notice', () => {
+  const FLASH_ROW = String.raw`| DeepSeek V4.1 Flash        | 0 days\*       |`
+  const FAST_ROW = '| DeepSeek V4.1 Flash Fast   | 0 days         |'
+  const TEMPORARY = 'This fast version is temporary and only available for a limited time.'
+  const ARGON_NOTICE = '**Gemini 4 Argon:** The 50% discount applies through November 30, 2026.'
+  const notice = (text: string): string =>
+    mutate(FLASH_ROW, `${FLASH_ROW}\n${FAST_ROW}`).replace(ARGON_NOTICE, () => `${text}\n\n${ARGON_NOTICE}`)
+
+  test('the real paragraph parses and leaves the row and its neighbours unchanged', () => {
+    const rows = rowsByName(notice(`**DeepSeek V4.1 Flash Fast:** ${TEMPORARY}`))
+    expect(rows.get('DeepSeek V4.1 Flash Fast')).toEqual({name: 'DeepSeek V4.1 Flash Fast', retentionDays: 0, ...plain})
+    expect(rows.get('DeepSeek V4.1 Flash')?.availabilityLimited).toBe(false)
+    expect(rows.get('Gemini 4 Argon')?.availabilityLimited).toBe(false)
+  })
+
+  test('the sentence parses without a label, and names no model', () => {
+    const limited = (source: string): string[] =>
+      parsePrivacyDocs(source)
+        .filter(row => row.availabilityLimited)
+        .map(row => row.name)
+    expect(limited(notice(TEMPORARY))).toEqual(limited(notice(`**DeepSeek V4.1 Flash Fast:** ${TEMPORARY}`)))
+    expect(limited(notice(TEMPORARY))).not.toContain('DeepSeek V4.1 Flash Fast')
+  })
+
+  test('it does not stop a region limit stated beside it from applying', () => {
+    const rows = rowsByName(notice(`**DeepSeek V4.1 Flash Fast:** ${TEMPORARY} Not available in Angola.`))
+    expect(rows.get('DeepSeek V4.1 Flash Fast')?.availabilityLimited).toBe(true)
+    expect(rows.get('DeepSeek V4.1 Flash')?.availabilityLimited).toBe(false)
+  })
+
+  test.each([
+    ['a different restriction', 'This fast version is only available in the US.'],
+    ['a region added', 'This fast version is temporary and only available for a limited time in Europe.'],
+    ['a clause added', `${TEMPORARY.slice(0, -1)} and trains on your data.`],
+    ['no closing period', TEMPORARY.slice(0, -1)],
+    ['reworded', 'This fast version is temporary and only available for a short time.'],
+    ['a prefix without a label', `Everything is restricted. ${TEMPORARY.slice(0, -1)} here.`],
+    ['text before the sentence on one line', `Mystery: ${TEMPORARY}`],
+  ])('a near miss (%s) still throws', (_label, sentence) => {
+    expect(() => parsePrivacyDocs(notice(`**DeepSeek V4.1 Flash Fast:** ${sentence}`))).toThrow(
+      /unrecognised availability sentence/,
+    )
+  })
+
+  test('a label that holds an availability word is not accepted', () => {
+    expect(() => parsePrivacyDocs(notice(`**Only available in the US:** ${TEMPORARY}`))).toThrow(
+      /unrecognised availability sentence/,
+    )
+  })
+})
+
 describe('parsePrivacyDocs resolves labels by exact name or a reviewed mapping', () => {
   const HY4_ROW = '| Hy4                        | 0 days         |'
   const withoutHy4 = (): string => mutate(`${HY4_ROW}\n`, '')

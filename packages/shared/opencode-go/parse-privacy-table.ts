@@ -490,6 +490,13 @@ const AVAILABILITY_WORDS =
   /\b(?:not available|unavailable|available only|only available|availability|regions?|countr(?:y|ies)|restricted|limited to|blocked|refused|geograph\w*|territor(?:y|ies))\b/i
 /** The one recognised form. A single character-class run, so the long place list cannot backtrack. */
 const NOT_AVAILABLE_SENTENCE = /^Not available in ([A-Za-z ,()]+)\.$/
+/**
+ * The one time-limit notice the page prints for a temporary model (DeepSeek V4.1 Flash Fast). It says how long the
+ * model is offered, not where, so it is informational: it changes no field. Exact text, never a pattern.
+ */
+const TEMPORARY_AVAILABILITY_SENTENCE = 'This fast version is temporary and only available for a limited time.'
+/** The only thing allowed in front of it: a bold label such as `**DeepSeek V4.1 Flash Fast:** `. */
+const NOTICE_LABEL = /^\*\*([^*]+):\*\*\s+$/
 const PLACE_WORDS: ReadonlySet<string> = new Set(['the', 'of', 'and', 'or', 'including', 'regions'])
 /** A place list is proper nouns and a few connectives, so no clause (such as a training statement) can ride in it. */
 const isPlaceList = (list: string): boolean =>
@@ -505,11 +512,25 @@ const isPlaceList = (list: string): boolean =>
  * parsed; names are read separately. The licensor form (`AVAILABILITY_SENTENCE`) is the whole sentence, exact.
  */
 function isRecognisedAvailability(sentence: string): boolean {
+  if (isTemporaryNotice(sentence)) return true
   if (AVAILABILITY_SENTENCE.test(sentence)) return true
   const at = sentence.indexOf('Not available in ')
   if (at === -1 || AVAILABILITY_WORDS.test(sentence.slice(0, at))) return false
   const places = NOT_AVAILABLE_SENTENCE.exec(sentence.slice(at))?.[1]
   return places !== undefined && isPlaceList(places)
+}
+
+/**
+ * True when the sentence is `TEMPORARY_AVAILABILITY_SENTENCE`, exactly, with at most a bold label in front of it. The
+ * label must hold no availability word, so `**Only available in the US:** ...` is not recognised. It is informational:
+ * the caller leaves it out of the sentences that limit a model.
+ */
+function isTemporaryNotice(sentence: string): boolean {
+  if (!sentence.endsWith(TEMPORARY_AVAILABILITY_SENTENCE)) return false
+  const prefix = sentence.slice(0, -TEMPORARY_AVAILABILITY_SENTENCE.length)
+  if (prefix === '') return true
+  const label = NOTICE_LABEL.exec(prefix)?.[1]
+  return label !== undefined && !AVAILABILITY_WORDS.test(label)
 }
 
 /**
@@ -617,7 +638,8 @@ function applyUsageNotices(lines: readonly string[], accumulators: ReadonlyMap<s
         throw new PrivacyTableError(`usage notice: unrecognised availability sentence ${quoted(sentence)}`)
       }
     }
-    const [first] = sentences
+    // The temporary-model notice is informational: it limits no model, so it is not attributed to one.
+    const first = sentences.find(sentence => !isTemporaryNotice(sentence))
     if (first === undefined) continue
 
     index ??= nameIndex(accumulators)

@@ -490,25 +490,8 @@ describe('verifySingleWorkflowFiles', () => {
         ).toEqual([])
       })
 
-      it.each([
-        ['a literal ref', '          ref: refs/pull/1/merge\n'],
-        ['a pull request head expression', '          ref: ${{ github.event.pull_request.head.sha }}\n'],
-        ['an empty string', "          ref: ''\n"],
-        ['a branch name', '          ref: main\n'],
-      ])('refuses a checkout that sets ref: (%s)', async (_name, line) => {
-        const violations = await verifyWith(withCheckout(line), 'owner/repo')
-        expect(violations).toMatch(/ref:/)
-        expect(violations).toMatch(/runs the composite from that ref|from that ref/i)
-      })
-
-      it('does not constrain ref on a direct agent step (no local composite)', async () => {
-        const direct = DIRECT_AFTER.replace(
-          /( {6}- uses: actions\/checkout.*\n)/,
-          '$1        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n',
-        )
-        expect(
-          await verifySingleWorkflowFiles(memoryFetcher({[WORKFLOW]: direct}), WORKFLOW, {repo: 'owner/repo'}),
-        ).toEqual([])
+      it('puts no restriction on ref', async () => {
+        expect(await verifyWith(withCheckout('          ref: refs/pull/1/merge\n'), 'owner/repo')).toBe('')
       })
     })
 

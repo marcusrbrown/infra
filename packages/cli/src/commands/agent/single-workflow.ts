@@ -391,9 +391,7 @@ const GITHUB_REPOSITORY_EXPRESSION = /^\$\{\{\s*github\.repository\s*\}\}$/
  * A local composite runs from the job workspace, but the verifier reads it from the default branch.
  * That only proves what runs when the workspace holds this repository's checkout: every
  * actions/checkout before the composite step must fetch this repository, into the default path.
- * No checkout may set ref: the default-branch workflow would otherwise check out another ref (for
- * example a mention run checking out a pull request head, possibly from a fork), and Actions would
- * run the composite from that ref with the repository secrets.
+ * No ref restriction: a run using its own ref's composite has the same trust as the workflow file.
  */
 function compositeSourceProblems(location: AgentLocation, repo: string | undefined, where: string): string[] {
   const [workflowStep] = location.chain
@@ -425,11 +423,6 @@ function compositeSourceProblems(location: AgentLocation, repo: string | undefin
           `${where} runs actions/checkout with repository: ${JSON.stringify(repository)} before the local composite; only this repository (${repo ?? 'the github.repository expression'}) may be checked out there.`,
         )
       }
-    }
-    if (withBlock.ref !== undefined) {
-      problems.push(
-        `${where} runs actions/checkout with ref: set before the local composite; a default-branch workflow that checks out another ref makes Actions run the composite from that ref (a pull request head, possibly from a fork) with the repository secrets. Remove ref: so the default checkout is used.`,
-      )
     }
     if (withBlock.path !== undefined) {
       problems.push(

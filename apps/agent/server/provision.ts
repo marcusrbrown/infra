@@ -1,19 +1,38 @@
 #!/usr/bin/env bun
 
+import {createHash} from 'node:crypto'
+import {mkdir, open, rm, type FileHandle} from 'node:fs/promises'
+import {homedir} from 'node:os'
+import {dirname, join} from 'node:path'
 import {
   AddClientIDToOpenIDConnectProviderCommand,
+  CreateAccessKeyCommand,
   CreateOpenIDConnectProviderCommand,
   CreateRoleCommand,
+  CreateUserCommand,
+  DeleteAccessKeyCommand,
   DeleteRoleCommand,
   DeleteRolePolicyCommand,
+  DeleteUserCommand,
+  DeleteUserPolicyCommand,
   GetOpenIDConnectProviderCommand,
   GetRoleCommand,
   GetRolePolicyCommand,
+  GetUserCommand,
+  GetUserPolicyCommand,
   IAMClient,
+  ListAccessKeysCommand,
+  ListAttachedUserPoliciesCommand,
+  ListGroupsForUserCommand,
   ListOpenIDConnectProvidersCommand,
   ListRolesCommand,
+  ListUserPoliciesCommand,
+  ListUsersCommand,
+  ListUserTagsCommand,
   PutRolePolicyCommand,
+  PutUserPolicyCommand,
   TagRoleCommand,
+  TagUserCommand,
   UpdateAssumeRolePolicyCommand,
   UpdateRoleCommand,
 } from '@aws-sdk/client-iam'
@@ -1877,7 +1896,7 @@ async function planProvisioning(options: {
 // Per-repository teardown
 // ---------------------------------------------------------------------------
 
-function teardownLog(options: AgentTeardownDeps, message: string): void {
+function teardownLog(options: {log?: (message: string) => void}, message: string): void {
   ;(options.log ?? (line => console.log(line)))(message)
 }
 
@@ -2023,7 +2042,7 @@ async function verifyTeardownSharedResources(
 
 async function deleteTeardownState(
   s3Client: S3ClientLike,
-  manifest: AgentHandoffManifest,
+  manifest: Pick<AgentHandoffManifest, 'bucket' | 'expected_bucket_owner'>,
   lockKeys: readonly string[],
   sessionPrefix: string,
   purgeState: boolean,
@@ -2406,13 +2425,17 @@ function readBucketConfigFromEnv(env: Partial<Record<string, string | undefined>
   }
 }
 
-function readRepositoryConfigFromEnv(env: Partial<Record<string, string | undefined>>): AgentRepositoryConfig {
+function readRepositoryConfigFromEnv(
+  env: Partial<Record<string, string | undefined>>,
+  options: {requireWorkflow?: boolean} = {},
+): AgentRepositoryConfig {
   const values = {
     owner: env[AGENT_REPOSITORY_OWNER]?.trim(),
     repo: env[AGENT_REPOSITORY_NAME]?.trim(),
     repositoryId: env[AGENT_REPOSITORY_ID]?.trim(),
     repositoryOwnerId: env[AGENT_REPOSITORY_OWNER_ID]?.trim(),
-    workflow: env[AGENT_WORKFLOW_NAME]?.trim(),
+    // The workflow name is an OIDC trust tripwire; the single-workflow profile has no trust policy.
+    workflow: env[AGENT_WORKFLOW_NAME]?.trim() || (options.requireWorkflow === false ? 'single-workflow' : undefined),
   }
   const missing = Object.entries(values)
     .filter(([, value]) => !value)
@@ -2531,26 +2554,1049 @@ export async function performProvisioning(deps: ProvisionDeps = {}): Promise<Age
   return manifest
 }
 
+// ---------------------------------------------------------------------------
+// single-workflow profile: per-repo IAM user with one static access key
+//
+// Decision record: docs/runbooks/agent-s3-durable-storage.md. Every consumer
+// repository runs fro-bot/agent with `isolate-agent: true`, so the agent's bash
+// cannot read the step environment that carries these keys. The inline policy is
+// the same identity policy the OIDC role gets; no trust policy or OIDC provider
+// is involved.
+// ---------------------------------------------------------------------------
+
+export type AgentStorageProfile = 'single-workflow' | 'fro-bot-storage'
+export const AGENT_STORAGE_PROFILES = ['single-workflow', 'fro-bot-storage'] as const
+/** The profile `main` provisions when `--profile` is absent. `performProvisioning` stays OIDC-only. */
+export const AGENT_DEFAULT_STORAGE_PROFILE: AgentStorageProfile = 'single-workflow'
+/** IAM allows at most two access keys per user. */
+const IAM_MAX_ACCESS_KEYS = 2
+
+export function parseAgentStorageProfile(value: string | undefined): AgentStorageProfile {
+  if (value === undefined) return AGENT_DEFAULT_STORAGE_PROFILE
+  const profile = AGENT_STORAGE_PROFILES.find(candidate => candidate === value)
+  if (profile === undefined) {
+    throw new Error(`Unknown profile '${value}'. Supported: ${AGENT_STORAGE_PROFILES.join(', ')}`)
+  }
+  return profile
+}
+
+/** Handoff manifest for the single-workflow profile. Never carries key material. */
+export interface AgentSingleWorkflowManifest {
+  profile: 'single-workflow'
+  owner: string
+  repo: string
+  repository_id: string
+  repository_owner_id: string
+  bucket: string
+  bucket_region: string
+  expected_bucket_owner: string
+  s3_prefix: string
+  session_prefix: string
+  lock_key: string
+  user_name: string
+  user_arn: string
+  policy_name: string
+  /** Non-secret identifier of the key minted by this run; absent when no key was minted. */
+  access_key_fingerprint?: string
+  action_ref_verified: true
+  key_layout_version: string
+}
+
+export interface AgentUserProvisionOptions {
+  force?: boolean
+  log?: (message: string) => void
+  redactionSecrets?: RedactionSecret[]
+}
+
+export interface AgentUserProvisionResult {
+  classification: 'current' | 'absent' | 'managed-drift'
+  changed: boolean
+  userName: string
+  userArn: string
+}
+
+export interface AgentAccessKeyOptions {
+  userName: string
+  /** Destination for the new key: created exclusively with mode 0600. */
+  keyFile: string
+  /** Mint a new key even when the user already has one. */
+  rotate?: boolean
+  plan?: boolean
+  log?: (message: string) => void
+  redactionSecrets?: RedactionSecret[]
+}
+
+export interface AgentAccessKeyResult {
+  minted: boolean
+  existingKeys: number
+  keyFile?: string
+  fingerprint?: string
+}
+
+export interface SingleWorkflowProvisionDeps {
+  client?: IAMClientLike
+  s3Client?: S3ClientLike
+  bucket?: AgentBucketConfig
+  repository?: AgentRepositoryConfig
+  force?: boolean
+  plan?: boolean
+  rotateKey?: boolean
+  /** Where a newly minted key is written; defaults to a per-user path under ~/.config/infra. */
+  keyFile?: string
+  env?: Partial<Record<string, string | undefined>>
+  /** Receives the manifest line (stdout in production). */
+  printLine?: (line: string) => void
+  /** Receives human progress lines (stderr in production). */
+  log?: (message: string) => void
+  redactionSecrets?: RedactionSecret[]
+}
+
+export interface SingleWorkflowTeardownDeps {
+  manifest: unknown
+  repository: AgentRepositoryConfig
+  client?: IAMClientLike
+  s3Client?: S3ClientLike
+  purgeState?: boolean
+  plan?: boolean
+  env?: Partial<Record<string, string | undefined>>
+  log?: (message: string) => void
+  redactionSecrets?: RedactionSecret[]
+}
+
+export interface SingleWorkflowTeardownResult {
+  planned: boolean
+  userDeleted: boolean
+  policyDeleted: boolean
+  accessKeysDeleted: number
+  lockDeleted: boolean
+  sessionObjectsPurged: boolean
+  stateRetained: boolean
+  statePurgeImpossible: boolean
+  sharedResourcesPreserved: boolean
+}
+
+export interface AgentUserAuditDeps {
+  client?: IAMClientLike
+  env?: Partial<Record<string, string | undefined>>
+  hasRepoVariables?: (repository: string) => Promise<boolean>
+  redactionSecrets?: RedactionSecret[]
+}
+
+export interface AgentUserAuditResult {
+  candidateUsers: string[]
+  strandedUsers: string[]
+}
+
+interface IamUserReadback {
+  Arn?: string
+  UserName?: string
+  Tags?: RoleTagReadback[]
+}
+
+/** IAM user names share the role-name rules and namespace-independent limit of 64 characters. */
+export function buildAgentUserName(owner: string, repo: string): string {
+  return buildAgentRoleName(owner, repo)
+}
+
+function defaultRedactionSecrets(env: Partial<Record<string, string | undefined>>): RedactionSecret[] {
+  return [
+    {name: 'agent-aws-access-key-id', content: env[AGENT_AWS_ACCESS_KEY_ID] ?? ''},
+    {name: 'agent-aws-secret-access-key', content: env[AGENT_AWS_SECRET_ACCESS_KEY] ?? ''},
+    {name: 'agent-aws-session-token', content: env[AGENT_AWS_SESSION_TOKEN] ?? ''},
+  ]
+}
+
+function accessKeyFingerprint(accessKeyId: string): string {
+  return createHash('sha256').update(accessKeyId).digest('hex').slice(0, 16)
+}
+
+function defaultKeyFilePath(userName: string, env: Partial<Record<string, string | undefined>>): string {
+  const home = env.HOME?.trim() || homedir()
+  return join(home, '.config', 'infra', 'agent-storage', `${userName}.key.json`)
+}
+
+async function readAgentUser(
+  client: IAMClientLike,
+  userName: string,
+  secrets: RedactionSecret[],
+): Promise<IamUserReadback | undefined> {
+  try {
+    const response = await client.send(new GetUserCommand({UserName: userName}))
+    const user = response.User as IamUserReadback | undefined
+    if (!user) throw new Error(`IAM user ${userName} readback did not include a user`)
+    return user
+  } catch (error: unknown) {
+    if (isNamedError(error, ['NoSuchEntity', 'NoSuchEntityException'])) return undefined
+    throw redactAwsError(error, secrets)
+  }
+}
+
+async function readAgentUserAfterMutation(
+  client: IAMClientLike,
+  userName: string,
+  secrets: RedactionSecret[],
+  matches?: (user: IamUserReadback) => boolean,
+): Promise<IamUserReadback> {
+  let last: IamUserReadback | undefined
+  for (let attempt = 0; attempt < IAM_ROLE_READBACK_MAX_ATTEMPTS; attempt += 1) {
+    last = await readAgentUser(client, userName, secrets)
+    if (last !== undefined && (matches === undefined || matches(last))) return last
+    if (attempt + 1 < IAM_ROLE_READBACK_MAX_ATTEMPTS) {
+      await new Promise(resolve => setTimeout(resolve, IAM_ROLE_READBACK_DELAY_MS))
+    }
+  }
+  throw new Error(
+    `IAM user ${userName} readback did not converge after ${IAM_ROLE_READBACK_MAX_ATTEMPTS} attempts${
+      last === undefined ? '' : ' to the requested state'
+    }`,
+  )
+}
+
+function classifyUserState(
+  user: IamUserReadback,
+  userName: string,
+  repository: AgentRepositoryConfig,
+): {foreignDrift: string[]; managedDrift: string[]} {
+  const foreignDrift: string[] = []
+  const managedDrift: string[] = []
+  if (user.UserName !== undefined && user.UserName !== userName) foreignDrift.push('user name')
+
+  const tags = tagsToMap(user.Tags)
+  if (tags.get('managed-by') !== AGENT_ROLE_MANAGED_BY) foreignDrift.push('managed-by tag')
+  for (const [key, expected] of [
+    ['owner', repository.owner],
+    ['repo', repository.repo],
+    ['repository_id', repository.repositoryId],
+    ['repository_owner_id', repository.repositoryOwnerId],
+  ] as const) {
+    const actual = tags.get(key)
+    if (actual === undefined) managedDrift.push(`${key} tag`)
+    else if (actual !== expected) foreignDrift.push(`${key} tag`)
+  }
+  return {foreignDrift, managedDrift}
+}
+
+function userArn(user: IamUserReadback, userName: string): string {
+  if (!user.Arn) throw new Error(`IAM user ${userName} readback did not include an ARN`)
+  return user.Arn
+}
+
+async function listPaged<T>(
+  fetchPage: (marker: string | undefined) => Promise<{items: T[]; truncated: boolean; marker: string | undefined}>,
+  secrets: RedactionSecret[],
+): Promise<T[]> {
+  const items: T[] = []
+  let marker: string | undefined
+  do {
+    let page
+    try {
+      page = await fetchPage(marker)
+    } catch (error: unknown) {
+      throw redactAwsError(error, secrets)
+    }
+    items.push(...page.items)
+    marker = page.truncated ? page.marker : undefined
+  } while (marker)
+  return items
+}
+
+/** Grants on the user other than the one canonical inline policy; any of them widens the boundary. */
+async function listExtraUserGrants(
+  client: IAMClientLike,
+  userName: string,
+  allowedInlinePolicy: string,
+  secrets: RedactionSecret[],
+): Promise<string[]> {
+  const inline = await listPaged(async marker => {
+    const response = await client.send(
+      new ListUserPoliciesCommand({UserName: userName, ...(marker ? {Marker: marker} : {})}),
+    )
+    return {items: response.PolicyNames ?? [], truncated: response.IsTruncated === true, marker: response.Marker}
+  }, secrets)
+  const attached = await listPaged(async marker => {
+    const response = await client.send(
+      new ListAttachedUserPoliciesCommand({UserName: userName, ...(marker ? {Marker: marker} : {})}),
+    )
+    return {
+      items: (response.AttachedPolicies ?? []).map(policy => policy.PolicyArn ?? 'unknown'),
+      truncated: response.IsTruncated === true,
+      marker: response.Marker,
+    }
+  }, secrets)
+  const groups = await listPaged(async marker => {
+    const response = await client.send(
+      new ListGroupsForUserCommand({UserName: userName, ...(marker ? {Marker: marker} : {})}),
+    )
+    return {
+      items: (response.Groups ?? []).map(group => group.GroupName ?? 'unknown'),
+      truncated: response.IsTruncated === true,
+      marker: response.Marker,
+    }
+  }, secrets)
+
+  return [
+    ...inline.filter(name => name !== allowedInlinePolicy).map(name => `extra inline policy ${name}`),
+    ...attached.map(arn => `attached managed policy ${arn}`),
+    ...groups.map(name => `group membership ${name}`),
+  ]
+}
+
+function haltUser(
+  userName: string,
+  kind: 'foreign/shared' | 'managed',
+  message: string,
+  log?: (line: string) => void,
+): never {
+  const warning =
+    kind === 'foreign/shared'
+      ? `IAM user ${userName} foreign/shared drift detected: ${message}. Refusing to mutate, including with --force.`
+      : `IAM user ${userName} managed drift detected: ${message}. Refusing to mutate; re-run with --force to apply the canonical state.`
+  ;(log ?? (line => console.warn(line)))(warning)
+  throw new Error(warning)
+}
+
+async function convergeExistingAgentUser(
+  client: IAMClientLike,
+  user: IamUserReadback,
+  userName: string,
+  repository: AgentRepositoryConfig,
+  options: AgentUserProvisionOptions,
+): Promise<AgentUserProvisionResult> {
+  const secrets = options.redactionSecrets ?? []
+  const state = classifyUserState(user, userName, repository)
+  const extraGrants = await listExtraUserGrants(client, userName, userName, secrets)
+  const foreign = [...state.foreignDrift, ...extraGrants]
+  if (foreign.length > 0) haltUser(userName, 'foreign/shared', foreign.join(', '), options.log)
+  if (state.managedDrift.length === 0) {
+    return {classification: 'current', changed: false, userName, userArn: userArn(user, userName)}
+  }
+  if (!options.force) haltUser(userName, 'managed', state.managedDrift.join(', '), options.log)
+
+  try {
+    await client.send(new TagUserCommand({UserName: userName, Tags: roleTags(repository)}))
+  } catch (error: unknown) {
+    throw redactAwsError(error, secrets)
+  }
+  const current = await readAgentUserAfterMutation(client, userName, secrets, candidate => {
+    const next = classifyUserState(candidate, userName, repository)
+    return next.foreignDrift.length === 0 && next.managedDrift.length === 0
+  })
+  return {classification: 'managed-drift', changed: true, userName, userArn: userArn(current, userName)}
+}
+
+/** Ensures one repo-scoped IAM user with no console access, groups or managed policies. */
+export async function ensureAgentStorageUser(
+  client: IAMClientLike,
+  repository: AgentRepositoryConfig,
+  options: AgentUserProvisionOptions = {},
+): Promise<AgentUserProvisionResult> {
+  validateRepositoryConfig(repository)
+  const userName = buildAgentUserName(repository.owner, repository.repo)
+  const secrets = options.redactionSecrets ?? []
+  const existing = await readAgentUser(client, userName, secrets)
+  if (existing !== undefined) return convergeExistingAgentUser(client, existing, userName, repository, options)
+
+  try {
+    await client.send(new CreateUserCommand({UserName: userName, Tags: roleTags(repository)}))
+  } catch (error: unknown) {
+    if (!isEntityAlreadyExistsError(error)) throw redactAwsError(error, secrets)
+    const raced = await readAgentUserAfterMutation(client, userName, secrets)
+    return convergeExistingAgentUser(client, raced, userName, repository, options)
+  }
+
+  const created = await readAgentUserAfterMutation(client, userName, secrets, candidate => {
+    const state = classifyUserState(candidate, userName, repository)
+    return state.foreignDrift.length === 0 && state.managedDrift.length === 0
+  })
+  return {classification: 'absent', changed: true, userName, userArn: userArn(created, userName)}
+}
+
+async function readAgentUserPolicy(
+  client: IAMClientLike,
+  userName: string,
+  policyName: string,
+  secrets: RedactionSecret[],
+): Promise<unknown | undefined> {
+  try {
+    const response = await client.send(new GetUserPolicyCommand({UserName: userName, PolicyName: policyName}))
+    if (response.PolicyDocument === undefined) {
+      throw new Error(`IAM user ${userName} inline policy ${policyName} readback did not include a policy document`)
+    }
+    return response.PolicyDocument
+  } catch (error: unknown) {
+    if (isNamedError(error, ['NoSuchEntity', 'NoSuchEntityException'])) return undefined
+    throw redactAwsError(error, secrets)
+  }
+}
+
+/** Attaches the unchanged repo-scoped storage policy as the user's only inline policy. */
+export async function ensureAgentUserPolicy(
+  client: IAMClientLike,
+  config: AgentStoragePolicyConfig,
+  options: AgentStoragePolicyProvisionOptions = {},
+): Promise<AgentStoragePolicyProvisionResult> {
+  const built = buildAgentStoragePolicy(config)
+  const secrets = options.redactionSecrets ?? []
+  const userName = config.roleName
+  const current = await readAgentUserPolicy(client, userName, built.policyName, secrets)
+  const result = (classification: AgentStoragePolicyProvisionResult['classification'], changed: boolean) => ({
+    classification,
+    changed,
+    policyName: built.policyName,
+    keyLayoutVersion: built.keyLayoutVersion,
+    sessionPrefix: built.layout.sessionPrefix,
+    lockKey: built.layout.lockKey,
+  })
+
+  if (current !== undefined && jsonDocumentsEqual(current, built.document)) return result('current', false)
+  if (current !== undefined && !options.force) {
+    const warning =
+      `IAM user ${userName} inline policy ${built.policyName} managed drift detected: policy document is not canonical. ` +
+      'Refusing to mutate; re-run with --force to apply the canonical state.'
+    ;(options.log ?? (line => console.warn(line)))(warning)
+    throw new Error(warning)
+  }
+
+  try {
+    await client.send(
+      new PutUserPolicyCommand({
+        UserName: userName,
+        PolicyName: built.policyName,
+        PolicyDocument: JSON.stringify(built.document),
+      }),
+    )
+  } catch (error: unknown) {
+    throw redactAwsError(error, secrets)
+  }
+
+  for (let attempt = 0; attempt < IAM_ROLE_READBACK_MAX_ATTEMPTS; attempt += 1) {
+    const readback = await readAgentUserPolicy(client, userName, built.policyName, secrets)
+    if (readback !== undefined && jsonDocumentsEqual(readback, built.document)) {
+      return result(current === undefined ? 'absent' : 'managed-drift', true)
+    }
+    if (attempt + 1 < IAM_ROLE_READBACK_MAX_ATTEMPTS) {
+      await new Promise(resolve => setTimeout(resolve, IAM_ROLE_READBACK_DELAY_MS))
+    }
+  }
+  throw new Error(
+    `IAM user ${userName} inline policy ${built.policyName} readback did not converge after ${IAM_ROLE_READBACK_MAX_ATTEMPTS} attempts`,
+  )
+}
+
+interface AccessKeyMetadataReadback {
+  AccessKeyId?: string
+  Status?: string
+  CreateDate?: Date
+}
+
+async function listAgentUserAccessKeys(
+  client: IAMClientLike,
+  userName: string,
+  secrets: RedactionSecret[],
+): Promise<AccessKeyMetadataReadback[]> {
+  try {
+    return await listPaged(async marker => {
+      const response = await client.send(
+        new ListAccessKeysCommand({UserName: userName, ...(marker ? {Marker: marker} : {})}),
+      )
+      return {
+        items: response.AccessKeyMetadata ?? [],
+        truncated: response.IsTruncated === true,
+        marker: response.Marker,
+      }
+    }, secrets)
+  } catch (error: unknown) {
+    throw redactAwsError(error, secrets)
+  }
+}
+
+function isErrnoCode(error: unknown, code: string): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === code
+}
+
+/**
+ * Mints at most one access key and writes it only to a new 0600 file. The
+ * secret never reaches stdout, stderr, argv, logs or the returned value. The
+ * file is created before the key so a failure cannot lose a live key.
+ */
+export async function ensureAgentUserAccessKey(
+  client: IAMClientLike,
+  options: AgentAccessKeyOptions,
+): Promise<AgentAccessKeyResult> {
+  const secrets = options.redactionSecrets ?? []
+  const log = options.log ?? (line => console.error(line))
+  const keys = await listAgentUserAccessKeys(client, options.userName, secrets)
+  const mustMint = keys.length === 0 || options.rotate === true
+
+  if (!mustMint) {
+    log(
+      `IAM user ${options.userName} already has an access key; not minting another. Use --rotate-key to mint a new one.`,
+    )
+    return {minted: false, existingKeys: keys.length}
+  }
+  if (keys.length >= IAM_MAX_ACCESS_KEYS) {
+    throw new Error(
+      `IAM user ${options.userName} already has two access keys, the IAM maximum. Delete the unused one (aws iam list-access-keys, then delete-access-key) before rotating.`,
+    )
+  }
+  if (options.plan) {
+    log(`Plan: would mint an IAM access key for ${options.userName} into ${options.keyFile} (mode 0600).`)
+    return {minted: false, existingKeys: keys.length}
+  }
+
+  await mkdir(dirname(options.keyFile), {recursive: true, mode: 0o700})
+  let handle: FileHandle
+  try {
+    handle = await open(options.keyFile, 'wx', 0o600)
+  } catch (error: unknown) {
+    if (isErrnoCode(error, 'EEXIST')) {
+      throw new Error(
+        `Key file ${options.keyFile} already exists; refusing to overwrite it. Remove it or pass another --key-file path.`,
+      )
+    }
+    throw error
+  }
+
+  let created: {accessKeyId: string; secretAccessKey: string}
+  try {
+    await handle.chmod(0o600)
+    const response = await client.send(new CreateAccessKeyCommand({UserName: options.userName}))
+    const accessKeyId = response.AccessKey?.AccessKeyId
+    const secretAccessKey = response.AccessKey?.SecretAccessKey
+    if (!accessKeyId || !secretAccessKey) throw new Error('IAM CreateAccessKey returned no key material')
+    created = {accessKeyId, secretAccessKey}
+  } catch (error: unknown) {
+    await handle.close().catch(() => undefined)
+    await rm(options.keyFile, {force: true})
+    throw redactAwsError(error, secrets)
+  }
+
+  try {
+    await handle.writeFile(
+      `${JSON.stringify({
+        user_name: options.userName,
+        access_key_id: created.accessKeyId,
+        secret_access_key: created.secretAccessKey,
+      })}\n`,
+    )
+    await handle.sync()
+  } catch {
+    await handle.close().catch(() => undefined)
+    await rm(options.keyFile, {force: true})
+    await client
+      .send(new DeleteAccessKeyCommand({UserName: options.userName, AccessKeyId: created.accessKeyId}))
+      .catch(() => undefined)
+    throw new Error(`Could not write the access key file ${options.keyFile}; the new access key was deleted.`)
+  }
+  await handle.close()
+
+  log(
+    `Wrote the new access key to ${options.keyFile} (mode 0600). Pass it to 'agent storage --key-file'; the CLI deletes it after both secrets are set.`,
+  )
+  if (keys.length > 0) {
+    log(
+      'The previous access key is still active. After the repository secrets are updated, delete the previous key: ' +
+        `aws iam list-access-keys --user-name ${options.userName}, then aws iam delete-access-key for the older entry.`,
+    )
+  }
+  return {
+    minted: true,
+    existingKeys: keys.length,
+    keyFile: options.keyFile,
+    fingerprint: accessKeyFingerprint(created.accessKeyId),
+  }
+}
+
+function buildSingleWorkflowManifest(input: {
+  repository: AgentRepositoryConfig
+  bucket: AgentBucketConfig
+  bucketRegion: string
+  userName: string
+  userArn: string
+  policy: Pick<AgentStoragePolicyProvisionResult, 'policyName' | 'keyLayoutVersion' | 'sessionPrefix' | 'lockKey'>
+  fingerprint?: string
+}): AgentSingleWorkflowManifest {
+  return {
+    profile: 'single-workflow',
+    owner: input.repository.owner,
+    repo: input.repository.repo,
+    repository_id: input.repository.repositoryId,
+    repository_owner_id: input.repository.repositoryOwnerId,
+    bucket: input.bucket.bucket,
+    bucket_region: input.bucketRegion,
+    expected_bucket_owner: input.bucket.expectedBucketOwner,
+    s3_prefix: actionFacingS3Prefix(input.bucket.s3Prefix),
+    session_prefix: input.policy.sessionPrefix,
+    lock_key: input.policy.lockKey,
+    user_name: input.userName,
+    user_arn: input.userArn,
+    policy_name: input.policy.policyName,
+    ...(input.fingerprint ? {access_key_fingerprint: input.fingerprint} : {}),
+    action_ref_verified: true,
+    key_layout_version: input.policy.keyLayoutVersion,
+  }
+}
+
+async function planSingleWorkflowProvisioning(options: {
+  client: IAMClientLike
+  s3Client: S3ClientLike
+  repository: AgentRepositoryConfig
+  bucketConfig: AgentBucketConfig
+  keyFile: string
+  rotateKey: boolean
+  secrets: RedactionSecret[]
+  log: (message: string) => void
+  printLine: (line: string) => void
+}): Promise<AgentSingleWorkflowManifest> {
+  const {client, s3Client, repository, bucketConfig, secrets, log} = options
+  validateRepositoryConfig(repository)
+  const bucketState = await readAgentBucketPlanState(s3Client, bucketConfig, secrets)
+  for (const change of bucketState.changes) log(`Plan: would ${change}.`)
+  if (bucketState.changes.length === 0) log(`Plan: S3 bucket ${bucketConfig.bucket} is current.`)
+
+  const userName = buildAgentUserName(repository.owner, repository.repo)
+  const policyConfig: AgentStoragePolicyConfig = {
+    roleName: userName,
+    bucket: bucketConfig.bucket,
+    owner: repository.owner,
+    repo: repository.repo,
+    s3Prefix: bucketConfig.s3Prefix,
+  }
+  const builtPolicy = buildAgentStoragePolicy(policyConfig)
+  const user = await readAgentUser(client, userName, secrets)
+  if (user === undefined) {
+    log(`Plan: would create IAM user ${userName}.`)
+    log(`Plan: would attach IAM inline policy ${builtPolicy.policyName}.`)
+    log(`Plan: would mint an IAM access key for ${userName} into ${options.keyFile} (mode 0600).`)
+  } else {
+    const state = classifyUserState(user, userName, repository)
+    const extra = await listExtraUserGrants(client, userName, userName, secrets)
+    if (state.foreignDrift.length > 0 || extra.length > 0) {
+      log(
+        `Plan: IAM user ${userName} has foreign drift (${[...state.foreignDrift, ...extra].join(', ')}); no mutation would be attempted.`,
+      )
+    } else if (state.managedDrift.length > 0) {
+      log(`Plan: would converge IAM user ${userName} (${state.managedDrift.join(', ')}).`)
+    } else {
+      log(`Plan: IAM user ${userName} is current.`)
+    }
+    const currentPolicy = await readAgentUserPolicy(client, userName, builtPolicy.policyName, secrets)
+    if (currentPolicy === undefined) log(`Plan: would attach IAM inline policy ${builtPolicy.policyName}.`)
+    else if (jsonDocumentsEqual(currentPolicy, builtPolicy.document)) {
+      log(`Plan: IAM inline policy ${builtPolicy.policyName} is current.`)
+    } else log(`Plan: would converge IAM inline policy ${builtPolicy.policyName}.`)
+    await ensureAgentUserAccessKey(client, {
+      userName,
+      keyFile: options.keyFile,
+      rotate: options.rotateKey,
+      plan: true,
+      log,
+      redactionSecrets: secrets,
+    })
+  }
+
+  log('Plan: no AWS mutations were issued.')
+  const manifest = buildSingleWorkflowManifest({
+    repository,
+    bucket: bucketConfig,
+    bucketRegion: bucketState.bucketRegion,
+    userName,
+    userArn: user?.Arn ?? `arn:aws:iam::${bucketConfig.expectedBucketOwner}:user/${userName}`,
+    policy: {
+      policyName: builtPolicy.policyName,
+      keyLayoutVersion: builtPolicy.keyLayoutVersion,
+      sessionPrefix: builtPolicy.layout.sessionPrefix,
+      lockKey: builtPolicy.layout.lockKey,
+    },
+  })
+  options.printLine(JSON.stringify(manifest))
+  return manifest
+}
+
+/**
+ * Provisions the single-workflow profile: the shared bucket, one IAM user per
+ * repository with the canonical inline policy, and (once) one access key
+ * written to a 0600 file. Idempotent; never mints a second key without rotate.
+ */
+export async function performSingleWorkflowProvisioning(
+  deps: SingleWorkflowProvisionDeps = {},
+): Promise<AgentSingleWorkflowManifest> {
+  const env = deps.env ?? process.env
+  const secrets = deps.redactionSecrets ?? defaultRedactionSecrets(env)
+  const repository = deps.repository ?? readRepositoryConfigFromEnv(env, {requireWorkflow: false})
+  const bucketConfig = deps.bucket ?? readBucketConfigFromEnv(env)
+  if (!bucketConfig) {
+    throw new Error(
+      `Missing dedicated agent S3 bucket configuration. Set ${AGENT_S3_BUCKET}, ${AGENT_S3_EXPECTED_BUCKET_OWNER}, and ${AGENT_S3_PREFIX}.`,
+    )
+  }
+
+  const userName = buildAgentUserName(repository.owner, repository.repo)
+  const keyFile = deps.keyFile ?? defaultKeyFilePath(userName, env)
+  const log = deps.log ?? (line => console.error(line))
+  const printLine = deps.printLine ?? (line => console.log(line))
+  const client = deps.client ?? createIamClientFromEnv(env)
+  const s3Client = deps.s3Client ?? createS3ClientFromEnv(env, bucketConfig.region)
+
+  if (deps.plan) {
+    return planSingleWorkflowProvisioning({
+      client,
+      s3Client,
+      repository,
+      bucketConfig,
+      keyFile,
+      rotateKey: deps.rotateKey ?? false,
+      secrets,
+      log,
+      printLine,
+    })
+  }
+
+  const bucket = await ensureAgentStateBucket(s3Client, bucketConfig, {force: deps.force, redactionSecrets: secrets})
+  const user = await ensureAgentStorageUser(client, repository, {force: deps.force, redactionSecrets: secrets, log})
+  const policy = await ensureAgentUserPolicy(
+    client,
+    {
+      roleName: user.userName,
+      bucket: bucket.bucket,
+      owner: repository.owner,
+      repo: repository.repo,
+      s3Prefix: bucket.s3Prefix,
+    },
+    {force: deps.force, redactionSecrets: secrets, log},
+  )
+  const key = await ensureAgentUserAccessKey(client, {
+    userName: user.userName,
+    keyFile,
+    rotate: deps.rotateKey,
+    log,
+    redactionSecrets: secrets,
+  })
+
+  const manifest = buildSingleWorkflowManifest({
+    repository,
+    bucket: bucketConfig,
+    bucketRegion: bucket.bucketRegion,
+    userName: user.userName,
+    userArn: user.userArn,
+    policy,
+    fingerprint: key.fingerprint,
+  })
+  printLine(JSON.stringify(manifest))
+  return manifest
+}
+
+function validateSingleWorkflowManifest(
+  manifest: unknown,
+  repository: AgentRepositoryConfig,
+): {manifest: AgentSingleWorkflowManifest; userName: string; bucketConfig: AgentBucketConfig; layout: AgentKeyLayout} {
+  validateRepositoryConfig(repository)
+  if (typeof manifest !== 'object' || manifest === null || Array.isArray(manifest)) {
+    throw new Error('Teardown manifest must be a JSON object; refusing to mutate.')
+  }
+  const candidate = manifest as Record<string, unknown>
+  const requiredString = (field: string): string => {
+    const value = candidate[field]
+    if (typeof value !== 'string' || value.trim().length === 0) {
+      throw new Error(`Teardown manifest field ${field} is missing or invalid; refusing to mutate.`)
+    }
+    return value
+  }
+  if (candidate.profile !== 'single-workflow') {
+    throw new Error('Teardown manifest profile is not single-workflow; refusing to mutate.')
+  }
+  const typed: AgentSingleWorkflowManifest = {
+    profile: 'single-workflow',
+    owner: requiredString('owner'),
+    repo: requiredString('repo'),
+    repository_id: requiredString('repository_id'),
+    repository_owner_id: requiredString('repository_owner_id'),
+    bucket: requiredString('bucket'),
+    bucket_region: requiredString('bucket_region'),
+    expected_bucket_owner: requiredString('expected_bucket_owner'),
+    s3_prefix: requiredString('s3_prefix'),
+    session_prefix: requiredString('session_prefix'),
+    lock_key: requiredString('lock_key'),
+    user_name: requiredString('user_name'),
+    user_arn: requiredString('user_arn'),
+    policy_name: requiredString('policy_name'),
+    action_ref_verified: true,
+    key_layout_version: requiredString('key_layout_version'),
+  }
+  if (candidate.action_ref_verified !== true) {
+    throw new Error('Teardown manifest action layout was not verified; refusing to mutate.')
+  }
+
+  if (typed.owner !== repository.owner || typed.repo !== repository.repo) {
+    throw new Error('Teardown manifest repository identity does not match the target repository; refusing to mutate.')
+  }
+  if (typed.repository_id !== repository.repositoryId || typed.repository_owner_id !== repository.repositoryOwnerId) {
+    throw new Error('Teardown manifest repository IDs do not match the target repository; refusing to mutate.')
+  }
+  const expectedUserName = buildAgentUserName(repository.owner, repository.repo)
+  if (typed.user_name !== expectedUserName || typed.policy_name !== expectedUserName) {
+    throw new Error(
+      'Teardown manifest user_name or policy_name does not match the target repository; refusing to mutate.',
+    )
+  }
+  if (typed.user_arn !== `arn:aws:iam::${typed.expected_bucket_owner}:user/${expectedUserName}`) {
+    throw new Error('Teardown manifest user_arn does not match the target repository; refusing to mutate.')
+  }
+  assertKnownKeyLayout(typed.key_layout_version)
+  const layout = buildAgentKeyLayout(repository.owner, repository.repo, typed.s3_prefix)
+  if (layout.sessionPrefix !== typed.session_prefix || layout.lockKey !== typed.lock_key) {
+    throw new Error('Teardown manifest S3 key layout does not match the target repository; refusing to mutate.')
+  }
+  return {
+    manifest: typed,
+    userName: expectedUserName,
+    bucketConfig: {
+      bucket: typed.bucket,
+      region: typed.bucket_region,
+      expectedBucketOwner: typed.expected_bucket_owner,
+      s3Prefix: typed.s3_prefix,
+      sessionPrefix: typed.session_prefix,
+    },
+    layout,
+  }
+}
+
+/**
+ * Removes one repository's access keys, inline policy, user, locks and
+ * optionally session objects. Keys go first so the credentials die before
+ * anything else. The shared bucket is only read.
+ */
+export async function performSingleWorkflowTeardown(
+  options: SingleWorkflowTeardownDeps,
+): Promise<SingleWorkflowTeardownResult> {
+  const env = options.env ?? process.env
+  const secrets = options.redactionSecrets ?? defaultRedactionSecrets(env)
+  const log = (message: string): void => teardownLog(options, message)
+  const identity = validateSingleWorkflowManifest(options.manifest, options.repository)
+  const manifest = identity.manifest
+  const client = options.client ?? createIamClientFromEnv(env)
+  const s3Client = options.s3Client ?? createS3ClientFromEnv(env, manifest.bucket_region)
+
+  const assertBucket = async (): Promise<void> => {
+    const bucket = await headAgentBucket(s3Client, identity.bucketConfig, secrets)
+    if (!bucket.exists) {
+      throw new Error(
+        `Shared S3 bucket ${manifest.bucket} is absent or mislocated; refusing repo teardown because shared resources must be preserved.`,
+      )
+    }
+  }
+  await assertBucket()
+
+  const user = await readAgentUser(client, identity.userName, secrets)
+  let keys: AccessKeyMetadataReadback[] = []
+  let policy: unknown
+  if (user !== undefined) {
+    const state = classifyUserState(user, identity.userName, options.repository)
+    const extra = await listExtraUserGrants(client, identity.userName, identity.userName, secrets)
+    const problems = [...state.foreignDrift, ...state.managedDrift, ...extra]
+    if (problems.length > 0) {
+      throw new Error(
+        `IAM user ${identity.userName} identity does not match ${options.repository.owner}/${options.repository.repo}; refusing teardown. ${problems.join(', ')}`,
+      )
+    }
+    if (userArn(user, identity.userName) !== manifest.user_arn) {
+      throw new Error(`IAM user ${identity.userName} ARN does not match the teardown manifest; refusing teardown.`)
+    }
+    keys = await listAgentUserAccessKeys(client, identity.userName, secrets)
+    policy = await readAgentUserPolicy(client, identity.userName, manifest.policy_name, secrets)
+  }
+
+  if (options.plan) {
+    log(`Plan: would delete ${keys.length} access key(s) of IAM user ${identity.userName}.`)
+    log(`Plan: would delete ${identity.layout.lockKey} and ${identity.layout.actionLockKey} from ${manifest.bucket}.`)
+    log(
+      options.purgeState
+        ? `Plan: would purge session objects under ${manifest.session_prefix}.`
+        : `Plan: would retain session objects under ${manifest.session_prefix}.`,
+    )
+    log(`Plan: would delete IAM inline policy ${manifest.policy_name} and user ${identity.userName}.`)
+    log('Plan: would preserve the shared S3 bucket.')
+    return {
+      planned: true,
+      userDeleted: false,
+      policyDeleted: false,
+      accessKeysDeleted: 0,
+      lockDeleted: false,
+      sessionObjectsPurged: false,
+      stateRetained: !options.purgeState,
+      statePurgeImpossible: false,
+      sharedResourcesPreserved: true,
+    }
+  }
+
+  let accessKeysDeleted = 0
+  for (const key of keys) {
+    if (!key.AccessKeyId) continue
+    try {
+      await client.send(new DeleteAccessKeyCommand({UserName: identity.userName, AccessKeyId: key.AccessKeyId}))
+      accessKeysDeleted += 1
+    } catch (error: unknown) {
+      if (!isNamedError(error, ['NoSuchEntity', 'NoSuchEntityException'])) throw redactAwsError(error, secrets)
+    }
+  }
+
+  const state = await deleteTeardownState(
+    s3Client,
+    manifest,
+    [identity.layout.lockKey, identity.layout.actionLockKey],
+    identity.layout.sessionPrefix,
+    options.purgeState ?? false,
+    secrets,
+  )
+  for (const error of state.errors) log(`state purge impossible: ${error}`)
+
+  let policyDeleted = false
+  if (policy !== undefined) {
+    try {
+      await client.send(new DeleteUserPolicyCommand({UserName: identity.userName, PolicyName: manifest.policy_name}))
+      policyDeleted = true
+    } catch (error: unknown) {
+      if (!isNamedError(error, ['NoSuchEntity', 'NoSuchEntityException'])) throw redactAwsError(error, secrets)
+    }
+  }
+
+  let userDeleted = false
+  if (user !== undefined) {
+    try {
+      await client.send(new DeleteUserCommand({UserName: identity.userName}))
+      userDeleted = true
+    } catch (error: unknown) {
+      if (!isNamedError(error, ['NoSuchEntity', 'NoSuchEntityException'])) throw redactAwsError(error, secrets)
+    }
+  }
+
+  if ((await readAgentUser(client, identity.userName, secrets)) !== undefined) {
+    throw new Error(`IAM user ${identity.userName} remained after teardown readback`)
+  }
+  await assertBucket()
+
+  return {
+    planned: false,
+    userDeleted,
+    policyDeleted,
+    accessKeysDeleted,
+    lockDeleted: state.lockDeleted,
+    sessionObjectsPurged: state.sessionObjectsPurged,
+    stateRetained: !(options.purgeState ?? false),
+    statePurgeImpossible: state.statePurgeImpossible,
+    sharedResourcesPreserved: true,
+  }
+}
+
+/**
+ * Report-only audit of single-workflow users left behind by a disabled
+ * repository. Kept separate from the role audit so existing callers keep the
+ * IAM permissions they have.
+ */
+export async function auditAgentStorageUsers(options: AgentUserAuditDeps): Promise<AgentUserAuditResult> {
+  const env = options.env ?? process.env
+  const secrets = options.redactionSecrets ?? defaultRedactionSecrets(env)
+  const client = options.client ?? createIamClientFromEnv(env)
+  const userPrefix = 'fro-bot-agent-storage-'
+
+  const users = await listPaged(async marker => {
+    const response = await client.send(new ListUsersCommand(marker ? {Marker: marker} : {}))
+    return {items: response.Users ?? [], truncated: response.IsTruncated === true, marker: response.Marker}
+  }, secrets)
+
+  const candidateUsers: string[] = []
+  const strandedUsers: string[] = []
+  for (const user of users) {
+    const userName = user.UserName
+    if (!userName?.startsWith(userPrefix)) continue
+    candidateUsers.push(userName)
+    const tags = await listPaged(async marker => {
+      const response = await client.send(
+        new ListUserTagsCommand({UserName: userName, ...(marker ? {Marker: marker} : {})}),
+      )
+      return {items: response.Tags ?? [], truncated: response.IsTruncated === true, marker: response.Marker}
+    }, secrets)
+    const repository = auditRoleRepository(tags)
+    if (repository === undefined || (options.hasRepoVariables && !(await options.hasRepoVariables(repository)))) {
+      strandedUsers.push(userName)
+    }
+  }
+  return {candidateUsers, strandedUsers}
+}
+
 const AGENT_USAGE = `Usage:
-  bun run apps/agent/server/provision.ts [--force] [--plan|--dry-run]
+  bun run apps/agent/server/provision.ts [--profile single-workflow|fro-bot-storage] [--force] [--plan|--dry-run]
+      [--rotate-key] [--key-file <path>]
   bun run apps/agent/server/provision.ts --teardown --manifest <path|-> [--purge-state] [--plan]
+
+Profiles (default single-workflow):
+  single-workflow   One IAM user per repository with the storage policy and one static access key,
+                    written ONLY to a new 0600 file (never printed). For fro-bot/agent with isolate-agent.
+  fro-bot-storage   GitHub OIDC provider, per-repository role and trust policy (short-lived credentials).
 
 Required environment:
   AGENT_AWS_ACCESS_KEY_ID, AGENT_AWS_SECRET_ACCESS_KEY
   AGENT_AWS_REGION, AGENT_S3_BUCKET, AGENT_S3_EXPECTED_BUCKET_OWNER, AGENT_S3_PREFIX
   AGENT_REPOSITORY_OWNER, AGENT_REPOSITORY_NAME, AGENT_REPOSITORY_ID
-  AGENT_REPOSITORY_OWNER_ID, AGENT_WORKFLOW_NAME
+  AGENT_REPOSITORY_OWNER_ID, AGENT_WORKFLOW_NAME (fro-bot-storage only)
   Optional: AGENT_AWS_SESSION_TOKEN, AGENT_S3_SESSION_PREFIX,
   AGENT_S3_METADATA_ARTIFACTS_PREFIX
 
+single-workflow options:
+  --key-file <path>  Where the new access key is written (exclusive create, mode 0600).
+                     Default: ~/.config/infra/agent-storage/<user>.key.json
+  --rotate-key       Mint a new key although one exists; the old key stays until you delete it.
+
+Teardown reads the profile from the handoff manifest.
+
 Examples:
   Provision:       bun run apps/agent/server/provision.ts
+  OIDC profile:    bun run apps/agent/server/provision.ts --profile fro-bot-storage
   Force drift:     bun run apps/agent/server/provision.ts --force
   Provision plan:  bun run apps/agent/server/provision.ts --plan
+  Rotate key:      bun run apps/agent/server/provision.ts --rotate-key
   Teardown plan:   bun run apps/agent/server/provision.ts --teardown --manifest handoff.json --plan
   Stdin manifest:  cat handoff.json | bun run apps/agent/server/provision.ts --teardown --manifest -
   Purge state:     bun run apps/agent/server/provision.ts --teardown --manifest handoff.json --purge-state
 `
+
+interface ProvisionArguments {
+  profile: AgentStorageProfile
+  force: boolean
+  plan: boolean
+  rotateKey: boolean
+  keyFile?: string
+}
+
+function parseProvisionArguments(args: string[]): ProvisionArguments {
+  const flags = new Set(['--force', '--plan', '--dry-run', '--rotate-key'])
+  const valued = new Set(['--profile', '--key-file'])
+  const unknown: string[] = []
+  for (const [index, argument] of args.entries()) {
+    if (flags.has(argument) || valued.has(argument)) continue
+    if (index > 0 && valued.has(args[index - 1] ?? '')) continue
+    unknown.push(argument)
+  }
+  if (unknown.length > 0) {
+    throw new Error(
+      `Unknown provision argument(s): ${unknown.join(', ')}. Supported: --profile --force --plan --dry-run --rotate-key --key-file`,
+    )
+  }
+
+  const profile = parseAgentStorageProfile(readArgumentValue(args, '--profile'))
+  const rotateKey = args.includes('--rotate-key')
+  const keyFile = readArgumentValue(args, '--key-file')
+  if (profile !== 'single-workflow' && (rotateKey || keyFile !== undefined)) {
+    throw new Error('--rotate-key and --key-file apply only to --profile single-workflow')
+  }
+  return {
+    profile,
+    force: args.includes('--force'),
+    plan: args.includes('--plan') || args.includes('--dry-run'),
+    rotateKey,
+    ...(keyFile === undefined ? {} : {keyFile}),
+  }
+}
 
 export async function main(
   args: string[] = Bun.argv.slice(2),
@@ -2577,6 +3623,25 @@ export async function main(
     const manifestSource = readArgumentValue(args, '--manifest')
     if (!manifestSource) throw new Error('Teardown requires --manifest <path> or --manifest - for stdin')
     const manifestSourceValue = await readTeardownManifest(manifestSource)
+    const purgeState = args.includes('--purge-state')
+    const plan = args.includes('--plan') || args.includes('--dry-run')
+
+    // A manifest without a profile is the original OIDC handoff.
+    if ((manifestSourceValue as {profile?: unknown}).profile === 'single-workflow') {
+      const repository = readRepositoryConfigFromEnv(env, {requireWorkflow: false})
+      validateSingleWorkflowManifest(manifestSourceValue, repository)
+      const result = await performSingleWorkflowTeardown({
+        manifest: manifestSourceValue,
+        repository,
+        purgeState,
+        plan,
+        env,
+        log: line => console.error(line),
+      })
+      output(JSON.stringify(result))
+      return
+    }
+
     const repository = readRepositoryConfigFromEnv(env)
     const validated = validateTeardownManifest(manifestSourceValue, repository)
     const manifest = validated.manifest
@@ -2587,21 +3652,29 @@ export async function main(
       s3Client,
       manifest,
       repository,
-      purgeState: args.includes('--purge-state'),
-      plan: args.includes('--plan') || args.includes('--dry-run'),
+      purgeState,
+      plan,
       env,
     })
     output(JSON.stringify(result))
     return
   }
 
-  const unknown = args.filter((argument: string) => !['--force', '--plan', '--dry-run'].includes(argument))
-  if (unknown.length > 0) {
-    throw new Error(`Unknown provision argument(s): ${unknown.join(', ')}. Supported: --force --plan --dry-run`)
+  const parsed = parseProvisionArguments(args)
+  if (parsed.profile === 'single-workflow') {
+    await performSingleWorkflowProvisioning({
+      force: parsed.force,
+      plan: parsed.plan,
+      rotateKey: parsed.rotateKey,
+      keyFile: parsed.keyFile,
+      env,
+      printLine: output,
+    })
+    return
   }
   await performProvisioning({
-    force: args.includes('--force'),
-    plan: args.includes('--plan') || args.includes('--dry-run'),
+    force: parsed.force,
+    plan: parsed.plan,
     env,
     printLine: output,
   })

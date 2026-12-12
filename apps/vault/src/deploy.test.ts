@@ -833,3 +833,58 @@ describe('deploy: a certificate run', () => {
     expect(h.calls).toHaveLength(0)
   })
 })
+
+describe('deploy: an offline kit run', () => {
+  const sshArgvs = (calls: readonly Call[]): (readonly string[])[] => calls.map(call => call.argv).filter(isSshChild)
+  const PINNED = '/repo/.github/known_hosts'
+
+  it('gives every ssh the kit key alone: no user config, no agent, pinned host keys, no shared connection', async () => {
+    const h = harness()
+    await deploy({
+      env: {...ENV, VAULT_SSH_KEY: 'kit-key-bytes'},
+      deps: {...h.deps, knownHostsFile: PINNED},
+      offlineKit: true,
+    })
+    const argvs = sshArgvs(h.calls)
+    expect(argvs.length).toBeGreaterThan(8)
+    for (const argv of argvs) {
+      expect(argv.slice(0, 3)).toEqual(['ssh', '-F', '/dev/null'])
+      expect(argv).toContain('IdentitiesOnly=yes')
+      expect(argv).toContain('IdentityAgent=none')
+      expect(argv).toContain('StrictHostKeyChecking=yes')
+      expect(argv).toContain(`UserKnownHostsFile=${PINNED}`)
+      expect(argv).toContain('ControlMaster=no')
+      expect(argv.some(arg => arg.startsWith('ControlPath='))).toBe(false)
+    }
+    expect(h.events).toContain('identity-cleanup')
+  })
+
+  it('with no kit key, the agent is the identity, still with no user config and no shared connection', async () => {
+    const h = harness()
+    await deploy({env: ENV, deps: {...h.deps, knownHostsFile: PINNED}, offlineKit: true})
+    for (const argv of sshArgvs(h.calls)) {
+      expect(argv.slice(0, 3)).toEqual(['ssh', '-F', '/dev/null'])
+      expect(argv).not.toContain('IdentityAgent=none')
+      expect(argv).toContain('ControlMaster=no')
+    }
+  })
+
+  it('stops before any ssh without the pinned known_hosts', async () => {
+    const h = harness()
+    await expect(deploy({env: ENV, deps: h.deps, offlineKit: true})).rejects.toThrow('pinned known_hosts')
+    expect(h.calls).toHaveLength(0)
+  })
+
+  it('refuses to be mixed with a certificate directory, before any ssh', async () => {
+    const cert = makeCertDir()
+    try {
+      const h = harness()
+      await expect(
+        deploy({env: ENV, deps: {...h.deps, knownHostsFile: PINNED}, offlineKit: true, sshCertDir: cert.dir}),
+      ).rejects.toThrow('offline kit')
+      expect(h.calls).toHaveLength(0)
+    } finally {
+      cert.cleanup()
+    }
+  })
+})

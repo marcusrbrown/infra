@@ -1,5 +1,5 @@
 import type {CertApp, CertHostFlags} from './cert-hosts'
-import type {LocalDeployIdentityDeps} from './local-deploy-identity'
+import type {LocalDeployIdentity, LocalDeployIdentityDeps} from './local-deploy-identity'
 import type {OperatorInputsDeps} from './vault/operator-inputs'
 
 import {localDeployUsesCertificate, openLocalDeployIdentity} from './local-deploy-identity'
@@ -34,6 +34,12 @@ export interface LocalDeployPlan {
    * join the source after the store's names and never come from the environment.
    */
   extra?: Record<string, string> | undefined
+  /**
+   * The run's SSH identity is an offline kit's (the vault's recovery deploy): no certificate is signed, no session is
+   * opened and no store is called, whatever the host's certificate flag says. The script takes the kit key or the agent
+   * itself (`--offline-kit`). Every other deploy keeps the certificate path, which fails closed.
+   */
+  offlineIdentity?: boolean | undefined
 }
 
 export interface SpawnedLocalDeploy {
@@ -83,9 +89,11 @@ export async function runLocalDeployFrom(
   source: DeploySource,
   deps: LocalDeployRunDeps = {},
 ): Promise<void> {
-  const certificate = localDeployUsesCertificate(plan.app, deps.flags)
+  const offline = plan.offlineIdentity === true
+  const certificate = !offline && localDeployUsesCertificate(plan.app, deps.flags)
   const env = plan.buildEnv(source, {certificate})
-  const identity = await (deps.openIdentity ?? openLocalDeployIdentity)(
+  const unchanged: LocalDeployIdentity = {mode: 'static', apply: identityEnv => identityEnv, cleanup: () => undefined}
+  const identity = await (offline ? async () => unchanged : (deps.openIdentity ?? openLocalDeployIdentity))(
     {app: plan.app, command: plan.command},
     {
       ...(deps.flags === undefined ? {} : {flags: deps.flags}),

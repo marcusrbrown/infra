@@ -1,9 +1,11 @@
 import type {DeployDeps} from './deploy'
 
-import {describe, expect, it, spyOn} from 'bun:test'
+import {afterEach, describe, expect, it, spyOn} from 'bun:test'
 
-import {NO_CERT_HOSTS} from '../../lib/cert-hosts-fixture'
+import {resetSharedSessionStore} from '../../lib/auth/session-store'
+import {certHostsOn, NO_CERT_HOSTS} from '../../lib/cert-hosts-fixture'
 import {RELEASE_INPUT_NAME, runStubDeploy, SENTINEL_NAME} from '../../lib/local-deploy-fixture'
+import {fakeTouchIdHelper} from '../../lib/vault/__fixtures__/fakes'
 import {
   getLocalDeployCommand,
   getLocalDeployEnv,
@@ -181,7 +183,7 @@ describe('vaultDeployAction: --local', () => {
     await vaultDeployAction({local: true, dryRun: false, kitFile: '/kit.env'}, deps)
     expect(spawned).toEqual([
       {
-        command: [process.execPath, '--env-file=/dev/null', SCRIPT],
+        command: [process.execPath, '--env-file=/dev/null', SCRIPT, '--offline-kit'],
         env: {
           PATH: '/usr/bin',
           HOME: '/home/op',
@@ -255,9 +257,77 @@ describe('vaultDeployAction: --local', () => {
   })
 })
 
+describe('vaultDeployAction: one kit file serves provisioning and the deploy', () => {
+  it('accepts DIGITALOCEAN_ACCESS_TOKEN in the kit and never forwards it to the deploy child', async () => {
+    const withToken = kitText({...KIT, DIGITALOCEAN_ACCESS_TOKEN: 'placeholder-do-token'})
+    const {deps, spawned, lines} = makeDeps({kit: kit(withToken)})
+    await vaultDeployAction({local: true, dryRun: false, kitFile: '/kit.env'}, deps)
+    expect(spawned).toHaveLength(1)
+    expect(Object.keys(spawned[0]?.env ?? {})).not.toContain('DIGITALOCEAN_ACCESS_TOKEN')
+    expect(Object.values(spawned[0]?.env ?? {})).not.toContain('placeholder-do-token')
+    expect(lines.join('\n')).not.toContain('placeholder-do-token')
+  })
+
+  it('still refuses a name the deploy takes from no kit', async () => {
+    const {deps, spawned} = makeDeps({kit: kit(kitText({...KIT, CLIPROXY_MANAGEMENT_KEY: 'x'}))})
+    await expect(vaultDeployAction({local: true, dryRun: false, kitFile: '/kit.env'}, deps)).rejects.toThrow(
+      'CLIPROXY_MANAGEMENT_KEY',
+    )
+    expect(spawned).toEqual([])
+  })
+})
+
+describe('vaultDeployAction: --local with the shipped vault flag on', () => {
+  afterEach(() => {
+    resetSharedSessionStore()
+  })
+
+  it('reaches the child on the kit identity without a store call or a Touch ID prompt', async () => {
+    // The default identity wiring, the vault flag ON, a recording Touch ID helper and a fetch that fails the test.
+    const helper = fakeTouchIdHelper()
+    resetSharedSessionStore(helper.helper)
+    const refused = Object.assign(
+      () => {
+        throw new Error('the recovery deploy must not call the store')
+      },
+      {preconnect: globalThis.fetch.preconnect},
+    )
+    const fetched = spyOn(globalThis, 'fetch').mockImplementation(refused)
+    try {
+      const {deps, spawned} = makeDeps({kit: kit(), identityFlags: certHostsOn('vault'), openIdentity: undefined})
+      await vaultDeployAction({local: true, dryRun: false, kitFile: '/kit.env'}, deps)
+
+      expect(spawned).toHaveLength(1)
+      expect(helper.releases).toEqual([])
+      expect(fetched).not.toHaveBeenCalled()
+      const [call] = spawned
+      // The script is told it runs on the kit identity, and gets the kit's key, not a certificate directory.
+      expect(call?.command.slice(-1)).toEqual(['--offline-kit'])
+      expect(call?.env?.VAULT_SSH_KEY).toBe(KIT.VAULT_SSH_KEY)
+      expect(call?.env).not.toHaveProperty('INFRA_SSH_CERT_DIR')
+    } finally {
+      fetched.mockRestore()
+    }
+  })
+
+  it('with a kit that has no key it needs the agent, and stops without one', async () => {
+    const {VAULT_SSH_KEY: _key, ...withoutKey} = KIT
+    const {deps, spawned} = makeDeps({
+      env: {PATH: '/usr/bin', HOME: '/home/op'},
+      kit: kit(kitText(withoutKey)),
+      identityFlags: certHostsOn('vault'),
+      openIdentity: undefined,
+    })
+    await expect(vaultDeployAction({local: true, dryRun: false, kitFile: '/kit.env'}, deps)).rejects.toThrow(
+      'SSH context',
+    )
+    expect(spawned).toEqual([])
+  })
+})
+
 describe('getLocalDeployCommand', () => {
   it('runs the script by path under --env-file=/dev/null', () => {
-    expect(getLocalDeployCommand(SCRIPT)).toEqual([process.execPath, '--env-file=/dev/null', SCRIPT])
+    expect(getLocalDeployCommand(SCRIPT)).toEqual([process.execPath, '--env-file=/dev/null', SCRIPT, '--offline-kit'])
   })
 
   it('does not hand a .env in the working directory to the deploy script', async () => {

@@ -68,9 +68,16 @@ export interface DeployOptions {
   kitPrompt?: boolean | undefined
 }
 
-/** What the recovery deploy takes from the offline kit: the manifest's names for `deploy:vault`, and the store's name. */
+/**
+ * What the recovery deploy takes from the offline kit: the manifest's names for `deploy:vault`, and the store's name.
+ * `DIGITALOCEAN_ACCESS_TOKEN` is accepted so one kit file serves provisioning and this deploy, and is never forwarded:
+ * `getLocalDeployEnv` passes only `VAULT_LOCAL_DEPLOY_ENV`, which has no cloud token.
+ */
 export function vaultDeployKitNames(): KitName[] {
-  return kitNames(loadInputManifest(), 'deploy:vault', [{name: 'VAULT_HOST', required: false}])
+  return kitNames(loadInputManifest(), 'deploy:vault', [
+    {name: 'VAULT_HOST', required: false},
+    {name: 'DIGITALOCEAN_ACCESS_TOKEN', required: false},
+  ])
 }
 
 export function defaultDeployDeps(): DeployDeps {
@@ -97,7 +104,8 @@ export function resolveLocalDeployScriptPath(repoRoot: string): string {
 
 /** `bun --env-file=/dev/null <script>`: a `.env` in the working directory never reaches the script (see lib/local-deploy). */
 export function getLocalDeployCommand(deployScriptPath: string): string[] {
-  return getScriptLocalDeployArgv(deployScriptPath)
+  // The recovery deploy runs on the offline kit's identity, never a certificate: the script is told so.
+  return getScriptLocalDeployArgv(deployScriptPath, ['--offline-kit'])
 }
 
 /**
@@ -183,6 +191,7 @@ export async function vaultDeployAction(options: DeployOptions, deps: DeployDeps
         command: 'vault deploy',
         argv: command,
         buildEnv: getLocalDeployEnv,
+        offlineIdentity: true,
       },
       {
         env: deps.env,

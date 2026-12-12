@@ -65,6 +65,12 @@ export interface SshTarget {
    * `ProxyCommand`, an `IdentityFile`) can change where the connection goes. The agent and the default identity files stay.
    */
   isolated?: boolean | undefined
+  /**
+   * The recovery deploy's offline kit identity: no user config and no system known_hosts (`-F /dev/null`), the pinned host
+   * keys (required), only the kit's key file with the agent switched off (or the agent alone when the kit has no key), and
+   * no shared connection (`ControlMaster=no`), so nothing a stale master or a user config holds can carry the run.
+   */
+  offlineKit?: boolean | undefined
 }
 
 const SSH_HOST_RE = /^[a-z\d][a-z\d.-]*$/i
@@ -78,7 +84,35 @@ function assertSshHost(host: string): void {
  * Host keys are always checked (`StrictHostKeyChecking=yes`): the run that initialises the store carries its share and
  * root token over this connection, so a key that is not pinned must stop it, not be accepted on first use.
  */
+function offlineKitArgs(target: SshTarget): string[] {
+  if (target.knownHostsFile === undefined) {
+    throw new Error('The offline kit deploy needs the pinned known_hosts file, and it is missing.')
+  }
+  return [
+    '-F',
+    '/dev/null',
+    '-o',
+    'GlobalKnownHostsFile=/dev/null',
+    ...(target.identityFile === undefined
+      ? []
+      : ['-i', target.identityFile, '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none']),
+    '-o',
+    'BatchMode=yes',
+    '-o',
+    'StrictHostKeyChecking=yes',
+    '-o',
+    'ConnectTimeout=10',
+    '-o',
+    'ServerAliveInterval=30',
+    '-o',
+    `UserKnownHostsFile=${target.knownHostsFile}`,
+    '-o',
+    'ControlMaster=no',
+  ]
+}
+
 function baseSshArgs(target: SshTarget): string[] {
+  if (target.offlineKit === true) return offlineKitArgs(target)
   return [
     ...(target.isolated === true ? ['-F', '/dev/null', '-o', 'GlobalKnownHostsFile=/dev/null'] : []),
     ...sshIdentityArgs(target.identityFile),
@@ -152,6 +186,7 @@ export async function withRemote<T>(
     remoteUser: string
     knownHostsFile?: string | undefined
     isolated?: boolean | undefined
+    offlineKit?: boolean | undefined
   },
   host: string,
   fn: (exec: RemoteExec, target: SshTarget) => Promise<T>,
@@ -169,10 +204,12 @@ export async function withRemote<T>(
       controlPath: join(control.path, 'cm'),
       knownHostsFile: input.knownHostsFile,
       isolated: input.isolated,
+      offlineKit: input.offlineKit,
     }
     return await fn(createRemoteExec(deps.run, target), target)
   } finally {
-    if (target !== undefined) {
+    // The offline kit run opens no shared connection, so there is no master to close.
+    if (target !== undefined && target.offlineKit !== true) {
       try {
         // Finds no master when no step got as far as connecting; that is fine, it opens no connection.
         await deps.run(closeMasterArgv(target))

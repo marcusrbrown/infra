@@ -95,14 +95,16 @@ const FULL_KIT_TEXT = `${KIT_TEXT}\nVAULT_OIDC_CLIENT_SECRET=oidc`
 const kitDeps = {readKitFile: () => ({ok: true as const, text: FULL_KIT_TEXT})}
 
 describe('the vault and traces actions in certificate mode', () => {
-  it('vault: validates with no SSH_AUTH_SOCK, opens the identity after the dry run, and runs on the certificate', async () => {
+  it('vault: the recovery deploy never opens a certificate identity, even with the flag on', async () => {
     const record = {opened: [] as string[], env: [] as Record<string, string>[]}
     const base = {PATH: '/usr/bin:/bin', HOME: '/home/op', VAULT_HOST: 'vault.example.test'}
-    await vaultDeployAction({local: true, dryRun: true, kitFile: '/kit'}, {...vaultDeps(record, base), kit: kitDeps})
+    await expect(
+      vaultDeployAction({local: true, dryRun: false, kitFile: '/kit'}, {...vaultDeps(record, base), kit: kitDeps}),
+    ).resolves.toBeUndefined()
+    // No store, no session: the kit's own key is the identity, and no certificate directory reaches the child.
     expect(record.opened).toEqual([])
-    await vaultDeployAction({local: true, dryRun: false, kitFile: '/kit'}, {...vaultDeps(record, base), kit: kitDeps})
-    expect(record.opened).toEqual(['vault', 'cleanup'])
-    expect(record.env[0]?.INFRA_SSH_CERT_DIR).toBe('/tmp/identity')
+    expect(record.env[0]?.INFRA_SSH_CERT_DIR).toBeUndefined()
+    expect(record.env[0]?.VAULT_SSH_KEY).toBe('static-key')
   })
 
   it('vault: with the flag off, still refuses with no SSH context and no static key', async () => {

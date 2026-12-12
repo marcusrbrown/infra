@@ -563,10 +563,13 @@ describe('every local deploy takes its identity from here', () => {
 
   it('runLocalDeploy checks the certificate mode, opens the identity from the resolved source, and cleans up', () => {
     const source = readFileSync(join(import.meta.dir, 'local-deploy-run.ts'), 'utf8')
-    expect(source).toMatch(/openLocalDeployIdentity\)\(\s*\{app: plan\.app, command: plan\.command\}/)
+    expect(source).toContain('deps.openIdentity ?? openLocalDeployIdentity')
+    expect(source).toContain('{app: plan.app, command: plan.command}')
+    // Only the vault recovery deploy opts out, with an offline kit's identity: no certificate, no session, no store.
+    expect(source).toContain('plan.offlineIdentity === true')
     expect(source).toContain('identity.cleanup()')
     expect(source).toContain('identity.apply(')
-    expect(source).toContain('localDeployUsesCertificate(plan.app')
+    expect(source).toContain('localDeployUsesCertificate(plan.app, deps.flags)')
     // The host the preflight reads comes from the resolved source, never from process.env.
     expect(source).toContain('env: source')
     expect(source).not.toMatch(/process\.env\[|process\.env\.[A-Z]/)

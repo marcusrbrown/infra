@@ -159,6 +159,7 @@ Commands:
     --local                                      Run local deployment with Bun using apps/gateway instead of triggering GitHub Actions. (default: false)
     --dry-run                                    Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow. (default: false)
     --force-recreate                             Force recreate containers. Forwarded only in local mode. (default: false)
+    --disable-push                               Confirm a deliberate rollback of operator push: the four VAPID inputs are empty, and the deploy removes the host push files instead of stopping over them. Local mode only; refused if any VAPID input is set. (default: false)
     --gateway-image-digest <digest>              GATEWAY_IMAGE_DIGEST for this local run (sha256:<64 hex>). A workflow builds the image, so the store does not hold it. Local mode only.
     --workspace-image-digest <digest>            WORKSPACE_IMAGE_DIGEST for this local run (sha256:<64 hex>). A workflow builds the image, so the store does not hold it. Local mode only.
 

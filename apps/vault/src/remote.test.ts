@@ -156,14 +156,17 @@ describe('createRemoteExec', () => {
       expect(argv).toContain('UserKnownHostsFile=/tmp/vr/known_hosts')
       expect(argv).toContain('StrictHostKeyChecking=yes')
       expect(argv.join(' ')).toContain('-i /tmp/kit/key')
+      // With a key file the one identity is that file: `IdentityFile=none` would be wrong here.
+      expect(argv).not.toContain('IdentityFile=none')
       expect(argv).toContain('IdentitiesOnly=yes')
       expect(argv).toContain('IdentityAgent=none')
       expect(argv).toContain('ControlMaster=no')
       expect(argv.some(arg => arg.startsWith('ControlPath=') || arg.startsWith('ControlPersist='))).toBe(false)
     })
 
-    it('with no key: the agent carries the identity, so neither -i nor IdentityAgent=none is set', () => {
+    it('with no key: only the agent’s keys are offered, never a default identity file from the home directory', () => {
       const argv = sshArgv({...KIT, identityFile: undefined}, 'true')
+      expect(argv).toContain('IdentityFile=none')
       expect(argv).not.toContain('-i')
       expect(argv).not.toContain('IdentityAgent=none')
       expect(argv.slice(0, 3)).toEqual(['ssh', '-F', '/dev/null'])

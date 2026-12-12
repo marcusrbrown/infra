@@ -93,8 +93,10 @@ function offlineKitArgs(target: SshTarget): string[] {
     '/dev/null',
     '-o',
     'GlobalKnownHostsFile=/dev/null',
+    // A kit key is the only identity, and the agent is off. With no kit key the agent is, so `IdentityFile=none` stops ssh
+    // from also offering whatever default key (`~/.ssh/id_*`) sits in the operator's home directory.
     ...(target.identityFile === undefined
-      ? []
+      ? ['-o', 'IdentityFile=none']
       : ['-i', target.identityFile, '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none']),
     '-o',
     'BatchMode=yes',

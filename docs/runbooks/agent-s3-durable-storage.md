@@ -113,7 +113,7 @@ bunx @marcusrbrown/infra agent storage \
 4. Push the PR.
 5. After it merges, run the normal CLI wiring (step 2 above) once: it verifies the default branch, rewrites the values and deletes the key file.
 
-If the fork guard cannot be confirmed, keep `s3-backup` off in the PR, install no key, and enable S3 in a follow-up PR after the CLI has wired the default branch.
+If the fork-head guard cannot be confirmed, stop: install no key and do not push the S3 workflow until the guard is verified or the checkout before the composite is changed to a trusted ref. The CLI wiring does not check the guard, so it cannot make that case safe later.
 
 The required workflow shape (the verifier reports each deviation):
 

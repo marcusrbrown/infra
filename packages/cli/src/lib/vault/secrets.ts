@@ -232,37 +232,44 @@ export async function ensureFields(
 
 export type SetResult =
   | {ok: true; created: boolean; confirmedByReadBack: boolean}
-  | {ok: false; reason: Exclude<SecretWriteFailure, 'exists'>}
+  | {ok: false; reason: 'conflict'; record: string; field: string}
+  | {ok: false; reason: Exclude<SecretWriteFailure, 'exists' | 'conflict'>}
 
 /**
  * Rotation: sets one field to a new value, version-checked, keeping the record's other fields. A record that is not
- * there is created (`cas: 0`). If the record moved between the read and the write that is `conflict`: nothing is
- * retried, because the operator's value was entered against what was there. A lost answer is read back, and a field that
- * holds the new value then counts as written.
+ * there is created (`cas: 0`). If the record moved between the read and the write that is `conflict`, naming the record and
+ * the field: the operator's value was entered against what was there, so it is never written over anything newer.
+ *
+ * A lost answer is read back. A field that holds the new value counts as written. Otherwise the request is sent once more
+ * with the ORIGINAL version, never one read since: if the first request did not land, the store accepts it as the same
+ * write; if the record moved on in the meantime (another writer, or this very write landed and was replaced), the store
+ * refuses it and the result is `conflict`. The write is never rebased onto a newer version.
  */
 export async function setSecretField(api: RecordApi, path: string, name: string, value: string): Promise<SetResult> {
   if (!validPath(path)) return {ok: false, reason: 'invalid-path'}
   if (refuses(path, {[name]: value})) return {ok: false, reason: 'refused'}
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const current = await readSecretRecord(api, path)
-    if (!current.ok && current.reason !== 'not-found') return {ok: false, reason: current.reason}
-    const created = !current.ok
-    const outcome = await put(
-      api,
-      path,
-      {...(current.ok ? current.fields : {}), [name]: value},
-      current.ok ? current.version : 0,
-    )
-    if (outcome.kind === 'ok') return {ok: true, created, confirmedByReadBack: false}
-    if (outcome.kind === 'cas') return {ok: false, reason: 'conflict'}
-    if (outcome.kind !== 'lost') return {ok: false, reason: WRITE_FAILURE[outcome.kind]}
+  const current = await readSecretRecord(api, path)
+  if (!current.ok && current.reason !== 'not-found') return {ok: false, reason: current.reason}
+  const created = !current.ok
+  const original = current.ok ? current.version : 0
+  const data = {...(current.ok ? current.fields : {}), [name]: value}
+  const conflict: SetResult = {ok: false, reason: 'conflict', record: path, field: name}
 
-    // The answer was lost. Read back before anything more is sent.
-    const after = await readSecretRecord(api, path)
-    if (after.ok && after.fields[name] === value) return {ok: true, created, confirmedByReadBack: true}
-    if (!after.ok && after.reason !== 'not-found') return {ok: false, reason: 'unknown-outcome'}
-    // Reachable, and the new value is not there: the request never landed. One more try from this fresh read.
-  }
-  return {ok: false, reason: 'unknown-outcome'}
+  const first = await put(api, path, data, original)
+  if (first.kind === 'ok') return {ok: true, created, confirmedByReadBack: false}
+  if (first.kind === 'cas') return conflict
+  if (first.kind !== 'lost') return {ok: false, reason: WRITE_FAILURE[first.kind]}
+
+  // The answer was lost. Read back before anything more is sent.
+  const after = await readSecretRecord(api, path)
+  if (after.ok && after.fields[name] === value) return {ok: true, created, confirmedByReadBack: true}
+  if (!after.ok && after.reason !== 'not-found') return {ok: false, reason: 'unknown-outcome'}
+
+  // Reachable, and the new value is not there. Send the same write once more, with the same version.
+  const second = await put(api, path, data, original)
+  if (second.kind === 'ok') return {ok: true, created, confirmedByReadBack: false}
+  if (second.kind === 'cas') return conflict
+  if (second.kind === 'lost') return {ok: false, reason: 'unknown-outcome'}
+  return {ok: false, reason: WRITE_FAILURE[second.kind]}
 }

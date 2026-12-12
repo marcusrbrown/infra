@@ -305,7 +305,12 @@ describe('setSecretField', () => {
   it('is `conflict` when the record moved, and does not retry over the other writer', async () => {
     const kv = fakeKv({records: {'cliproxy/deploy': {A: '1'}}})
     kv.state.beforeWrite = path => kv.put(path, {B: 'theirs'})
-    expect(await setSecretField(apiFor(kv.fetch), 'cliproxy/deploy', 'A', '2')).toEqual({ok: false, reason: 'conflict'})
+    expect(await setSecretField(apiFor(kv.fetch), 'cliproxy/deploy', 'A', '2')).toEqual({
+      ok: false,
+      reason: 'conflict',
+      record: 'cliproxy/deploy',
+      field: 'A',
+    })
     expect(kv.get('cliproxy/deploy')?.data).toEqual({A: '1', B: 'theirs'})
   })
 
@@ -329,6 +334,87 @@ describe('setSecretField', () => {
       confirmedByReadBack: false,
     })
     expect(kv.writes).toEqual([{path: 'cliproxy/deploy', cas: 1, fields: ['A']}])
+  })
+
+  describe('another writer moves the record before the read-back', () => {
+    // After a lost answer the retry uses the version the operator's value was entered against, never a newer one: the
+    // store then refuses it, which is a conflict that names the record and the field, and never a rebase.
+    it('request lost, record advanced by someone else: the retry is refused and the other writer’s fields stay', async () => {
+      const kv = fakeKv({records: {'cliproxy/deploy': {A: '1', KEEP: 'k'}}})
+      kv.state.loseRequests = 1
+      const moving = async (url: Parameters<typeof kv.fetch>[0], init?: Parameters<typeof kv.fetch>[1]) => {
+        try {
+          return await kv.fetch(url, init)
+        } catch (error) {
+          kv.put('cliproxy/deploy', {A: '1', KEEP: 'k', THEIRS: 't'})
+          throw error
+        }
+      }
+      expect(await setSecretField(apiFor(moving), 'cliproxy/deploy', 'A', '2')).toEqual({
+        ok: false,
+        reason: 'conflict',
+        record: 'cliproxy/deploy',
+        field: 'A',
+      })
+      // The retry was sent with the ORIGINAL version (1), the store refused it, and nothing was overwritten.
+      expect(kv.writes.map(write => write.cas)).toEqual([1])
+      expect(kv.get('cliproxy/deploy')?.data).toEqual({A: '1', KEEP: 'k', THEIRS: 't'})
+    })
+
+    it('answer lost, write landed, then overwritten by someone else: conflict, never a second write over theirs', async () => {
+      const kv = fakeKv({records: {'cliproxy/deploy': {A: '1'}}})
+      kv.state.loseResponses = 1
+      const moving = async (url: Parameters<typeof kv.fetch>[0], init?: Parameters<typeof kv.fetch>[1]) => {
+        try {
+          return await kv.fetch(url, init)
+        } catch (error) {
+          kv.put('cliproxy/deploy', {A: 'theirs'})
+          throw error
+        }
+      }
+      expect(await setSecretField(apiFor(moving), 'cliproxy/deploy', 'A', '2')).toEqual({
+        ok: false,
+        reason: 'conflict',
+        record: 'cliproxy/deploy',
+        field: 'A',
+      })
+      expect(kv.get('cliproxy/deploy')?.data).toEqual({A: 'theirs'})
+      expect(kv.writes.map(write => write.cas)).toEqual([1, 1])
+    })
+
+    it('another writer set the very value asked for: success, confirmed by the read-back, one write at most', async () => {
+      const kv = fakeKv({records: {'cliproxy/deploy': {A: '1'}}})
+      kv.state.loseRequests = 1
+      const moving = async (url: Parameters<typeof kv.fetch>[0], init?: Parameters<typeof kv.fetch>[1]) => {
+        try {
+          return await kv.fetch(url, init)
+        } catch (error) {
+          kv.put('cliproxy/deploy', {A: '2'})
+          throw error
+        }
+      }
+      expect(await setSecretField(apiFor(moving), 'cliproxy/deploy', 'A', '2')).toEqual({
+        ok: true,
+        created: false,
+        confirmedByReadBack: true,
+      })
+      expect(kv.writes).toHaveLength(0)
+    })
+
+    it('a conflict message carries no value', async () => {
+      const kv = fakeKv({records: {'cliproxy/deploy': {A: 'secret-old'}}})
+      kv.state.loseRequests = 1
+      const moving = async (url: Parameters<typeof kv.fetch>[0], init?: Parameters<typeof kv.fetch>[1]) => {
+        try {
+          return await kv.fetch(url, init)
+        } catch (error) {
+          kv.put('cliproxy/deploy', {A: 'secret-theirs'})
+          throw error
+        }
+      }
+      const result = await setSecretField(apiFor(moving), 'cliproxy/deploy', 'A', 'secret-new')
+      expect(JSON.stringify(result)).not.toContain('secret-')
+    })
   })
 
   it('says the outcome is unknown when the answer was lost and the read-back fails', async () => {

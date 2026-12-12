@@ -57,7 +57,7 @@ function envReads(path: string): Set<string> {
   }
   for (const match of code.matchAll(/\b\w+\(env, '([A-Z][A-Z\d_]+)'/g)) names.add(match[1] ?? '')
   // A daily command's own secret, asked of the store by name: `dailyInput({name: 'CLIPROXY_API_KEY', ...})`.
-  for (const match of code.matchAll(/\bname: '([A-Z][A-Z\d_]+)', inputs: 'daily:/g)) names.add(match[1] ?? '')
+  for (const match of code.matchAll(/\bname: '([A-Z][A-Z\d_]+)',\s*inputs: 'daily:/g)) names.add(match[1] ?? '')
   return names
 }
 

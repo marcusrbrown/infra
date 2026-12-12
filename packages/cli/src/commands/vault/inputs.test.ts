@@ -635,3 +635,33 @@ describe('the actions', () => {
     expect(status.captured.stdout.join('\n')).toContain('umami/deploy')
   })
 })
+
+describe('inputs set: a record that moves while the answer is lost', () => {
+  it('reports a conflict naming the record and the field, never a value, and overwrites nothing', async () => {
+    const kv = fakeKv({records: {'cliproxy/deploy': {CLIPROXY_API_KEY: 'old-secret'}}})
+    kv.state.loseRequests = 1
+    const moving: typeof kv.fetch = async (url, init) => {
+      try {
+        return await kv.fetch(url, init)
+      } catch (error) {
+        kv.put('cliproxy/deploy', {CLIPROXY_API_KEY: 'theirs-secret'})
+        throw error
+      }
+    }
+    const result = await runInputsSet(
+      {name: 'CLIPROXY_API_KEY'},
+      {
+        env: {VAULT_HOST: 'vault.example.test'},
+        fetch: moving,
+        session: fakeSessionStore().store,
+        prompt: async () => 'new-secret',
+      },
+    )
+    expect(result.ok).toBe(false)
+    const message = result.ok ? '' : result.message
+    expect(message).toContain('cliproxy/deploy')
+    expect(message).toContain('CLIPROXY_API_KEY')
+    for (const value of ['old-secret', 'theirs-secret', 'new-secret']) expect(message).not.toContain(value)
+    expect(kv.get('cliproxy/deploy')?.data).toEqual({CLIPROXY_API_KEY: 'theirs-secret'})
+  })
+})

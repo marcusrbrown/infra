@@ -365,6 +365,11 @@ export async function runInputsSet(options: SetOptions, deps: InputsDeps = {}): 
   const result = await setSecretField(opened.session.api, record, name, value)
   if (!result.ok) {
     if (result.reason === 'not-found') return fail(`${record} is not in the store. Nothing was written.`)
+    if (result.reason === 'conflict') {
+      return fail(
+        `${result.record} changed while ${result.field} was being set (another write moved the record), so the value was not written over it. Nothing was overwritten. The value was not shown. Run \`infra vault inputs set ${result.field}\` again to set it against the current record.`,
+      )
+    }
     if (result.reason === 'refused') {
       return fail(
         `${name} may not be stored in ${record}: an address is never a host name in config/hosts, and the VPN address lives in vpn/address only. Nothing was written. The value was not shown.`,

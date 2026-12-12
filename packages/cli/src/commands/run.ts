@@ -11,6 +11,7 @@ import {findRepoRoot} from '../lib/repo-root'
 import {loadInputManifest} from '../lib/vault/input-manifest'
 import {kitNames, readOfflineKit, splitKitOptions, type KitDeps, type KitName} from '../lib/vault/offline-kit'
 import {resolveOperatorInputs} from '../lib/vault/operator-inputs'
+import {selectorEnv, takeRestoreSelectors} from '../lib/vault/restore-selectors'
 
 declare const process: {
   env: Record<string, string | undefined>
@@ -28,7 +29,8 @@ declare const process: {
  *
  * The vault's own provisioning never resolves from the store (the store may be the thing being rebuilt). It takes its
  * inputs from the offline kit instead: `--kit-file <path>` (a 0600 file you own) or `--kit-prompt` (each value at a hidden
- * prompt), one or the other, and it falls back to nothing.
+ * prompt), one or the other, and it falls back to nothing. What it restores or rehearses is named by `--restore-uuid`,
+ * `--data-volume`, `--droplet-name` and `--firewall-name` (`lib/vault/restore-selectors.ts`), never by the shell.
  *
  * CLI-only: it reads secrets and starts a script that changes live infrastructure.
  */
@@ -132,10 +134,14 @@ export async function runProvision(request: RunRequest, deps: RunDeps = {}): Pro
   if (command === VAULT_PROVISION) {
     const kit = splitKitOptions(request.args)
     if ('error' in kit) return fail(`${kit.error} Nothing was run.`)
-    scriptArgs = kit.rest
+    // What to restore or rehearse is named by flags, checked as one set before anything is read or spawned. The parent
+    // environment is never read for these names.
+    const taken = takeRestoreSelectors(kit.rest)
+    if (!taken.ok) return fail(taken.message)
+    scriptArgs = taken.rest
     const read = await readOfflineKit(vaultKitNames(manifest), kit, {...deps, env: parent})
     if (!read.ok) return fail(read.message)
-    values = read.values
+    values = {...read.values, ...selectorEnv(taken.selectors)}
     origin = `the offline kit (${kit.file === undefined ? 'hidden prompts' : 'a 0600 file'})`
   } else {
     const inputs = await resolveOperatorInputs({inputs: command, command: `run ${command}`}, {...deps, manifest})
@@ -194,10 +200,11 @@ export function registerRun(cli: ReturnType<typeof goke>): void {
   cli
     .command(
       'run <command>',
-      "Run an app's provision script with exactly the inputs the manifest declares for it. Opens the operator session once (one Touch ID), reads the declared records and starts the script under `bun --env-file=/dev/null` with those names and the process basics only: no `.env`, no `process.env` spread. A missing required input stops the run before the script starts and is named, never its value. The vault's provisioning never takes the store: pass `--kit-file <path>` (a 0600 file) or `--kit-prompt` after `--`. Arguments after `--` go to the script.",
+      "Run an app's provision script with exactly the inputs the manifest declares for it. Opens the operator session once (one Touch ID), reads the declared records and starts the script under `bun --env-file=/dev/null` with those names and the process basics only: no `.env`, no `process.env` spread. A missing required input stops the run before the script starts and is named, never its value. The vault's provisioning never takes the store: pass `--kit-file <path>` (a 0600 file) or `--kit-prompt` after `--`, and name a restore or rehearsal with `--restore-uuid`, `--data-volume`, `--droplet-name` and `--firewall-name`. Arguments after `--` go to the script.",
     )
     .example('infra run provision:umami')
     .example('infra run provision:agent -- --profile fro-bot-storage --plan')
     .example('infra run provision:vault -- --kit-file ~/offline-kit/vault.env')
+    .example('infra run provision:vault -- --kit-file ~/offline-kit/vault.env --restore-uuid <filesystem UUID>')
     .action((command, options, ctx) => runAction(command, options['--'] ?? [], ctx))
 }

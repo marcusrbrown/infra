@@ -419,6 +419,90 @@ describe('run provision:vault never resolves from the store', () => {
     expect(h.captured).toEqual([])
   })
 
+  describe('the restore and rehearsal selectors', () => {
+    const UUID = '0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b'
+    const REHEARSAL = [
+      '--restore-uuid',
+      UUID,
+      '--data-volume',
+      'vault-data-rehearsal-a1',
+      '--droplet-name',
+      'vault-rehearsal-a1',
+      '--firewall-name',
+      'vault-fw-rehearsal-a1',
+    ]
+    // The shell holds decoys for the same four names: the command never reads them.
+    const DECOYS = {
+      VAULT_RESTORE_UUID: '11111111-2222-3333-4444-555555555555',
+      VAULT_DATA_VOLUME: 'vault-data-decoy',
+      VAULT_DROPLET_NAME: 'vault-decoy',
+      VAULT_FIREWALL_NAME: 'vault-fw-decoy',
+    }
+
+    it('reach the child from the flags, and are not passed on as script arguments', async () => {
+      const h = kitHarness()
+      const args = ['--kit-file', kitFile(kitText()), ...REHEARSAL, '--check']
+      const result = await runProvision({command: 'provision:vault', args}, h.deps)
+      expect(result).toEqual({ok: true, exitCode: 0})
+      const child = h.captured[0]
+      expect(child?.env).toMatchObject({
+        VAULT_RESTORE_UUID: UUID,
+        VAULT_DATA_VOLUME: 'vault-data-rehearsal-a1',
+        VAULT_DROPLET_NAME: 'vault-rehearsal-a1',
+        VAULT_FIREWALL_NAME: 'vault-fw-rehearsal-a1',
+      })
+      expect(child?.args).toEqual(['--check'])
+    })
+
+    it('never come from the parent environment', async () => {
+      const h = kitHarness()
+      const deps = {...h.deps, env: {...PARENT_ENV, ...DECOYS}}
+      await runProvision({command: 'provision:vault', args: ['--kit-file', kitFile(kitText())]}, deps)
+      const names = Object.keys(h.captured[0]?.env ?? {})
+      for (const name of Object.keys(DECOYS)) expect(names, name).not.toContain(name)
+    })
+
+    it('an ordinary restore passes the UUID alone', async () => {
+      const h = kitHarness()
+      await runProvision(
+        {command: 'provision:vault', args: ['--kit-file', kitFile(kitText()), '--restore-uuid', UUID]},
+        {...h.deps, env: {...PARENT_ENV, ...DECOYS}},
+      )
+      const env = h.captured[0]?.env ?? {}
+      expect(env.VAULT_RESTORE_UUID).toBe(UUID)
+      for (const name of ['VAULT_DATA_VOLUME', 'VAULT_DROPLET_NAME', 'VAULT_FIREWALL_NAME']) {
+        expect(Object.keys(env), name).not.toContain(name)
+      }
+    })
+
+    it.each([
+      [
+        'a rehearsal missing its firewall name',
+        ['--restore-uuid', UUID, '--droplet-name', 'vault-rehearsal-a1', '--data-volume', 'vault-data-rehearsal-a1'],
+      ],
+      ['a droplet name with no restore', ['--droplet-name', 'vault-rehearsal-a1']],
+      ['a data volume other than the default with no restore', ['--data-volume', 'vault-data-restore-2026']],
+      ['a malformed UUID', ['--restore-uuid', 'not-a-uuid']],
+    ])('refuses %s before reading the kit or spawning anything', async (_label, selectorArgs) => {
+      const h = kitHarness()
+      const result = await runProvision(
+        {command: 'provision:vault', args: ['--kit-file', kitFile(kitText()), ...selectorArgs]},
+        h.deps,
+      )
+      expect(result.ok).toBe(false)
+      expect(h.captured).toEqual([])
+      expect(h.guard.calls()).toBe(0)
+    })
+
+    it('are not accepted by the store-backed provision commands', async () => {
+      const h = harness()
+      const result = await runProvision({command: 'provision:umami', args: ['--restore-uuid', UUID]}, h.deps)
+      // They are the vault's alone: for another script they are just arguments, and never become environment.
+      expect(result.ok).toBe(true)
+      expect(Object.keys(h.captured[0]?.env ?? {})).not.toContain('VAULT_RESTORE_UUID')
+    })
+  })
+
   it('declares the manifest names for the vault as offline-kit only', () => {
     const names = inputsForCommand(manifest, 'provision:vault')
     expect(names.length).toBeGreaterThan(0)

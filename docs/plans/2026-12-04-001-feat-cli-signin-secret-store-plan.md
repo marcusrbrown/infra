@@ -23,11 +23,11 @@ See origin. In short: 78 keys live in one `.env` that Bun loads into every Bun p
 - R8–R11. Access tiers: a phone TOTP code on login and Touch ID on release for privileged commands, agents never use the operator session, a status token, and a status-only SSH certificate (Units 4–9).
 - R12–R14. Per-command declared secrets, nothing written to disk, SSH certificates for every host `infra` connects to except KeeWeb, fail-fast with no valid session (Units 7–9). Unit 1 is the interim hardening for R12.
 - R15–R18. Read audit, store on its own droplet with health and off-host snapshots, read lookup after compromise, offline break-glass kit (Units 3a, 3b, 4, 5, 7).
-- R19–R21. Provision and local deploy scripts read from the store, `.env` retired, Actions secret names and workflows unchanged (Unit 10). The one exception is the per-host CI deploy key rotation (Unit 9).
+- R19–R21. Provision and local deploy scripts read from the store, and `.env` is retired (Units 10a–10b). Actions secret names and workflows stay unchanged in this plan; the follow-on plan `docs/plans/2026-12-11-001-feat-vault-ci-gateway-oidc-plan.md` supersedes R21 for the deploy workflows it migrates. The one exception here is the per-host CI deploy key rotation (Unit 9).
 
 ## Scope Boundaries
 
-- GitHub Actions and gateway or Fro Bot workspaces reading from the store.
+- GitHub Actions and gateway or Fro Bot workspaces reading from the store. The follow-on plan `docs/plans/2026-12-11-001-feat-vault-ci-gateway-oidc-plan.md` takes this on.
 - Headless Linux, SSH-session or device-code sign-in.
 - Dynamic upstream credentials such as DigitalOcean or AWS tokens.
 - Extending the broker.
@@ -205,7 +205,7 @@ See origin. In short: 78 keys live in one `.env` that Bun loads into every Bun p
     - Verify the restored volume's filesystem UUID matches the source before starting any service.
     - Unseal with the kit share. Tokens revoked after the snapshot return after a restore, so the procedure ends with revoke-all from a fresh operator login (a TOTP login, or a recovered root token when no authenticator entry is left).
     - A recovered root token retires itself. Revoke-all's accessor sweep skips the caller, and revoking the `auth/oidc` prefix does not cover a root token. Once recovery work is complete, the recovered root token revokes itself (`auth/token/revoke-self`), and a follow-up request with it must return 403 before ingress (443) reopens.
-- **Secret layout:** one KV v2 mount, with paths per app and secret named as in today's `.env`. Host addresses (`GATEWAY_HOST`, `VPN_HOST`, `UMAMI_DOMAIN` and the like) live at the non-secret path `config/hosts`, which the status token may read. The VPN address is never written to a tracked file. Commands and scripts declare the paths they read.
+- **Secret layout:** one KV v2 mount, with paths per app and secret named as in today's `.env`. Host names (`GATEWAY_HOST`, `UMAMI_DOMAIN` and the like) live at the non-secret path `config/hosts`, which the status token may read. The VPN address is never written to a tracked file or to `config/hosts`; Unit 10a gives it its own record. Commands and scripts declare the paths they read.
   - A single resolver selects its source explicitly. In GitHub Actions (`GITHUB_ACTIONS=true`) it uses the Actions-injected env, as today. Locally it reads the store with the operator token. It never falls back from one to the other.
   - It hands values to a child process by explicit env map with `--no-env-file`.
 - **Bootstrap:**
@@ -706,46 +706,96 @@ All eight hosts were cut over by 2026-12-11. The per-host evidence is in the rec
 **Verification:**
 - Each host accepts certificates. No workstation static key remains and CI deploys pass on every host, as recorded per host in `docs/runbooks/cert-ssh-cutover.md`. Local deploys pass on every host whose deploy inputs are local; traces, gateway and dashboard keep their inputs only in the GitHub Environment, so their gate is the operator-certificate login proof plus the CI deploy. The flag and the workstation static-key code are deleted in the follow-up above.
 
-- [ ] **Unit 10: Secret migration, provision and deploy resolver, `.env` retirement**
+- [ ] **Unit 10a: Operator reads and writes app secrets through the CLI**
 
-**Goal:** Every remaining `.env` consumer reads from the store, and `.env` and `.env.bak` are deleted.
+**Goal:** Every operator-run provision, local deploy and daily command gets its inputs from the store through the CLI, with one Touch ID per command, and nothing reads `.env`.
 
-**Requirements:** R12, R19, R20, R21.
+**Requirements:** R7, R8, R12, R19, R20.
 
 **Dependencies:** Units 7–9.
 
 **Files:**
-- Create: `packages/shared/vault/declared-secrets.ts` and its test (per-script declarations and the resolver).
-- Modify: the root `package.json` `provision:*` and `deploy:*` wrappers, `apps/*/server/provision*.ts`, `apps/*/src/deploy.ts` entrypoints (the secret resolver only; certificate SSH for local runs is Unit 9), and `apps/keeweb` build inputs.
-- Create: `apps/vault/scripts/import-env.ts` and its test. This is an operator-local one-time import from `.env`. It never prints values, skips the six unused keys, and is deleted at the `.env` deletion gate.
-- Modify: the `opencode.jsonc` Discord wrapper, root `AGENTS.md` notes, and the runbooks that reference `.env`.
-- Modify: `packages/cli/src/conventions.test.ts`, adding a test that fails if code reads a known secret name from `process.env` outside the resolver.
+- Create: `apps/vault/config/inputs.json`, a checked-in names-only manifest. Each input name maps to its record, its readers (operator, a CI app role, a service token), whether it is required, optional or derived, and its recovery source. Test: `apps/vault/config/configuration.test.ts`.
+- Modify: `apps/vault/config/policies/operator.hcl` (create and update on the reader-scoped records, `kv/data/<app>/{deploy,provision}` and the shared records), `apps/vault/config/policies/status.hcl` (read `kv/data/vpn/address`), `apps/vault/src/configure.ts` (validate the manifest against the policies) and their tests and recordings.
+- Modify: `packages/cli/src/lib/vault/secrets.ts` (add a create-only and a version-checked write beside `readSecret`), `packages/cli/src/lib/vault/client.ts`.
+- Create: `packages/cli/src/commands/vault/inputs.ts` and its test: `infra vault inputs import|set|status`. `import` reads the repo `.env` by name, `set` takes one value at a hidden prompt, and `status` lists names and coverage only. All are CLI-only and denied over MCP.
+- Modify: `packages/cli/src/commands/*/deploy.ts` (each `get*DeployEnv` takes a resolved source), `packages/cli/src/lib/local-deploy*.ts`, `packages/cli/src/lib/local-deploy-identity.ts` (the certificate preflight takes the resolved host instead of `process.env`), and the per-app `src/deploy.ts` files that export their input lists.
+- Create: `packages/cli/src/commands/run.ts` and its test: `infra run provision:<app>` runs that app's provision script with its declared provision inputs. Modify: the root `package.json` `provision:*` and `deploy:*` wrappers so they delegate to the CLI under `--env-file=/dev/null`.
+- Modify: `packages/cli/src/commands/cliproxy/keys.ts`, `cliproxy` management commands, `agent setup` and any other daily command that reads a secret from `process.env`.
+- Modify: `packages/cli/src/conventions.test.ts`, `opencode.jsonc` (deny the new commands), `docs/runbooks/vault.md`, `apps/vault/AGENTS.md`, root `AGENTS.md`.
 - Create: a changeset for the CLI.
 
 **Approach:**
-- The wrappers run `bun --no-env-file`. The resolver selects its source explicitly. With `GITHUB_ACTIONS=true` it returns the Actions-injected env. Anywhere else it authenticates once per script through the helper and fetches the declared paths. It never falls back from one source to the other.
-- Host addresses (`GATEWAY_HOST`, `VPN_HOST`, `UMAMI_DOMAIN` and the like) live at the non-secret store path `config/hosts`, not under the secret paths. The import script writes them there. The VPN address is never written to a tracked file.
-- The import runs once. A clean-checkout run of each consumer, with no `.env`, is the deletion gate.
-- Actions secret names and workflows are unchanged. The only change to Actions is the host deploy key values that rotated in Unit 9.
+- **Records are scoped by reader, not by app alone.** An app's deploy inputs, provision inputs and any shared inputs live in separate records, so a future CI deploy role never reads a provisioning token. `CLIPROXY_MANAGEMENT_KEY` and `GATEWAY_VPC_IP` are shared records with exact readers. Host names go to `config/hosts`. The VPN address goes to its own record, `kv/data/vpn/address`, readable only by the operator, the status tier (which SSHes to it for `vpn status` and `infra status`) and, later, the vpn CI role; it stays out of every tracked file and out of `config/hosts`.
+- **The CLI resolves at its own boundary.** The store client, session and Touch ID helper live in `packages/cli`, and `packages/shared` cannot import them, so there is no shared resolver. A command opens the operator session once, reads its declared records, and hands a child exactly the declared names under `--env-file=/dev/null`. Locally there is no fallback to `process.env`. Under Actions nothing changes in this plan.
+- **Import is create-only and resumable.** Each record is written with KV v2 check-and-set so an existing record is never overwritten. The report lists names only: created, already present, conflict, absent at source, skipped. After a lost response the command reads back before retrying. The six unread keys are skipped and named.
+- **Inputs that exist only in GitHub cannot be imported from `.env`.** They come from the host that holds them (the traces host `.env`, the gateway and dashboard secret files, read over an operator certificate into memory and written straight to the store) or are re-entered with `set`. Nothing is read back from GitHub.
+- **Rotation is one version-checked write.** The record keeps its other fields. The runbook names, per input, when its consumer picks the change up: the next command, an MCP restart, or an upstream rotation followed by a deploy.
+- **Vault recovery never resolves from the store.** `provision:vault` and the recovery form of the vault deploy take their inputs from an explicit offline-kit path (a hidden prompt or a named 0600 file), never from the store and never by falling back.
+- **The operator write grant widens what a stolen operator session can change.** The policy can already rewrite itself, so it is not a containment boundary against a stolen session. Touch ID per command and revoke-all stay the controls.
+
+**Execution note:** Test-first. Start each wrapper change with a failing test that runs the child with a decoy `.env` present and asserts it never sees a decoy name.
+
+**Patterns to follow:**
+- `packages/cli/src/lib/vault/status-token-file.ts` and `commands/auth/status-token.ts` for the issue, prove, swap and revoke shape.
+- `apps/vault/src/deploy.ts` `VAULT_DEPLOY_SECRETS` and the traces input lists for per-app exported names with parity tests.
+- `docs/solutions/best-practices/dedicated-hermetic-aws-child-env-for-cli-subprocess-2026-08-03.md` for default-deny child environments.
 
 **Test scenarios:**
-- Happy path: import writes each key to its path and prints only names and counts.
-- Happy path: import writes host addresses to `config/hosts`, not to a secret path.
-- Edge case: import skips the six unused keys and reports them.
-- Integration: each provision and deploy entrypoint, run with injected store responses and no `.env`, receives exactly its declared names.
-- Happy path (CI path): with `GITHUB_ACTIONS=true`, the resolver returns the injected env for declared names, and makes no helper call and no store request.
-- Happy path (local path): with `GITHUB_ACTIONS` unset, the resolver reads from the store, and ignores a same-named variable in the process env.
-- Error path: a store failure locally does not fall back to the env. A declared name missing in Actions fails and does not query the store.
-- Error path: a missing declared secret fails before any remote action and names the path.
+- Happy path: `inputs import` writes each name to its manifest record and prints names and counts only.
+- Happy path: host names land in `config/hosts`, the VPN address in `kv/data/vpn/address`, shared inputs in their shared records, and the six unread keys are reported as skipped.
+- Edge case: the VPN address is refused in `config/hosts`, and a status token reads `kv/data/vpn/address` but no other record beyond `config/hosts`.
+- Edge case: an existing record is reported as already present or conflict and is not overwritten. A second import changes nothing.
+- Error path: a lost write response is followed by a read-back, and the retry does not duplicate or overwrite.
+- Happy path: `set` updates one field with a version check and keeps the record's other fields.
+- Integration: each `provision:*` and `deploy:* --local` path, run with injected store replies and a decoy `.env`, gives the child exactly its declared names and none of the decoy's.
+- Integration: one Touch ID covers both the record reads and the certificate signing for a local deploy.
+- Error path: a sealed, unreachable or denied store stops the command before any remote action and names the next operator step. A missing required input names the input, never a value.
+- Happy path: the vault recovery path runs with no store and no `.env`, using the offline-kit input path.
+- Integration: the manifest, the policies and each app's exported input list agree (configuration and conventions tests).
 
 **Verification:**
-- A clean checkout with no `.env` runs every daily command and wrapper, the Actions status snapshot and deploy workflows still pass, and the conventions test passes.
+- Every operator command and wrapper in the manifest runs from a clean checkout with a decoy `.env`, and none reads it.
+- The store holds every manifest input, or the coverage report names it with its recovery source.
+
+- [ ] **Unit 10b: Local MCP servers and `.env` retirement**
+
+**Goal:** Both MCP servers start with no `.env` and no operator session, and the repo `.env` is deleted.
+
+**Requirements:** R7, R9, R10, R14, R20.
+
+**Dependencies:** Unit 10a.
+
+**Files:**
+- Create: `apps/vault/config/policies/mcp-discord.hcl`, `apps/vault/config/roles/token-mcp-discord.json` and their configuration tests.
+- Create: `packages/cli/src/commands/mcp-launch.ts` and its test: `infra mcp-launch discord` reads the Discord record with its own token and starts the container with only `DISCORD_TOKEN` and `DISCORD_GUILD_ID`.
+- Modify: `packages/cli/src/commands/auth/status-token.ts` (generalise issue, list and revoke to the service-token role), `packages/cli/src/commands/auth/revoke-all.ts`, `opencode.jsonc` (the Discord entry runs the launcher), `packages/cli/src/conventions.test.ts` (pin the Discord entry: no `.env` sourcing).
+- Modify: `docs/runbooks/vault.md`, `docs/solutions/integration-issues/discord-mcp-empty-env-jvm-timeout-2026-06-12.md` (current-state note), root `AGENTS.md`.
+- Delete: the repo `.env`, by the operator, at the deletion gate.
+
+**Approach:**
+- `infra mcp` keeps the status token it has today.
+- The Discord MCP gets one origin-bound, orphan, expiring service token that reads only its record. The launcher keeps the store token out of the container. The record holds a dedicated least-privilege Discord credential, not the gateway bot's token.
+- A missing, expired or revoked token, or a sealed store, fails the launch promptly on stderr with the next step. Replacement reuses the status-token flow: prove the new token, swap it in, revoke the old one, restart.
+- Revoking the store token blocks the next launch, not a running bot. Containment means stopping the container and revoking the Discord credential.
+- **Deletion gate:** a names-only coverage record shows every `.env` name as migrated, recovered elsewhere, deliberately dropped, or CI-only. Every consumer then passes with a scrubbed environment and a decoy `.env`, including `provision:agent`, the certificate tools, both MCP servers and the vault restore runbook. The operator deletes `.env` and any `.env.bak` or other plaintext copy of it (R20).
+
+**Test scenarios:**
+- Happy path: the launcher starts the container with exactly the two Discord names, and a real MCP handshake succeeds.
+- Error path: an absent, expired or revoked token, and a sealed or unreachable store, each fail the launch with the next step on stderr and nothing on stdout.
+- Edge case: the Discord token cannot read any other record, sign a certificate, or issue tokens.
+- Happy path: replacing the token proves the new one before revoking the old one.
+- Integration: revoke-all ends the Discord service token, and the next launch fails.
+
+**Verification:**
+- Both MCP servers start from OpenCode with no `.env` present.
+- The coverage record is complete, the decoy run passes, and `.env` and `.env.bak` are gone.
 
 ## System-Wide Impact
 
 - **Interaction graph:** every SSH caller, `status` and its snapshot, `infra mcp`, the provision and deploy wrappers, the secret resolver (in Actions and locally), `opencode.jsonc`, and the daily report.
 - **CI and unattended path:**
-  - The secret resolver selects its source explicitly. With `GITHUB_ACTIONS=true` it uses the Actions-injected env, as today. Anywhere else it uses the store.
+  - The CLI selects its source explicitly. With `GITHUB_ACTIONS=true` it uses the Actions-injected env, as today. Anywhere else it uses the store. The follow-on plan moves migrated deploy workflows to the store over GitHub OIDC.
   - It never falls back from one source to the other. A missing declared name fails in the source that was selected.
   - The status snapshot and deploy workflows keep working with no Touch ID, session or store access. Setting `GITHUB_ACTIONS=true` locally grants nothing, because a local env holds no secrets once `.env` is gone.
 - **Error propagation:**
@@ -777,7 +827,9 @@ All eight hosts were cut over by 2026-12-11. The per-host evidence is in the rec
 | OpenBao lacks login MFA at the pinned version | Login MFA is enforced and verified on 2.7.3 (Unit 2). The Unit 4 apply test fails if enforcement is missing, and a version bump re-runs the sign-in checks. |
 | Phone lost, so no TOTP code | Device replacement imports the kit seed into a new authenticator. Suspected exposure rotates the seed and runs revoke-all, and older snapshots still hold the retired seed. With no seed available, recover a root token from the unseal share and re-enrol. The status tier and existing sessions keep working until they expire. |
 | CI deploy key rotation breaks a deploy | The new public key is added beside the old one, and the old one is removed only after the next CI deploy passes |
-| CI runs the store path, or a workstation runs the Actions path | The resolver selects its source from `GITHUB_ACTIONS` and never falls back. Both paths have tests. |
+| CI runs the store path, or a workstation runs the Actions path | The CLI selects its source from `GITHUB_ACTIONS` and never falls back. Both paths have tests. A workflow the follow-on plan migrates reads the store only through its Actions-only `ci exec`, still with no fallback. |
+| Vault recovery depends on the store it is recovering | `provision:vault` and the recovery deploy take inputs from an explicit offline-kit path only (Unit 10a) |
+| Inputs that exist only in GitHub can't be imported from `.env` | Recovered from the host that holds them over an operator certificate, or re-entered (Unit 10a) |
 | Stale Raft snapshot after a stopped timer | The timer's freshness marker is served publicly and read by the status probe and the daily report. A stopped timer alerts even when volume snapshots succeed. |
 | Dex stores a GitHub token | Dex stores no GitHub refresh token unless `offline_access` is requested, which OpenBao never does. The Unit 4 test fails if the role's scopes include it. |
 | The numeric GitHub ID appears in every host's sshd log through certificate key IDs and token display names | The ID is a public identifier. Accepted. |
@@ -786,7 +838,7 @@ All eight hosts were cut over by 2026-12-11. The per-host evidence is in the rec
 ## Documentation / Operational Notes
 
 - New `docs/runbooks/vault.md`. Update root `AGENTS.md` (structure, where-to-look, notes) and `apps/vault/AGENTS.md`, plus the docs-site services and diagrams.
-- Publish a changeset for each CLI-facing unit (1, 3a, 3b, 4, 5, 6, 7, 8, 10). Each such unit adds its own changeset.
+- Publish a changeset for each CLI-facing unit (1, 3a, 3b, 4, 5, 6, 7, 8, 10a, 10b). Each such unit adds its own changeset.
 - Before the first deploy, pre-create the `vault` Environment with a reviewer and a main-only branch policy.
 
 ## Sources & References

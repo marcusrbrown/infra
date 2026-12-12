@@ -436,6 +436,65 @@ describe('verifySingleWorkflowFiles', () => {
       })
     })
 
+    describe('where the composite comes from', () => {
+      const CHECKOUT = `      - uses: actions/checkout@${SHA}\n`
+      const withCheckout = (extra: string): string =>
+        COMPOSITE_WORKFLOW_AFTER.replace(CHECKOUT, `${CHECKOUT}        with:\n${extra}`)
+      const verifyWith = async (workflow: string, repo?: string): Promise<string> =>
+        (
+          await verifySingleWorkflowFiles(
+            memoryFetcher({[WORKFLOW]: workflow, [COMPOSITE]: compositeActionAfter()}),
+            WORKFLOW,
+            repo === undefined ? {} : {repo},
+          )
+        ).join('\n')
+
+      it('accepts a default checkout, and repository: ${{ github.repository }}', async () => {
+        expect(await verifyWith(COMPOSITE_WORKFLOW_AFTER, 'owner/repo')).toBe('')
+        expect(await verifyWith(withCheckout('          repository: ${{ github.repository }}\n'), 'owner/repo')).toBe(
+          '',
+        )
+        expect(await verifyWith(withCheckout('          repository: ${{  github.repository  }}\n'))).toBe('')
+      })
+
+      it('accepts a literal repository equal to the target, case-insensitively, and nothing else without --repo', async () => {
+        const same = withCheckout('          repository: Owner/Repo\n')
+        expect(await verifyWith(same, 'owner/repo')).toBe('')
+        expect(await verifyWith(same)).toMatch(/checkout/i)
+      })
+
+      it('refuses a checkout of another repository before the composite', async () => {
+        const violations = await verifyWith(withCheckout('          repository: evil/repo\n'), 'owner/repo')
+        expect(violations).toMatch(/checkout.*repository/i)
+        expect(violations).toContain('evil/repo')
+      })
+
+      it('refuses a checkout with path: set, whatever its value', async () => {
+        for (const value of ['sub', '.', "''"]) {
+          expect(await verifyWith(withCheckout(`          path: ${value}\n`), 'owner/repo')).toMatch(/path/i)
+        }
+      })
+
+      it('refuses when no checkout runs before the composite', async () => {
+        const none = COMPOSITE_WORKFLOW_AFTER.replace(CHECKOUT, '')
+        expect(await verifyWith(none, 'owner/repo')).toMatch(/no actions\/checkout step before/i)
+      })
+
+      it('does not constrain a direct workflow, which has no local composite', async () => {
+        expect(
+          await verifySingleWorkflowFiles(
+            memoryFetcher({[WORKFLOW]: DIRECT_AFTER.replace(/ {6}- uses: actions\/checkout.*\n/, '')}),
+            WORKFLOW,
+            {repo: 'owner/repo'},
+          ),
+        ).toEqual([])
+      })
+
+      it('puts no restriction on ref', async () => {
+        expect(await verifyWith(withCheckout('          ref: refs/pull/1/merge\n'), 'owner/repo')).toBe('')
+      })
+    })
+
     it('never accepts isolate-agent forwarded from a caller input', async () => {
       const forwarded = compositeActionAfter().replace(
         "isolate-agent: 'true'",

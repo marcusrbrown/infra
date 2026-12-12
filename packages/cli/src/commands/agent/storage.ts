@@ -924,6 +924,7 @@ async function prepareSingleWorkflowSetup(
   const remote = createFileFetcher(repo, undefined, gh)
   const violations = await verifySingleWorkflowFiles(remote, workflowPath, {
     resolveAgentRelease: createAgentReleaseResolver(gh),
+    repo,
   })
   if (violations.length > 0) {
     throw new Error(await formatWorkflowFailure(repo, workflowPath, violations, remote))
@@ -1046,7 +1047,7 @@ async function runWriteWorkflow(repo: string, options: StorageOptions, deps: Sto
   const report = deps.log ?? (message => log.info(message))
   const workflowPath = options.workflow ?? DEFAULT_WORKFLOW_PATH
   const local = localDirFetcher(dir)
-  const verifyOptions = {resolveAgentRelease: createAgentReleaseResolver(deps.runGh ?? runGh)}
+  const verifyOptions = {resolveAgentRelease: createAgentReleaseResolver(deps.runGh ?? runGh), repo}
 
   let edits
   try {

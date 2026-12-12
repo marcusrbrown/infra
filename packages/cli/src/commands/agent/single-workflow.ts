@@ -385,11 +385,60 @@ interface AllowedCredential {
   key: string
 }
 
+const GITHUB_REPOSITORY_EXPRESSION = /^\$\{\{\s*github\.repository\s*\}\}$/
+
+/**
+ * A local composite runs from the job workspace, but the verifier reads it from the default branch.
+ * That only proves what runs when the workspace holds this repository's checkout: every
+ * actions/checkout before the composite step must fetch this repository, into the default path.
+ * No ref restriction: a run using its own ref's composite has the same trust as the workflow file.
+ */
+function compositeSourceProblems(location: AgentLocation, repo: string | undefined, where: string): string[] {
+  const [workflowStep] = location.chain
+  if (!workflowStep || location.chain.length < 2) return []
+  const stepIndex = workflowStep.path.at(-1)
+  const job = jobsOf(workflowStep.file.js).find(([id]) => id === location.jobId)?.[1]
+  const steps = Array.isArray(job?.steps) ? job.steps : []
+  const checkouts = steps
+    .slice(0, typeof stepIndex === 'number' ? stepIndex : 0)
+    .filter(
+      (step): step is Mapping =>
+        isMapping(step) && typeof step.uses === 'string' && /^actions\/checkout(?:@|$)/.test(step.uses),
+    )
+  if (checkouts.length === 0) {
+    return [
+      `${where} calls a local composite action with no actions/checkout step before it; the composite cannot be proven to come from this repository.`,
+    ]
+  }
+  const problems: string[] = []
+  for (const checkout of checkouts) {
+    const withBlock = isMapping(checkout.with) ? checkout.with : {}
+    const repository = withBlock.repository
+    if (repository !== undefined) {
+      const text = typeof repository === 'string' ? repository.trim() : ''
+      const isThisRepo =
+        GITHUB_REPOSITORY_EXPRESSION.test(text) || (repo !== undefined && text.toLowerCase() === repo.toLowerCase())
+      if (!isThisRepo) {
+        problems.push(
+          `${where} runs actions/checkout with repository: ${JSON.stringify(repository)} before the local composite; only this repository (${repo ?? 'the github.repository expression'}) may be checked out there.`,
+        )
+      }
+    }
+    if (withBlock.path !== undefined) {
+      problems.push(
+        `${where} runs actions/checkout with path: set before the local composite; the composite would not be read from the repository root checkout.`,
+      )
+    }
+  }
+  return problems
+}
+
 function checkLocation(
   location: AgentLocation,
   violations: string[],
   allowed: AllowedCredential[],
   carriers: CredentialCarrier[],
+  repo: string | undefined,
 ): void {
   const [workflowStep] = location.chain
   const agent = location.chain.at(-1)
@@ -410,6 +459,8 @@ function checkLocation(
       `${where} pins fro-bot/agent to '${ref}', which is not a full 40-hex commit SHA; pin a commit, not a moveable tag or branch.`,
     )
   }
+
+  violations.push(...compositeSourceProblems(location, repo, where))
 
   const isolation = isolateProblem(agent, where)
   if (isolation) violations.push(isolation)
@@ -554,6 +605,8 @@ function credentialInputViolations(carriers: readonly CredentialCarrier[]): stri
 export type AgentReleaseResolver = (sha: string) => Promise<{version: string} | {problem: string}>
 
 export interface VerifySingleWorkflowOptions {
+  /** The target repository (`owner/repo`); a checkout of exactly this repository counts as the default checkout. */
+  repo?: string
   /** When given, every pinned agent SHA must resolve to a release at or above MIN_ISOLATED_AGENT_VERSION. */
   resolveAgentRelease?: AgentReleaseResolver
 }
@@ -582,7 +635,7 @@ export async function verifySingleWorkflowFiles(
   }
   const allowed: AllowedCredential[] = []
   const carriers: CredentialCarrier[] = []
-  for (const location of locations) checkLocation(location, violations, allowed, carriers)
+  for (const location of locations) checkLocation(location, violations, allowed, carriers, options.repo)
 
   const files = [...new Set([loaded.file, ...locations.flatMap(location => location.chain.map(step => step.file))])]
   violations.push(...credentialLeakViolations(files, allowed), ...credentialInputViolations(carriers))

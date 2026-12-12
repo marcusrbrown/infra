@@ -85,30 +85,51 @@ export function getGatewayDeployEnv(
 }
 
 /** `bun --env-file=/dev/null run src/deploy.ts` in `apps/gateway`; a `.env` there never reaches the script (see lib/local-deploy). */
+const PUSH_VAPID_INPUTS = [
+  'GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY',
+  'GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY',
+  'GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT',
+  'GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION',
+] as const
+
 export function getGatewayLocalDeployCommand(
-  options: {forceRecreate: boolean},
+  options: {forceRecreate: boolean; storeBacked?: boolean; disablePush?: boolean},
   appDir = 'apps/gateway',
 ): LocalDeployCommand {
-  return getAppLocalDeployCommand(appDir, options.forceRecreate ? ['--force-recreate'] : [])
+  return getAppLocalDeployCommand(appDir, [
+    ...(options.forceRecreate ? ['--force-recreate'] : []),
+    // Marks a run whose inputs came from the store, so the script stops before it removes push files that were simply never
+    // stored. A workflow never passes it.
+    ...(options.storeBacked === true ? ['--store-backed'] : []),
+    ...(options.disablePush === true ? ['--disable-push'] : []),
+  ])
 }
 
 /**
  * The local deploy as `runLocalDeploy` runs it: the inputs `deploy:gateway` declares, from the store, and the two image
- * digests the caller passed by flag (the store never holds them).
+ * digests the caller passed by flag (the store never holds them). `disablePush` is a deliberate rollback of operator push and
+ * needs the four push inputs empty.
  */
 export function getGatewayLocalDeployPlan(
-  options: {forceRecreate: boolean},
+  options: {forceRecreate: boolean; disablePush?: boolean},
   extra: Record<string, string> = {},
   appDir = 'apps/gateway',
 ): LocalDeployPlan {
-  const {argv, cwd} = getGatewayLocalDeployCommand(options, appDir)
+  const {argv, cwd} = getGatewayLocalDeployCommand({...options, storeBacked: true}, appDir)
   return {
     app: 'gateway',
     inputs: 'deploy:gateway',
     command: 'gateway deploy',
     argv,
     cwd,
-    buildEnv: getGatewayDeployEnv,
+    buildEnv: (source, buildOptions) => {
+      if (options.disablePush === true && PUSH_VAPID_INPUTS.some(name => (source[name] ?? '') !== '')) {
+        throw new Error(
+          '--disable-push confirms a deliberate rollback, but the store still holds at least one operator push VAPID input. A rollback has none: unset all four first, or leave --disable-push off to deploy with them. Nothing was changed.',
+        )
+      }
+      return getGatewayDeployEnv(source, buildOptions)
+    },
     extra,
   }
 }
@@ -148,6 +169,15 @@ export function registerGatewayDeploy(cli: CliInstance): void {
       z.boolean().default(false).describe('Force recreate containers. Forwarded only in local mode.'),
     )
     .option(
+      '--disable-push',
+      z
+        .boolean()
+        .default(false)
+        .describe(
+          'Confirm a deliberate rollback of operator push: the four VAPID inputs are empty, and the deploy removes the host push files instead of stopping over them. Local mode only; refused if any VAPID input is set.',
+        ),
+    )
+    .option(
       '--gateway-image-digest <digest>',
       z
         .string()
@@ -175,9 +205,14 @@ export function registerGatewayDeploy(cli: CliInstance): void {
       assertLocalOnlyFlags(options.local, [
         {flag: '--gateway-image-digest', given: options.gatewayImageDigest !== undefined},
         {flag: '--workspace-image-digest', given: options.workspaceImageDigest !== undefined},
+        {flag: '--disable-push', given: options.disablePush},
       ])
       if (options.local) {
-        const {argv: command, cwd} = getGatewayLocalDeployCommand({forceRecreate: options.forceRecreate})
+        const {argv: command, cwd} = getGatewayLocalDeployCommand({
+          forceRecreate: options.forceRecreate,
+          storeBacked: true,
+          disablePush: options.disablePush,
+        })
 
         if (options.dryRun) {
           console.log('Dry run: local gateway deploy')
@@ -193,7 +228,9 @@ export function registerGatewayDeploy(cli: CliInstance): void {
         if (options.gatewayImageDigest !== undefined) extra.GATEWAY_IMAGE_DIGEST = options.gatewayImageDigest
         if (options.workspaceImageDigest !== undefined) extra.WORKSPACE_IMAGE_DIGEST = options.workspaceImageDigest
 
-        await runLocalDeploy(getGatewayLocalDeployPlan({forceRecreate: options.forceRecreate}, extra))
+        await runLocalDeploy(
+          getGatewayLocalDeployPlan({forceRecreate: options.forceRecreate, disablePush: options.disablePush}, extra),
+        )
 
         return
       }

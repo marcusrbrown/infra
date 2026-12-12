@@ -108,6 +108,10 @@ export interface MainOpts {
 export interface DeployArgs {
   dryRun: boolean
   forceRecreate: boolean
+  /** The inputs came from the store (`infra ... deploy --local`): a deploy that would remove the push files stops first. */
+  storeBacked: boolean
+  /** A deliberate rollback: the four push inputs are gone, and the cleanup may remove the files. */
+  disablePush: boolean
 }
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -1872,16 +1876,20 @@ ${announceBlock}${operatorBlock}  handle {
  * of silently ignoring a misspelled destructive-ish flag.
  */
 export function parseDeployArgs(args: string[]): DeployArgs {
-  const known = new Set(['--dry-run', '--force-recreate'])
+  const known = new Set(['--dry-run', '--force-recreate', '--store-backed', '--disable-push'])
   const unknown = args.filter(arg => !known.has(arg))
 
   if (unknown.length > 0) {
-    throw new Error(`Unknown deploy argument(s): ${unknown.join(', ')}. Supported: --dry-run, --force-recreate`)
+    throw new Error(
+      `Unknown deploy argument(s): ${unknown.join(', ')}. Supported: --dry-run, --force-recreate, --store-backed, --disable-push`,
+    )
   }
 
   return {
     dryRun: args.includes('--dry-run'),
     forceRecreate: args.includes('--force-recreate'),
+    storeBacked: args.includes('--store-backed'),
+    disablePush: args.includes('--disable-push'),
   }
 }
 
@@ -2746,7 +2754,7 @@ async function runMain(opts: MainOpts): Promise<void> {
   const probeIntervalMs = opts.probeIntervalMs ?? 3_000
   const probePerAttemptTimeoutMs = opts.probePerAttemptTimeoutMs ?? 5_000
 
-  const {dryRun: isDryRun, forceRecreate} = parseDeployArgs(args)
+  const {dryRun: isDryRun, forceRecreate, storeBacked, disablePush} = parseDeployArgs(args)
 
   // Phase 1: Validate env
   // SSH_AUTH_SOCK check in local mode (not CI)
@@ -2925,6 +2933,12 @@ async function runMain(opts: MainOpts): Promise<void> {
   // secret materialization, or remote write. The independent upstream enable
   // variable is deliberately ignored; a valid quartet is the only enablement.
   const pushState = getPushState(env)
+  if (disablePush && pushState !== 'disabled') {
+    // A rollback confirms that the push inputs are gone. With any of them still set, it is not one.
+    throw new Error(
+      '--disable-push confirms a deliberate rollback, and at least one operator push VAPID input is still set. Unset all four (or leave them out of the store), then run it again. Nothing was changed.',
+    )
+  }
   if (pushState === 'invalid') {
     const missingPush = OPERATOR_PUSH_VAPID_SECRET_SPECS.filter(spec => !env[spec.envKey]?.trim())
       .map(spec => spec.envKey)
@@ -3048,12 +3062,20 @@ async function runMain(opts: MainOpts): Promise<void> {
     const controlPath = join(controlTmpDir, 'cm-%C')
     closePath = controlPath
 
-    // Phase 3j: the push inputs are empty, so this deploy would remove the push files. Read the host first, before any
-    // command that changes it, and stop if it still has them.
-    if (pushState === 'disabled' && (await remotePushFilesExist(host, deployEnv, spawnFn, keyPath, controlPath))) {
+    // Phase 3j: the push inputs are empty, so this deploy would remove the push files. For a deploy whose inputs came from
+    // the store (`--store-backed`, passed by `infra ... deploy --local`; never by a workflow), read the host first, before
+    // any command that changes it, and stop if it still has them: an input that was simply never stored must not turn push
+    // off. A workflow, and a deliberate rollback (`--disable-push`), are not stopped: unsetting the four values and
+    // deploying is the documented rollback (docs/runbooks/operator-push-enablement.md).
+    if (
+      storeBacked &&
+      !disablePush &&
+      pushState === 'disabled' &&
+      (await remotePushFilesExist(host, deployEnv, spawnFn, keyPath, controlPath))
+    ) {
       throw new Error(
         'The host already holds the operator push files, but none of the four push inputs was supplied, so this deploy would remove them and turn push off. Nothing was changed. ' +
-          `Supply all four (${OPERATOR_PUSH_VAPID_SECRET_SPECS.map(spec => spec.envKey).join(', ')}): store each with \`infra vault inputs set <NAME>\`, then deploy again.`,
+          `Either supply all four (${OPERATOR_PUSH_VAPID_SECRET_SPECS.map(spec => spec.envKey).join(', ')}): store each with \`infra vault inputs set <NAME>\`, then deploy again; or, to turn push off on purpose, run \`infra gateway deploy --local --disable-push\`.`,
       )
     }
 

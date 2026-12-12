@@ -3,7 +3,12 @@ import {resolve} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test'
 
 import {RELEASE_INPUT_NAME, runStubDeploy, SENTINEL_NAME} from '../../lib/local-deploy-fixture'
-import {getGatewayDeployEnv, getGatewayLocalDeployCommand, validateGatewayRemotePreconditions} from './deploy'
+import {
+  getGatewayDeployEnv,
+  getGatewayLocalDeployCommand,
+  getGatewayLocalDeployPlan,
+  validateGatewayRemotePreconditions,
+} from './deploy'
 
 const cliDir = resolve(import.meta.dir, '../../..')
 
@@ -533,6 +538,34 @@ describe('gateway deploy', () => {
       expect(exitCode).toBe(0)
       expect(stdout).toContain('--force-recreate')
     })
+  })
+})
+
+describe('getGatewayLocalDeployCommand: the store-backed marker and --disable-push', () => {
+  it('a plan for a store-backed local run carries --store-backed, and only that unless asked', () => {
+    const plan = getGatewayLocalDeployPlan({forceRecreate: false})
+    expect(plan.argv.slice(-1)).toEqual(['--store-backed'])
+  })
+
+  it('--disable-push and --force-recreate are passed to the script after it', () => {
+    const plan = getGatewayLocalDeployPlan({forceRecreate: true, disablePush: true})
+    expect(plan.argv.slice(-3)).toEqual(['--force-recreate', '--store-backed', '--disable-push'])
+  })
+
+  it('--disable-push is refused when the store holds any push input, before the child starts', () => {
+    const plan = getGatewayLocalDeployPlan({forceRecreate: false, disablePush: true})
+    const base = {PATH: '/usr/bin', HOME: '/home/op', SSH_AUTH_SOCK: '/tmp/a'}
+    expect(() => plan.buildEnv(base, {certificate: false})).not.toThrow()
+    expect(() =>
+      plan.buildEnv({...base, GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT: 'https://x.test'}, {certificate: false}),
+    ).toThrow('--disable-push')
+    // Empty values are what "unset" looks like.
+    expect(() => plan.buildEnv({...base, GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT: ''}, {certificate: false})).not.toThrow()
+    // A run that is not a rollback never looks.
+    const normal = getGatewayLocalDeployPlan({forceRecreate: false})
+    expect(() =>
+      normal.buildEnv({...base, GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT: 'https://x.test'}, {certificate: false}),
+    ).not.toThrow()
   })
 })
 

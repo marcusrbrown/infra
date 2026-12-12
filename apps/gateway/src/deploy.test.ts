@@ -594,8 +594,19 @@ describe('parseDeployArgs', () => {
   test('parses supported boolean flags', async () => {
     const {parseDeployArgs} = await import('./deploy')
 
-    expect(parseDeployArgs(['--dry-run', '--force-recreate'])).toEqual({dryRun: true, forceRecreate: true})
-    expect(parseDeployArgs([])).toEqual({dryRun: false, forceRecreate: false})
+    expect(parseDeployArgs(['--dry-run', '--force-recreate'])).toEqual({
+      dryRun: true,
+      forceRecreate: true,
+      storeBacked: false,
+      disablePush: false,
+    })
+    expect(parseDeployArgs(['--store-backed', '--disable-push'])).toEqual({
+      dryRun: false,
+      forceRecreate: false,
+      storeBacked: true,
+      disablePush: true,
+    })
+    expect(parseDeployArgs([])).toEqual({dryRun: false, forceRecreate: false, storeBacked: false, disablePush: false})
   })
 
   test('rejects unknown arguments instead of silently ignoring them', async () => {
@@ -757,7 +768,7 @@ describe('main', () => {
       )
       const run = main({
         env: makeEnv(),
-        args: [],
+        args: ['--store-backed'],
         fetch: makeDiscordFetch([{name: 'ping'}]),
         sleep: async () => {},
         spawn: spawnFn,
@@ -772,7 +783,7 @@ describe('main', () => {
       const {spawnFn, calls} = makeSpawnMock()
       await main({
         env: makeEnv(),
-        args: [],
+        args: ['--store-backed'],
         fetch: makeDiscordFetch([{name: 'ping'}]),
         sleep: async () => {},
         spawn: spawnFn,
@@ -803,7 +814,7 @@ describe('main', () => {
         await expect(
           main({
             env: makeEnv(),
-            args: [],
+            args: ['--store-backed'],
             fetch: makeDiscordFetch([{name: 'ping'}]),
             sleep: async () => {},
             spawn: spawnFn,
@@ -819,13 +830,83 @@ describe('main', () => {
       const {spawnFn, calls} = makeSpawnMock()
       await main({
         env: makeEnv(),
-        args: [],
+        args: ['--store-backed'],
         fetch: makeDiscordFetch([{name: 'ping'}]),
         sleep: async () => {},
         spawn: spawnFn,
       })
       const sent = calls.map(cmd => cmd.at(-1) ?? '').find(cmd => cmd.includes('PUSH_FILES_PROBE')) ?? ''
       expect(sent).toBe(buildPushFilesProbe('/opt/gateway/deploy/secrets'))
+    })
+
+    describe('who the stop is for', () => {
+      const present = (cmd: string[]) =>
+        (cmd.at(-1) ?? '').includes('PUSH_FILES_PROBE') ? makeSpawnResult({stdout: 'PUSH_PRESENT'}) : undefined
+      const run = async (args: string[], env: Record<string, string>) => {
+        const {main} = await import('./deploy')
+        const {spawnFn, calls} = makeSpawnMock(present)
+        const result = await main({
+          env,
+          args,
+          fetch: makeDiscordFetch([{name: 'ping'}]),
+          sleep: async () => {},
+          spawn: spawnFn,
+        }).then(
+          () => ({error: undefined}),
+          (error: unknown) => ({error: error instanceof Error ? error.message : String(error)}),
+        )
+        return {...result, calls}
+      }
+      const removesPushFiles = (calls: string[][]): boolean =>
+        calls.some(
+          cmd => (cmd.at(-1) ?? '').includes('rm -f') && (cmd.at(-1) ?? '').includes('gateway-operator-push-vapid'),
+        )
+      const probed = (calls: string[][]): boolean => calls.some(cmd => (cmd.at(-1) ?? '').includes('PUSH_FILES_PROBE'))
+
+      test('under Actions (no marker) the documented rollback proceeds over files that exist, and removes them', async () => {
+        const {error, calls} = await run([], makeEnv({GITHUB_ACTIONS: 'true'}))
+        expect(error).toBeUndefined()
+        expect(removesPushFiles(calls)).toBe(true)
+        // The host was not even asked: the stop is not for this run.
+        expect(probed(calls)).toBe(false)
+      })
+
+      test('a store-backed local deploy without --disable-push stops, and changes nothing', async () => {
+        const {error, calls} = await run(['--store-backed'], makeEnv())
+        expect(error).toContain('--disable-push')
+        expect(error).toContain('infra vault inputs set')
+        expect(removesPushFiles(calls)).toBe(false)
+      })
+
+      test('--disable-push is the deliberate rollback: it skips the stop and the cleanup removes the files', async () => {
+        const {error, calls} = await run(['--store-backed', '--disable-push'], makeEnv())
+        expect(error).toBeUndefined()
+        expect(removesPushFiles(calls)).toBe(true)
+        expect(probed(calls)).toBe(false)
+      })
+
+      test('--disable-push is refused when any push input is non-empty, before any ssh', async () => {
+        for (const name of [
+          'GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY',
+          'GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY',
+          'GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT',
+          'GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION',
+        ]) {
+          const {error, calls} = await run(['--store-backed', '--disable-push'], makeEnv({[name]: 'x'}))
+          expect(error, name).toContain('--disable-push')
+          expect(calls, name).toEqual([])
+        }
+        const full = await run(['--store-backed', '--disable-push'], makePushEnv())
+        expect(full.error).toContain('--disable-push')
+        expect(full.calls).toEqual([])
+      })
+
+      test('with the four inputs set, nothing changes whatever the marker', async () => {
+        const {error, calls} = await run(['--store-backed'], makePushEnv())
+        expect(error).toBeUndefined()
+        expect(probed(calls)).toBe(false)
+        expect(removesPushFiles(calls)).toBe(false)
+      })
     })
 
     test('with the four inputs set the probe is not needed and the files are kept', async () => {
@@ -835,7 +916,7 @@ describe('main', () => {
       )
       await main({
         env: makePushEnv(),
-        args: [],
+        args: ['--store-backed'],
         fetch: makeDiscordFetch([{name: 'ping'}]),
         sleep: async () => {},
         spawn: spawnFn,
@@ -849,7 +930,7 @@ describe('main', () => {
       const {spawnFn, calls} = makeSpawnMock()
       await main({
         env: makeEnv(),
-        args: [],
+        args: ['--store-backed'],
         fetch: makeDiscordFetch([{name: 'ping'}]),
         sleep: async () => {},
         spawn: spawnFn,

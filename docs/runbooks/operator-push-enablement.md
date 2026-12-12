@@ -207,7 +207,9 @@ Requirements: HTTPS (satisfied), a registered service worker (already shipped â€
 
 ## Rollback
 
-**Gateway:** unset all four `GATEWAY_OPERATOR_PUSH_VAPID_*` values (three variables, one secret) from the `gateway` GitHub Environment and redeploy. `getPushState` returns `disabled`, and the deploy removes the stale host secret files.
+**Gateway:** unset all four `GATEWAY_OPERATOR_PUSH_VAPID_*` values (three variables, one secret) from the `gateway` GitHub Environment and redeploy. `getPushState` returns `disabled`, and the deploy removes the stale host secret files. The workflow is never stopped by the files it is about to remove.
+
+**Gateway, from the operator's machine (store-backed):** a local deploy takes its inputs from the store, so the four push values must be gone from the store too (leave them out of `gateway/deploy`; `vault inputs status` shows which are set). Then run `infra gateway deploy --local --disable-push`. Without `--disable-push`, a local deploy whose four push inputs are empty stops, before it changes anything, if the host still has the push files: an input that was simply never stored must not switch push off by accident. `--disable-push` is the deliberate rollback: it skips that stop and the cleanup removes the four files. It is refused without `--local`, and refused (naming the flag, before the script starts) if the store still holds any of the four values.
 
 **Dashboard:** set `DASHBOARD_OPERATOR_PUSH_ENABLED` to anything other than the exact string `true` (or remove it) and redeploy the dashboard.
 

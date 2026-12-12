@@ -180,7 +180,10 @@ export interface PreparedOidcStorageSetup extends PreparedBase {
 export interface PreparedSingleWorkflowStorageSetup extends PreparedBase {
   profile: 'single-workflow'
   manifest: SingleWorkflowStorageManifest
-  /** Path of the key file; bytes are re-read at apply time and never held here. */
+  /**
+   * Path of the key file, kept to delete it and to name it in messages. The proven key pair is held
+   * out of band (see `provenKeys`), not on this object, so it cannot be serialized or logged.
+   */
   keyFile: string
   /** The `agent storage` invocation that retries this wiring (the key file is kept on failure). */
   retryCommand: string
@@ -1009,6 +1012,12 @@ function buildRetryCommand(repo: string, options: StorageOptions, keyFile: strin
   return parts.join(' ')
 }
 
+/**
+ * The key pair read and proven in preparation, keyed by the prepared setup. Apply writes exactly
+ * these bytes; the file is never re-read, so a replacement after the proof cannot reach GitHub.
+ */
+const provenKeys = new WeakMap<object, KeyMaterial>()
+
 async function prepareSingleWorkflowSetup(
   repo: string,
   manifest: SingleWorkflowStorageManifest,
@@ -1050,7 +1059,7 @@ async function prepareSingleWorkflowSetup(
   }
   ;(deps.log ?? (message => log.info(message)))(`Verified ${workflowPath} and its composite actions at ${revision}.`)
 
-  return {
+  const prepared: PreparedSingleWorkflowStorageSetup = {
     profile: 'single-workflow',
     repo,
     manifest,
@@ -1058,6 +1067,8 @@ async function prepareSingleWorkflowSetup(
     keyFile: options.keyFile,
     retryCommand: buildRetryCommand(repo, options, options.keyFile),
   }
+  provenKeys.set(prepared, key)
+  return prepared
 }
 
 /**
@@ -1103,8 +1114,12 @@ async function applySingleWorkflowSetup(
   prepared: PreparedSingleWorkflowStorageSetup,
   deps: StorageSetupDeps,
 ): Promise<void> {
-  // Read the key before the first GitHub write so an unreadable file leaves nothing half-wired.
-  const key = await readKeyFile(prepared.keyFile, prepared.manifest)
+  const key = provenKeys.get(prepared)
+  if (key === undefined) {
+    throw new Error(
+      'This prepared setup has no proven key pair; run the preparation step again. The key file is not re-read at apply time.',
+    )
+  }
   const apply = deps.applyGhValue ?? applyGhValue
   const written: string[] = []
   try {

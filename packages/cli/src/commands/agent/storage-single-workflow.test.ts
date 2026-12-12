@@ -10,9 +10,11 @@ import {afterEach, beforeEach, describe, expect, it, mock, spyOn} from 'bun:test
 
 import {planSingleWorkflowEdits} from './single-workflow'
 import {
+  applyStorageSetup,
   buildKeyProofEnv,
   buildProvisionerChildEnv,
   buildProvisionerSpawnArgs,
+  prepareStorageSetup,
   runProvisionerCommand,
   runStorageSetup,
   runStorageTeardown,
@@ -268,6 +270,49 @@ describe('key pair proof (aws sts get-caller-identity)', () => {
     expect(proofCalls(deps)).toHaveLength(1)
     expect(fixture.writes).toEqual([])
     expect(fixture.logs.join('\n')).not.toContain(SECRET)
+  })
+})
+
+describe('the proven key bytes are the written bytes', () => {
+  it('writes the pair proven during preparation even if the key file is replaced before apply', async () => {
+    const deps = makeDeps()
+    const prepared = await prepareStorageSetup(
+      'owner/repo',
+      {profile: 'single-workflow', keyFile: fixture.keyFile},
+      deps,
+    )
+
+    writeKeyFile(fixture.keyFile, {
+      access_key_id: 'AKIAREPLACED00000009',
+      secret_access_key: 'replaced/SECRET/0123456789abcdef',
+    })
+    await applyStorageSetup(prepared, deps)
+
+    const secrets = Object.fromEntries(
+      fixture.writes.filter(write => write.kind === 'secret').map(write => [write.name, write.value]),
+    )
+    expect(secrets).toEqual({FRO_BOT_S3_ACCESS_KEY_ID: KEY_ID, FRO_BOT_S3_SECRET_ACCESS_KEY: SECRET})
+    expect(existsSync(fixture.keyFile)).toBe(false)
+  })
+
+  it('does not hold the key where it would be serialized or logged', async () => {
+    const prepared = await prepareStorageSetup(
+      'owner/repo',
+      {profile: 'single-workflow', keyFile: fixture.keyFile},
+      makeDeps(),
+    )
+    expect(JSON.stringify(prepared)).not.toContain(SECRET)
+    expect(JSON.stringify(prepared)).not.toContain(KEY_ID)
+  })
+
+  it('refuses to apply a prepared setup that carries no proven key', async () => {
+    const prepared = await prepareStorageSetup(
+      'owner/repo',
+      {profile: 'single-workflow', keyFile: fixture.keyFile},
+      makeDeps(),
+    )
+    await expect(applyStorageSetup({...prepared}, makeDeps())).rejects.toThrow(/no proven key/i)
+    expect(fixture.writes).toEqual([])
   })
 })
 

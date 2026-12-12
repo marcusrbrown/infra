@@ -88,7 +88,7 @@ See origin. In short: 78 keys live in one `.env` that Bun loads into every Bun p
   "verdict": "build-new-within-scope",
   "scope": "whole repo (marcusrbrown/infra @ main): apps/*, packages/*, .github/workflows, docs/",
   "freshness": {
-    "vcs_reference": "49cd7611538f0b9f02223d5d6ffe5aaacc183585"
+    "vcs_reference": "57f5b97b5bd72770873593fabcbd5b3a96d4be16"
   },
   "budget": {
     "max_search_passes": 3,

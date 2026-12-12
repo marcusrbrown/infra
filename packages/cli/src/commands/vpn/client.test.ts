@@ -4,7 +4,8 @@ import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
-import {fakeSessionStore} from '../../lib/vault/__fixtures__/fakes'
+import {resetSharedSessionStore} from '../../lib/auth/session-store'
+import {fakeSessionStore, fakeTouchIdHelper} from '../../lib/vault/__fixtures__/fakes'
 import {fakeKv} from '../../lib/vault/__fixtures__/kv'
 import {
   resolveVpnClientInputs,
@@ -969,13 +970,29 @@ describe('resolveVpnClientInputs', () => {
   })
   const RECORDS = {'vpn/deploy': {VPN_SERVER_PUBKEY: 'store-pubkey'}, 'vpn/address': {VPN_HOST: '203.0.113.7'}}
 
+  afterEach(() => {
+    resetSharedSessionStore()
+  })
+
   it('reads both from the store with one Touch ID and ignores the shell environment', async () => {
-    const deps = holding(RECORDS)
-    expect(await resolveVpnClientInputs({}, deps)).toEqual({
-      ok: true,
-      serverPublicKey: 'store-pubkey',
-      endpoint: '203.0.113.7',
-    })
+    // The default wiring: the shared session store over a recording Touch ID helper. Two reads, one release.
+    const helper = fakeTouchIdHelper()
+    resetSharedSessionStore(helper.helper)
+    const kv = fakeKv({records: RECORDS})
+    const result = await resolveVpnClientInputs(
+      {},
+      {
+        env: {
+          VAULT_HOST: 'vault.example.test',
+          VPN_HOST: 'decoy-ambient-host.example',
+          VPN_SERVER_PUBKEY: 'decoy-ambient-key',
+        },
+        fetch: kv.fetch,
+      },
+    )
+    expect(result).toEqual({ok: true, serverPublicKey: 'store-pubkey', endpoint: '203.0.113.7'})
+    expect(kv.reads.toSorted()).toEqual(['vpn/address', 'vpn/deploy'])
+    expect(helper.releases).toHaveLength(1)
   })
 
   it('a flag wins and the store is not asked for that name', async () => {

@@ -120,8 +120,16 @@ function harness(records: FakeKvOptions['records'] = fullStore(), kv: Omit<FakeK
   return {store, session, seen, deps}
 }
 
+// Declared names a local run does not hand the child, and why. Anything else the manifest declares, the builder forwards.
+const NOT_TAKEN_LOCALLY: Record<string, string[] | undefined> = {
+  // The static key is read only in CI (`CI=true`); a local run signs in with the agent or a certificate.
+  gateway: ['GATEWAY_SSH_KEY', 'S3_PREFIX'],
+  // The deploy script reads VPN_SSH_KEY only in CI mode; locally it needs the agent.
+  vpn: ['VPN_SSH_KEY'],
+}
+
 describe('deploy:<app> --local gives the child exactly its declared names', () => {
-  it.each(PLANS)('%s: the declared names and the process basics, none of the decoys', async (_app, build) => {
+  it.each(PLANS)('%s: the declared names and the process basics, none of the decoys', async (app, build) => {
     const plan = build()
     const h = harness()
     await runLocalDeploy(stubbed(plan), h.deps)
@@ -135,12 +143,11 @@ describe('deploy:<app> --local gives the child exactly its declared names', () =
     // Everything the child sees is a process basic or a name the manifest declares for this command.
     for (const name of names)
       expect(BASE.includes(name) || declaredNames.has(name), `${name} is not declared`).toBe(true)
-    // Every declared name that lives in the store arrives with the store's value, never a decoy's.
+    // Every declared name that lives in the store arrives with the store's value, never a decoy's, and none goes missing:
+    // only the documented exceptions (a name the script reads in CI only) are allowed to stay out of the child.
     for (const input of declared) {
-      if (input.record === null) continue
-      const value = child?.env[input.name]
-      if (value === undefined || value === '') continue
-      expect(value, input.name).toBe(valueOf(input.name))
+      if (input.record === null || NOT_TAKEN_LOCALLY[app]?.includes(input.name)) continue
+      expect(child?.env[input.name], `${input.name} did not reach the child`).toBe(valueOf(input.name))
     }
     for (const decoy of [...Object.values(DOTENV), ...Object.values(SHELL)]) {
       expect(Object.values(child?.env ?? {}), 'a decoy value').not.toContain(decoy)
@@ -160,14 +167,6 @@ describe('deploy:<app> --local gives the child exactly its declared names', () =
     expect(h.session.calls.filter(call => call === 'release')).toHaveLength(1)
   })
 })
-
-// Declared names a local run does not hand the child, and why. Anything else the manifest declares, the builder forwards.
-const NOT_TAKEN_LOCALLY: Record<string, string[] | undefined> = {
-  // The static key is read only in CI (`CI=true`); a local run signs in with the agent or a certificate.
-  gateway: ['GATEWAY_SSH_KEY', 'S3_PREFIX'],
-  // The deploy script reads VPN_SSH_KEY only in CI mode; locally it needs the agent.
-  vpn: ['VPN_SSH_KEY'],
-}
 
 describe('the builders and the manifest agree', () => {
   it.each(PLANS)('%s: the child takes only names its manifest command declares', (_app, build) => {

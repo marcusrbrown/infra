@@ -1,7 +1,5 @@
 # PROJECT KNOWLEDGE BASE
 
-**Generated:** 2026-04-13 **Commit:** 1331fda **Branch:** main
-
 ## OVERVIEW
 
 Bun workspace monorepo for personal infrastructure — KeeWeb deploy automation, CLIProxyAPI (Claude OAuth, Codex OAuth, and OpenCode Go proxy) management, Fro Bot gateway and operator dashboard deployment, Umami analytics, WireGuard VPN egress box, OIDC credential broker, a self-hosted trace collection stack, a secret store (OpenBao with Dex GitHub sign-in), and operational CLI with MCP bridge. Deploys to `box.heatvision.co` (KeeWeb), `cliproxy.fro.bot` (CLIProxyAPI on DigitalOcean), `gateway.fro.bot` (Fro Bot gateway on DigitalOcean), `dashboard.fro.bot` (operator dashboard on DigitalOcean), `metrics.fro.bot` (Umami analytics on DigitalOcean), `broker.fro.bot` (credential broker on DigitalOcean), a static IP on AWS Lightsail `eu-west-1` (WireGuard VPN), and `traces.fro.bot` (trace collection on DigitalOcean; ingest open), and `vault.fro.bot` (secret store on DigitalOcean).
@@ -22,7 +20,7 @@ Bun workspace monorepo for personal infrastructure — KeeWeb deploy automation,
 ├── apps/docs/          Public docs site, not deployable (see apps/docs/AGENTS.md)
 ├── packages/cli/       @marcusrbrown/infra CLI (see packages/cli/AGENTS.md)
 ├── packages/shared/    Shared provisioning helpers (see packages/shared/AGENTS.md)
-├── docs/               Brainstorms → plans → solutions (compound learning)
+├── docs/               Ideation, brainstorms, plans, solutions, and operator runbooks
 ├── .changeset/         Changesets config for versioning
 ├── .agents/skills/     Agent skills (goke, archify, etc.) — load before working with that domain
 ├── .github/            Workflows, pinned host keys, Renovate, Copilot instructions

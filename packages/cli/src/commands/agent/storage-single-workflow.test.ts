@@ -1,0 +1,687 @@
+/// <reference types="bun" />
+
+import {createHash} from 'node:crypto'
+import {chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {dirname, join} from 'node:path'
+import {afterEach, beforeEach, describe, expect, it, mock} from 'bun:test'
+
+import {
+  buildProvisionerChildEnv,
+  buildProvisionerSpawnArgs,
+  runStorageSetup,
+  runStorageTeardown,
+  STORAGE_VARIABLE_NAMES,
+  verifySingleWorkflowResources,
+  type ProvisionerTeardownOptions,
+  type SingleWorkflowStorageManifest,
+  type StorageSetupDeps,
+} from './storage'
+
+const SECRET = 'sentinel/SECRET+access/key/0123456789ABCDEFGHIJ'
+const KEY_ID = 'AKIAFIXTURE000000001'
+const SHA = '0123456789abcdef0123456789abcdef01234567'
+const WORKFLOW = '.github/workflows/fro-bot.yaml'
+
+const manifest: SingleWorkflowStorageManifest = {
+  profile: 'single-workflow',
+  owner: 'owner',
+  repo: 'repo',
+  repository_id: '12345',
+  repository_owner_id: '67890',
+  bucket: 'fro-bot-agent-state',
+  bucket_region: 'us-east-1',
+  expected_bucket_owner: '111122223333',
+  s3_prefix: 'fro-bot-state',
+  session_prefix: 'fro-bot-state/github/owner/repo/',
+  lock_key: 'fro-bot-state/coordination/owner/repo/locks/repo.json',
+  user_name: 'fro-bot-agent-storage-owner-repo',
+  user_arn: 'arn:aws:iam::111122223333:user/fro-bot-agent-storage-owner-repo',
+  policy_name: 'fro-bot-agent-storage-owner-repo',
+  access_key_fingerprint: createHash('sha256').update(KEY_ID).digest('hex').slice(0, 16),
+  action_ref_verified: true,
+  key_layout_version: 'fro-bot-agent-s3-layout/1',
+}
+
+const WORKFLOW_BEFORE = `name: Fro Bot
+on:
+  workflow_dispatch:
+jobs:
+  fro-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: fro-bot/agent@${SHA} # v0.164.1
+        with:
+          prompt: hello
+`
+
+const WORKFLOW_COMPLIANT = `name: Fro Bot
+on:
+  workflow_dispatch:
+jobs:
+  fro-bot:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: fro-bot-action-session-store
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: fro-bot/agent@${SHA} # v0.164.1
+        env:
+          AWS_ACCESS_KEY_ID: \${{ secrets.FRO_BOT_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: \${{ secrets.FRO_BOT_S3_SECRET_ACCESS_KEY }}
+        with:
+          prompt: hello
+          s3-backup: 'true'
+          s3-bucket: \${{ vars.FRO_BOT_S3_BUCKET }}
+          aws-region: \${{ vars.FRO_BOT_S3_REGION }}
+          s3-prefix: \${{ vars.FRO_BOT_S3_PREFIX }}
+          s3-expected-bucket-owner: \${{ vars.FRO_BOT_S3_EXPECTED_BUCKET_OWNER }}
+          s3-sse-encryption: AES256
+          isolate-agent: 'true'
+`
+
+function ghResult(stdout: string, exitCode = 0, stderr = '') {
+  return {stdout, stderr, exitCode}
+}
+
+interface Write {
+  kind: string
+  name: string
+  value: string
+}
+
+interface Fixture {
+  dir: string
+  keyFile: string
+  writes: Write[]
+  logs: string[]
+}
+
+let fixture: Fixture
+
+function writeKeyFile(path: string, overrides: Record<string, string> = {}, mode = 0o600): void {
+  mkdirSync(dirname(path), {recursive: true})
+  writeFileSync(
+    path,
+    `${JSON.stringify({user_name: manifest.user_name, access_key_id: KEY_ID, secret_access_key: SECRET, ...overrides})}\n`,
+    {mode},
+  )
+  chmodSync(path, mode)
+}
+
+beforeEach(() => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-storage-sw-'))
+  const keyFile = join(dir, 'keys', 'key.json')
+  writeKeyFile(keyFile)
+  fixture = {dir, keyFile, writes: [], logs: []}
+})
+
+afterEach(() => {
+  rmSync(fixture.dir, {recursive: true, force: true})
+})
+
+function makeDeps(
+  files: Record<string, string> = {[WORKFLOW]: WORKFLOW_COMPLIANT},
+  overrides: Partial<StorageSetupDeps> = {},
+): StorageSetupDeps {
+  const runGh = mock(async (args: string[]) => {
+    if (args[0] !== 'api') return ghResult('', 1, 'unexpected gh command')
+    const target = args.at(-1) ?? ''
+    const contents = /\/contents\/(.+)$/.exec(target)?.[1]
+    if (contents !== undefined) {
+      const content = files[contents]
+      return content === undefined ? ghResult('', 1, 'gh: Not Found (HTTP 404)') : ghResult(content)
+    }
+    return ghResult(
+      JSON.stringify({
+        id: Number(manifest.repository_id),
+        name: manifest.repo,
+        owner: {login: manifest.owner, id: Number(manifest.repository_owner_id)},
+      }),
+    )
+  })
+  return {
+    runGh,
+    readManifest: mock(async () => JSON.stringify(manifest)),
+    verifyUserResources: mock(async () => ({activeAccessKeyIds: [KEY_ID]})),
+    applyGhValue: mock(async (kind: 'secret' | 'variable', name: string, _repo: string, value: string) => {
+      fixture.writes.push({kind, name, value})
+    }),
+    log: (message: string) => fixture.logs.push(message),
+    ...overrides,
+  }
+}
+
+describe('single-workflow storage setup', () => {
+  it('writes four variables, two secrets from the key file, then deletes the key file', async () => {
+    await runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, makeDeps())
+
+    expect(fixture.writes.filter(write => write.kind === 'variable').map(write => write.name)).toEqual([
+      STORAGE_VARIABLE_NAMES.bucket,
+      STORAGE_VARIABLE_NAMES.region,
+      STORAGE_VARIABLE_NAMES.prefix,
+      STORAGE_VARIABLE_NAMES.expectedBucketOwner,
+    ])
+    expect(fixture.writes.some(write => write.name === STORAGE_VARIABLE_NAMES.roleToAssume)).toBe(false)
+    expect(fixture.writes.filter(write => write.kind === 'secret')).toEqual([
+      {kind: 'secret', name: 'FRO_BOT_S3_ACCESS_KEY_ID', value: KEY_ID},
+      {kind: 'secret', name: 'FRO_BOT_S3_SECRET_ACCESS_KEY', value: SECRET},
+    ])
+    expect(existsSync(fixture.keyFile)).toBe(false)
+    expect(fixture.logs.join('\n')).not.toContain(SECRET)
+  })
+
+  it('plan writes nothing, keeps the key file, and never prints key bytes', async () => {
+    const deps = makeDeps()
+    await runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile, plan: true}, deps)
+
+    expect(fixture.writes).toEqual([])
+    expect(existsSync(fixture.keyFile)).toBe(true)
+    const report = fixture.logs.join('\n')
+    expect(report).toContain('FRO_BOT_S3_ACCESS_KEY_ID')
+    expect(report).toContain('FRO_BOT_S3_SECRET_ACCESS_KEY')
+    expect(report).not.toContain(SECRET)
+    expect(report).not.toContain(KEY_ID)
+  })
+
+  it('keeps the key file and reports partial state when the second secret fails', async () => {
+    const deps = makeDeps(undefined, {
+      applyGhValue: mock(async (kind: 'secret' | 'variable', name: string, _repo: string, value: string) => {
+        if (name === 'FRO_BOT_S3_SECRET_ACCESS_KEY') throw new Error('gh secret set failed')
+        fixture.writes.push({kind, name, value})
+      }),
+    })
+    await expect(
+      runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps),
+    ).rejects.toThrow(/partially wired:.*FRO_BOT_S3_ACCESS_KEY_ID/)
+    expect(existsSync(fixture.keyFile)).toBe(true)
+  })
+
+  it('reports, without failing, when the key file cannot be deleted', async () => {
+    const deps = makeDeps(undefined, {
+      deleteKeyFile: mock(async () => {
+        throw new Error('EPERM')
+      }),
+    })
+    await runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps)
+    expect(fixture.logs.join('\n')).toMatch(/could not delete.*key\.json.*delete it manually/i)
+    expect(fixture.writes.filter(write => write.kind === 'secret')).toHaveLength(2)
+  })
+
+  it('requires --key-file', async () => {
+    await expect(runStorageSetup('owner/repo', {profile: 'single-workflow'}, makeDeps())).rejects.toThrow(/--key-file/)
+    expect(fixture.writes).toEqual([])
+  })
+
+  it.each([
+    ['a group/world-readable file', () => chmodSync(fixture.keyFile, 0o644), /0600|permission/i],
+    ['a different user', () => writeKeyFile(fixture.keyFile, {user_name: 'someone-else'}), /user/i],
+    [
+      'an inactive or unknown key',
+      () => writeKeyFile(fixture.keyFile, {access_key_id: 'AKIAOTHER0000000002'}),
+      /active access key|fingerprint/i,
+    ],
+    ['malformed JSON', () => writeFileSync(fixture.keyFile, 'not json', {mode: 0o600}), /key file/i],
+  ])('refuses %s without writing or leaking the secret', async (_name, mutate, pattern) => {
+    mutate()
+    let failure: unknown
+    try {
+      await runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, makeDeps())
+    } catch (error) {
+      failure = error
+    }
+    expect(failure).toBeInstanceOf(Error)
+    const message = failure instanceof Error ? failure.message : ''
+    expect(message).toMatch(pattern)
+    expect(message).not.toContain(SECRET)
+    expect(fixture.writes).toEqual([])
+  })
+
+  it('refuses a symlinked key file', async () => {
+    const link = join(fixture.dir, 'link.json')
+    symlinkSync(fixture.keyFile, link)
+    await expect(
+      runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: link}, makeDeps()),
+    ).rejects.toThrow(/regular file/i)
+  })
+
+  it('refuses a key whose fingerprint differs from the manifest', async () => {
+    const deps = makeDeps(undefined, {
+      readManifest: mock(async () => JSON.stringify({...manifest, access_key_fingerprint: 'ffffffffffffffff'})),
+    })
+    await expect(
+      runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps),
+    ).rejects.toThrow(/fingerprint/i)
+  })
+
+  it('refuses a profile that does not match the manifest, both ways', async () => {
+    await expect(runStorageSetup('owner/repo', {profile: 'fro-bot-storage'}, makeDeps())).rejects.toThrow(
+      /single-workflow.*fro-bot-storage/i,
+    )
+    const legacy = makeDeps(undefined, {
+      readManifest: mock(async () =>
+        JSON.stringify({...manifest, profile: undefined, role_name: 'r', role_arn: 'arn:aws:iam::111122223333:role/r'}),
+      ),
+    })
+    await expect(runStorageSetup('owner/repo', {profile: 'single-workflow'}, legacy)).rejects.toThrow(
+      /fro-bot-storage.*--profile fro-bot-storage/is,
+    )
+  })
+
+  it('rejects an unknown profile and a manifest missing user fields', async () => {
+    const unknown = makeDeps(undefined, {readManifest: mock(async () => JSON.stringify({...manifest, profile: 'x'}))})
+    await expect(runStorageSetup('owner/repo', {keyFile: fixture.keyFile}, unknown)).rejects.toThrow(/profile/i)
+    const missing = makeDeps(undefined, {
+      readManifest: mock(async () => JSON.stringify({...manifest, user_name: undefined})),
+    })
+    await expect(runStorageSetup('owner/repo', {keyFile: fixture.keyFile}, missing)).rejects.toThrow(/user_name/)
+  })
+
+  it('refuses a manifest whose user_arn is not an IAM user ARN', async () => {
+    const deps = makeDeps(undefined, {
+      readManifest: mock(async () => JSON.stringify({...manifest, user_arn: 'arn:aws:iam::111122223333:role/x'})),
+    })
+    await expect(
+      runStorageSetup('owner/repo', {keyFile: fixture.keyFile, profile: 'single-workflow'}, deps),
+    ).rejects.toThrow(/user_arn/)
+  })
+
+  it('refuses before any write when the repo identity does not match', async () => {
+    const deps = makeDeps(undefined, {
+      readManifest: mock(async () => JSON.stringify({...manifest, repository_id: '999'})),
+    })
+    await expect(
+      runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps),
+    ).rejects.toThrow(/identity mismatch/)
+    expect(fixture.writes).toEqual([])
+  })
+
+  it('does not require OIDC subject checks', async () => {
+    const deps = makeDeps()
+    await runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps)
+    const gh = deps.runGh as ReturnType<typeof mock>
+    expect(gh.mock.calls.some(call => String(call[0]).includes('oidc'))).toBe(false)
+  })
+})
+
+describe('single-workflow workflow verification', () => {
+  it('fails closed with the unified diff and writes nothing when the workflow is not compliant', async () => {
+    const deps = makeDeps({[WORKFLOW]: WORKFLOW_BEFORE})
+    let failure: unknown
+    try {
+      await runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps)
+    } catch (error) {
+      failure = error
+    }
+    const message = failure instanceof Error ? failure.message : ''
+    expect(message).toMatch(/isolate-agent/)
+    expect(message).toContain(`--- a/${WORKFLOW}`)
+    expect(message).toContain('+    concurrency:')
+    expect(message).toMatch(/not modified/i)
+    expect(fixture.writes).toEqual([])
+    expect(existsSync(fixture.keyFile)).toBe(true)
+  })
+
+  it('honours a --workflow override', async () => {
+    const deps = makeDeps({'.github/workflows/agent.yaml': WORKFLOW_COMPLIANT})
+    await runStorageSetup(
+      'owner/repo',
+      {profile: 'single-workflow', keyFile: fixture.keyFile, workflow: '.github/workflows/agent.yaml'},
+      deps,
+    )
+    expect(fixture.writes.filter(write => write.kind === 'secret')).toHaveLength(2)
+  })
+
+  describe('--write-workflow', () => {
+    let checkout: string
+    beforeEach(() => {
+      checkout = join(fixture.dir, 'checkout')
+      mkdirSync(join(checkout, '.github', 'workflows'), {recursive: true})
+      writeFileSync(join(checkout, WORKFLOW), WORKFLOW_BEFORE)
+    })
+
+    it('plan prints the diff and leaves the checkout untouched', async () => {
+      await runStorageSetup(
+        'owner/repo',
+        {profile: 'single-workflow', keyFile: fixture.keyFile, writeWorkflow: checkout, plan: true},
+        makeDeps(),
+      )
+      expect(readFileSync(join(checkout, WORKFLOW), 'utf8')).toBe(WORKFLOW_BEFORE)
+      expect(fixture.logs.join('\n')).toContain('+    concurrency:')
+      expect(fixture.writes).toEqual([])
+    })
+
+    it('edits the checkout, re-verifies it from disk, then wires GitHub', async () => {
+      const events: string[] = []
+      const deps = makeDeps(undefined, {
+        applyGhValue: mock(async (kind: 'secret' | 'variable', name: string, _repo: string, value: string) => {
+          events.push(`${kind}:${name}`)
+          expect(readFileSync(join(checkout, WORKFLOW), 'utf8')).toBe(WORKFLOW_COMPLIANT)
+          fixture.writes.push({kind, name, value})
+        }),
+      })
+      await runStorageSetup(
+        'owner/repo',
+        {profile: 'single-workflow', keyFile: fixture.keyFile, writeWorkflow: checkout},
+        deps,
+      )
+      expect(readFileSync(join(checkout, WORKFLOW), 'utf8')).toBe(WORKFLOW_COMPLIANT)
+      expect(events.length).toBe(6)
+      expect(fixture.logs.join('\n')).toMatch(/commit and push/i)
+    })
+
+    it('refuses and writes nothing when the job already has a different concurrency', async () => {
+      writeFileSync(
+        join(checkout, WORKFLOW),
+        WORKFLOW_BEFORE.replace(
+          '    runs-on: ubuntu-latest\n',
+          '    runs-on: ubuntu-latest\n    concurrency:\n      group: mine\n',
+        ),
+      )
+      await expect(
+        runStorageSetup(
+          'owner/repo',
+          {profile: 'single-workflow', keyFile: fixture.keyFile, writeWorkflow: checkout},
+          makeDeps(),
+        ),
+      ).rejects.toThrow(/concurrency/i)
+      expect(fixture.writes).toEqual([])
+    })
+  })
+})
+
+describe('verifySingleWorkflowResources', () => {
+  const bucketArn = `arn:aws:s3:::${manifest.bucket}`
+  const policyDocument = {
+    Version: '2012-10-17',
+    Statement: [
+      {
+        Sid: 'AllowListRepoPrefixes',
+        Effect: 'Allow',
+        Action: ['s3:ListBucket'],
+        Resource: [bucketArn],
+        Condition: {StringLike: {'s3:prefix': [`${manifest.session_prefix}*`]}},
+      },
+      {
+        Effect: 'Allow',
+        Action: ['s3:GetObject', 's3:PutObject'],
+        Resource: [`${bucketArn}/${manifest.session_prefix}*`],
+      },
+      {
+        Effect: 'Allow',
+        Action: ['s3:DeleteObject', 's3:GetObject', 's3:PutObject'],
+        Resource: [`${bucketArn}/${manifest.lock_key}`],
+      },
+      {
+        Effect: 'Allow',
+        Action: ['s3:DeleteObject', 's3:GetObject', 's3:PutObject'],
+        Resource: [`${bucketArn}/fro-bot-state/coordination/owner/repo/locks/action.json`],
+      },
+      {Effect: 'Deny', Action: ['s3:DeleteObject'], Resource: [`${bucketArn}/${manifest.session_prefix}*`]},
+    ],
+  }
+
+  function makeAws(overrides: Record<string, unknown> = {}) {
+    const responses: Record<string, unknown> = {
+      'iam get-user': {
+        User: {
+          UserName: manifest.user_name,
+          Arn: manifest.user_arn,
+          Tags: [
+            {Key: 'managed-by', Value: 'fro-bot-agent-storage'},
+            {Key: 'repository_id', Value: manifest.repository_id},
+          ],
+        },
+      },
+      'iam list-user-policies': {PolicyNames: [manifest.policy_name]},
+      'iam get-user-policy': {
+        UserName: manifest.user_name,
+        PolicyName: manifest.policy_name,
+        PolicyDocument: policyDocument,
+      },
+      'iam list-attached-user-policies': {AttachedPolicies: []},
+      'iam list-groups-for-user': {Groups: []},
+      'iam list-access-keys': {AccessKeyMetadata: [{AccessKeyId: KEY_ID, Status: 'Active'}]},
+      's3api get-bucket-location': {LocationConstraint: null},
+      ...overrides,
+    }
+    const calls: string[][] = []
+    const runAws = mock(async (args: string[]) => {
+      calls.push(args)
+      if (args[0] === 's3api' && args[1] === 'head-bucket') return ghResult('')
+      const payload = responses[`${args[0]} ${args[1]}`]
+      return payload === undefined ? ghResult('', 1, 'not found') : ghResult(JSON.stringify(payload))
+    })
+    return {runAws, calls}
+  }
+
+  it('returns the active key ids after verifying user, policy ceiling, keys and bucket', async () => {
+    const {runAws, calls} = makeAws()
+    const result = await verifySingleWorkflowResources(manifest, runAws)
+    expect(result.activeAccessKeyIds).toEqual([KEY_ID])
+    expect(calls.some(args => args.includes('get-role'))).toBe(false)
+    expect(calls.some(args => args.join(' ').includes('secret'))).toBe(false)
+  })
+
+  it.each([
+    [
+      'a different user ARN',
+      {'iam get-user': {User: {UserName: manifest.user_name, Arn: 'arn:aws:iam::111122223333:user/other', Tags: []}}},
+      /does not match/i,
+    ],
+    [
+      'an extra inline policy',
+      {'iam list-user-policies': {PolicyNames: [manifest.policy_name, 'extra']}},
+      /inline polic/i,
+    ],
+    [
+      'an attached managed policy',
+      {
+        'iam list-attached-user-policies': {
+          AttachedPolicies: [{PolicyArn: 'arn:aws:iam::aws:policy/AdministratorAccess'}],
+        },
+      },
+      /managed polic/i,
+    ],
+    ['a group membership', {'iam list-groups-for-user': {Groups: [{GroupName: 'admins'}]}}, /group/i],
+    [
+      'no active access key',
+      {'iam list-access-keys': {AccessKeyMetadata: [{AccessKeyId: KEY_ID, Status: 'Inactive'}]}},
+      /active access key/i,
+    ],
+    [
+      'a policy wider than the ceiling',
+      {
+        'iam get-user-policy': {
+          PolicyDocument: {Version: '2012-10-17', Statement: [{Effect: 'Allow', Action: 's3:*', Resource: '*'}]},
+        },
+      },
+      /ceiling|policy/i,
+    ],
+    [
+      'an unmanaged user',
+      {'iam get-user': {User: {UserName: manifest.user_name, Arn: manifest.user_arn, Tags: []}}},
+      /managed-by|tag/i,
+    ],
+  ])('refuses %s', async (_name, override, pattern) => {
+    const {runAws} = makeAws(override)
+    await expect(verifySingleWorkflowResources(manifest, runAws)).rejects.toThrow(pattern)
+  })
+})
+
+function teardownDeps(existing: {variables: string[]; secrets: string[]}, overrides: Partial<StorageSetupDeps> = {}) {
+  const calls: string[][] = []
+  const runGh = mock(async (args: string[]) => {
+    calls.push(args)
+    if (args[0] === 'api') {
+      return ghResult(
+        JSON.stringify({
+          id: Number(manifest.repository_id),
+          name: manifest.repo,
+          owner: {login: manifest.owner, id: Number(manifest.repository_owner_id)},
+        }),
+      )
+    }
+    if (args[1] === 'list') {
+      const names = args[0] === 'variable' ? existing.variables : existing.secrets
+      return ghResult(JSON.stringify(names.map(name => ({name}))))
+    }
+    return ghResult('')
+  })
+  const runProvisioner = mock(async (_raw: string, _options: ProvisionerTeardownOptions) => {})
+  return {
+    calls,
+    runProvisioner,
+    deps: {
+      runGh,
+      readManifest: mock(async () => JSON.stringify(manifest)),
+      runProvisioner,
+      log: (message: string) => fixture.logs.push(message),
+      ...overrides,
+    } satisfies StorageSetupDeps,
+  }
+}
+
+describe('single-workflow teardown', () => {
+  it('unwires the four variables and two secrets, then runs the provisioner teardown', async () => {
+    const {calls, deps, runProvisioner} = teardownDeps({
+      variables: [...Object.values(STORAGE_VARIABLE_NAMES), 'UNRELATED'],
+      secrets: ['FRO_BOT_S3_ACCESS_KEY_ID', 'FRO_BOT_S3_SECRET_ACCESS_KEY', 'OTHER_SECRET'],
+    })
+    await runStorageTeardown('owner/repo', {profile: 'single-workflow'}, deps)
+
+    const deletes = calls.filter(args => args[1] === 'delete').map(args => `${args[0]}:${args[2]}`)
+    expect(deletes.toSorted()).toEqual(
+      [
+        'variable:FRO_BOT_S3_BUCKET',
+        'variable:FRO_BOT_S3_REGION',
+        'variable:FRO_BOT_S3_PREFIX',
+        'variable:FRO_BOT_S3_EXPECTED_BUCKET_OWNER',
+        'secret:FRO_BOT_S3_ACCESS_KEY_ID',
+        'secret:FRO_BOT_S3_SECRET_ACCESS_KEY',
+      ].toSorted(),
+    )
+    expect(runProvisioner).toHaveBeenCalledTimes(1)
+  })
+
+  it('plan mutates nothing and passes plan to the provisioner', async () => {
+    const {calls, deps, runProvisioner} = teardownDeps({
+      variables: [STORAGE_VARIABLE_NAMES.bucket],
+      secrets: ['FRO_BOT_S3_ACCESS_KEY_ID'],
+    })
+    await runStorageTeardown('owner/repo', {plan: true}, deps)
+    expect(calls.some(args => args[1] === 'delete')).toBe(false)
+    expect(fixture.logs.join('\n')).toContain('Would delete GitHub secret FRO_BOT_S3_ACCESS_KEY_ID')
+    expect(runProvisioner.mock.calls[0]?.[1]).toMatchObject({plan: true})
+  })
+
+  it('reports precisely what was removed when the provisioner teardown fails', async () => {
+    const {deps} = teardownDeps(
+      {variables: [STORAGE_VARIABLE_NAMES.bucket], secrets: ['FRO_BOT_S3_ACCESS_KEY_ID']},
+      {
+        runProvisioner: mock(async () => {
+          throw new Error('provisioner exploded')
+        }),
+      },
+    )
+    await expect(runStorageTeardown('owner/repo', {}, deps)).rejects.toThrow(
+      /GitHub variables and secrets were removed.*AWS teardown failed.*provisioner exploded.*re-run/is,
+    )
+  })
+
+  it('reports partial unwiring and skips AWS teardown when a secret delete fails', async () => {
+    const calls: string[][] = []
+    const runGh = mock(async (args: string[]) => {
+      calls.push(args)
+      if (args[0] === 'api') {
+        return ghResult(
+          JSON.stringify({
+            id: Number(manifest.repository_id),
+            name: manifest.repo,
+            owner: {login: manifest.owner, id: Number(manifest.repository_owner_id)},
+          }),
+        )
+      }
+      if (args[1] === 'list') {
+        return ghResult(
+          JSON.stringify((args[0] === 'variable' ? [] : ['FRO_BOT_S3_ACCESS_KEY_ID']).map(name => ({name}))),
+        )
+      }
+      return ghResult('', 1, 'HTTP 403')
+    })
+    const runProvisioner = mock(async () => {})
+    await expect(
+      runStorageTeardown(
+        'owner/repo',
+        {},
+        {runGh, runProvisioner, readManifest: mock(async () => JSON.stringify(manifest))},
+      ),
+    ).rejects.toThrow(/FRO_BOT_S3_ACCESS_KEY_ID/)
+    expect(runProvisioner).not.toHaveBeenCalled()
+  })
+
+  it('refuses a profile that does not match the manifest', async () => {
+    const {deps} = teardownDeps({variables: [], secrets: []})
+    await expect(runStorageTeardown('owner/repo', {profile: 'fro-bot-storage'}, deps)).rejects.toThrow(/profile/i)
+  })
+})
+
+describe('hermetic provisioner spawn', () => {
+  const source = {
+    PATH: '/bin',
+    HOME: '/home/op',
+    TMPDIR: '/tmp/x',
+    LANG: 'C',
+    LC_ALL: 'C',
+    AGENT_AWS_ACCESS_KEY_ID: 'agent-id',
+    AGENT_AWS_SECRET_ACCESS_KEY: 'agent-secret',
+    AGENT_AWS_REGION: 'us-west-2',
+    AGENT_S3_BUCKET: 'b',
+    AGENT_WORKFLOW_NAME: 'Fro Bot',
+    AWS_ACCESS_KEY_ID: 'ambient',
+    AWS_PROFILE: 'ambient',
+    GITHUB_TOKEN: 'ghp_ambient',
+    DISCORD_WEBHOOK: 'https://discord.invalid/hook',
+  }
+
+  it('passes only the allowlist plus AGENT_* provisioner inputs', () => {
+    const env = buildProvisionerChildEnv(source)
+    expect(Object.keys(env).toSorted()).toEqual(
+      [
+        'AGENT_AWS_ACCESS_KEY_ID',
+        'AGENT_AWS_REGION',
+        'AGENT_AWS_SECRET_ACCESS_KEY',
+        'AGENT_S3_BUCKET',
+        'AGENT_WORKFLOW_NAME',
+        'HOME',
+        'LANG',
+        'LC_ALL',
+        'PATH',
+        'TMPDIR',
+      ].toSorted(),
+    )
+  })
+
+  it('derives the repository identity from the verified manifest', () => {
+    const env = buildProvisionerChildEnv(source, manifest)
+    expect(env.AGENT_REPOSITORY_OWNER).toBe('owner')
+    expect(env.AGENT_REPOSITORY_NAME).toBe('repo')
+    expect(env.AGENT_REPOSITORY_ID).toBe('12345')
+    expect(env.AGENT_REPOSITORY_OWNER_ID).toBe('67890')
+  })
+
+  it('runs the provisioner entry with .env loading disabled', () => {
+    expect(buildProvisionerSpawnArgs({purgeState: true, plan: true})).toEqual([
+      'bun',
+      '--env-file=/dev/null',
+      'run',
+      'apps/agent/server/provision.ts',
+      '--teardown',
+      '--manifest',
+      '-',
+      '--purge-state',
+      '--plan',
+    ])
+  })
+})

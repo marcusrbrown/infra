@@ -2,11 +2,25 @@
 
 import type {goke} from 'goke'
 
+import {createHash} from 'node:crypto'
+import {lstat, readFile, rm} from 'node:fs/promises'
+
 import {log} from '@clack/prompts'
 import {z} from 'zod'
 
 import {isKnownKeyLayoutVersion, KEY_LAYOUT_VERSION} from './key-layout'
 import {applyGhValue, runCommand, runGh, type CommandResult} from './setup-core/gh'
+import {createFileFetcher, type FileFetcher} from './setup-core/workflow-analyzer'
+import {
+  formatUnifiedDiff,
+  localDirFetcher,
+  overlayFetcher,
+  planSingleWorkflowEdits,
+  SingleWorkflowEditRefusal,
+  verifySingleWorkflowFiles,
+  writeWorkflowEdits,
+  type WorkflowEdit,
+} from './single-workflow'
 import {verifyWorkflow} from './workflow-verify'
 
 // These names intentionally mirror the fro-bot/agent action inputs. They are
@@ -20,7 +34,29 @@ export const STORAGE_VARIABLE_NAMES = {
   expectedBucketOwner: 'FRO_BOT_S3_EXPECTED_BUCKET_OWNER',
 } as const
 
+/** Repository secrets written by the single-workflow profile from the provisioner's key file. */
+export const STORAGE_SECRET_NAMES = {
+  accessKeyId: 'FRO_BOT_S3_ACCESS_KEY_ID',
+  secretAccessKey: 'FRO_BOT_S3_SECRET_ACCESS_KEY',
+} as const
+
+export const STORAGE_PROFILES = ['single-workflow', 'fro-bot-storage'] as const
+export type StorageProfile = (typeof STORAGE_PROFILES)[number]
+const STORAGE_PROFILE_SET: ReadonlySet<string> = new Set(STORAGE_PROFILES)
+export const DEFAULT_STORAGE_PROFILE: StorageProfile = 'single-workflow'
+const DEFAULT_WORKFLOW_PATH = '.github/workflows/fro-bot.yaml'
+
+/** The four variables the single-workflow profile owns; the role variable belongs to the OIDC profile. */
+const SINGLE_WORKFLOW_VARIABLE_NAMES = [
+  STORAGE_VARIABLE_NAMES.bucket,
+  STORAGE_VARIABLE_NAMES.region,
+  STORAGE_VARIABLE_NAMES.prefix,
+  STORAGE_VARIABLE_NAMES.expectedBucketOwner,
+] as const
+
+/** OIDC profile manifest (`profile` absent or `fro-bot-storage`). */
 export interface StorageManifest {
+  profile?: 'fro-bot-storage'
   owner: string
   repo: string
   repository_id: string
@@ -38,14 +74,48 @@ export interface StorageManifest {
   key_layout_version: string
 }
 
+/** Single-workflow profile manifest: a per-repo IAM user instead of a role. Never carries key material. */
+export interface SingleWorkflowStorageManifest {
+  profile: 'single-workflow'
+  owner: string
+  repo: string
+  repository_id: string
+  repository_owner_id: string
+  bucket: string
+  bucket_region: string
+  expected_bucket_owner: string
+  s3_prefix: string
+  session_prefix: string
+  lock_key: string
+  user_name: string
+  user_arn: string
+  policy_name: string
+  access_key_fingerprint?: string
+  action_ref_verified: true
+  key_layout_version: string
+}
+
+export type AnyStorageManifest = StorageManifest | SingleWorkflowStorageManifest
+
 export interface StorageOptions {
   /** Handoff manifest path, or '-' to read JSON from stdin. */
   manifest?: string
+  /**
+   * Profile the caller expects. When set, a manifest for the other profile is refused. The CLI
+   * defaults it to single-workflow; programmatic callers that omit it follow the manifest.
+   */
+  profile?: StorageProfile
+  /** single-workflow: the 0600 key file the provisioner wrote. Deleted once both secrets are set. */
+  keyFile?: string
+  /** single-workflow: workflow path in the repository; defaults to .github/workflows/fro-bot.yaml. */
+  workflow?: string
+  /** single-workflow: a local checkout of the consumer repository whose workflow files are edited in place. */
+  writeWorkflow?: string
   /** Verify all preconditions and report writes without mutating GitHub. */
   plan?: boolean
-  /** Rejected deliberately; static AWS credentials are never agent config. */
+  /** Rejected deliberately; credentials are never accepted as options (argv leaks). Use the key file. */
   staticAwsAccessKeyId?: string
-  /** Rejected deliberately; static AWS credentials are never agent config. */
+  /** Rejected deliberately; credentials are never accepted as options (argv leaks). Use the key file. */
   staticAwsSecretAccessKey?: string
   /** Compatibility spelling for callers attempting to pass static credentials. */
   awsAccessKeyId?: string
@@ -67,37 +137,83 @@ export interface StorageSetupDeps {
   applyGhValue?: typeof applyGhValue
   readManifest?: (source: string) => Promise<string>
   verifyResources?: (manifest: StorageManifest) => Promise<void>
+  /** single-workflow resource readback; returns the active access key ids (metadata only). */
+  verifyUserResources?: (manifest: SingleWorkflowStorageManifest) => Promise<{activeAccessKeyIds: readonly string[]}>
+  /** Removes the key file after both secrets are set; injectable so tests can fail it. */
+  deleteKeyFile?: (path: string) => Promise<void>
   runAws?: (args: string[]) => Promise<CommandResult>
   runAwsCommand?: AwsCommandRunner
   /** Explicit test/operator override; production defaults to the effective-job-graph verifier. */
   verifyWorkflow?: (repo: string, manifest: StorageManifest) => Promise<void>
   /** Injected provisioner boundary used by teardown tests and operator wrappers. */
-  runProvisioner?: (manifest: string, options: {purgeState?: boolean; plan?: boolean}) => Promise<void>
+  runProvisioner?: (manifest: string, options: ProvisionerTeardownOptions) => Promise<void>
   log?: (message: string) => void
 }
 
-export interface PreparedStorageSetup {
+export interface ProvisionerTeardownOptions {
+  purgeState?: boolean
+  plan?: boolean
+  /** Verified manifest; lets the hermetic spawn derive the repository identity. */
+  manifest?: AnyStorageManifest
+}
+
+interface PreparedBase {
   repo: string
-  manifest: StorageManifest
   variables: readonly {name: string; value: string}[]
 }
 
-const manifestSchema = z.object({
+export interface PreparedOidcStorageSetup extends PreparedBase {
+  profile: 'fro-bot-storage'
+  manifest: StorageManifest
+}
+
+export interface PreparedSingleWorkflowStorageSetup extends PreparedBase {
+  profile: 'single-workflow'
+  manifest: SingleWorkflowStorageManifest
+  /** Path of the key file; bytes are re-read at apply time and never held here. */
+  keyFile: string
+  /** Edits to apply to `writeWorkflow` before any GitHub write. Empty when none are needed. */
+  workflowEdits: readonly WorkflowEdit[]
+  writeWorkflow?: string
+  workflowPath: string
+}
+
+export type PreparedStorageSetup = PreparedOidcStorageSetup | PreparedSingleWorkflowStorageSetup
+
+const idSchema = z.union([z.string().min(1), z.number().int().nonnegative()]).transform(String)
+
+const baseManifestShape = {
   owner: z.string().min(1),
   repo: z.string().min(1),
-  repository_id: z.union([z.string().min(1), z.number().int().nonnegative()]).transform(String),
-  repository_owner_id: z.union([z.string().min(1), z.number().int().nonnegative()]).transform(String),
+  repository_id: idSchema,
+  repository_owner_id: idSchema,
   bucket: z.string().min(1),
   bucket_region: z.string().min(1),
-  expected_bucket_owner: z.union([z.string().min(1), z.number().int().nonnegative()]).transform(String),
+  expected_bucket_owner: idSchema,
   s3_prefix: z.string().min(1),
   session_prefix: z.string().min(1),
   lock_key: z.string().min(1),
-  role_name: z.string().min(1),
-  role_arn: z.string().min(1),
   policy_name: z.string().min(1),
   action_ref_verified: z.literal(true),
   key_layout_version: z.string().min(1),
+}
+
+const oidcManifestSchema = z.object({
+  ...baseManifestShape,
+  profile: z.literal('fro-bot-storage').optional(),
+  role_name: z.string().min(1),
+  role_arn: z.string().min(1),
+})
+
+const singleWorkflowManifestSchema = z.object({
+  ...baseManifestShape,
+  profile: z.literal('single-workflow'),
+  user_name: z.string().min(1),
+  user_arn: z.string().min(1),
+  access_key_fingerprint: z
+    .string()
+    .regex(/^[\da-f]{16}$/)
+    .optional(),
 })
 
 const liveRepoSchema = z.object({
@@ -142,7 +258,7 @@ function assertCanonicalPath(field: string, value: string, mustEndWithSlash: boo
   }
 }
 
-function validateManifest(manifest: StorageManifest): void {
+function validateCommonManifest(manifest: AnyStorageManifest): void {
   if (!isKnownKeyLayoutVersion(manifest.key_layout_version)) {
     throw new Error(
       `Unknown handoff manifest key_layout_version '${manifest.key_layout_version}'; expected ${KEY_LAYOUT_VERSION}.`,
@@ -152,7 +268,17 @@ function validateManifest(manifest: StorageManifest): void {
   assertCanonicalPath('s3_prefix', manifest.s3_prefix, false)
   assertCanonicalPath('session_prefix', manifest.session_prefix, true)
   assertCanonicalPath('lock_key', manifest.lock_key, false)
+}
 
+function validateManifest(manifest: AnyStorageManifest): void {
+  validateCommonManifest(manifest)
+
+  if (manifest.profile === 'single-workflow') {
+    if (!/^arn:aws:iam::\d{12}:user\//.test(manifest.user_arn)) {
+      throw new Error('Handoff manifest user_arn is not a canonical IAM user ARN; refusing to wire storage.')
+    }
+    return
+  }
   if (!/^arn:aws:iam::\d{12}:role\//.test(manifest.role_arn)) {
     throw new Error('Handoff manifest role_arn is not a canonical IAM role ARN; refusing to wire storage.')
   }
@@ -175,9 +301,24 @@ async function readManifest(source: string): Promise<string> {
   return file.text()
 }
 
-function parseManifest(raw: string): StorageManifest {
+function manifestProfile(manifest: AnyStorageManifest): StorageProfile {
+  return manifest.profile === 'single-workflow' ? 'single-workflow' : 'fro-bot-storage'
+}
+
+function parseManifest(raw: string): AnyStorageManifest {
   try {
-    const parsed = manifestSchema.parse(JSON.parse(raw))
+    const json: unknown = JSON.parse(raw)
+    const profile =
+      typeof json === 'object' && json !== null && 'profile' in json && json.profile !== undefined
+        ? json.profile
+        : 'fro-bot-storage'
+    if (typeof profile !== 'string' || !STORAGE_PROFILE_SET.has(profile)) {
+      throw new Error(
+        `Handoff manifest profile '${String(profile)}' is unknown; expected ${STORAGE_PROFILES.join(' or ')}.`,
+      )
+    }
+    const parsed: AnyStorageManifest =
+      profile === 'single-workflow' ? singleWorkflowManifestSchema.parse(json) : oidcManifestSchema.parse(json)
     validateManifest(parsed)
     return parsed
   } catch (error) {
@@ -188,6 +329,17 @@ function parseManifest(raw: string): StorageManifest {
     }
     throw error
   }
+}
+
+/** Refuses a manifest for the other profile; the CLI passes an explicit expectation. */
+function assertProfile(expected: StorageProfile | undefined, manifest: AnyStorageManifest): void {
+  const actual = manifestProfile(manifest)
+  if (expected === undefined || expected === actual) return
+  const hint =
+    actual === 'fro-bot-storage'
+      ? ' Pass --profile fro-bot-storage to wire it, or re-provision with the default single-workflow profile.'
+      : ' Pass --profile single-workflow, or re-provision the OIDC profile.'
+  throw new Error(`Handoff manifest is for the '${actual}' profile but '${expected}' was requested.${hint}`)
 }
 
 async function runAwsCommand(
@@ -210,7 +362,7 @@ const AWS_CHILD_LOCALE_KEYS = new Set(['LANG', 'LANGUAGE'])
  * @internal
  */
 export function buildAwsChildEnv(
-  manifest: StorageManifest,
+  manifest: Pick<AnyStorageManifest, 'bucket_region'>,
   sourceEnv: Record<string, string | undefined> = process.env,
 ): Record<string, string> {
   const accessKeyId = sourceEnv.AGENT_AWS_ACCESS_KEY_ID?.trim()
@@ -244,16 +396,62 @@ export function buildAwsChildEnv(
   return childEnv
 }
 
-async function runProvisionerCommand(manifest: string, options: {purgeState?: boolean; plan?: boolean}): Promise<void> {
-  const args = ['run', 'provision:agent', '--', '--teardown', '--manifest', '-']
+const PROVISIONER_ENTRY = 'apps/agent/server/provision.ts'
+const PROVISIONER_PASSTHROUGH_KEYS = new Set(['PATH', 'HOME', 'TMPDIR', 'LANG', 'LANGUAGE'])
+
+/**
+ * Hermetic environment for the provisioner child: the same allowlist idea as the AWS readback.
+ * Ambient AWS_*, GitHub and webhook variables never reach it; only the provisioner's own AGENT_*
+ * inputs do. The repository identity comes from the verified manifest when one is given.
+ *
+ * @internal
+ */
+export function buildProvisionerChildEnv(
+  sourceEnv: Record<string, string | undefined> = process.env,
+  manifest?: AnyStorageManifest,
+): Record<string, string> {
+  const childEnv: Record<string, string> = {}
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value === undefined) continue
+    if (
+      PROVISIONER_PASSTHROUGH_KEYS.has(key) ||
+      key.startsWith('LC_') ||
+      key.startsWith('AGENT_AWS_') ||
+      key.startsWith('AGENT_S3_') ||
+      key.startsWith('AGENT_REPOSITORY_') ||
+      key === 'AGENT_WORKFLOW_NAME'
+    ) {
+      childEnv[key] = value
+    }
+  }
+  if (manifest) {
+    childEnv.AGENT_REPOSITORY_OWNER = manifest.owner
+    childEnv.AGENT_REPOSITORY_NAME = manifest.repo
+    childEnv.AGENT_REPOSITORY_ID = manifest.repository_id
+    childEnv.AGENT_REPOSITORY_OWNER_ID = manifest.repository_owner_id
+  }
+  return childEnv
+}
+
+/**
+ * Runs the provisioner entry directly with `.env` loading disabled, so the child sees exactly
+ * the environment built above.
+ *
+ * @internal
+ */
+export function buildProvisionerSpawnArgs(options: {purgeState?: boolean; plan?: boolean}): string[] {
+  const args = ['bun', '--env-file=/dev/null', 'run', PROVISIONER_ENTRY, '--teardown', '--manifest', '-']
   if (options.purgeState) args.push('--purge-state')
   if (options.plan) args.push('--plan')
+  return args
+}
 
-  const child = Bun.spawn(['bun', ...args], {
+async function runProvisionerCommand(manifest: string, options: ProvisionerTeardownOptions): Promise<void> {
+  const child = Bun.spawn(buildProvisionerSpawnArgs(options), {
     stdin: new Blob([manifest]).stream(),
     stdout: 'pipe',
     stderr: 'pipe',
-    env: process.env,
+    env: buildProvisionerChildEnv(process.env, options.manifest),
   })
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(child.stdout).text(),
@@ -289,55 +487,23 @@ function canonicalBucketRegion(location: unknown): string {
   return String(location)
 }
 
-/**
- * Readback-based provision-first check. The command never creates or mutates
- * AWS resources and never passes credential material on the aws argv.
- */
-export async function verifyProvisionedResources(
-  manifest: StorageManifest,
-  runAws?: (args: string[]) => Promise<CommandResult>,
-  awsCommand: AwsCommandRunner = runAwsCommand,
-): Promise<void> {
-  let executeAws: (args: string[]) => Promise<CommandResult>
-  if (runAws) {
-    executeAws = runAws
-  } else {
-    const awsEnv = buildAwsChildEnv(manifest)
-    const redactValues = [awsEnv.AWS_ACCESS_KEY_ID, awsEnv.AWS_SECRET_ACCESS_KEY, awsEnv.AWS_SESSION_TOKEN].filter(
-      (value): value is string => value !== undefined && value.length > 0,
-    )
-    executeAws = (args: string[]) => awsCommand(args, awsEnv, redactValues)
-  }
-  const roleResult = await executeAws([
-    'iam',
-    'get-role',
-    '--role-name',
-    manifest.role_name,
-    '--output',
-    'json',
-    '--no-cli-pager',
-  ])
+type AwsExecutor = (args: string[]) => Promise<CommandResult>
 
-  let rolePayload: Record<string, unknown>
-  try {
-    rolePayload = parseAwsJson(roleResult, 'IAM role')
-  } catch (error) {
-    throw new Error(
-      `AWS resources are not provisioned for ${manifest.owner}/${manifest.repo}; run the provisioner first. ${extractErrorMessage(error)}`,
-    )
-  }
+function createAwsExecutor(
+  manifest: Pick<AnyStorageManifest, 'bucket_region'>,
+  runAws: AwsExecutor | undefined,
+  awsCommand: AwsCommandRunner,
+): AwsExecutor {
+  if (runAws) return runAws
+  const awsEnv = buildAwsChildEnv(manifest)
+  const redactValues = [awsEnv.AWS_ACCESS_KEY_ID, awsEnv.AWS_SECRET_ACCESS_KEY, awsEnv.AWS_SESSION_TOKEN].filter(
+    (value): value is string => value !== undefined && value.length > 0,
+  )
+  return (args: string[]) => awsCommand(args, awsEnv, redactValues)
+}
 
-  const role = rolePayload.Role
-  const roleArn =
-    typeof role === 'object' && role !== null && !Array.isArray(role) && 'Arn' in role && typeof role.Arn === 'string'
-      ? role.Arn
-      : undefined
-  if (roleArn !== manifest.role_arn) {
-    throw new Error(
-      `AWS IAM role readback does not match the handoff manifest for ${manifest.owner}/${manifest.repo}; run the provisioner first.`,
-    )
-  }
-
+/** Shared bucket readback for both profiles: reachable, owned by the expected account, right region. */
+async function verifyBucketReadback(manifest: AnyStorageManifest, executeAws: AwsExecutor): Promise<void> {
   const bucketResult = await executeAws([
     's3api',
     'head-bucket',
@@ -381,7 +547,188 @@ export async function verifyProvisionedResources(
   }
 }
 
-async function verifyRepoIdentity(repo: string, manifest: StorageManifest, gh: typeof runGh): Promise<void> {
+/**
+ * Readback-based provision-first check. The command never creates or mutates
+ * AWS resources and never passes credential material on the aws argv.
+ */
+export async function verifyProvisionedResources(
+  manifest: StorageManifest,
+  runAws?: (args: string[]) => Promise<CommandResult>,
+  awsCommand: AwsCommandRunner = runAwsCommand,
+): Promise<void> {
+  const executeAws = createAwsExecutor(manifest, runAws, awsCommand)
+  const roleResult = await executeAws([
+    'iam',
+    'get-role',
+    '--role-name',
+    manifest.role_name,
+    '--output',
+    'json',
+    '--no-cli-pager',
+  ])
+
+  let rolePayload: Record<string, unknown>
+  try {
+    rolePayload = parseAwsJson(roleResult, 'IAM role')
+  } catch (error) {
+    throw new Error(
+      `AWS resources are not provisioned for ${manifest.owner}/${manifest.repo}; run the provisioner first. ${extractErrorMessage(error)}`,
+    )
+  }
+
+  const role = rolePayload.Role
+  const roleArn =
+    typeof role === 'object' && role !== null && !Array.isArray(role) && 'Arn' in role && typeof role.Arn === 'string'
+      ? role.Arn
+      : undefined
+  if (roleArn !== manifest.role_arn) {
+    throw new Error(
+      `AWS IAM role readback does not match the handoff manifest for ${manifest.owner}/${manifest.repo}; run the provisioner first.`,
+    )
+  }
+
+  await verifyBucketReadback(manifest, executeAws)
+}
+
+const S3_ACTIONS_CEILING = new Set(['s3:ListBucket', 's3:GetObject', 's3:PutObject', 's3:DeleteObject'])
+const MANAGED_BY_TAG_VALUE = 'fro-bot-agent-storage'
+
+function asArray(value: unknown): unknown[] {
+  if (value === undefined) return []
+  return Array.isArray(value) ? value : [value]
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * The user's inline policy must stay inside the repo-scoped ceiling the provisioner grants: only the
+ * four S3 actions, only the bucket, the session prefix and the two lock objects. A readback that
+ * widens any Allow statement is refused. Deny statements only narrow and are not inspected.
+ */
+function assertPolicyWithinCeiling(document: unknown, manifest: SingleWorkflowStorageManifest): void {
+  const parsed: unknown = typeof document === 'string' ? JSON.parse(decodeURIComponent(document)) : document
+  if (!isRecord(parsed)) throw new Error('IAM inline policy readback was not a policy document.')
+
+  const bucketArn = `arn:aws:s3:::${manifest.bucket}`
+  const allowedResources = new Set([
+    bucketArn,
+    `${bucketArn}/${manifest.session_prefix}*`,
+    `${bucketArn}/${manifest.lock_key}`,
+    `${bucketArn}/${manifest.lock_key.replace(/repo\.json$/, 'action.json')}`,
+  ])
+  let allowsSession = false
+  for (const statement of asArray(parsed.Statement)) {
+    if (!isRecord(statement)) throw new Error('IAM inline policy contains a malformed statement.')
+    if (statement.Effect !== 'Allow') continue
+    if ('NotAction' in statement || 'NotResource' in statement || 'Principal' in statement) {
+      throw new Error('IAM inline policy exceeds the repo-scoped ceiling (NotAction, NotResource or Principal).')
+    }
+    const actions = asArray(statement.Action)
+    const resources = asArray(statement.Resource)
+    if (actions.length === 0 || actions.some(action => typeof action !== 'string' || !S3_ACTIONS_CEILING.has(action))) {
+      throw new Error(
+        'IAM inline policy exceeds the repo-scoped ceiling: an Allow statement grants unexpected actions.',
+      )
+    }
+    if (
+      resources.length === 0 ||
+      resources.some(resource => typeof resource !== 'string' || !allowedResources.has(resource))
+    ) {
+      throw new Error(
+        'IAM inline policy exceeds the repo-scoped ceiling: an Allow statement covers unexpected resources.',
+      )
+    }
+    if (resources.includes(`${bucketArn}/${manifest.session_prefix}*`)) allowsSession = true
+  }
+  if (!allowsSession) throw new Error('IAM inline policy does not allow the repository session prefix.')
+}
+
+/**
+ * single-workflow readback: the IAM user, its single inline policy (checked against the ceiling),
+ * no other grants, at least one active access key (metadata only), and the shared bucket.
+ */
+export async function verifySingleWorkflowResources(
+  manifest: SingleWorkflowStorageManifest,
+  runAws?: (args: string[]) => Promise<CommandResult>,
+  awsCommand: AwsCommandRunner = runAwsCommand,
+): Promise<{activeAccessKeyIds: readonly string[]}> {
+  const executeAws = createAwsExecutor(manifest, runAws, awsCommand)
+  const notProvisioned = (error: unknown): Error =>
+    new Error(
+      `AWS resources are not provisioned for ${manifest.owner}/${manifest.repo}; run the provisioner first. ${extractErrorMessage(error)}`,
+    )
+  const read = async (operation: string, args: string[]): Promise<Record<string, unknown>> => {
+    try {
+      return parseAwsJson(await executeAws([...args, '--output', 'json', '--no-cli-pager']), operation)
+    } catch (error) {
+      throw notProvisioned(error)
+    }
+  }
+
+  const userArgs = ['--user-name', manifest.user_name]
+  const userPayload = await read('IAM user', ['iam', 'get-user', ...userArgs])
+  const user = userPayload.User
+  if (!isRecord(user) || user.Arn !== manifest.user_arn) {
+    throw new Error(
+      `AWS IAM user readback does not match the handoff manifest for ${manifest.owner}/${manifest.repo}; run the provisioner first.`,
+    )
+  }
+  const tags = new Map(
+    asArray(user.Tags).flatMap(tag =>
+      isRecord(tag) && typeof tag.Key === 'string' && typeof tag.Value === 'string'
+        ? [[tag.Key, tag.Value] as const]
+        : [],
+    ),
+  )
+  if (tags.get('managed-by') !== MANAGED_BY_TAG_VALUE || tags.get('repository_id') !== manifest.repository_id) {
+    throw new Error(
+      `AWS IAM user ${manifest.user_name} is not tagged as managed by this provisioner for repository ${manifest.repository_id} (managed-by / repository_id tags); refusing to wire storage.`,
+    )
+  }
+
+  const inline = asArray((await read('IAM user policies', ['iam', 'list-user-policies', ...userArgs])).PolicyNames)
+  if (inline.length !== 1 || inline[0] !== manifest.policy_name) {
+    throw new Error(
+      `AWS IAM user ${manifest.user_name} must have exactly the inline policy ${manifest.policy_name}; found extra or missing inline policies.`,
+    )
+  }
+  const policyPayload = await read('IAM user policy', [
+    'iam',
+    'get-user-policy',
+    ...userArgs,
+    '--policy-name',
+    manifest.policy_name,
+  ])
+  assertPolicyWithinCeiling(policyPayload.PolicyDocument, manifest)
+
+  const attached = asArray(
+    (await read('IAM attached policies', ['iam', 'list-attached-user-policies', ...userArgs])).AttachedPolicies,
+  )
+  if (attached.length > 0) {
+    throw new Error(`AWS IAM user ${manifest.user_name} has attached managed policies; refusing to wire storage.`)
+  }
+  const groups = asArray((await read('IAM groups', ['iam', 'list-groups-for-user', ...userArgs])).Groups)
+  if (groups.length > 0) {
+    throw new Error(`AWS IAM user ${manifest.user_name} belongs to IAM groups; refusing to wire storage.`)
+  }
+
+  const keys = asArray((await read('IAM access keys', ['iam', 'list-access-keys', ...userArgs])).AccessKeyMetadata)
+  const activeAccessKeyIds = keys.flatMap(key =>
+    isRecord(key) && key.Status === 'Active' && typeof key.AccessKeyId === 'string' ? [key.AccessKeyId] : [],
+  )
+  if (activeAccessKeyIds.length === 0) {
+    throw new Error(
+      `AWS IAM user ${manifest.user_name} has no active access key; re-run the provisioner (with --rotate-key if a key was lost).`,
+    )
+  }
+
+  await verifyBucketReadback(manifest, executeAws)
+  return {activeAccessKeyIds}
+}
+
+async function verifyRepoIdentity(repo: string, manifest: AnyStorageManifest, gh: typeof runGh): Promise<void> {
   const result = await gh(['api', `/repos/${repo}`])
   if (result.exitCode !== 0) {
     throw new Error(`Unable to verify live GitHub repository identity for ${repo}: ${result.stderr.trim()}`.trim())
@@ -444,18 +791,165 @@ function assertNoStaticCredentials(options: StorageOptions): void {
     options.AWS_ACCESS_KEY_ID !== undefined ||
     options.AWS_SECRET_ACCESS_KEY !== undefined
   ) {
-    throw new Error('Static AWS credentials are not supported. Use GitHub OIDC to assume the provisioned role.')
+    throw new Error(
+      "Static AWS credentials are not supported as options (they would land in argv and shell history). The single-workflow profile reads the key from the provisioner's 0600 file via --key-file; the fro-bot-storage profile uses GitHub OIDC.",
+    )
   }
 }
 
-function buildVariables(manifest: StorageManifest): readonly {name: string; value: string}[] {
-  return [
-    {name: STORAGE_VARIABLE_NAMES.roleToAssume, value: manifest.role_arn},
+function buildVariables(manifest: AnyStorageManifest): readonly {name: string; value: string}[] {
+  const shared = [
     {name: STORAGE_VARIABLE_NAMES.bucket, value: manifest.bucket},
     {name: STORAGE_VARIABLE_NAMES.region, value: manifest.bucket_region},
     {name: STORAGE_VARIABLE_NAMES.prefix, value: manifest.s3_prefix},
     {name: STORAGE_VARIABLE_NAMES.expectedBucketOwner, value: manifest.expected_bucket_owner},
   ]
+  if (manifest.profile === 'single-workflow') return shared
+  return [{name: STORAGE_VARIABLE_NAMES.roleToAssume, value: manifest.role_arn}, ...shared]
+}
+
+interface KeyMaterial {
+  accessKeyId: string
+  secretAccessKey: string
+}
+
+const keyFileSchema = z.object({
+  user_name: z.string().min(1),
+  access_key_id: z.string().regex(/^[\dA-Z]{16,128}$/),
+  secret_access_key: z.string().regex(/^\S{20,128}$/),
+})
+
+function fingerprintOf(accessKeyId: string): string {
+  return createHash('sha256').update(accessKeyId).digest('hex').slice(0, 16)
+}
+
+/**
+ * Reads and validates the provisioner's key file. Errors name the path and the problem, never a
+ * value. The file must be a regular file (not a symlink) that only its owner can access.
+ */
+async function readKeyFile(path: string, manifest: SingleWorkflowStorageManifest): Promise<KeyMaterial> {
+  let info
+  try {
+    info = await lstat(path)
+  } catch (error) {
+    throw new Error(`Key file ${path} could not be read: ${extractErrorMessage(error)}`)
+  }
+  if (!info.isFile()) throw new Error(`Key file ${path} must be a regular file, not a symlink or directory.`)
+  if ((info.mode & 0o077) !== 0) {
+    throw new Error(
+      `Key file ${path} must not be accessible by group or others (expected mode 0600). Run chmod 600 on it.`,
+    )
+  }
+
+  let json: unknown
+  try {
+    json = JSON.parse(await readFile(path, 'utf8'))
+  } catch {
+    throw new Error(`Key file ${path} is not valid JSON.`)
+  }
+  const parsed = keyFileSchema.safeParse(json)
+  if (!parsed.success) {
+    throw new Error(
+      `Key file ${path} is malformed (${[...new Set(parsed.error.issues.map(issue => issue.path.join('.')))].join(', ')}).`,
+    )
+  }
+  if (parsed.data.user_name !== manifest.user_name) {
+    throw new Error(`Key file ${path} belongs to another IAM user than the handoff manifest (${manifest.user_name}).`)
+  }
+  if (manifest.access_key_fingerprint && fingerprintOf(parsed.data.access_key_id) !== manifest.access_key_fingerprint) {
+    throw new Error(
+      `Key file ${path} does not match the handoff manifest access key fingerprint; use the key file from the same provisioner run.`,
+    )
+  }
+  return {accessKeyId: parsed.data.access_key_id, secretAccessKey: parsed.data.secret_access_key}
+}
+
+async function formatWorkflowFailure(
+  repo: string,
+  workflowPath: string,
+  violations: readonly string[],
+  context: {edited: boolean; fetcher: FileFetcher},
+): Promise<string> {
+  const report = [
+    `Workflow single-workflow verification failed for ${repo} (${workflowPath}).`,
+    ...violations.map(violation => `- ${violation}`),
+  ]
+  if (!context.edited) {
+    try {
+      const edits = await planSingleWorkflowEdits(context.fetcher, workflowPath)
+      if (edits.length > 0) {
+        report.push(
+          'Suggested unified diff (the workflow was not modified; re-run with --write-workflow DIR on a checkout to apply it):',
+          formatUnifiedDiff(edits),
+        )
+      }
+    } catch (error) {
+      if (!(error instanceof SingleWorkflowEditRefusal)) throw error
+      report.push(`No automatic edit is possible: ${error.message}`)
+    }
+  }
+  return report.join('\n')
+}
+
+async function prepareSingleWorkflowSetup(
+  repo: string,
+  manifest: SingleWorkflowStorageManifest,
+  options: StorageOptions,
+  deps: StorageSetupDeps,
+): Promise<PreparedSingleWorkflowStorageSetup> {
+  if (!options.keyFile) {
+    throw new Error(
+      '--key-file PATH is required for the single-workflow profile: pass the 0600 file the provisioner wrote.',
+    )
+  }
+  const verifyUser =
+    deps.verifyUserResources ??
+    ((value: SingleWorkflowStorageManifest) => verifySingleWorkflowResources(value, deps.runAws, deps.runAwsCommand))
+  const {activeAccessKeyIds} = await verifyUser(manifest)
+
+  const key = await readKeyFile(options.keyFile, manifest)
+  if (!activeAccessKeyIds.includes(key.accessKeyId)) {
+    throw new Error(
+      `The key in ${options.keyFile} is not an active access key of IAM user ${manifest.user_name}; it was rotated or deleted. Re-run the provisioner with --rotate-key.`,
+    )
+  }
+
+  const workflowPath = options.workflow ?? DEFAULT_WORKFLOW_PATH
+  const baseFetcher: FileFetcher = options.writeWorkflow
+    ? localDirFetcher(options.writeWorkflow)
+    : createFileFetcher(repo, undefined, deps.runGh ?? runGh)
+  let workflowEdits: WorkflowEdit[] = []
+  if (options.writeWorkflow) {
+    try {
+      workflowEdits = await planSingleWorkflowEdits(baseFetcher, workflowPath)
+    } catch (error) {
+      if (error instanceof SingleWorkflowEditRefusal) {
+        throw new TypeError(`Cannot edit the workflow in ${options.writeWorkflow}: ${error.message}`)
+      }
+      throw error
+    }
+  }
+  const verified = options.writeWorkflow ? overlayFetcher(baseFetcher, workflowEdits) : baseFetcher
+  const violations = await verifySingleWorkflowFiles(verified, workflowPath)
+  if (violations.length > 0) {
+    throw new Error(
+      await formatWorkflowFailure(repo, workflowPath, violations, {
+        edited: Boolean(options.writeWorkflow),
+        fetcher: baseFetcher,
+      }),
+    )
+  }
+
+  return {
+    profile: 'single-workflow',
+    repo,
+    manifest,
+    variables: buildVariables(manifest),
+    keyFile: options.keyFile,
+    workflowEdits,
+    ...(options.writeWorkflow ? {writeWorkflow: options.writeWorkflow} : {}),
+    workflowPath,
+  }
 }
 
 /**
@@ -474,7 +968,10 @@ export async function prepareStorageSetup(
   const loadManifest = deps.readManifest ?? readManifest
   const rawManifest = await loadManifest(options.manifest ?? '-')
   const manifest = parseManifest(rawManifest)
+  assertProfile(options.profile, manifest)
   await verifyRepoIdentity(repo, manifest, deps.runGh ?? runGh)
+
+  if (manifest.profile === 'single-workflow') return prepareSingleWorkflowSetup(repo, manifest, options, deps)
 
   const verifyResources =
     deps.verifyResources ??
@@ -486,10 +983,60 @@ export async function prepareStorageSetup(
     ((value: string, handoff: StorageManifest) => verifyWorkflow(value, handoff, {runGh: deps.runGh}))
   await verifyWorkflowSetup(repo, manifest)
 
-  return {repo, manifest, variables: buildVariables(manifest)}
+  return {profile: 'fro-bot-storage', repo, manifest, variables: buildVariables(manifest)}
+}
+
+async function applySingleWorkflowSetup(
+  prepared: PreparedSingleWorkflowStorageSetup,
+  deps: StorageSetupDeps,
+): Promise<void> {
+  const report = deps.log ?? (message => log.info(message))
+  if (prepared.writeWorkflow && prepared.workflowEdits.length > 0) {
+    await writeWorkflowEdits(prepared.writeWorkflow, prepared.workflowEdits)
+    const violations = await verifySingleWorkflowFiles(localDirFetcher(prepared.writeWorkflow), prepared.workflowPath)
+    if (violations.length > 0) {
+      throw new Error(
+        `The edited workflow files still fail verification:\n${violations.map(item => `- ${item}`).join('\n')}`,
+      )
+    }
+    report(
+      `Edited ${prepared.workflowEdits.map(edit => edit.path).join(', ')} in ${prepared.writeWorkflow}. Review the change, then commit and push it to the default branch; the workflow cannot use the new secrets until it lands.`,
+    )
+  }
+
+  // Read the key before the first GitHub write so an unreadable file leaves nothing half-wired.
+  const key = await readKeyFile(prepared.keyFile, prepared.manifest)
+  const apply = deps.applyGhValue ?? applyGhValue
+  const written: string[] = []
+  try {
+    for (const variable of prepared.variables) {
+      await apply('variable', variable.name, prepared.repo, variable.value)
+      written.push(variable.name)
+    }
+    await apply('secret', STORAGE_SECRET_NAMES.accessKeyId, prepared.repo, key.accessKeyId)
+    written.push(STORAGE_SECRET_NAMES.accessKeyId)
+    await apply('secret', STORAGE_SECRET_NAMES.secretAccessKey, prepared.repo, key.secretAccessKey)
+    written.push(STORAGE_SECRET_NAMES.secretAccessKey)
+  } catch (error) {
+    const partial = written.length > 0 ? written.join(', ') : 'none'
+    throw new Error(
+      `Repository left partially wired: ${partial}. The key file ${prepared.keyFile} was kept so you can retry. ${extractErrorMessage(error)}`,
+    )
+  }
+
+  const deleteKeyFile = deps.deleteKeyFile ?? (async (path: string) => rm(path))
+  try {
+    await deleteKeyFile(prepared.keyFile)
+  } catch (error) {
+    report(
+      `Could not delete the key file ${prepared.keyFile}: ${extractErrorMessage(error)}. Delete it manually; it holds the secret access key.`,
+    )
+  }
 }
 
 export async function applyStorageSetup(prepared: PreparedStorageSetup, deps: StorageSetupDeps = {}): Promise<void> {
+  if (prepared.profile === 'single-workflow') return applySingleWorkflowSetup(prepared, deps)
+
   const apply = deps.applyGhValue ?? applyGhValue
   const writtenNames: string[] = []
   try {
@@ -514,14 +1061,24 @@ export async function runStorageSetup(
     for (const variable of prepared.variables) {
       report(`Would write GitHub variable ${variable.name} to ${prepared.repo}.`)
     }
+    if (prepared.profile === 'single-workflow') {
+      if (prepared.workflowEdits.length > 0) {
+        report(`Would edit ${prepared.workflowEdits.map(edit => edit.path).join(', ')} in ${prepared.writeWorkflow}:`)
+        report(formatUnifiedDiff(prepared.workflowEdits))
+      }
+      for (const name of Object.values(STORAGE_SECRET_NAMES)) {
+        report(`Would set GitHub secret ${name} on ${prepared.repo} from the key file ${prepared.keyFile}.`)
+      }
+      report(`Would delete the key file ${prepared.keyFile} after both secrets are set.`)
+    }
     return
   }
   await applyStorageSetup(prepared, deps)
 }
 
-function parseGhVariableNames(result: CommandResult, repo: string): string[] {
+function parseGhNames(result: CommandResult, repo: string, kind: 'variable' | 'secret'): string[] {
   if (result.exitCode !== 0) {
-    throw new Error(`Unable to list GitHub variables for ${repo}. ${result.stderr.trim()}`.trim())
+    throw new Error(`Unable to list GitHub ${kind}s for ${repo}. ${result.stderr.trim()}`.trim())
   }
 
   try {
@@ -529,40 +1086,62 @@ function parseGhVariableNames(result: CommandResult, repo: string): string[] {
     if (!Array.isArray(parsed)) throw new Error('response was not an array')
     return parsed.flatMap(entry => {
       if (typeof entry !== 'object' || entry === null || !('name' in entry) || typeof entry.name !== 'string') {
-        throw new Error('response contained an invalid variable name')
+        throw new Error(`response contained an invalid ${kind} name`)
       }
       return [entry.name]
     })
   } catch (error) {
-    throw new Error(`GitHub variable list for ${repo} returned malformed JSON: ${extractErrorMessage(error)}`)
+    throw new Error(`GitHub ${kind} list for ${repo} returned malformed JSON: ${extractErrorMessage(error)}`)
   }
 }
 
-/** Removes only the five S3 variables owned by this command. */
-export async function unwireStorageVariables(
+interface UnwireDeps extends Pick<StorageSetupDeps, 'runGh' | 'log'> {
+  plan?: boolean
+  /** Names to remove; defaults to every variable this command has ever owned. */
+  names?: readonly string[]
+  /** Receives each name as it is removed, so a failure can report precisely what is gone. */
+  removed?: string[]
+}
+
+async function unwireGhNames(
   repo: string,
-  deps: Pick<StorageSetupDeps, 'runGh' | 'log'> & {plan?: boolean} = {},
+  kind: 'variable' | 'secret',
+  defaults: readonly string[],
+  deps: UnwireDeps,
 ): Promise<void> {
   assertRepoFormat(repo)
   const gh = deps.runGh ?? runGh
-  const result = await gh(['variable', 'list', '--repo', repo, '--json', 'name'])
-  const existingNames = parseGhVariableNames(result, repo)
-  const namesToDelete = Object.values(STORAGE_VARIABLE_NAMES).filter(name => existingNames.includes(name))
+  const result = await gh([kind, 'list', '--repo', repo, '--json', 'name'])
+  const existingNames = parseGhNames(result, repo, kind)
+  const namesToDelete = (deps.names ?? defaults).filter(name => existingNames.includes(name))
 
   for (const name of namesToDelete) {
     if (deps.plan) {
-      deps.log?.(`Would delete GitHub variable ${name} from ${repo}.`)
+      deps.log?.(`Would delete GitHub ${kind} ${name} from ${repo}.`)
       continue
     }
-    const deleteResult = await gh(['variable', 'delete', name, '--repo', repo, '--yes'])
+    const args =
+      kind === 'variable' ? [kind, 'delete', name, '--repo', repo, '--yes'] : [kind, 'delete', name, '--repo', repo]
+    const deleteResult = await gh(args)
     if (
       deleteResult &&
       deleteResult.exitCode !== 0 &&
       !/not found|does not exist|could not find/i.test(deleteResult.stderr)
     ) {
-      throw new Error(`gh variable delete ${name} failed: ${deleteResult.stderr.trim()}`.trim())
+      throw new Error(`gh ${kind} delete ${name} failed: ${deleteResult.stderr.trim()}`.trim())
     }
+    deps.removed?.push(name)
   }
+}
+
+/** Removes only the S3 variables owned by this command (all five by default). */
+export async function unwireStorageVariables(repo: string, deps: UnwireDeps = {}): Promise<void> {
+  await unwireGhNames(repo, 'variable', Object.values(STORAGE_VARIABLE_NAMES), deps)
+}
+
+/** Removes only the two repository secrets the single-workflow profile owns. */
+export async function unwireStorageSecrets(repo: string, deps: UnwireDeps = {}): Promise<void> {
+  await unwireGhNames(repo, 'secret', Object.values(STORAGE_SECRET_NAMES), deps)
 }
 
 export async function runStorageTeardown(
@@ -576,16 +1155,38 @@ export async function runStorageTeardown(
   const loadManifest = deps.readManifest ?? readManifest
   const rawManifest = await loadManifest(options.manifest ?? '-')
   const manifest = parseManifest(rawManifest)
+  assertProfile(options.profile, manifest)
   await verifyRepoIdentity(repo, manifest, deps.runGh ?? runGh)
 
-  if (options.plan) {
-    await unwireStorageVariables(repo, {runGh: deps.runGh, log: deps.log, plan: true})
-  } else {
-    await unwireStorageVariables(repo, {runGh: deps.runGh})
+  const runProvisioner = deps.runProvisioner ?? runProvisionerCommand
+  if (manifest.profile !== 'single-workflow') {
+    if (options.plan) {
+      await unwireStorageVariables(repo, {runGh: deps.runGh, log: deps.log, plan: true})
+    } else {
+      await unwireStorageVariables(repo, {runGh: deps.runGh})
+    }
+    await runProvisioner(rawManifest, {purgeState: options.purgeState, plan: options.plan ?? false})
+    return
   }
 
-  const runProvisioner = deps.runProvisioner ?? runProvisionerCommand
-  await runProvisioner(rawManifest, {purgeState: options.purgeState, plan: options.plan ?? false})
+  const removed: string[] = []
+  try {
+    const unwire = {runGh: deps.runGh, log: deps.log, plan: options.plan, removed}
+    await unwireStorageVariables(repo, {...unwire, names: SINGLE_WORKFLOW_VARIABLE_NAMES})
+    await unwireStorageSecrets(repo, unwire)
+  } catch (error) {
+    throw new Error(
+      `GitHub unwiring was incomplete (removed: ${removed.length > 0 ? removed.join(', ') : 'none'}); AWS teardown was not attempted. ${extractErrorMessage(error)} Re-run the teardown once it is fixed; it is idempotent.`,
+    )
+  }
+  try {
+    await runProvisioner(rawManifest, {purgeState: options.purgeState, plan: options.plan ?? false, manifest})
+  } catch (error) {
+    if (options.plan) throw error
+    throw new Error(
+      `GitHub variables and secrets were removed. AWS teardown failed: ${extractErrorMessage(error)} Re-run the teardown to finish the AWS side; it is idempotent.`,
+    )
+  }
 }
 
 /**
@@ -597,33 +1198,80 @@ export function registerAgentStorageCommand(cli: ReturnType<typeof goke>): void 
   cli
     .command(
       'agent storage',
-      'Verify the provisioned S3 handoff and wire non-secret GitHub storage variables. AWS readback requires AGENT_AWS_ACCESS_KEY_ID and AGENT_AWS_SECRET_ACCESS_KEY and ignores ambient AWS_* values.',
+      'Verify the provisioned S3 handoff and wire GitHub storage values: variables, plus the key secrets for the single-workflow profile. AWS readback requires AGENT_AWS_ACCESS_KEY_ID and AGENT_AWS_SECRET_ACCESS_KEY and ignores ambient AWS_* values.',
     )
     .option('--repo [repo]', z.string().describe('Target GitHub repository in owner/repo format.'))
     .option(
       '--manifest [manifest]',
       z.string().default('-').describe('Handoff manifest path, or - to read JSON from stdin.'),
     )
+    .option(
+      '--profile [profile]',
+      z
+        .enum(STORAGE_PROFILES)
+        .default(DEFAULT_STORAGE_PROFILE)
+        .describe('Storage profile: single-workflow (IAM user keys, default) or fro-bot-storage (GitHub OIDC role).'),
+    )
+    .option(
+      '--key-file [path]',
+      z
+        .string()
+        .optional()
+        .describe('single-workflow: the 0600 key file the provisioner wrote; deleted after both secrets are set.'),
+    )
+    .option(
+      '--workflow [path]',
+      z
+        .string()
+        .optional()
+        .describe(`single-workflow: workflow path in the repository (default ${DEFAULT_WORKFLOW_PATH}).`),
+    )
+    .option(
+      '--write-workflow [dir]',
+      z.string().optional().describe('single-workflow: a local checkout whose workflow files are edited in place.'),
+    )
     .option('--plan', z.boolean().optional().describe('Verify and report storage writes without mutating GitHub.'))
     .option('--dry-run', z.boolean().optional().describe('Alias for --plan.'))
-    .example('infra agent storage --repo owner/repo --manifest handoff.json')
-    .example('cat handoff.json | infra agent storage --repo owner/repo --manifest -')
+    .example(
+      'infra agent storage --repo owner/repo --manifest handoff.json --key-file ~/.config/infra/agent-storage/user.key.json',
+    )
+    .example(
+      'cat handoff.json | infra agent storage --repo owner/repo --manifest - --key-file KEYFILE --write-workflow ~/src/repo',
+    )
+    .example('infra agent storage --repo owner/repo --manifest handoff.json --profile fro-bot-storage')
     .action(async options => {
       if (!options.repo) {
         throw new Error('--repo is required for agent storage.')
       }
       const plan = options.plan || options.dryRun
-      await runStorageSetup(options.repo, {manifest: options.manifest ?? '-', plan})
-      if (plan) log.info(`S3 storage plan complete for ${options.repo}; no variables were written.`)
-      else log.success(`S3 storage variables wired for ${options.repo}.`)
+      await runStorageSetup(options.repo, {
+        manifest: options.manifest ?? '-',
+        profile: options.profile ?? DEFAULT_STORAGE_PROFILE,
+        keyFile: options.keyFile,
+        workflow: options.workflow,
+        writeWorkflow: options.writeWorkflow,
+        plan,
+      })
+      if (plan) log.info(`S3 storage plan complete for ${options.repo}; nothing was written.`)
+      else log.success(`S3 storage wired for ${options.repo}.`)
     })
 
   cli
-    .command('agent storage teardown', 'Unwire S3 variables and remove the repo-scoped storage resources.')
+    .command(
+      'agent storage teardown',
+      'Unwire S3 variables (and secrets) and remove the repo-scoped storage resources.',
+    )
     .option('--repo [repo]', z.string().describe('Target GitHub repository in owner/repo format.'))
     .option(
       '--manifest [manifest]',
       z.string().default('-').describe('Handoff manifest path, or - to read JSON from stdin.'),
+    )
+    .option(
+      '--profile [profile]',
+      z
+        .enum(STORAGE_PROFILES)
+        .optional()
+        .describe('Assert the manifest profile; by default it is read from the manifest.'),
     )
     .option(
       '--purge-state',
@@ -638,6 +1286,7 @@ export function registerAgentStorageCommand(cli: ReturnType<typeof goke>): void 
       }
       await runStorageTeardown(options.repo, {
         manifest: options.manifest ?? '-',
+        profile: options.profile,
         purgeState: options.purgeState,
         plan: options.plan,
       })

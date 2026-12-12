@@ -27,15 +27,20 @@ Commands:
     --verify-smoke                               Run a smoke test against the proxy after setup completes.
     --ack-key-reuse                              Acknowledge that --key matches the bearer token inside the existing OPENCODE_AUTH_JSON. Required in non-interactive mode when --key is supplied for a repo with existing OPENCODE_AUTH_JSON. (default: false)
 
-  agent storage                                  Verify the provisioned S3 handoff and wire non-secret GitHub storage variables. AWS readback requires AGENT_AWS_ACCESS_KEY_ID and AGENT_AWS_SECRET_ACCESS_KEY and ignores ambient AWS_* values.
+  agent storage                                  Verify the provisioned S3 handoff and wire GitHub storage values: variables, plus the key secrets for the single-workflow profile. AWS readback requires AGENT_AWS_ACCESS_KEY_ID and AGENT_AWS_SECRET_ACCESS_KEY and ignores ambient AWS_* values.
     --repo [repo]                                Target GitHub repository in owner/repo format.
     --manifest [manifest]                        Handoff manifest path, or - to read JSON from stdin. (default: -)
+    --profile [profile]                          Storage profile: single-workflow (IAM user keys, default) or fro-bot-storage (GitHub OIDC role). (default: single-workflow)
+    --key-file [path]                            single-workflow: the 0600 key file the provisioner wrote; deleted after both secrets are set.
+    --workflow [path]                            single-workflow: workflow path in the repository (default .github/workflows/fro-bot.yaml).
+    --write-workflow [dir]                       single-workflow: a local checkout whose workflow files are edited in place.
     --plan                                       Verify and report storage writes without mutating GitHub.
     --dry-run                                    Alias for --plan.
 
-  agent storage teardown                         Unwire S3 variables and remove the repo-scoped storage resources.
+  agent storage teardown                         Unwire S3 variables (and secrets) and remove the repo-scoped storage resources.
     --repo [repo]                                Target GitHub repository in owner/repo format.
     --manifest [manifest]                        Handoff manifest path, or - to read JSON from stdin. (default: -)
+    --profile [profile]                          Assert the manifest profile; by default it is read from the manifest.
     --purge-state                                Delete versioned session-prefix objects instead of retaining them.
     --plan                                       Read back and report teardown actions without mutating.
 

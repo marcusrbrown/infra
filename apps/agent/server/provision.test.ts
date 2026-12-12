@@ -1723,6 +1723,7 @@ describe('agent storage teardown', () => {
 
     expect(result.statePurgeImpossible).toBe(true)
     expect(report.join('\n')).toMatch(/state purge impossible/i)
+    expect(result.incomplete.join('\n')).toMatch(/lock deletion failed/)
     expect(iam.calls.some(call => call.name === 'DeleteRolePolicyCommand')).toBe(true)
     expect(iam.calls.some(call => call.name === 'DeleteRoleCommand')).toBe(true)
   })

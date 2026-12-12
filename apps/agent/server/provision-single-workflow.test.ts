@@ -19,6 +19,7 @@ import {
   main,
   performSingleWorkflowProvisioning,
   performSingleWorkflowTeardown,
+  reportTeardownResult,
   type AgentBucketConfig,
   type AgentRepositoryConfig,
   type AgentSingleWorkflowManifest,
@@ -213,12 +214,17 @@ const canonicalLifecycleRules = [
   },
 ]
 
-function makeS3(): {client: S3ClientLike; calls: FakeCall[]; deleted: Record<string, unknown>[]} {
+function makeS3(failOn: ReadonlySet<string> = new Set()): {
+  client: S3ClientLike
+  calls: FakeCall[]
+  deleted: Record<string, unknown>[]
+} {
   const calls: FakeCall[] = []
   const deleted: Record<string, unknown>[] = []
   const send = async (command: CommandShape): Promise<unknown> => {
     const name = command.constructor.name
     calls.push({name, input: command.input})
+    if (failOn.has(name)) throw namedError('AccessDenied', `${name} denied`)
     switch (name) {
       case 'HeadBucketCommand':
         return {BucketRegion: bucketConfig.region}
@@ -781,6 +787,41 @@ describe('performSingleWorkflowTeardown', () => {
     expect(s3.calls).toEqual([])
   })
 
+  it('finishes the IAM cleanup and reports a failed purge as incomplete', async () => {
+    const iam = provisionedIam()
+    const s3 = makeS3(new Set(['ListObjectVersionsCommand']))
+    const result = await performSingleWorkflowTeardown({
+      client: iam.client,
+      s3Client: s3.client,
+      manifest: teardownManifest(),
+      repository,
+      purgeState: true,
+      env: {},
+      log: () => {},
+    })
+    expect(iam.state.user).toBeUndefined()
+    expect(result.userDeleted).toBe(true)
+    expect(result.incomplete).toHaveLength(1)
+    expect(result.incomplete[0]).toMatch(/session purge failed/)
+    expect(result.incomplete[0]).toContain(teardownManifest().session_prefix)
+  })
+
+  it('reports a failed lock deletion as incomplete, naming the objects that remain', async () => {
+    const iam = provisionedIam()
+    const s3 = makeS3(new Set(['DeleteObjectCommand']))
+    const result = await performSingleWorkflowTeardown({
+      client: iam.client,
+      s3Client: s3.client,
+      manifest: teardownManifest(),
+      repository,
+      env: {},
+      log: () => {},
+    })
+    expect(iam.state.user).toBeUndefined()
+    expect(result.incomplete.join('\n')).toMatch(/lock deletion failed/)
+    expect(result.incomplete.join('\n')).toContain(teardownManifest().lock_key)
+  })
+
   it('is safe to re-run when the user is already gone', async () => {
     const iam = makeIam()
     const s3 = makeS3()
@@ -794,6 +835,31 @@ describe('performSingleWorkflowTeardown', () => {
     })
     expect(result.userDeleted).toBe(false)
     expect(result.accessKeysDeleted).toBe(0)
+  })
+})
+
+describe('reportTeardownResult', () => {
+  const base = {
+    planned: false,
+    stateRetained: true,
+    sharedResourcesPreserved: true,
+  }
+
+  it('prints the result and succeeds when nothing remains', () => {
+    const lines: string[] = []
+    expect(() => reportTeardownResult({...base, incomplete: []}, line => lines.push(line))).not.toThrow()
+    expect(lines).toHaveLength(1)
+    expect(JSON.parse(lines[0] ?? '')).toMatchObject({planned: false})
+  })
+
+  it('prints the result, then fails nonzero naming what remains', () => {
+    const lines: string[] = []
+    expect(() =>
+      reportTeardownResult({...base, incomplete: ['session purge failed: denied (prefix p/)']}, line =>
+        lines.push(line),
+      ),
+    ).toThrow(/teardown incomplete.*session purge failed.*re-run/is)
+    expect(lines).toHaveLength(1)
   })
 })
 

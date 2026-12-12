@@ -11,6 +11,7 @@ import {afterEach, beforeEach, describe, expect, it, mock, spyOn} from 'bun:test
 import {
   buildProvisionerChildEnv,
   buildProvisionerSpawnArgs,
+  runProvisionerCommand,
   runStorageSetup,
   runStorageTeardown,
   STORAGE_VARIABLE_NAMES,
@@ -798,5 +799,49 @@ describe('hermetic provisioner spawn', () => {
       '--purge-state',
       '--plan',
     ])
+  })
+})
+
+function fakeSpawn(exitCode: number, stdout: string, stderr: string) {
+  const stream = (text: string) => new Response(text).body
+  return mock(() => ({
+    stdout: stream(stdout),
+    stderr: stream(stderr),
+    exited: Promise.resolve(exitCode),
+  })) as unknown as typeof Bun.spawn
+}
+
+describe('provisioner teardown result', () => {
+  it('succeeds on exit 0 and passes the manifest on stdin with the hermetic env', async () => {
+    const spawn = fakeSpawn(0, '{"incomplete":[]}', '')
+    await runProvisionerCommand('{"profile":"single-workflow"}', {manifest}, spawn)
+    const call = (spawn as unknown as ReturnType<typeof mock>).mock.calls[0] as unknown[]
+    expect(call[0]).toEqual(buildProvisionerSpawnArgs({}))
+    const spawnOptions = call[1] as {env: Record<string, string>}
+    expect(spawnOptions.env.AGENT_REPOSITORY_NAME).toBe('repo')
+    expect(spawnOptions.env).not.toHaveProperty('GITHUB_TOKEN')
+  })
+
+  it('surfaces the provisioner stderr and reports an incomplete teardown on a nonzero exit', async () => {
+    const stderr =
+      'state purge impossible: session purge failed under p/: denied\nTeardown incomplete: the scoped IAM cleanup finished, but session purge failed under p/: denied.'
+    const spawn = fakeSpawn(1, '{"incomplete":["session purge failed under p/: denied"]}', stderr)
+    await expect(runProvisionerCommand('{}', {manifest}, spawn)).rejects.toThrow(
+      /teardown (?:failed or is )?incomplete.*session purge failed under p\//is,
+    )
+  })
+
+  it('fails the CLI teardown when the provisioner reports an incomplete purge, after unwiring GitHub', async () => {
+    const {deps} = teardownDeps(
+      {variables: [STORAGE_VARIABLE_NAMES.bucket], secrets: ['FRO_BOT_S3_ACCESS_KEY_ID']},
+      {
+        runProvisioner: mock(async () => {
+          throw new Error('Agent storage provisioner teardown incomplete: session purge failed under p/')
+        }),
+      },
+    )
+    await expect(runStorageTeardown('owner/repo', {purgeState: true}, deps)).rejects.toThrow(
+      /variables and secrets were removed.*incomplete.*session purge failed/is,
+    )
   })
 })

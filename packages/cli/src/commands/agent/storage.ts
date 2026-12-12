@@ -448,8 +448,13 @@ export function buildProvisionerSpawnArgs(options: {purgeState?: boolean; plan?:
   return args
 }
 
-async function runProvisionerCommand(manifest: string, options: ProvisionerTeardownOptions): Promise<void> {
-  const child = Bun.spawn(buildProvisionerSpawnArgs(options), {
+/** Runs the provisioner teardown child; a nonzero exit (including an incomplete purge) is an error. */
+export async function runProvisionerCommand(
+  manifest: string,
+  options: ProvisionerTeardownOptions,
+  spawn: typeof Bun.spawn = Bun.spawn,
+): Promise<void> {
+  const child = spawn(buildProvisionerSpawnArgs(options), {
     stdin: new Blob([manifest]).stream(),
     stdout: 'pipe',
     stderr: 'pipe',
@@ -461,7 +466,9 @@ async function runProvisionerCommand(manifest: string, options: ProvisionerTeard
     child.exited,
   ])
   if (exitCode !== 0) {
-    throw new Error(`Agent storage provisioner teardown failed: ${stderr.trim() || stdout.trim()}`.trim())
+    throw new Error(
+      `Agent storage provisioner teardown failed or is incomplete (exit ${exitCode}): ${stderr.trim() || stdout.trim()}`.trim(),
+    )
   }
 }
 
@@ -1212,7 +1219,7 @@ export async function runStorageTeardown(
   } catch (error) {
     if (options.plan) throw error
     throw new Error(
-      `GitHub variables and secrets were removed. AWS teardown failed: ${extractErrorMessage(error)} Re-run the teardown to finish the AWS side; it is idempotent.`,
+      `GitHub variables and secrets were removed. AWS teardown failed or is incomplete: ${extractErrorMessage(error)} Re-run the teardown to finish the AWS side; it is idempotent.`,
     )
   }
 }

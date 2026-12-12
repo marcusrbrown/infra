@@ -228,6 +228,8 @@ export interface AgentTeardownResult {
   sessionObjectsPurged: boolean
   stateRetained: boolean
   statePurgeImpossible: boolean
+  /** What teardown could not finish (failed lock deletes, failed purge); empty when complete. */
+  incomplete: string[]
   sharedResourcesPreserved: boolean
 }
 
@@ -1975,7 +1977,7 @@ async function deleteTeardownState(
     } catch (error: unknown) {
       lockDeleted = false
       statePurgeImpossible = true
-      errors.push(`lock deletion failed: ${redactAwsError(error, secrets).message}`)
+      errors.push(`lock deletion failed for ${lockKey}: ${redactAwsError(error, secrets).message}`)
     }
   }
 
@@ -2022,7 +2024,7 @@ async function deleteTeardownState(
     sessionObjectsPurged = true
   } catch (error: unknown) {
     statePurgeImpossible = true
-    errors.push(`session purge failed: ${redactAwsError(error, secrets).message}`)
+    errors.push(`session purge failed under ${sessionPrefix}: ${redactAwsError(error, secrets).message}`)
   }
 
   return {lockDeleted, sessionObjectsPurged, statePurgeImpossible, errors}
@@ -2078,6 +2080,7 @@ export async function performTeardown(options: AgentTeardownDeps): Promise<Agent
       sessionObjectsPurged: false,
       stateRetained: !options.purgeState,
       statePurgeImpossible: false,
+      incomplete: [],
       sharedResourcesPreserved: true,
     }
   }
@@ -2136,6 +2139,7 @@ export async function performTeardown(options: AgentTeardownDeps): Promise<Agent
     sessionObjectsPurged,
     stateRetained: !(options.purgeState ?? false),
     statePurgeImpossible,
+    incomplete: state.errors,
     sharedResourcesPreserved: true,
   }
 }
@@ -2583,6 +2587,7 @@ export interface SingleWorkflowTeardownResult {
   sessionObjectsPurged: boolean
   stateRetained: boolean
   statePurgeImpossible: boolean
+  incomplete: string[]
   sharedResourcesPreserved: boolean
 }
 
@@ -3360,6 +3365,7 @@ export async function performSingleWorkflowTeardown(
       sessionObjectsPurged: false,
       stateRetained: !options.purgeState,
       statePurgeImpossible: false,
+      incomplete: [],
       sharedResourcesPreserved: true,
     }
   }
@@ -3419,6 +3425,7 @@ export async function performSingleWorkflowTeardown(
     sessionObjectsPurged: state.sessionObjectsPurged,
     stateRetained: !(options.purgeState ?? false),
     statePurgeImpossible: state.statePurgeImpossible,
+    incomplete: state.errors,
     sharedResourcesPreserved: true,
   }
 }
@@ -3457,6 +3464,20 @@ export async function auditAgentStorageUsers(options: AgentUserAuditDeps): Promi
     }
   }
   return {candidateUsers, strandedUsers}
+}
+
+/**
+ * Prints the teardown result and fails nonzero when something the operator asked for could not be
+ * finished (a failed purge or lock delete), naming what remains. The scoped IAM cleanup has
+ * already run by then, so a re-run only retries the leftovers.
+ */
+export function reportTeardownResult(result: {incomplete: readonly string[]}, output: (line: string) => void): void {
+  output(JSON.stringify(result))
+  if (result.incomplete.length > 0) {
+    throw new Error(
+      `Teardown incomplete: the scoped IAM cleanup finished, but ${result.incomplete.join('; ')}. Re-run the teardown to retry what remains; it is idempotent.`,
+    )
+  }
 }
 
 const AGENT_USAGE = `Usage:
@@ -3573,7 +3594,7 @@ export async function main(
         env,
         log: line => console.error(line),
       })
-      output(JSON.stringify(result))
+      reportTeardownResult(result, output)
       return
     }
 
@@ -3591,7 +3612,7 @@ export async function main(
       plan,
       env,
     })
-    output(JSON.stringify(result))
+    reportTeardownResult(result, output)
     return
   }
 

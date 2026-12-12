@@ -1,5 +1,6 @@
 import type {goke} from 'goke'
 import type {ActionCtx} from '../../lib/action-ctx'
+import type {OperatorInputsDeps} from '../../lib/vault/operator-inputs'
 import {
   managementHeaders,
   parseManagementKeyList,
@@ -7,6 +8,8 @@ import {
   toStringArray,
 } from '@marcusrbrown/infra-shared/cliproxy/management'
 import {z} from 'zod'
+
+import {resolveManagementKey} from '../agent/setup-core/management'
 
 export {toStringArray} from '@marcusrbrown/infra-shared/cliproxy/management'
 
@@ -23,26 +26,20 @@ function resolveBaseUrl(input?: string): string {
   return stripTrailingSlash(input ?? process.env.CLIPROXY_URL ?? DEFAULT_CLIPROXY_URL)
 }
 
-function resolveManagementKey(input?: string): string {
-  const key = input ?? process.env.CLIPROXY_MANAGEMENT_KEY
-
-  if (!key) {
-    throw new Error('Management API key is required. Pass --key or set CLIPROXY_MANAGEMENT_KEY.')
-  }
-
-  return key
-}
-
 export interface KeysListOptions {
   url?: string
   key?: string
   json?: boolean
 }
 
-export async function cliproxyKeysListAction(options: KeysListOptions, ctx: ActionCtx): Promise<string[]> {
+export async function cliproxyKeysListAction(
+  options: KeysListOptions,
+  ctx: ActionCtx,
+  inputs: OperatorInputsDeps = {},
+): Promise<string[]> {
   try {
     const baseUrl = resolveBaseUrl(options.url)
-    const managementKey = resolveManagementKey(options.key)
+    const managementKey = await resolveManagementKey(options.key, 'cliproxy keys list', inputs, baseUrl)
     const endpoint = `${baseUrl}/v0/management/api-keys`
     const payload = await requestJson(endpoint, {
       method: 'GET',
@@ -80,10 +77,11 @@ export async function cliproxyKeysAddAction(
   apiKeyToAdd: string,
   options: KeysAddOptions,
   ctx: ActionCtx,
+  inputs: OperatorInputsDeps = {},
 ): Promise<void> {
   try {
     const baseUrl = resolveBaseUrl(options.url)
-    const managementKey = resolveManagementKey(options.key)
+    const managementKey = await resolveManagementKey(options.key, 'cliproxy keys add', inputs, baseUrl)
     const endpoint = `${baseUrl}/v0/management/api-keys`
 
     const currentPayload = await requestJson(endpoint, {
@@ -124,10 +122,11 @@ export async function cliproxyKeysRemoveAction(
   apiKeyToRemove: string,
   options: KeysRemoveOptions,
   ctx: ActionCtx,
+  inputs: OperatorInputsDeps = {},
 ): Promise<void> {
   try {
     const baseUrl = resolveBaseUrl(options.url)
-    const managementKey = resolveManagementKey(options.key)
+    const managementKey = await resolveManagementKey(options.key, 'cliproxy keys remove', inputs, baseUrl)
     const params = new URLSearchParams({value: apiKeyToRemove})
     const endpoint = `${baseUrl}/v0/management/api-keys?${params.toString()}`
 

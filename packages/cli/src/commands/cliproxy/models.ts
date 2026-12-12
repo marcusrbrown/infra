@@ -1,7 +1,10 @@
 import type {goke} from 'goke'
 import type {ActionCtx} from '../../lib/action-ctx'
+import type {DailyInputDeps} from '../../lib/vault/daily-input'
 import {requestJson} from '@marcusrbrown/infra-shared/cliproxy/management'
 import {z} from 'zod'
+
+import {CANONICAL_CLIPROXY_URL, dailyInput, usesStore} from '../../lib/vault/daily-input'
 
 declare const process: {
   env: Record<string, string | undefined>
@@ -159,22 +162,37 @@ export interface ModelsOptions {
   provider?: string
 }
 
-export async function cliproxyModelsAction(options: ModelsOptions, ctx: ActionCtx): Promise<void> {
+export async function cliproxyModelsAction(
+  options: ModelsOptions,
+  ctx: ActionCtx,
+  inputs: DailyInputDeps = {},
+): Promise<void> {
   try {
     const baseUrl = stripTrailingSlash(options.url ?? process.env.CLIPROXY_URL ?? DEFAULT_CLIPROXY_URL)
 
-    // Trusted URL: the canonical configured/default host, trailing-slash-normalized.
-    // Ambient env keys must ONLY follow to this trusted destination to prevent
-    // secret exfiltration when an agent passes an attacker-controlled --url.
-    const trustedUrl = stripTrailingSlash(process.env.CLIPROXY_URL ?? DEFAULT_CLIPROXY_URL)
-    const urlIsExplicitlyOverridden = options.url !== undefined && baseUrl !== trustedUrl
+    // Trusted URL, trailing-slash-normalized. A key held in the store follows ONLY to the canonical origin, so neither an
+    // attacker-controlled --url nor a CLIPROXY_URL in the shell can receive it. Under GitHub Actions and inside MCP the
+    // environment is the source and its CLIPROXY_URL is trusted, as before.
+    const storeSource = usesStore(inputs)
+    const trustedUrl = stripTrailingSlash(
+      storeSource ? CANONICAL_CLIPROXY_URL : (process.env.CLIPROXY_URL ?? DEFAULT_CLIPROXY_URL),
+    )
+    const urlIsExplicitlyOverridden = baseUrl !== trustedUrl && (storeSource || options.url !== undefined)
 
     // An explicit --key is always honored (operator knows what they're doing).
-    // An ambient env key is only forwarded when the resolved baseUrl is trusted.
-    const key = options.key ?? (urlIsExplicitlyOverridden ? undefined : process.env.CLIPROXY_API_KEY)
+    // The store's key (CI: the injected environment) is only used when the resolved baseUrl is trusted.
+    const key =
+      options.key ??
+      (urlIsExplicitlyOverridden
+        ? undefined
+        : await dailyInput({name: 'CLIPROXY_API_KEY', inputs: 'daily:cliproxy', command: 'cliproxy models'}, inputs))
 
     if (!key) {
-      throw new Error('No API key. Provide --key or set CLIPROXY_API_KEY.')
+      throw new Error(
+        urlIsExplicitlyOverridden && storeSource
+          ? `No API key. The store's key goes only to ${CANONICAL_CLIPROXY_URL}, and this run targets another URL (--url or CLIPROXY_URL): pass --key.`
+          : 'No API key. Provide --key, or store it with `infra vault inputs set CLIPROXY_API_KEY` (in GitHub Actions, set CLIPROXY_API_KEY).',
+      )
     }
 
     // Validate provider before any HTTP call
@@ -247,6 +265,8 @@ export function registerCliproxyModels(cli: ReturnType<typeof goke>): void {
     .example('# Filter to OpenAI models with verbose output')
     .example('infra cliproxy models openai --verbose')
     .action((provider, options, ctx) =>
-      cliproxyModelsAction({...options, provider: provider as string | undefined}, ctx),
+      cliproxyModelsAction({...options, provider: provider as string | undefined}, ctx, {
+        mcp: cli.matchedCommandName === 'mcp',
+      }),
     )
 }

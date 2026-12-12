@@ -674,7 +674,11 @@ describe('deploy: secrets', () => {
   })
 })
 
-async function deployWithTrust(answers: string[], caFetch?: (url: string) => Promise<Response>) {
+async function deployWithTrust(
+  answers: string[],
+  caFetch?: (url: string) => Promise<Response>,
+  extra: Partial<Pick<Parameters<typeof deploy>[0] & object, 'offlineKit'>> & {knownHostsFile?: string} = {},
+) {
   const h = harness({states: ['unsealed', 'unsealed']})
   const queue = [...answers]
   const trust: Call[] = []
@@ -709,7 +713,13 @@ async function deployWithTrust(answers: string[], caFetch?: (url: string) => Pro
         }
   const outcome = await deploy({
     env: ENV,
-    deps: {...h.deps, run: wrapped, fetch: timedFetch},
+    deps: {
+      ...h.deps,
+      run: wrapped,
+      fetch: timedFetch,
+      ...(extra.knownHostsFile === undefined ? {} : {knownHostsFile: extra.knownHostsFile}),
+    },
+    ...(extra.offlineKit === undefined ? {} : {offlineKit: extra.offlineKit}),
     ...(caTrust === undefined ? {} : {caTrust}),
   }).then(
     result => ({result, error: undefined}),
@@ -720,6 +730,39 @@ async function deployWithTrust(answers: string[], caFetch?: (url: string) => Pro
 
 describe('deploy: CA trust reconcile', () => {
   const CA_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl vault-ssh-ca'
+
+  it('an offline kit run leaves host trust alone and never reaches for the store, even when given the option', async () => {
+    const {trust, fetched, h, all, error} = await deployWithTrust(
+      [
+        'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+        'INFRA_CA_TRUST_UNCHANGED\n',
+      ],
+      async () => {
+        throw new Error('the offline kit run must not fetch the store’s CA key')
+      },
+      {offlineKit: true, knownHostsFile: '/repo/.github/known_hosts'},
+    )
+    expect(error).toBeUndefined()
+    // No CA key fetch, no trust script on the host, and nothing in any ssh argv that touches trust files.
+    expect(fetched).toEqual([])
+    expect(h.fetched.some(url => url.includes('/v1/ssh/public_key'))).toBe(false)
+    expect(trust).toHaveLength(0)
+    expect(all.some(argv => argv.join(' ').match(/TrustedUserCAKeys|sshd_config|trusted_user_ca/))).toBe(false)
+    expect(h.logs.filter(line => line.includes('host trust was left alone'))).toHaveLength(1)
+  })
+
+  it('an ordinary run still reconciles trust', async () => {
+    const {trust, error} = await deployWithTrust(
+      [
+        'INFRA_CA_KEY_PRESENT\nINFRA_CA_DROPIN_PRESENT\nINFRA_CA_PENDING_ABSENT\nINFRA_CA_PROBE_DONE\n',
+        'INFRA_CA_TRUST_UNCHANGED\n',
+      ],
+      async () => new Response(CA_KEY),
+      {offlineKit: false},
+    )
+    expect(error).toBeUndefined()
+    expect(trust).toHaveLength(2)
+  })
 
   it('leaves the host alone unless the deploy is given the option', async () => {
     const {trust, error} = await deployWithTrust([])
@@ -831,5 +874,60 @@ describe('deploy: a certificate run', () => {
     const h = harness()
     await expect(deploy({env: ENV, deps: h.deps, sshCertDir: '/nonexistent/x'})).rejects.toThrow('INFRA_SSH_CERT_DIR')
     expect(h.calls).toHaveLength(0)
+  })
+})
+
+describe('deploy: an offline kit run', () => {
+  const sshArgvs = (calls: readonly Call[]): (readonly string[])[] => calls.map(call => call.argv).filter(isSshChild)
+  const PINNED = '/repo/.github/known_hosts'
+
+  it('gives every ssh the kit key alone: no user config, no agent, pinned host keys, no shared connection', async () => {
+    const h = harness()
+    await deploy({
+      env: {...ENV, VAULT_SSH_KEY: 'kit-key-bytes'},
+      deps: {...h.deps, knownHostsFile: PINNED},
+      offlineKit: true,
+    })
+    const argvs = sshArgvs(h.calls)
+    expect(argvs.length).toBeGreaterThan(8)
+    for (const argv of argvs) {
+      expect(argv.slice(0, 3)).toEqual(['ssh', '-F', '/dev/null'])
+      expect(argv).toContain('IdentitiesOnly=yes')
+      expect(argv).toContain('IdentityAgent=none')
+      expect(argv).toContain('StrictHostKeyChecking=yes')
+      expect(argv).toContain(`UserKnownHostsFile=${PINNED}`)
+      expect(argv).toContain('ControlMaster=no')
+      expect(argv.some(arg => arg.startsWith('ControlPath='))).toBe(false)
+    }
+    expect(h.events).toContain('identity-cleanup')
+  })
+
+  it('with no kit key, the agent is the identity, still with no user config and no shared connection', async () => {
+    const h = harness()
+    await deploy({env: ENV, deps: {...h.deps, knownHostsFile: PINNED}, offlineKit: true})
+    for (const argv of sshArgvs(h.calls)) {
+      expect(argv.slice(0, 3)).toEqual(['ssh', '-F', '/dev/null'])
+      expect(argv).not.toContain('IdentityAgent=none')
+      expect(argv).toContain('ControlMaster=no')
+    }
+  })
+
+  it('stops before any ssh without the pinned known_hosts', async () => {
+    const h = harness()
+    await expect(deploy({env: ENV, deps: h.deps, offlineKit: true})).rejects.toThrow('pinned known_hosts')
+    expect(h.calls).toHaveLength(0)
+  })
+
+  it('refuses to be mixed with a certificate directory, before any ssh', async () => {
+    const cert = makeCertDir()
+    try {
+      const h = harness()
+      await expect(
+        deploy({env: ENV, deps: {...h.deps, knownHostsFile: PINNED}, offlineKit: true, sshCertDir: cert.dir}),
+      ).rejects.toThrow('offline kit')
+      expect(h.calls).toHaveLength(0)
+    } finally {
+      cert.cleanup()
+    }
   })
 })

@@ -18,3 +18,9 @@ path "ssh/sign/status" {
 path "kv/data/config/hosts" {
   capabilities = ["read"]
 }
+
+# The VPN box's address: `vpn status` and `infra status` SSH to it. It is in its own record, never in config/hosts and
+# never in a tracked file. The status tier reads it and nothing else under kv.
+path "kv/data/vpn/address" {
+  capabilities = ["read"]
+}

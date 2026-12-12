@@ -1,14 +1,25 @@
 import {describe, expect, it} from 'bun:test'
 
 import {fakeStore, unreachableFetch} from './__fixtures__/fakes'
+import {fakeKv} from './__fixtures__/kv'
 import {createTransport} from './client'
-import {HOSTS_PATH, readHosts, readSecret} from './secrets'
+import {
+  createSecret,
+  ensureFields,
+  HOSTS_PATH,
+  readHosts,
+  readSecret,
+  readSecretRecord,
+  refuseField,
+  setSecretField,
+  updateSecret,
+} from './secrets'
 
 const ORIGIN = 'https://vault.example.test'
 
 function apiFor(fetch: Parameters<typeof createTransport>[0]['fetch'], token = 'tok') {
   const request = createTransport({origin: ORIGIN, fetch})
-  return (method: 'GET', path: string) => request(method, path, {token})
+  return (method: 'GET' | 'PUT', path: string, body?: unknown) => request(method, path, {token, body})
 }
 
 describe('readSecret', () => {
@@ -54,5 +65,370 @@ describe('readHosts', () => {
     })
     expect(HOSTS_PATH).toBe('config/hosts')
     expect(await readHosts(apiFor(store.fetch))).toEqual({ok: true, values: {GATEWAY_HOST: 'gateway.example.test'}})
+  })
+})
+
+describe('readSecretRecord', () => {
+  it('returns every field, not only the strings, and the version', async () => {
+    const kv = fakeKv({records: {'gateway/deploy': {A: 'x', COUNT: 3, NESTED: {a: 1}}}})
+    expect(await readSecretRecord(apiFor(kv.fetch), 'gateway/deploy')).toEqual({
+      ok: true,
+      fields: {A: 'x', COUNT: 3, NESTED: {a: 1}},
+      version: 1,
+    })
+  })
+
+  it('maps the same failures as readSecret, and refuses a bad path before any request', async () => {
+    const kv = fakeKv({denied: ['gateway/deploy']})
+    expect(await readSecretRecord(apiFor(kv.fetch), 'gateway/deploy')).toEqual({ok: false, reason: 'denied'})
+    expect(await readSecretRecord(apiFor(kv.fetch), 'gateway/other')).toEqual({ok: false, reason: 'not-found'})
+    expect(await readSecretRecord(apiFor(unreachableFetch), 'gateway/deploy')).toEqual({
+      ok: false,
+      reason: 'unreachable',
+    })
+    expect(await readSecretRecord(apiFor(kv.fetch), '../sys/seal')).toEqual({ok: false, reason: 'invalid-path'})
+  })
+
+  it('reports an answer with no version as unexpected', async () => {
+    const store = fakeStore({'GET kv/data/a/b': {status: 200, body: {data: {data: {X: '1'}}}}})
+    expect(await readSecretRecord(apiFor(store.fetch), 'a/b')).toEqual({ok: false, reason: 'unexpected'})
+  })
+})
+
+describe('createSecret: create-only (cas 0)', () => {
+  it('writes a new record with cas 0 and names no value in the write log', async () => {
+    const kv = fakeKv()
+    const result = await createSecret(apiFor(kv.fetch), 'umami/deploy', {UMAMI_APP_SECRET: 'hunter2'})
+    expect(result).toEqual({ok: true, version: 1})
+    expect(kv.writes).toEqual([{path: 'umami/deploy', cas: 0, fields: ['UMAMI_APP_SECRET']}])
+    expect(kv.get('umami/deploy')?.data).toEqual({UMAMI_APP_SECRET: 'hunter2'})
+  })
+
+  it('never overwrites: a record that exists is `exists`, and its value is untouched', async () => {
+    const kv = fakeKv({records: {'umami/deploy': {UMAMI_APP_SECRET: 'old'}}})
+    expect(await createSecret(apiFor(kv.fetch), 'umami/deploy', {UMAMI_APP_SECRET: 'new'})).toEqual({
+      ok: false,
+      reason: 'exists',
+    })
+    expect(kv.get('umami/deploy')?.data).toEqual({UMAMI_APP_SECRET: 'old'})
+  })
+
+  it('maps a refusal, a lost connection and a server error to distinct reasons', async () => {
+    expect(await createSecret(apiFor(fakeKv({denied: ['a/b']}).fetch), 'a/b', {X: '1'})).toEqual({
+      ok: false,
+      reason: 'denied',
+    })
+    expect(await createSecret(apiFor(unreachableFetch), 'a/b', {X: '1'})).toEqual({ok: false, reason: 'unreachable'})
+    const broken = fakeKv()
+    broken.state.failWith = 500
+    expect(await createSecret(apiFor(broken.fetch), 'a/b', {X: '1'})).toEqual({ok: false, reason: 'unexpected'})
+  })
+
+  it('treats a 400 that is not a check-and-set mismatch as unexpected, not as an existing record', async () => {
+    const store = fakeStore({'PUT kv/data/a/b': {status: 400, body: {errors: ['bad request']}}})
+    expect(await createSecret(apiFor(store.fetch), 'a/b', {X: '1'})).toEqual({ok: false, reason: 'unexpected'})
+  })
+
+  it('does not read a malformed cas (a different 400 on a real OpenBao) as an existing record', async () => {
+    const store = fakeStore({
+      'PUT kv/data/a/b': {status: 400, body: {errors: ['error parsing check-and-set parameter']}},
+    })
+    expect(await createSecret(apiFor(store.fetch), 'a/b', {X: '1'})).toEqual({ok: false, reason: 'unexpected'})
+  })
+
+  it('refuses a bad path, before any request', async () => {
+    const kv = fakeKv()
+    expect(await createSecret(apiFor(kv.fetch), '../x/y', {X: '1'})).toEqual({ok: false, reason: 'invalid-path'})
+    expect(kv.writes).toEqual([])
+  })
+})
+
+describe('updateSecret: version-checked', () => {
+  it('writes with the version just read, changes one field and keeps every other field', async () => {
+    const kv = fakeKv({records: {'gateway/deploy': {A: 'a', B: 'b', COUNT: 3}}})
+    kv.put('gateway/deploy', {}) // version 2
+    expect(await updateSecret(apiFor(kv.fetch), 'gateway/deploy', {B: 'new'})).toEqual({ok: true, version: 3})
+    expect(kv.writes).toEqual([{path: 'gateway/deploy', cas: 2, fields: ['A', 'B', 'COUNT']}])
+    expect(kv.get('gateway/deploy')?.data).toEqual({A: 'a', B: 'new', COUNT: 3})
+  })
+
+  it('is `conflict` when the record moved between the read and the write, and leaves the other writer’s change', async () => {
+    const kv = fakeKv({records: {'gateway/deploy': {A: 'a'}}})
+    kv.state.beforeWrite = path => kv.put(path, {C: 'theirs'})
+    expect(await updateSecret(apiFor(kv.fetch), 'gateway/deploy', {A: 'mine'})).toEqual({ok: false, reason: 'conflict'})
+    expect(kv.get('gateway/deploy')?.data).toEqual({A: 'a', C: 'theirs'})
+  })
+
+  it('is `not-found` for a record that is not there, so the caller decides to create it', async () => {
+    const kv = fakeKv()
+    expect(await updateSecret(apiFor(kv.fetch), 'gateway/deploy', {A: 'a'})).toEqual({ok: false, reason: 'not-found'})
+    expect(kv.writes).toEqual([])
+  })
+})
+
+describe('placement rules for an address', () => {
+  it('refuses the VPN address in config/hosts and in any record but its own', async () => {
+    const kv = fakeKv()
+    const api = apiFor(kv.fetch)
+    expect(await createSecret(api, 'config/hosts', {VPN_HOST: 'vpn.example.test'})).toEqual({
+      ok: false,
+      reason: 'refused',
+    })
+    expect(await createSecret(api, 'vpn/deploy', {VPN_HOST: '203.0.113.9'})).toEqual({ok: false, reason: 'refused'})
+    expect(await ensureFields(api, 'config/hosts', {VPN_HOST: '203.0.113.9'})).toEqual({ok: false, reason: 'refused'})
+    expect(await setSecretField(api, 'config/hosts', 'VPN_HOST', '203.0.113.9')).toEqual({ok: false, reason: 'refused'})
+    expect(await updateSecret(api, 'config/hosts', {VPN_HOST: '203.0.113.9'})).toEqual({ok: false, reason: 'refused'})
+    expect(kv.writes).toEqual([])
+    expect(await createSecret(api, 'vpn/address', {VPN_HOST: '203.0.113.9'})).toEqual({ok: true, version: 1})
+  })
+
+  it('refuses an IP literal under any name in config/hosts, which holds names', () => {
+    expect(refuseField('config/hosts', 'BROKER_HOST', '198.51.100.4')).toBe(true)
+    expect(refuseField('config/hosts', 'BROKER_HOST', '2001:db8::1')).toBe(true)
+    expect(refuseField('config/hosts', 'BROKER_HOST', 'broker.example.test')).toBe(false)
+    expect(refuseField('gateway/deploy', 'GATEWAY_VPC_IP', '10.116.0.2')).toBe(false)
+  })
+})
+
+describe('ensureFields', () => {
+  it('creates a record that is not there, with cas 0, and reports each field created', async () => {
+    const kv = fakeKv()
+    const result = await ensureFields(apiFor(kv.fetch), 'umami/deploy', {A: '1', B: '2'})
+    expect(result).toEqual({ok: true, outcomes: {A: 'created', B: 'created'}})
+    expect(kv.writes).toEqual([{path: 'umami/deploy', cas: 0, fields: ['A', 'B']}])
+  })
+
+  it('adds a missing field to an existing record with the version read, keeping the others', async () => {
+    const kv = fakeKv({records: {'config/hosts': {GATEWAY_HOST: 'gateway.example.test'}}})
+    const result = await ensureFields(apiFor(kv.fetch), 'config/hosts', {BROKER_HOST: 'broker.example.test'})
+    expect(result).toEqual({ok: true, outcomes: {BROKER_HOST: 'created'}})
+    expect(kv.writes).toEqual([{path: 'config/hosts', cas: 1, fields: ['GATEWAY_HOST', 'BROKER_HOST']}])
+    expect(kv.get('config/hosts')?.data).toEqual({
+      GATEWAY_HOST: 'gateway.example.test',
+      BROKER_HOST: 'broker.example.test',
+    })
+  })
+
+  it('reports a field holding this value as present and one holding another value as conflict, and writes nothing', async () => {
+    const kv = fakeKv({records: {'umami/deploy': {A: '1', B: 'other'}}})
+    const result = await ensureFields(apiFor(kv.fetch), 'umami/deploy', {A: '1', B: '2'})
+    expect(result).toEqual({ok: true, outcomes: {A: 'present', B: 'conflict'}})
+    expect(kv.writes).toEqual([])
+    expect(kv.get('umami/deploy')?.data).toEqual({A: '1', B: 'other'})
+  })
+
+  it('changes nothing the second time', async () => {
+    const kv = fakeKv()
+    await ensureFields(apiFor(kv.fetch), 'umami/deploy', {A: '1', B: '2'})
+    const before = structuredClone(kv.get('umami/deploy'))
+    const again = await ensureFields(apiFor(kv.fetch), 'umami/deploy', {A: '1', B: '2'})
+    expect(again).toEqual({ok: true, outcomes: {A: 'present', B: 'present'}})
+    expect(kv.writes).toHaveLength(1)
+    expect(kv.get('umami/deploy')).toEqual(before)
+  })
+
+  it('reads back after a lost answer and counts its own write as created, without writing again', async () => {
+    const kv = fakeKv()
+    kv.state.loseResponses = 1
+    const result = await ensureFields(apiFor(kv.fetch), 'umami/deploy', {A: '1'})
+    expect(result).toEqual({ok: true, outcomes: {A: 'created'}})
+    expect(kv.writes).toHaveLength(1)
+    expect(kv.get('umami/deploy')?.version).toBe(1)
+  })
+
+  it('writes again, with a fresh version, when the request itself never arrived', async () => {
+    const kv = fakeKv({records: {'umami/deploy': {X: 'x'}}})
+    kv.state.loseRequests = 1
+    const result = await ensureFields(apiFor(kv.fetch), 'umami/deploy', {A: '1'})
+    expect(result).toEqual({ok: true, outcomes: {A: 'created'}})
+    expect(kv.writes).toEqual([{path: 'umami/deploy', cas: 1, fields: ['X', 'A']}])
+    expect(kv.get('umami/deploy')?.data).toEqual({X: 'x', A: '1'})
+  })
+
+  it('does not overwrite a value another writer put in the gap: it is conflict', async () => {
+    const kv = fakeKv({records: {'umami/deploy': {X: 'x'}}})
+    kv.state.beforeWrite = path => {
+      kv.state.beforeWrite = undefined
+      kv.put(path, {A: 'theirs'})
+    }
+    const result = await ensureFields(apiFor(kv.fetch), 'umami/deploy', {A: 'mine'})
+    expect(result).toEqual({ok: true, outcomes: {A: 'conflict'}})
+    expect(kv.get('umami/deploy')?.data).toEqual({X: 'x', A: 'theirs'})
+  })
+
+  it('says the outcome is unknown when the answer was lost and the store cannot be read back', async () => {
+    const kv = fakeKv()
+    kv.state.loseResponses = 1
+    let calls = 0
+    const flaky = async (url: Parameters<typeof kv.fetch>[0], init?: Parameters<typeof kv.fetch>[1]) => {
+      calls += 1
+      // The read, the write whose answer is lost, then nothing: the store drops out.
+      if (calls > 2) throw new Error('connection refused')
+      return kv.fetch(url, init)
+    }
+    const result = await ensureFields(apiFor(flaky), 'umami/deploy', {A: '1'})
+    expect(result).toEqual({ok: false, reason: 'unknown-outcome'})
+  })
+
+  it('stops on a refusal or an unreachable store before writing', async () => {
+    const denied = fakeKv({denied: ['umami/deploy']})
+    expect(await ensureFields(apiFor(denied.fetch), 'umami/deploy', {A: '1'})).toEqual({ok: false, reason: 'denied'})
+    expect(denied.writes).toEqual([])
+    expect(await ensureFields(apiFor(unreachableFetch), 'umami/deploy', {A: '1'})).toEqual({
+      ok: false,
+      reason: 'unreachable',
+    })
+  })
+})
+
+describe('setSecretField', () => {
+  it('replaces one field with a version check and keeps the record’s other fields', async () => {
+    const kv = fakeKv({records: {'cliproxy/deploy': {CLIPROXY_API_KEY: 'old', CLIPROXY_SSH_KEY: 'keep', COUNT: 2}}})
+    const result = await setSecretField(apiFor(kv.fetch), 'cliproxy/deploy', 'CLIPROXY_API_KEY', 'new')
+    expect(result).toEqual({ok: true, created: false, confirmedByReadBack: false})
+    expect(kv.writes).toEqual([
+      {path: 'cliproxy/deploy', cas: 1, fields: ['CLIPROXY_API_KEY', 'CLIPROXY_SSH_KEY', 'COUNT']},
+    ])
+    expect(kv.get('cliproxy/deploy')?.data).toEqual({CLIPROXY_API_KEY: 'new', CLIPROXY_SSH_KEY: 'keep', COUNT: 2})
+  })
+
+  it('creates the record when it is not there, with cas 0', async () => {
+    const kv = fakeKv()
+    expect(await setSecretField(apiFor(kv.fetch), 'cliproxy/deploy', 'CLIPROXY_API_KEY', 'v')).toEqual({
+      ok: true,
+      created: true,
+      confirmedByReadBack: false,
+    })
+    expect(kv.writes).toEqual([{path: 'cliproxy/deploy', cas: 0, fields: ['CLIPROXY_API_KEY']}])
+  })
+
+  it('is `conflict` when the record moved, and does not retry over the other writer', async () => {
+    const kv = fakeKv({records: {'cliproxy/deploy': {A: '1'}}})
+    kv.state.beforeWrite = path => kv.put(path, {B: 'theirs'})
+    expect(await setSecretField(apiFor(kv.fetch), 'cliproxy/deploy', 'A', '2')).toEqual({
+      ok: false,
+      reason: 'conflict',
+      record: 'cliproxy/deploy',
+      field: 'A',
+    })
+    expect(kv.get('cliproxy/deploy')?.data).toEqual({A: '1', B: 'theirs'})
+  })
+
+  it('confirms a write whose answer was lost by reading it back, and does not write twice', async () => {
+    const kv = fakeKv({records: {'cliproxy/deploy': {A: '1'}}})
+    kv.state.loseResponses = 1
+    expect(await setSecretField(apiFor(kv.fetch), 'cliproxy/deploy', 'A', '2')).toEqual({
+      ok: true,
+      created: false,
+      confirmedByReadBack: true,
+    })
+    expect(kv.writes).toHaveLength(1)
+  })
+
+  it('tries once more from a fresh read when the request never arrived', async () => {
+    const kv = fakeKv({records: {'cliproxy/deploy': {A: '1'}}})
+    kv.state.loseRequests = 1
+    expect(await setSecretField(apiFor(kv.fetch), 'cliproxy/deploy', 'A', '2')).toEqual({
+      ok: true,
+      created: false,
+      confirmedByReadBack: false,
+    })
+    expect(kv.writes).toEqual([{path: 'cliproxy/deploy', cas: 1, fields: ['A']}])
+  })
+
+  describe('another writer moves the record before the read-back', () => {
+    // After a lost answer the retry uses the version the operator's value was entered against, never a newer one: the
+    // store then refuses it, which is a conflict that names the record and the field, and never a rebase.
+    it('request lost, record advanced by someone else: the retry is refused and the other writer’s fields stay', async () => {
+      const kv = fakeKv({records: {'cliproxy/deploy': {A: '1', KEEP: 'k'}}})
+      kv.state.loseRequests = 1
+      const moving = async (url: Parameters<typeof kv.fetch>[0], init?: Parameters<typeof kv.fetch>[1]) => {
+        try {
+          return await kv.fetch(url, init)
+        } catch (error) {
+          kv.put('cliproxy/deploy', {A: '1', KEEP: 'k', THEIRS: 't'})
+          throw error
+        }
+      }
+      expect(await setSecretField(apiFor(moving), 'cliproxy/deploy', 'A', '2')).toEqual({
+        ok: false,
+        reason: 'conflict',
+        record: 'cliproxy/deploy',
+        field: 'A',
+      })
+      // The retry was sent with the ORIGINAL version (1), the store refused it, and nothing was overwritten.
+      expect(kv.writes.map(write => write.cas)).toEqual([1])
+      expect(kv.get('cliproxy/deploy')?.data).toEqual({A: '1', KEEP: 'k', THEIRS: 't'})
+    })
+
+    it('answer lost, write landed, then overwritten by someone else: conflict, never a second write over theirs', async () => {
+      const kv = fakeKv({records: {'cliproxy/deploy': {A: '1'}}})
+      kv.state.loseResponses = 1
+      const moving = async (url: Parameters<typeof kv.fetch>[0], init?: Parameters<typeof kv.fetch>[1]) => {
+        try {
+          return await kv.fetch(url, init)
+        } catch (error) {
+          kv.put('cliproxy/deploy', {A: 'theirs'})
+          throw error
+        }
+      }
+      expect(await setSecretField(apiFor(moving), 'cliproxy/deploy', 'A', '2')).toEqual({
+        ok: false,
+        reason: 'conflict',
+        record: 'cliproxy/deploy',
+        field: 'A',
+      })
+      expect(kv.get('cliproxy/deploy')?.data).toEqual({A: 'theirs'})
+      expect(kv.writes.map(write => write.cas)).toEqual([1, 1])
+    })
+
+    it('another writer set the very value asked for: success, confirmed by the read-back, one write at most', async () => {
+      const kv = fakeKv({records: {'cliproxy/deploy': {A: '1'}}})
+      kv.state.loseRequests = 1
+      const moving = async (url: Parameters<typeof kv.fetch>[0], init?: Parameters<typeof kv.fetch>[1]) => {
+        try {
+          return await kv.fetch(url, init)
+        } catch (error) {
+          kv.put('cliproxy/deploy', {A: '2'})
+          throw error
+        }
+      }
+      expect(await setSecretField(apiFor(moving), 'cliproxy/deploy', 'A', '2')).toEqual({
+        ok: true,
+        created: false,
+        confirmedByReadBack: true,
+      })
+      expect(kv.writes).toHaveLength(0)
+    })
+
+    it('a conflict message carries no value', async () => {
+      const kv = fakeKv({records: {'cliproxy/deploy': {A: 'secret-old'}}})
+      kv.state.loseRequests = 1
+      const moving = async (url: Parameters<typeof kv.fetch>[0], init?: Parameters<typeof kv.fetch>[1]) => {
+        try {
+          return await kv.fetch(url, init)
+        } catch (error) {
+          kv.put('cliproxy/deploy', {A: 'secret-theirs'})
+          throw error
+        }
+      }
+      const result = await setSecretField(apiFor(moving), 'cliproxy/deploy', 'A', 'secret-new')
+      expect(JSON.stringify(result)).not.toContain('secret-')
+    })
+  })
+
+  it('says the outcome is unknown when the answer was lost and the read-back fails', async () => {
+    const kv = fakeKv({records: {'cliproxy/deploy': {A: '1'}}})
+    kv.state.loseResponses = 1
+    let calls = 0
+    const flaky = async (url: Parameters<typeof kv.fetch>[0], init?: Parameters<typeof kv.fetch>[1]) => {
+      calls += 1
+      if (calls > 2) throw new Error('connection refused')
+      return kv.fetch(url, init)
+    }
+    expect(await setSecretField(apiFor(flaky), 'cliproxy/deploy', 'A', '2')).toEqual({
+      ok: false,
+      reason: 'unknown-outcome',
+    })
   })
 })

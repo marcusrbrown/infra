@@ -3,12 +3,7 @@ import type {goke} from 'goke'
 import {z} from 'zod'
 
 import {getAppLocalDeployCommand, type LocalDeployCommand} from '../../lib/local-deploy'
-import {localDeployUsesCertificate, openLocalDeployIdentity} from '../../lib/local-deploy-identity'
-
-declare const process: {
-  env: Record<string, string | undefined>
-  exitCode?: number
-}
+import {runLocalDeploy, type LocalDeployPlan} from '../../lib/local-deploy-run'
 
 const REPO = 'marcusrbrown/infra'
 const WORKFLOW_NAME = 'Deploy Umami'
@@ -18,11 +13,14 @@ type CliInstance = ReturnType<typeof goke>
 
 // ─── Env helpers ─────────────────────────────────────────────────────────────
 
-export function getUmamiDeployEnv(options: {certificate?: boolean} = {}): Record<string, string> {
-  const path = process.env.PATH
-  const home = process.env.HOME
-  const sshAuthSock = process.env.SSH_AUTH_SOCK
-  const sshKey = process.env.UMAMI_SSH_KEY
+export function getUmamiDeployEnv(
+  source: Record<string, string | undefined>,
+  options: {certificate?: boolean} = {},
+): Record<string, string> {
+  const path = source.PATH
+  const home = source.HOME
+  const sshAuthSock = source.SSH_AUTH_SOCK
+  const sshKey = source.UMAMI_SSH_KEY
 
   if (!path) {
     throw new Error('PATH is required for local deploy')
@@ -41,10 +39,10 @@ export function getUmamiDeployEnv(options: {certificate?: boolean} = {}): Record
     PATH: path,
     HOME: home,
     ...(sshAuthSock ? {SSH_AUTH_SOCK: sshAuthSock} : {}),
-    UMAMI_DOMAIN: process.env.UMAMI_DOMAIN ?? '',
-    UMAMI_APP_SECRET: process.env.UMAMI_APP_SECRET ?? '',
-    UMAMI_DB_PASSWORD: process.env.UMAMI_DB_PASSWORD ?? '',
-    UMAMI_ADMIN_PASSWORD: process.env.UMAMI_ADMIN_PASSWORD ?? '',
+    UMAMI_DOMAIN: source.UMAMI_DOMAIN ?? '',
+    UMAMI_APP_SECRET: source.UMAMI_APP_SECRET ?? '',
+    UMAMI_DB_PASSWORD: source.UMAMI_DB_PASSWORD ?? '',
+    UMAMI_ADMIN_PASSWORD: source.UMAMI_ADMIN_PASSWORD ?? '',
     ...(sshKey ? {UMAMI_SSH_KEY: sshKey} : {}),
   }
 }
@@ -52,6 +50,19 @@ export function getUmamiDeployEnv(options: {certificate?: boolean} = {}): Record
 /** `bun --env-file=/dev/null run src/deploy.ts` in `apps/umami`; a `.env` there never reaches the script (see lib/local-deploy). */
 export function getUmamiLocalDeployCommand(appDir = 'apps/umami'): LocalDeployCommand {
   return getAppLocalDeployCommand(appDir)
+}
+
+/** The local deploy as `runLocalDeploy` runs it: the inputs `deploy:umami` declares, from the store. */
+export function getUmamiLocalDeployPlan(appDir = 'apps/umami'): LocalDeployPlan {
+  const {argv, cwd} = getUmamiLocalDeployCommand(appDir)
+  return {
+    app: 'umami',
+    inputs: 'deploy:umami',
+    command: 'umami deploy',
+    argv,
+    cwd,
+    buildEnv: getUmamiDeployEnv,
+  }
 }
 
 export function validateUmamiRemotePreconditions(): void {
@@ -98,28 +109,11 @@ export function registerUmamiDeploy(cli: CliInstance): void {
           console.log('Dry run: local umami deploy')
           console.log(`- command: ${command.join(' ')}`)
           console.log(`- cwd: ${cwd}`)
+          console.log('- inputs: read from the store at run time (deploy:umami); a dry run opens no session')
           return
         }
 
-        const certificate = localDeployUsesCertificate('umami')
-        const env = getUmamiDeployEnv({certificate})
-
-        const identity = await openLocalDeployIdentity({app: 'umami', command: 'umami deploy'})
-        try {
-          const child = Bun.spawn(command, {
-            cwd,
-            env: identity.apply(env),
-            stdout: 'inherit',
-            stderr: 'inherit',
-          })
-
-          const exitCode = await child.exited
-          if (exitCode !== 0) {
-            throw new Error(`Local deploy failed with exit code ${exitCode}`)
-          }
-        } finally {
-          identity.cleanup()
-        }
+        await runLocalDeploy(getUmamiLocalDeployPlan())
 
         return
       }

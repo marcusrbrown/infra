@@ -52,6 +52,8 @@ const AGENT_MUTATING_COMMANDS = [
 //   vault unseal         — secret-bearing: takes the store's unseal share
 //   vault configure      — secret-bearing: takes the init root token and shows the operator's TOTP seed
 //   vault snapshot-token — secret-bearing: issues a snapshot token and installs it on the vault host
+//   run                  — secret-bearing and mutating: starts an app's provision script with the inputs the store holds for it, or for the vault the offline kit's
+//   vault inputs *       — secret-bearing: import reads the repo .env, set takes a value at a hidden prompt, and all three open the operator session
 //   agent plugin systematic — mutating: writes FRO_BOT_SYSTEMATIC_CONFIG repository variables across repositories
 //
 // Defense-in-depth (secondary layer — opencode.jsonc `permission: deny`):
@@ -99,6 +101,11 @@ const SENSITIVE_MCP_COMMANDS: readonly string[] = [
   'vault unseal',
   'vault configure',
   'vault snapshot-token',
+  'vault inputs import',
+  'vault inputs set',
+  'vault inputs status',
+  // Run: starts a provision script with the store's inputs for it (the vault's from the offline kit) — CLI-only.
+  'run',
   'cliproxy monitor',
   'cliproxy reset-quota',
   // Auth: secret-bearing / mutating / sensitive — CLI-only. No auth command is in MCP_ALLOWLIST.
@@ -2020,7 +2027,7 @@ describe('GATEWAY_BINDER_ALLOWLIST wiring', () => {
     process.env.GATEWAY_BINDER_ALLOWLIST = '123456789012345678,223456789012345678'
     process.env.DIGITALOCEAN_ACCESS_TOKEN = 'do-token-must-not-leak'
     try {
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
       expect(env[VARIABLE]).toBe('123456789012345678,223456789012345678')
       expect(env).not.toHaveProperty('DIGITALOCEAN_ACCESS_TOKEN')
     } finally {
@@ -2038,7 +2045,7 @@ describe('GATEWAY_BINDER_ALLOWLIST wiring', () => {
     process.env.SSH_AUTH_SOCK = '/tmp/ssh.sock'
     delete process.env.GATEWAY_BINDER_ALLOWLIST
     try {
-      expect(getGatewayDeployEnv()[VARIABLE]).toBe('')
+      expect(getGatewayDeployEnv(process.env)[VARIABLE]).toBe('')
     } finally {
       Object.assign(process.env, origEnv)
     }
@@ -2223,7 +2230,7 @@ describe('CLI getGatewayDeployEnv: operator auth/config passthrough', () => {
     process.env.HOME = '/home/test'
     process.env.SSH_AUTH_SOCK = '/tmp/ssh.sock'
     try {
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
       for (const secret of OPERATOR_AUTH_SECRETS) {
         expect(env).toHaveProperty(secret)
       }
@@ -2239,7 +2246,7 @@ describe('CLI getGatewayDeployEnv: operator auth/config passthrough', () => {
     process.env.HOME = '/home/test'
     process.env.SSH_AUTH_SOCK = '/tmp/ssh.sock'
     try {
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
       for (const secret of OPERATOR_TUNING_SECRETS) {
         expect(env).toHaveProperty(secret)
       }
@@ -2256,7 +2263,7 @@ describe('CLI getGatewayDeployEnv: operator auth/config passthrough', () => {
     process.env.SSH_AUTH_SOCK = '/tmp/ssh.sock'
     process.env.GATEWAY_IMAGE_DIGEST = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
     try {
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
       expect(env).toHaveProperty('GATEWAY_IMAGE_DIGEST')
       expect(env.GATEWAY_IMAGE_DIGEST).toBe('sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
     } finally {
@@ -2272,7 +2279,7 @@ describe('CLI getGatewayDeployEnv: operator auth/config passthrough', () => {
     process.env.SSH_AUTH_SOCK = '/tmp/ssh.sock'
     process.env.WORKSPACE_IMAGE_DIGEST = 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
     try {
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
       expect(env).toHaveProperty('WORKSPACE_IMAGE_DIGEST')
       expect(env.WORKSPACE_IMAGE_DIGEST).toBe('sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
     } finally {
@@ -2287,7 +2294,7 @@ describe('CLI getGatewayDeployEnv: operator auth/config passthrough', () => {
     process.env.HOME = '/home/test'
     process.env.SSH_AUTH_SOCK = '/tmp/ssh.sock'
     try {
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
       // VPC IPs are still needed by deploy.ts for compose publish + DOCKER-USER rule
       expect(env).toHaveProperty('GATEWAY_VPC_IP')
       expect(env).toHaveProperty('DASHBOARD_VPC_IP')
@@ -6586,7 +6593,7 @@ describe('cliproxy deploy: OpenCode Go secret wiring and router filters', () => 
     process.env.CLIPROXY_OPENCODE_GO_KEY = 'go-sentinel'
     process.env.CLIPROXY_API_KEY = 'api-sentinel'
     try {
-      const env = getLocalDeployEnv()
+      const env = getLocalDeployEnv(process.env)
       expect(env.CLIPROXY_OPENCODE_GO_KEY).toBe('go-sentinel')
       expect(env.CLIPROXY_API_KEY).toBe('api-sentinel')
     } finally {
@@ -8179,6 +8186,10 @@ describe('vault: the CLI commands are gated like the other sensitive commands', 
     expect(MCP_ALLOWLIST.has('vault unseal')).toBe(false)
     expect(MCP_ALLOWLIST.has('vault configure')).toBe(false)
     expect(MCP_ALLOWLIST.has('vault snapshot-token')).toBe(false)
+    for (const command of ['vault inputs import', 'vault inputs set', 'vault inputs status']) {
+      expect(MCP_ALLOWLIST.has(command), command).toBe(false)
+      expect(SENSITIVE_MCP_COMMANDS, command).toContain(command)
+    }
     expect(SENSITIVE_MCP_COMMANDS).toContain('vault snapshot-token')
     expect(SENSITIVE_MCP_COMMANDS).toContain('vault deploy')
     expect(SENSITIVE_MCP_COMMANDS).toContain('vault unseal')

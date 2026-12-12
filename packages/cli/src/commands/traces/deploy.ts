@@ -1,12 +1,17 @@
 import type {goke} from 'goke'
 
 import type {CertHostFlags} from '../../lib/cert-hosts'
+import type {openLocalDeployIdentity} from '../../lib/local-deploy-identity'
+import type {ClientDeps} from '../../lib/vault/client'
 import {existsSync} from 'node:fs'
 import {join} from 'node:path'
+import {inputsForCommand} from '@marcusrbrown/infra-shared/vault/input-manifest'
 import {z} from 'zod'
 import {getScriptLocalDeployArgv} from '../../lib/local-deploy'
-import {localDeployUsesCertificate, openLocalDeployIdentity} from '../../lib/local-deploy-identity'
+import {runLocalDeploy, type DeploySource} from '../../lib/local-deploy-run'
+import {assertLocalOnlyFlags} from '../../lib/local-only-flags'
 import {findRepoRoot} from '../../lib/repo-root'
+import {loadInputManifest} from '../../lib/vault/input-manifest'
 
 declare const process: {
   env: Record<string, string | undefined>
@@ -63,11 +68,20 @@ export interface DeployDeps {
   identityFlags?: CertHostFlags | undefined
   /** Opens the run's SSH identity. Default: `openLocalDeployIdentity`. Tests only. */
   openIdentity?: typeof openLocalDeployIdentity | undefined
+  /** The store client's seams (fetch, session store). Tests only. */
+  client?: ClientDeps | undefined
+  /** Where a local run's inputs come from, in place of the store. Tests only. */
+  resolveSource?: (() => Promise<DeploySource>) | undefined
 }
 
 export interface DeployOptions {
   local: boolean
   dryRun: boolean
+  /**
+   * `TRACES_COLLECTOR_IMAGE` for this local run. The workflow builds and pushes the image, so the store never holds it:
+   * a local run takes it from this flag and from nowhere else.
+   */
+  collectorImage?: string | undefined
 }
 
 export function defaultDeployDeps(): DeployDeps {
@@ -127,7 +141,7 @@ export function getLocalDeployEnv(
 
   if (!source.TRACES_COLLECTOR_IMAGE) {
     throw new Error(
-      'TRACES_COLLECTOR_IMAGE is required for local deploy. Build and push the collector image to GHCR first, then set it to ghcr.io/<owner>/<repo>/traces-collector@sha256:<digest>.',
+      'TRACES_COLLECTOR_IMAGE is required for local deploy. Build and push the collector image to GHCR first, then pass it with --collector-image ghcr.io/<owner>/<repo>/traces-collector@sha256:<digest>.',
     )
   }
 
@@ -153,34 +167,43 @@ export function validateRemotePreconditions(which: DeployDeps['which']): void {
 
 /** Remote (default): dispatch the workflow. Local: run the deploy script with the operator's own SSH context. */
 export async function tracesDeployAction(options: DeployOptions, deps: DeployDeps): Promise<void> {
+  assertLocalOnlyFlags(options.local, [{flag: '--collector-image', given: options.collectorImage !== undefined}])
   if (options.local) {
     const deployScriptPath = resolveLocalDeployScriptPath(deps.repoRoot())
     if (!deps.exists(deployScriptPath)) {
       throw new Error(`Local deploy script not found at expected path: ${deployScriptPath}`)
     }
 
-    const certificate = localDeployUsesCertificate('traces', deps.identityFlags)
-    const env = getLocalDeployEnv(deps.env, {certificate})
     const command = getLocalDeployCommand(deployScriptPath)
 
     if (options.dryRun) {
       deps.log('Dry run: local traces deploy')
       deps.log(`- deploy script: ${deployScriptPath}`)
       deps.log(`- command: ${command.join(' ')}`)
-      // Names only: a value is never printed.
-      deps.log(`- inputs set: ${TRACES_LOCAL_DEPLOY_ENV.filter(name => name in env).join(', ')}`)
+      // Names only: a value is never printed, and a dry run opens no session.
+      const declared = inputsForCommand(loadInputManifest(), 'deploy:traces').map(input => input.name)
+      deps.log(`- inputs: read from the store at run time (deploy:traces): ${declared.join(', ')}`)
       return
     }
 
-    const identity = await (deps.openIdentity ?? openLocalDeployIdentity)({app: 'traces', command: 'traces deploy'})
-    try {
-      const exitCode = await deps.spawn(command, {env: identity.apply(env)}).exited
-      if (exitCode !== 0) {
-        throw new Error(`Local deploy failed with exit code ${exitCode}`)
-      }
-    } finally {
-      identity.cleanup()
-    }
+    await runLocalDeploy(
+      {
+        app: 'traces',
+        inputs: 'deploy:traces',
+        command: 'traces deploy',
+        argv: command,
+        buildEnv: getLocalDeployEnv,
+        ...(options.collectorImage === undefined ? {} : {extra: {TRACES_COLLECTOR_IMAGE: options.collectorImage}}),
+      },
+      {
+        ...deps.client,
+        env: deps.env,
+        flags: deps.identityFlags,
+        openIdentity: deps.openIdentity,
+        resolveSource: deps.resolveSource,
+        spawn: (argv, spawnOptions) => deps.spawn(argv, {env: spawnOptions.env}),
+      },
+    )
 
     return
   }
@@ -227,6 +250,15 @@ export function registerTracesDeploy(cli: ReturnType<typeof goke>): void {
           'Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow.',
         ),
     )
+    .option(
+      '--collector-image <image>',
+      z
+        .string()
+        .optional()
+        .describe(
+          'TRACES_COLLECTOR_IMAGE for this local run (ghcr.io/<owner>/<repo>/traces-collector@sha256:<digest>). The workflow builds the image, so the store does not hold it. Local mode only.',
+        ),
+    )
     .example('# Trigger remote GitHub Actions deploy (default mode)')
     .example('infra traces deploy')
     .example('# Validate local deploy preconditions and planned command')
@@ -237,7 +269,10 @@ export function registerTracesDeploy(cli: ReturnType<typeof goke>): void {
     .example('infra traces deploy --local')
     .action(async options => {
       try {
-        await tracesDeployAction({local: options.local, dryRun: options.dryRun}, defaultDeployDeps())
+        await tracesDeployAction(
+          {local: options.local, dryRun: options.dryRun, collectorImage: options.collectorImage},
+          defaultDeployDeps(),
+        )
       } catch (error) {
         console.error(error instanceof Error ? error.message : String(error))
         process.exitCode = 1

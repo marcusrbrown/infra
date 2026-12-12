@@ -3,12 +3,7 @@ import type {goke} from 'goke'
 import {z} from 'zod'
 
 import {getAppLocalDeployCommand, type LocalDeployCommand} from '../../lib/local-deploy'
-import {localDeployUsesCertificate, openLocalDeployIdentity} from '../../lib/local-deploy-identity'
-
-declare const process: {
-  env: Record<string, string | undefined>
-  exitCode?: number
-}
+import {runLocalDeploy, type LocalDeployPlan} from '../../lib/local-deploy-run'
 
 const REPO = 'marcusrbrown/infra'
 const WORKFLOW_NAME = 'Deploy Dashboard'
@@ -94,11 +89,14 @@ export const DASHBOARD_LOCAL_DEPLOY_ENV = [
   'GATEWAY_VPC_IP',
 ] as const
 
-export function getDashboardDeployEnv(options: {certificate?: boolean} = {}): Record<string, string> {
-  const path = process.env.PATH
-  const home = process.env.HOME
-  const sshAuthSock = process.env.SSH_AUTH_SOCK
-  const sshKey = process.env.DASHBOARD_SSH_KEY
+export function getDashboardDeployEnv(
+  source: Record<string, string | undefined>,
+  options: {certificate?: boolean} = {},
+): Record<string, string> {
+  const path = source.PATH
+  const home = source.HOME
+  const sshAuthSock = source.SSH_AUTH_SOCK
+  const sshKey = source.DASHBOARD_SSH_KEY
 
   if (!path) {
     throw new Error('PATH is required for local deploy')
@@ -115,11 +113,20 @@ export function getDashboardDeployEnv(options: {certificate?: boolean} = {}): Re
     )
   }
 
+  // A local deploy takes the push setting from the store, where it is required: exactly `true` or `false`. Anything else
+  // stops here, before any remote action, and the value is not shown.
+  const push = source.DASHBOARD_OPERATOR_PUSH_ENABLED
+  if (push !== undefined && push !== 'true' && push !== 'false') {
+    throw new Error(
+      'DASHBOARD_OPERATOR_PUSH_ENABLED must be exactly true or false. Set it with `infra vault inputs set DASHBOARD_OPERATOR_PUSH_ENABLED`.',
+    )
+  }
+
   // Forward only names that are set: validateEnv in deploy.ts treats an empty string as set-but-invalid for the
   // required credentials, and uses presence to pick the SSH context.
   const forwarded: Record<string, string> = {}
   for (const name of DASHBOARD_LOCAL_DEPLOY_ENV) {
-    const value = process.env[name]
+    const value = source[name]
     if (value !== undefined) {
       forwarded[name] = value
     }
@@ -141,6 +148,19 @@ export function getDashboardDeployEnv(options: {certificate?: boolean} = {}): Re
  */
 export function getDashboardLocalDeployCommand(appDir = 'apps/dashboard'): LocalDeployCommand {
   return getAppLocalDeployCommand(appDir)
+}
+
+/** The local deploy as `runLocalDeploy` runs it: the inputs `deploy:dashboard` declares, from the store. */
+export function getDashboardLocalDeployPlan(appDir = 'apps/dashboard'): LocalDeployPlan {
+  const {argv, cwd} = getDashboardLocalDeployCommand(appDir)
+  return {
+    app: 'dashboard',
+    inputs: 'deploy:dashboard',
+    command: 'dashboard deploy',
+    argv,
+    cwd,
+    buildEnv: getDashboardDeployEnv,
+  }
 }
 
 export function validateDashboardRemotePreconditions(): void {
@@ -211,28 +231,11 @@ export function registerDashboardDeploy(cli: CliInstance): void {
           console.log('Dry run: local dashboard deploy')
           console.log(`- command: ${command.join(' ')}`)
           console.log(`- cwd: ${cwd}`)
+          console.log('- inputs: read from the store at run time (deploy:dashboard); a dry run opens no session')
           return
         }
 
-        const certificate = localDeployUsesCertificate('dashboard')
-        const env = getDashboardDeployEnv({certificate})
-
-        const identity = await openLocalDeployIdentity({app: 'dashboard', command: 'dashboard deploy'})
-        try {
-          const child = Bun.spawn(command, {
-            cwd,
-            env: identity.apply(env),
-            stdout: 'inherit',
-            stderr: 'inherit',
-          })
-
-          const exitCode = await child.exited
-          if (exitCode !== 0) {
-            throw new Error(`Local deploy failed with exit code ${exitCode}`)
-          }
-        } finally {
-          identity.cleanup()
-        }
+        await runLocalDeploy(getDashboardLocalDeployPlan())
 
         return
       }

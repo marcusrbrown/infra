@@ -146,6 +146,55 @@ describe('createRemoteExec', () => {
     expect(sshArgv(TARGET, 'true')).not.toContain('-F')
   })
 
+  describe('the offline kit identity', () => {
+    const KIT = {...TARGET, offlineKit: true, identityFile: '/tmp/kit/key', knownHostsFile: '/tmp/vr/known_hosts'}
+
+    it('with a key file: no user config, pinned host keys, only that key, no agent, no shared connection', () => {
+      const argv = sshArgv(KIT, 'true')
+      expect(argv.slice(0, 3)).toEqual(['ssh', '-F', '/dev/null'])
+      expect(argv).toContain('GlobalKnownHostsFile=/dev/null')
+      expect(argv).toContain('UserKnownHostsFile=/tmp/vr/known_hosts')
+      expect(argv).toContain('StrictHostKeyChecking=yes')
+      expect(argv.join(' ')).toContain('-i /tmp/kit/key')
+      // With a key file the one identity is that file: `IdentityFile=none` would be wrong here.
+      expect(argv).not.toContain('IdentityFile=none')
+      expect(argv).toContain('IdentitiesOnly=yes')
+      expect(argv).toContain('IdentityAgent=none')
+      expect(argv).toContain('ControlMaster=no')
+      expect(argv.some(arg => arg.startsWith('ControlPath=') || arg.startsWith('ControlPersist='))).toBe(false)
+    })
+
+    it('with no key: only the agent’s keys are offered, never a default identity file from the home directory', () => {
+      const argv = sshArgv({...KIT, identityFile: undefined}, 'true')
+      expect(argv).toContain('IdentityFile=none')
+      expect(argv).not.toContain('-i')
+      expect(argv).not.toContain('IdentityAgent=none')
+      expect(argv.slice(0, 3)).toEqual(['ssh', '-F', '/dev/null'])
+      expect(argv).toContain('ControlMaster=no')
+    })
+
+    it('refuses to run without the pinned known_hosts, before any argv exists', async () => {
+      const {run, calls} = recorder()
+      const exec = createRemoteExec(run, {...KIT, knownHostsFile: undefined})
+      await expect(exec('true')).rejects.toThrow('pinned known_hosts')
+      expect(calls).toHaveLength(0)
+    })
+
+    it('has no master to close: withRemote runs only the steps', async () => {
+      const {run, calls} = recorder()
+      await withRemote(
+        {run, ...makeDeps([])},
+        {privateKey: 'KEY', remoteUser: 'root', knownHostsFile: '/tmp/vr/known_hosts', offlineKit: true},
+        '203.0.113.10',
+        async exec => {
+          await exec('true')
+        },
+      )
+      expect(calls).toHaveLength(1)
+      expect(calls.every(call => !call.argv.includes('exit'))).toBe(true)
+    })
+  })
+
   it('closes the master with ssh -O exit through the same socket', () => {
     const argv = closeMasterArgv(TARGET)
     expect(argv.slice(-3)).toEqual(['-O', 'exit', 'root@203.0.113.10'])

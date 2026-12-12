@@ -5,7 +5,8 @@
 #     a recovered root token re-enrols.
 #   - mount creation and the SSH CA key. Both are written once, by the first run, and later runs only read them.
 #   - the root token, raw storage, init, seal, rekey and generate-root.
-#   - writing secrets. Unit 10 adds create and update on the app paths when the migration needs them.
+#   - deleting secrets, and any write outside the records `inputs.json` declares. A record is created or updated, never
+#     deleted, and every update is a version-checked write (check-and-set).
 #
 # Known limit: this policy can rewrite itself (`sys/policies/acl/operator` below), because a later `infra vault
 # configure` run has to be able to change it. So the omissions above are a barrier against a mistake and a record in the
@@ -48,6 +49,89 @@ path "kv/data/vault/*" {
 
 path "kv/data/vpn/*" {
   capabilities = ["read"]
+}
+
+# ─── Declared records: the exact paths `apps/vault/config/inputs.json` lists, and no others ───
+#
+# Each block repeats `read`. An exact path takes precedence over the glob above and does not add to it, so a block that
+# granted only create and update would take the read away. configuration.test.ts and `vault configure` both check that
+# these blocks and the manifest agree, in both directions.
+
+path "kv/data/agent/provision" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "kv/data/broker/deploy" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "kv/data/broker/provision" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "kv/data/cliproxy/deploy" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "kv/data/cliproxy/provision" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "kv/data/dashboard/deploy" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "kv/data/dashboard/provision" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "kv/data/gateway/deploy" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "kv/data/gateway/provision" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "kv/data/shared/cliproxy-management" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "kv/data/shared/digitalocean" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "kv/data/shared/gateway-vpc" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "kv/data/traces/deploy" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "kv/data/traces/provision" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "kv/data/umami/deploy" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "kv/data/umami/provision" {
+  capabilities = ["create", "read", "update"]
+}
+
+# The VPN box's address: its own record, also readable by the status tier. Never part of config/hosts.
+path "kv/data/vpn/address" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "kv/data/vpn/deploy" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "kv/data/vpn/provision" {
+  capabilities = ["create", "read", "update"]
 }
 
 # Names and versions only, never values.

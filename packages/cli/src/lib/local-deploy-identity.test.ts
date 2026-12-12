@@ -553,18 +553,27 @@ describe('openLocalDeployIdentity', () => {
 })
 
 describe('every local deploy takes its identity from here', () => {
-  it.each(CERT_APPS)(
-    'the %s deploy command validates inputs for the right mode, opens its identity, and cleans up',
-    app => {
-      const source = readFileSync(join(import.meta.dir, '..', 'commands', app, 'deploy.ts'), 'utf8')
-      expect(source).toMatch(
-        new RegExp(String.raw`openLocalDeployIdentity\)?\(\{app: '${app}', command: '${app} deploy'\}`),
-      )
-      expect(source).toContain('identity.cleanup()')
-      expect(source).toContain('identity.apply(')
-      expect(source).toContain(`localDeployUsesCertificate('${app}'`)
-    },
-  )
+  it.each(CERT_APPS)('the %s deploy command runs through runLocalDeploy with its own app, inputs and command', app => {
+    const source = readFileSync(join(import.meta.dir, '..', 'commands', app, 'deploy.ts'), 'utf8')
+    expect(source).toContain('runLocalDeploy(')
+    expect(source).toContain(`app: '${app}',`)
+    expect(source).toContain(`inputs: 'deploy:${app}',`)
+    expect(source).toContain(`command: '${app} deploy',`)
+  })
+
+  it('runLocalDeploy checks the certificate mode, opens the identity from the resolved source, and cleans up', () => {
+    const source = readFileSync(join(import.meta.dir, 'local-deploy-run.ts'), 'utf8')
+    expect(source).toContain('deps.openIdentity ?? openLocalDeployIdentity')
+    expect(source).toContain('{app: plan.app, command: plan.command}')
+    // Only the vault recovery deploy opts out, with an offline kit's identity: no certificate, no session, no store.
+    expect(source).toContain('plan.offlineIdentity === true')
+    expect(source).toContain('identity.cleanup()')
+    expect(source).toContain('identity.apply(')
+    expect(source).toContain('localDeployUsesCertificate(plan.app, deps.flags)')
+    // The host the preflight reads comes from the resolved source, never from process.env.
+    expect(source).toContain('env: source')
+    expect(source).not.toMatch(/process\.env\[|process\.env\.[A-Z]/)
+  })
 
   it('no deploy command starts an ssh-agent or loads a key into one', () => {
     for (const app of CERT_APPS) {

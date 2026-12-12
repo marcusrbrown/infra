@@ -1,9 +1,10 @@
 import type {goke} from 'goke'
 import type {ActionCtx} from '../../lib/action-ctx'
+import type {DailyInputDeps} from '../../lib/vault/daily-input'
 import type {AppCollection} from '../../status/collect'
 import type {JsonValue} from '../../status/observation'
 
-import {HTTP_TIMEOUT_MS, managementHeaders} from '@marcusrbrown/infra-shared/cliproxy/management'
+import {fetchWithKey, HTTP_TIMEOUT_MS, managementHeaders} from '@marcusrbrown/infra-shared/cliproxy/management'
 import {
   computeEligibility,
   parseSettings,
@@ -21,6 +22,7 @@ import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {redactHost} from '../../lib/redact'
 import {buildIdentityArgs, type SshAccessDeps} from '../../lib/ssh-identity'
 import {fetchStatusSections} from '../../lib/status-ssh'
+import {CANONICAL_CLIPROXY_URL, dailyInput, usesStore} from '../../lib/vault/daily-input'
 import {observe} from '../../status/collect'
 import {declaredObservation} from '../../status/declared'
 import {httpGet} from '../../status/public-probes'
@@ -166,7 +168,7 @@ export async function checkUsageStats(baseUrl: string, key: string): Promise<Che
   const endpoint = `${baseUrl}/v0/management/usage-queue?count=50`
 
   try {
-    const response = await fetch(endpoint, {
+    const response = await fetchWithKey(endpoint, {
       headers: managementHeaders(key),
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
     })
@@ -227,7 +229,7 @@ export async function checkVersion(baseUrl: string, key: string): Promise<CheckR
   const endpoint = `${baseUrl}/v0/management/latest-version`
 
   try {
-    const response = await fetch(endpoint, {
+    const response = await fetchWithKey(endpoint, {
       headers: managementHeaders(key),
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
     })
@@ -442,7 +444,7 @@ async function runProviderAuthProbe(
   const endpoint = `${baseUrl}/v1/chat/completions`
 
   try {
-    const response = await fetch(endpoint, {
+    const response = await fetchWithKey(endpoint, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${apiKey}`,
@@ -803,7 +805,7 @@ async function probeGoRoutePolicy(
   const details: string[] = verbose ? [`URL: ${modelsEndpoint}`] : []
 
   try {
-    const listResponse = await fetch(modelsEndpoint, {
+    const listResponse = await fetchWithKey(modelsEndpoint, {
       headers: {authorization: `Bearer ${apiKey}`},
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
     })
@@ -883,7 +885,7 @@ async function probeGoRoutePolicy(
     }
     if (verbose) details.push(`Model: ${model}`)
 
-    const response = await fetch(endpoint, {
+    const response = await fetchWithKey(endpoint, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${apiKey}`,
@@ -967,11 +969,15 @@ async function probeGoRoutePolicy(
     const message = error instanceof Error ? error.message : String(error)
     const errorName = error instanceof Error ? error.name : ''
     const isTimeout = /timeout|timed out|aborted/i.test(`${errorName} ${message}`)
+    // A redirect was not followed (a request that carries a key never is): say which status it was.
+    const redirected = /answered HTTP (3\d\d), a redirect/.exec(message)
     return goResult(
       'unknown',
       isTimeout ? 'timeout' : 'network',
       'warning',
-      `Go probe failed: ${isTimeout ? 'timed out' : 'network error'}`,
+      redirected === null
+        ? `Go probe failed: ${isTimeout ? 'timed out' : 'network error'}`
+        : `Go probe answered HTTP ${redirected[1]}, a redirect, and it was not followed`,
       verbose ? [`URL: ${modelsEndpoint}`] : undefined,
     )
   }
@@ -1065,7 +1071,7 @@ async function probeManagementAuth(baseUrl: string, key: string): Promise<Manage
   const endpoint = `${baseUrl}/v0/management/config`
 
   try {
-    const response = await fetch(endpoint, {
+    const response = await fetchWithKey(endpoint, {
       headers: managementHeaders(key),
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
     })
@@ -1273,25 +1279,42 @@ export async function cliproxyStatusAction(
   goSettings?: OpenCodeGoSettings,
   goSnapshot?: ParsedSnapshot,
   access?: SshAccessDeps,
+  inputs: DailyInputDeps = {},
 ): Promise<void> {
   let errorCount = 0
   try {
     const verbose = options.verbose === true
     const baseUrl = stripTrailingSlash(options.url ?? process.env.CLIPROXY_URL ?? DEFAULT_CLIPROXY_URL)
 
-    // Trusted URL: the canonical configured/default host, trailing-slash-normalized.
-    // Ambient env keys must ONLY follow to this trusted destination to prevent
-    // secret exfiltration when an agent passes an attacker-controlled --url.
-    const trustedUrl = stripTrailingSlash(process.env.CLIPROXY_URL ?? DEFAULT_CLIPROXY_URL)
-    const urlIsExplicitlyOverridden = options.url !== undefined && baseUrl !== trustedUrl
+    // Trusted URL, trailing-slash-normalized. A key held in the store follows ONLY to the canonical origin, so neither an
+    // attacker-controlled --url nor a CLIPROXY_URL in the shell can receive it. Under GitHub Actions and inside MCP the
+    // environment is the source and its CLIPROXY_URL is trusted, as before.
+    const storeSource = usesStore(inputs)
+    const trustedUrl = stripTrailingSlash(
+      storeSource ? CANONICAL_CLIPROXY_URL : (process.env.CLIPROXY_URL ?? DEFAULT_CLIPROXY_URL),
+    )
+    const urlIsExplicitlyOverridden = baseUrl !== trustedUrl && (storeSource || options.url !== undefined)
 
     // An explicit --key is always honored (operator knows what they're doing).
     // An ambient env key is only forwarded when the resolved baseUrl is trusted.
-    const managementKey = options.key ?? (urlIsExplicitlyOverridden ? undefined : process.env.CLIPROXY_MANAGEMENT_KEY)
+    // The keys come from the store (CI: the injected environment). A store that cannot answer does not stop the status:
+    // the checks that need no key still run and the skipped ones say why.
+    const storeNotes: string[] = []
+    const fromStore = async (name: string): Promise<string | undefined> => {
+      if (urlIsExplicitlyOverridden) return undefined
+      try {
+        return await dailyInput({name, inputs: 'daily:cliproxy', command: 'cliproxy status'}, inputs)
+      } catch (error) {
+        const note = error instanceof Error ? error.message : String(error)
+        if (!storeNotes.includes(note)) storeNotes.push(note)
+        return undefined
+      }
+    }
+    const managementKey = options.key ?? (await fromStore('CLIPROXY_MANAGEMENT_KEY'))
 
     // Provider (downstream) API key for the upstream provider-auth probe.
-    // Same trusted-URL guard: ambient CLIPROXY_API_KEY only follows to the trusted URL.
-    const providerKey = options.apiKey ?? (urlIsExplicitlyOverridden ? undefined : process.env.CLIPROXY_API_KEY)
+    // Same trusted-URL guard: the stored CLIPROXY_API_KEY only follows to the trusted URL.
+    const providerKey = options.apiKey ?? (await fromStore('CLIPROXY_API_KEY'))
 
     ctx.console.log('CLIProxyAPI status')
     ctx.console.log('')
@@ -1315,7 +1338,9 @@ export async function cliproxyStatusAction(
         title: 'Management checks',
         level: 'warning',
         summary:
-          'CLIPROXY_MANAGEMENT_KEY is not set. Skipping usage stats and version checks. Provide --key or set env var.',
+          storeNotes.length > 0
+            ? `CLIPROXY_MANAGEMENT_KEY could not be read: ${storeNotes.join(' ')} Skipping usage stats and version checks. Provide --key to use one directly.`
+            : 'CLIPROXY_MANAGEMENT_KEY is not in the store. Skipping usage stats and version checks. Provide --key, or run `infra vault inputs set CLIPROXY_MANAGEMENT_KEY`.',
       })
     } else if (mgmt.kind === 'auth-failure') {
       results.push(mgmt.result)
@@ -1396,5 +1421,9 @@ export function registerCliproxyStatus(cli: ReturnType<typeof goke>): void {
         ),
     )
     .option('--verbose', 'Enable verbose output for all commands')
-    .action(cliproxyStatusAction)
+    .action((options, ctx) =>
+      cliproxyStatusAction(options, ctx, undefined, undefined, undefined, undefined, {
+        mcp: cli.matchedCommandName === 'mcp',
+      }),
+    )
 }

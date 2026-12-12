@@ -85,7 +85,7 @@ describe('getDashboardDeployEnv', () => {
       DASHBOARD_DOMAIN: 'dashboard.fro.bot',
     })
 
-    const env = getDashboardDeployEnv()
+    const env = getDashboardDeployEnv(process.env)
 
     expect(env.PATH).toBe('/usr/bin:/bin')
     expect(env.HOME).toBe('/home/user')
@@ -96,13 +96,13 @@ describe('getDashboardDeployEnv', () => {
   it('throws when PATH is missing', () => {
     setManagedEnv({PATH: undefined, HOME: '/home/user', SSH_AUTH_SOCK: '/tmp/ssh-agent.sock'})
 
-    expect(() => getDashboardDeployEnv()).toThrow('PATH is required')
+    expect(() => getDashboardDeployEnv(process.env)).toThrow('PATH is required')
   })
 
   it('throws when HOME is missing', () => {
     setManagedEnv({PATH: '/usr/bin:/bin', HOME: undefined, SSH_AUTH_SOCK: '/tmp/ssh-agent.sock'})
 
-    expect(() => getDashboardDeployEnv()).toThrow('HOME is required')
+    expect(() => getDashboardDeployEnv(process.env)).toThrow('HOME is required')
   })
 
   it('throws when SSH_AUTH_SOCK is missing and no DASHBOARD_SSH_KEY either', () => {
@@ -113,7 +113,7 @@ describe('getDashboardDeployEnv', () => {
       DASHBOARD_SSH_KEY: undefined,
     })
 
-    expect(() => getDashboardDeployEnv()).toThrow('Local deploy needs an SSH context')
+    expect(() => getDashboardDeployEnv(process.env)).toThrow('Local deploy needs an SSH context')
   })
 
   it('succeeds with only SSH_AUTH_SOCK set (no DASHBOARD_SSH_KEY)', () => {
@@ -124,7 +124,7 @@ describe('getDashboardDeployEnv', () => {
       DASHBOARD_SSH_KEY: undefined,
     })
 
-    const env = getDashboardDeployEnv()
+    const env = getDashboardDeployEnv(process.env)
 
     expect(env.SSH_AUTH_SOCK).toBe('/tmp/ssh-agent.sock')
     expect('DASHBOARD_SSH_KEY' in env).toBe(false)
@@ -138,7 +138,7 @@ describe('getDashboardDeployEnv', () => {
       DASHBOARD_SSH_KEY: 'ssh-ed25519 AAAA...',
     })
 
-    const env = getDashboardDeployEnv()
+    const env = getDashboardDeployEnv(process.env)
 
     expect(env.DASHBOARD_SSH_KEY).toBe('ssh-ed25519 AAAA...')
     expect('SSH_AUTH_SOCK' in env).toBe(false)
@@ -162,7 +162,7 @@ describe('getDashboardDeployEnv', () => {
       GATEWAY_VPC_IP: '10.116.0.2',
     })
 
-    const env = getDashboardDeployEnv()
+    const env = getDashboardDeployEnv(process.env)
 
     expect(env.DASHBOARD_DOMAIN).toBe('dashboard.fro.bot')
     expect(env.DASHBOARD_GITHUB_APP_ID).toBe('123456')
@@ -176,6 +176,29 @@ describe('getDashboardDeployEnv', () => {
     expect(env.GATEWAY_VPC_IP).toBe('10.116.0.2')
   })
 
+  it.each(['true', 'false'])('forwards DASHBOARD_OPERATOR_PUSH_ENABLED=%s', value => {
+    setManagedEnv({
+      PATH: '/usr/bin:/bin',
+      HOME: '/home/user',
+      SSH_AUTH_SOCK: '/tmp/a',
+      DASHBOARD_OPERATOR_PUSH_ENABLED: value,
+    })
+    expect(getDashboardDeployEnv(process.env).DASHBOARD_OPERATOR_PUSH_ENABLED).toBe(value)
+  })
+
+  it.each(['TRUE', 'yes', '1', '', ' true'])(
+    'refuses DASHBOARD_OPERATOR_PUSH_ENABLED=%p before any remote action',
+    value => {
+      setManagedEnv({
+        PATH: '/usr/bin:/bin',
+        HOME: '/home/user',
+        SSH_AUTH_SOCK: '/tmp/a',
+        DASHBOARD_OPERATOR_PUSH_ENABLED: value,
+      })
+      expect(() => getDashboardDeployEnv(process.env)).toThrow('DASHBOARD_OPERATOR_PUSH_ENABLED')
+    },
+  )
+
   it('omits deploy inputs that are not set instead of forwarding empty strings', () => {
     setManagedEnv({
       PATH: '/usr/bin:/bin',
@@ -184,7 +207,7 @@ describe('getDashboardDeployEnv', () => {
       DASHBOARD_DOMAIN: 'dashboard.fro.bot',
     })
 
-    const env = getDashboardDeployEnv()
+    const env = getDashboardDeployEnv(process.env)
 
     expect(Object.keys(env).toSorted()).toEqual(['DASHBOARD_DOMAIN', 'HOME', 'PATH', 'SSH_AUTH_SOCK'])
   })
@@ -201,7 +224,7 @@ describe('getDashboardDeployEnv', () => {
       DEPLOY_DIGEST: `sha256:${'a'.repeat(64)}`,
     })
 
-    const env = getDashboardDeployEnv()
+    const env = getDashboardDeployEnv(process.env)
 
     expect(env.PATH).toBe('/usr/bin:/bin')
     expect(env.HOME).toBe('/home/user')

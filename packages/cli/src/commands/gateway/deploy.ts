@@ -3,12 +3,8 @@ import type {goke} from 'goke'
 import {z} from 'zod'
 
 import {getAppLocalDeployCommand, type LocalDeployCommand} from '../../lib/local-deploy'
-import {localDeployUsesCertificate, openLocalDeployIdentity} from '../../lib/local-deploy-identity'
-
-declare const process: {
-  env: Record<string, string | undefined>
-  exitCode?: number
-}
+import {runLocalDeploy, type LocalDeployPlan} from '../../lib/local-deploy-run'
+import {assertLocalOnlyFlags} from '../../lib/local-only-flags'
 
 const REPO = 'marcusrbrown/infra'
 const WORKFLOW_NAME = 'Deploy Gateway'
@@ -18,10 +14,13 @@ type CliInstance = ReturnType<typeof goke>
 
 // ─── Env helpers ─────────────────────────────────────────────────────────────
 
-export function getGatewayDeployEnv(options: {certificate?: boolean} = {}): Record<string, string> {
-  const path = process.env.PATH
-  const home = process.env.HOME
-  const sshAuthSock = process.env.SSH_AUTH_SOCK
+export function getGatewayDeployEnv(
+  source: Record<string, string | undefined>,
+  options: {certificate?: boolean} = {},
+): Record<string, string> {
+  const path = source.PATH
+  const home = source.HOME
+  const sshAuthSock = source.SSH_AUTH_SOCK
 
   if (!path) {
     throw new Error('PATH is required for local deploy')
@@ -40,56 +39,99 @@ export function getGatewayDeployEnv(options: {certificate?: boolean} = {}): Reco
     PATH: path,
     HOME: home,
     ...(sshAuthSock ? {SSH_AUTH_SOCK: sshAuthSock} : {}),
-    GATEWAY_HOST: process.env.GATEWAY_HOST ?? '',
-    DISCORD_TOKEN: process.env.DISCORD_TOKEN ?? '',
-    DISCORD_APPLICATION_ID: process.env.DISCORD_APPLICATION_ID ?? '',
-    DISCORD_GUILD_ID: process.env.DISCORD_GUILD_ID ?? '',
-    AWS_ACCESS_KEY_ID: process.env.AWS_ACCESS_KEY_ID ?? '',
-    AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY ?? '',
-    AWS_SESSION_TOKEN: process.env.AWS_SESSION_TOKEN ?? '',
-    S3_BUCKET: process.env.S3_BUCKET ?? '',
-    S3_REGION: process.env.S3_REGION ?? '',
-    S3_ENDPOINT: process.env.S3_ENDPOINT ?? '',
-    OBJECT_STORE_HOSTS: process.env.OBJECT_STORE_HOSTS ?? '',
-    GH_APP_ID: process.env.GH_APP_ID ?? '',
-    GH_APP_PRIVATE_KEY: process.env.GH_APP_PRIVATE_KEY ?? '',
-    DISCORD_PRIVILEGED_INTENTS: process.env.DISCORD_PRIVILEGED_INTENTS ?? '',
-    WORKSPACE_OPENCODE_TOKEN: process.env.WORKSPACE_OPENCODE_TOKEN ?? '',
-    WORKSPACE_OPENCODE_AUTH: process.env.WORKSPACE_OPENCODE_AUTH ?? '',
-    WORKSPACE_OPENCODE_URL: process.env.WORKSPACE_OPENCODE_URL ?? '',
-    WORKSPACE_OPENCODE_MODEL: process.env.WORKSPACE_OPENCODE_MODEL ?? '',
-    WORKSPACE_OPENCODE_CONFIG: process.env.WORKSPACE_OPENCODE_CONFIG ?? '',
-    GATEWAY_TRIGGER_ROLE_ID: process.env.GATEWAY_TRIGGER_ROLE_ID ?? '',
-    GATEWAY_WEBHOOK_SECRET: process.env.GATEWAY_WEBHOOK_SECRET ?? '',
-    GATEWAY_PRESENCE_CHANNEL_ID: process.env.GATEWAY_PRESENCE_CHANNEL_ID ?? '',
-    GATEWAY_OPERATOR_BIND_HOST: process.env.GATEWAY_OPERATOR_BIND_HOST ?? '',
-    GATEWAY_OPERATOR_BIND_PORT: process.env.GATEWAY_OPERATOR_BIND_PORT ?? '',
-    GATEWAY_OPERATOR_PUBLIC_ORIGIN: process.env.GATEWAY_OPERATOR_PUBLIC_ORIGIN ?? '',
-    GATEWAY_OPERATOR_GITHUB_CLIENT_ID: process.env.GATEWAY_OPERATOR_GITHUB_CLIENT_ID ?? '',
-    GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET: process.env.GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET ?? '',
-    GATEWAY_OPERATOR_CSRF_SECRET: process.env.GATEWAY_OPERATOR_CSRF_SECRET ?? '',
-    GATEWAY_OPERATOR_ALLOWLIST: process.env.GATEWAY_OPERATOR_ALLOWLIST ?? '',
-    GATEWAY_OPERATOR_OAUTH_ALLOWED_RETURN_PATHS: process.env.GATEWAY_OPERATOR_OAUTH_ALLOWED_RETURN_PATHS ?? '',
-    GATEWAY_OPERATOR_OAUTH_STATE_TTL_MS: process.env.GATEWAY_OPERATOR_OAUTH_STATE_TTL_MS ?? '',
-    GATEWAY_OPERATOR_OAUTH_MAX_OUTSTANDING_ATTEMPTS: process.env.GATEWAY_OPERATOR_OAUTH_MAX_OUTSTANDING_ATTEMPTS ?? '',
-    GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY: process.env.GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY ?? '',
-    GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY: process.env.GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY ?? '',
-    GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT: process.env.GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT ?? '',
-    GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION: process.env.GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION ?? '',
-    GATEWAY_BINDER_ALLOWLIST: process.env.GATEWAY_BINDER_ALLOWLIST ?? '',
-    GATEWAY_VPC_IP: process.env.GATEWAY_VPC_IP ?? '',
-    DASHBOARD_VPC_IP: process.env.DASHBOARD_VPC_IP ?? '',
-    GATEWAY_IMAGE_DIGEST: process.env.GATEWAY_IMAGE_DIGEST ?? '',
-    WORKSPACE_IMAGE_DIGEST: process.env.WORKSPACE_IMAGE_DIGEST ?? '',
+    GATEWAY_HOST: source.GATEWAY_HOST ?? '',
+    DISCORD_TOKEN: source.DISCORD_TOKEN ?? '',
+    DISCORD_APPLICATION_ID: source.DISCORD_APPLICATION_ID ?? '',
+    DISCORD_GUILD_ID: source.DISCORD_GUILD_ID ?? '',
+    AWS_ACCESS_KEY_ID: source.AWS_ACCESS_KEY_ID ?? '',
+    AWS_SECRET_ACCESS_KEY: source.AWS_SECRET_ACCESS_KEY ?? '',
+    AWS_SESSION_TOKEN: source.AWS_SESSION_TOKEN ?? '',
+    S3_BUCKET: source.S3_BUCKET ?? '',
+    S3_REGION: source.S3_REGION ?? '',
+    S3_ENDPOINT: source.S3_ENDPOINT ?? '',
+    OBJECT_STORE_HOSTS: source.OBJECT_STORE_HOSTS ?? '',
+    GH_APP_ID: source.GH_APP_ID ?? '',
+    GH_APP_PRIVATE_KEY: source.GH_APP_PRIVATE_KEY ?? '',
+    DISCORD_PRIVILEGED_INTENTS: source.DISCORD_PRIVILEGED_INTENTS ?? '',
+    WORKSPACE_OPENCODE_TOKEN: source.WORKSPACE_OPENCODE_TOKEN ?? '',
+    WORKSPACE_OPENCODE_AUTH: source.WORKSPACE_OPENCODE_AUTH ?? '',
+    WORKSPACE_OPENCODE_URL: source.WORKSPACE_OPENCODE_URL ?? '',
+    WORKSPACE_OPENCODE_MODEL: source.WORKSPACE_OPENCODE_MODEL ?? '',
+    WORKSPACE_OPENCODE_CONFIG: source.WORKSPACE_OPENCODE_CONFIG ?? '',
+    WORKSPACE_OPENCODE_READY_TIMEOUT_MS: source.WORKSPACE_OPENCODE_READY_TIMEOUT_MS ?? '',
+    GATEWAY_TRIGGER_ROLE_ID: source.GATEWAY_TRIGGER_ROLE_ID ?? '',
+    GATEWAY_WEBHOOK_SECRET: source.GATEWAY_WEBHOOK_SECRET ?? '',
+    GATEWAY_PRESENCE_CHANNEL_ID: source.GATEWAY_PRESENCE_CHANNEL_ID ?? '',
+    GATEWAY_OPERATOR_BIND_HOST: source.GATEWAY_OPERATOR_BIND_HOST ?? '',
+    GATEWAY_OPERATOR_BIND_PORT: source.GATEWAY_OPERATOR_BIND_PORT ?? '',
+    GATEWAY_OPERATOR_PUBLIC_ORIGIN: source.GATEWAY_OPERATOR_PUBLIC_ORIGIN ?? '',
+    GATEWAY_OPERATOR_GITHUB_CLIENT_ID: source.GATEWAY_OPERATOR_GITHUB_CLIENT_ID ?? '',
+    GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET: source.GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET ?? '',
+    GATEWAY_OPERATOR_CSRF_SECRET: source.GATEWAY_OPERATOR_CSRF_SECRET ?? '',
+    GATEWAY_OPERATOR_ALLOWLIST: source.GATEWAY_OPERATOR_ALLOWLIST ?? '',
+    GATEWAY_OPERATOR_OAUTH_ALLOWED_RETURN_PATHS: source.GATEWAY_OPERATOR_OAUTH_ALLOWED_RETURN_PATHS ?? '',
+    GATEWAY_OPERATOR_OAUTH_STATE_TTL_MS: source.GATEWAY_OPERATOR_OAUTH_STATE_TTL_MS ?? '',
+    GATEWAY_OPERATOR_OAUTH_MAX_OUTSTANDING_ATTEMPTS: source.GATEWAY_OPERATOR_OAUTH_MAX_OUTSTANDING_ATTEMPTS ?? '',
+    GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY: source.GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY ?? '',
+    GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY: source.GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY ?? '',
+    GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT: source.GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT ?? '',
+    GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION: source.GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION ?? '',
+    GATEWAY_BINDER_ALLOWLIST: source.GATEWAY_BINDER_ALLOWLIST ?? '',
+    GATEWAY_VPC_IP: source.GATEWAY_VPC_IP ?? '',
+    DASHBOARD_VPC_IP: source.DASHBOARD_VPC_IP ?? '',
+    GATEWAY_IMAGE_DIGEST: source.GATEWAY_IMAGE_DIGEST ?? '',
+    WORKSPACE_IMAGE_DIGEST: source.WORKSPACE_IMAGE_DIGEST ?? '',
   }
 }
 
 /** `bun --env-file=/dev/null run src/deploy.ts` in `apps/gateway`; a `.env` there never reaches the script (see lib/local-deploy). */
+const PUSH_VAPID_INPUTS = [
+  'GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY',
+  'GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY',
+  'GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT',
+  'GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION',
+] as const
+
 export function getGatewayLocalDeployCommand(
-  options: {forceRecreate: boolean},
+  options: {forceRecreate: boolean; storeBacked?: boolean; disablePush?: boolean},
   appDir = 'apps/gateway',
 ): LocalDeployCommand {
-  return getAppLocalDeployCommand(appDir, options.forceRecreate ? ['--force-recreate'] : [])
+  return getAppLocalDeployCommand(appDir, [
+    ...(options.forceRecreate ? ['--force-recreate'] : []),
+    // Marks a run whose inputs came from the store, so the script stops before it removes push files that were simply never
+    // stored. A workflow never passes it.
+    ...(options.storeBacked === true ? ['--store-backed'] : []),
+    ...(options.disablePush === true ? ['--disable-push'] : []),
+  ])
+}
+
+/**
+ * The local deploy as `runLocalDeploy` runs it: the inputs `deploy:gateway` declares, from the store, and the two image
+ * digests the caller passed by flag (the store never holds them). `disablePush` is a deliberate rollback of operator push and
+ * needs the four push inputs empty.
+ */
+export function getGatewayLocalDeployPlan(
+  options: {forceRecreate: boolean; disablePush?: boolean},
+  extra: Record<string, string> = {},
+  appDir = 'apps/gateway',
+): LocalDeployPlan {
+  const {argv, cwd} = getGatewayLocalDeployCommand({...options, storeBacked: true}, appDir)
+  return {
+    app: 'gateway',
+    inputs: 'deploy:gateway',
+    command: 'gateway deploy',
+    argv,
+    cwd,
+    buildEnv: (source, buildOptions) => {
+      if (options.disablePush === true && PUSH_VAPID_INPUTS.some(name => (source[name] ?? '') !== '')) {
+        throw new Error(
+          '--disable-push confirms a deliberate rollback, but the store still holds at least one operator push VAPID input. A rollback has none: unset all four first, or leave --disable-push off to deploy with them. Nothing was changed.',
+        )
+      }
+      return getGatewayDeployEnv(source, buildOptions)
+    },
+    extra,
+  }
 }
 
 export function validateGatewayRemotePreconditions(): void {
@@ -126,6 +168,33 @@ export function registerGatewayDeploy(cli: CliInstance): void {
       '--force-recreate',
       z.boolean().default(false).describe('Force recreate containers. Forwarded only in local mode.'),
     )
+    .option(
+      '--disable-push',
+      z
+        .boolean()
+        .default(false)
+        .describe(
+          'Confirm a deliberate rollback of operator push: the four VAPID inputs are empty, and the deploy removes the host push files instead of stopping over them. Local mode only; refused if any VAPID input is set.',
+        ),
+    )
+    .option(
+      '--gateway-image-digest <digest>',
+      z
+        .string()
+        .optional()
+        .describe(
+          'GATEWAY_IMAGE_DIGEST for this local run (sha256:<64 hex>). A workflow builds the image, so the store does not hold it. Local mode only.',
+        ),
+    )
+    .option(
+      '--workspace-image-digest <digest>',
+      z
+        .string()
+        .optional()
+        .describe(
+          'WORKSPACE_IMAGE_DIGEST for this local run (sha256:<64 hex>). A workflow builds the image, so the store does not hold it. Local mode only.',
+        ),
+    )
     .example('# Trigger remote GitHub Actions deploy (default mode)')
     .example('infra gateway deploy')
     .example('# Validate local deploy preconditions and planned command')
@@ -133,35 +202,35 @@ export function registerGatewayDeploy(cli: CliInstance): void {
     .example('# Run local deploy over a store certificate (infra login first; one Touch ID)')
     .example('infra gateway deploy --local')
     .action(async options => {
+      assertLocalOnlyFlags(options.local, [
+        {flag: '--gateway-image-digest', given: options.gatewayImageDigest !== undefined},
+        {flag: '--workspace-image-digest', given: options.workspaceImageDigest !== undefined},
+        {flag: '--disable-push', given: options.disablePush},
+      ])
       if (options.local) {
-        const {argv: command, cwd} = getGatewayLocalDeployCommand({forceRecreate: options.forceRecreate})
+        const {argv: command, cwd} = getGatewayLocalDeployCommand({
+          forceRecreate: options.forceRecreate,
+          storeBacked: true,
+          disablePush: options.disablePush,
+        })
 
         if (options.dryRun) {
           console.log('Dry run: local gateway deploy')
           console.log(`- command: ${command.join(' ')}`)
           console.log(`- cwd: ${cwd}`)
+          console.log('- inputs: read from the store at run time (deploy:gateway); a dry run opens no session')
           return
         }
 
-        const certificate = localDeployUsesCertificate('gateway')
-        const env = getGatewayDeployEnv({certificate})
+        // The two image digests exist only in the workflow that builds the images, so the store never holds them: a local
+        // run takes them from these flags and from nowhere else.
+        const extra: Record<string, string> = {}
+        if (options.gatewayImageDigest !== undefined) extra.GATEWAY_IMAGE_DIGEST = options.gatewayImageDigest
+        if (options.workspaceImageDigest !== undefined) extra.WORKSPACE_IMAGE_DIGEST = options.workspaceImageDigest
 
-        const identity = await openLocalDeployIdentity({app: 'gateway', command: 'gateway deploy'})
-        try {
-          const child = Bun.spawn(command, {
-            cwd,
-            env: identity.apply(env),
-            stdout: 'inherit',
-            stderr: 'inherit',
-          })
-
-          const exitCode = await child.exited
-          if (exitCode !== 0) {
-            throw new Error(`Local deploy failed with exit code ${exitCode}`)
-          }
-        } finally {
-          identity.cleanup()
-        }
+        await runLocalDeploy(
+          getGatewayLocalDeployPlan({forceRecreate: options.forceRecreate, disablePush: options.disablePush}, extra),
+        )
 
         return
       }

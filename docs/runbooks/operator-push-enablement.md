@@ -32,7 +32,7 @@ The gateway deploy classifies the four `GATEWAY_OPERATOR_PUSH_VAPID_*` inputs be
 - **All four absent** → disabled (the deploy also removes stale host secret files).
 - **Anything partial** → the deploy throws `Operator push VAPID inputs must be set together (all-or-none)` and stops.
 
-The dashboard side is **not** a quartet and does **not** fail closed: `DASHBOARD_OPERATOR_PUSH_ENABLED` only enables when it is the exact lowercase string `true`. `True`, `TRUE`, `1`, `yes`, whitespace-padded variants, and absence all silently disable — the dashboard deploy does not error on any of these. This asymmetry is the most likely way to end up half-enabled: gateway quartet valid, dashboard flag typo'd, and nothing tells you.
+The dashboard side is **not** a quartet and does **not** fail closed: `DASHBOARD_OPERATOR_PUSH_ENABLED` only enables when it is the exact lowercase string `true`. A set value that is not exactly `true` or `false` (`True`, `TRUE`, `1`, `yes`, whitespace-padded variants) is now refused: the dashboard deploy stops before any remote action and names the input. Absence, or an empty repository variable, still disables silently under Actions. A local dashboard deploy takes the flag from the store, where it is required (`infra vault inputs set DASHBOARD_OPERATOR_PUSH_ENABLED`, `true` or `false`), so a local deploy never leaves it unset by accident.
 
 ---
 
@@ -207,7 +207,9 @@ Requirements: HTTPS (satisfied), a registered service worker (already shipped �
 
 ## Rollback
 
-**Gateway:** unset all four `GATEWAY_OPERATOR_PUSH_VAPID_*` values (three variables, one secret) from the `gateway` GitHub Environment and redeploy. `getPushState` returns `disabled`, and the deploy removes the stale host secret files.
+**Gateway:** unset all four `GATEWAY_OPERATOR_PUSH_VAPID_*` values (three variables, one secret) from the `gateway` GitHub Environment and redeploy. `getPushState` returns `disabled`, and the deploy removes the stale host secret files. The workflow is never stopped by the files it is about to remove.
+
+**Gateway, from the operator's machine (store-backed):** a local deploy takes its inputs from the store, so the four push values must be gone from the store too (leave them out of `gateway/deploy`; `vault inputs status` shows which are set). Then run `infra gateway deploy --local --disable-push`. Without `--disable-push`, a local deploy whose four push inputs are empty stops, before it changes anything, if the host still has the push files: an input that was simply never stored must not switch push off by accident. `--disable-push` is the deliberate rollback: it skips that stop and the cleanup removes the four files. It is refused without `--local`, and refused (naming the flag, before the script starts) if the store still holds any of the four values.
 
 **Dashboard:** set `DASHBOARD_OPERATOR_PUSH_ENABLED` to anything other than the exact string `true` (or remove it) and redeploy the dashboard.
 

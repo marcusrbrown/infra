@@ -1,12 +1,23 @@
 import type {goke} from 'goke'
 
 import type {CertHostFlags} from '../../lib/cert-hosts'
+import type {openLocalDeployIdentity} from '../../lib/local-deploy-identity'
 import {existsSync} from 'node:fs'
 import {join} from 'node:path'
 import {z} from 'zod'
 import {getScriptLocalDeployArgv} from '../../lib/local-deploy'
-import {localDeployUsesCertificate, openLocalDeployIdentity} from '../../lib/local-deploy-identity'
+import {runLocalDeploy} from '../../lib/local-deploy-run'
+import {assertLocalOnlyFlags} from '../../lib/local-only-flags'
 import {findRepoRoot} from '../../lib/repo-root'
+import {loadInputManifest} from '../../lib/vault/input-manifest'
+import {
+  KIT_GUIDANCE,
+  kitNames,
+  readOfflineKit,
+  type KitDeps,
+  type KitName,
+  type KitOptions,
+} from '../../lib/vault/offline-kit'
 
 declare const process: {
   env: Record<string, string | undefined>
@@ -46,11 +57,28 @@ export interface DeployDeps {
   identityFlags?: CertHostFlags | undefined
   /** Opens the run's SSH identity. Default: `openLocalDeployIdentity`. Tests only. */
   openIdentity?: typeof openLocalDeployIdentity | undefined
+  /** The offline kit's seams (the hidden prompt and the kit file reader). Tests only. */
+  kit?: KitDeps | undefined
 }
 
 export interface DeployOptions {
   local: boolean
   dryRun: boolean
+  /** The recovery deploy's inputs: a 0600 kit file or hidden prompts, one of them. Never the store, never `.env`. */
+  kitFile?: string | undefined
+  kitPrompt?: boolean | undefined
+}
+
+/**
+ * What the recovery deploy takes from the offline kit: the manifest's names for `deploy:vault`, and the store's name.
+ * `DIGITALOCEAN_ACCESS_TOKEN` is accepted so one kit file serves provisioning and this deploy, and is never forwarded:
+ * `getLocalDeployEnv` passes only `VAULT_LOCAL_DEPLOY_ENV`, which has no cloud token.
+ */
+export function vaultDeployKitNames(): KitName[] {
+  return kitNames(loadInputManifest(), 'deploy:vault', [
+    {name: 'VAULT_HOST', required: false},
+    {name: 'DIGITALOCEAN_ACCESS_TOKEN', required: false},
+  ])
 }
 
 export function defaultDeployDeps(): DeployDeps {
@@ -77,7 +105,8 @@ export function resolveLocalDeployScriptPath(repoRoot: string): string {
 
 /** `bun --env-file=/dev/null <script>`: a `.env` in the working directory never reaches the script (see lib/local-deploy). */
 export function getLocalDeployCommand(deployScriptPath: string): string[] {
-  return getScriptLocalDeployArgv(deployScriptPath)
+  // The recovery deploy runs on the offline kit's identity, never a certificate: the script is told so.
+  return getScriptLocalDeployArgv(deployScriptPath, ['--offline-kit'])
 }
 
 /**
@@ -128,34 +157,63 @@ export function validateRemotePreconditions(which: DeployDeps['which']): void {
 
 /** Remote (default): dispatch the workflow. Local: run the deploy script with the operator's own SSH context. */
 export async function vaultDeployAction(options: DeployOptions, deps: DeployDeps): Promise<void> {
+  assertLocalOnlyFlags(options.local, [
+    {flag: '--kit-file', given: options.kitFile !== undefined},
+    {flag: '--kit-prompt', given: options.kitPrompt === true},
+  ])
   if (options.local) {
     const deployScriptPath = resolveLocalDeployScriptPath(deps.repoRoot())
     if (!deps.exists(deployScriptPath)) {
       throw new Error(`Local deploy script not found at expected path: ${deployScriptPath}`)
     }
 
-    const certificate = localDeployUsesCertificate('vault', deps.identityFlags)
-    const env = getLocalDeployEnv(deps.env, {certificate})
     const command = getLocalDeployCommand(deployScriptPath)
+    const kit: KitOptions = {file: options.kitFile, prompt: options.kitPrompt === true, rest: []}
 
     if (options.dryRun) {
       deps.log('Dry run: local vault deploy')
       deps.log(`- deploy script: ${deployScriptPath}`)
       deps.log(`- command: ${command.join(' ')}`)
-      // Names only: a value is never printed.
-      deps.log(`- inputs set: ${VAULT_LOCAL_DEPLOY_ENV.filter(name => name in env).join(', ')}`)
+      // Names only: a value is never printed. The vault's inputs come from the offline kit and never from the store.
+      deps.log(
+        `- inputs: from the offline kit (${vaultDeployKitNames()
+          .map(entry => entry.name)
+          .join(', ')})`,
+      )
+      if (kit.file === undefined && !kit.prompt) deps.log(`- ${KIT_GUIDANCE}`)
       return
     }
 
-    const identity = await (deps.openIdentity ?? openLocalDeployIdentity)({app: 'vault', command: 'vault deploy'})
-    try {
-      const exitCode = await deps.spawn(command, {env: identity.apply(env)}).exited
-      if (exitCode !== 0) {
-        throw new Error(`Local deploy failed with exit code ${exitCode}`)
-      }
-    } finally {
-      identity.cleanup()
-    }
+    // The vault's own deploy takes the offline kit and nothing else: the store may be what is being rebuilt, so there is no
+    // session, no store request and no fallback to the environment.
+    const read = await readOfflineKit(vaultDeployKitNames(), kit, {...deps.kit, env: deps.env})
+    if (!read.ok) throw new Error(read.message)
+
+    await runLocalDeploy(
+      {
+        app: 'vault',
+        inputs: 'deploy:vault',
+        command: 'vault deploy',
+        argv: command,
+        buildEnv: getLocalDeployEnv,
+        offlineIdentity: true,
+      },
+      {
+        env: deps.env,
+        flags: deps.identityFlags,
+        openIdentity: deps.openIdentity,
+        resolveSource: async () => ({
+          ...Object.fromEntries(
+            (['PATH', 'HOME', 'SSH_AUTH_SOCK'] as const).flatMap(name => {
+              const value = deps.env[name]
+              return value === undefined || value === '' ? [] : [[name, value]]
+            }),
+          ),
+          ...read.values,
+        }),
+        spawn: (argv, spawnOptions) => deps.spawn(argv, {env: spawnOptions.env}),
+      },
+    )
 
     return
   }
@@ -200,17 +258,34 @@ export function registerVaultDeploy(cli: ReturnType<typeof goke>): void {
           'Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow.',
         ),
     )
+    .option(
+      '--kit-file <path>',
+      z
+        .string()
+        .optional()
+        .describe(
+          "Local mode: the offline kit's inputs from a file only you can read (0600, one NAME=value per line). The vault's own deploy never takes the store or .env.",
+        ),
+    )
+    .option(
+      '--kit-prompt',
+      z
+        .boolean()
+        .default(false)
+        .describe("Local mode: the offline kit's inputs, each at a hidden prompt, instead of a file."),
+    )
     .example('# Trigger remote GitHub Actions deploy (default mode)')
     .example('infra vault deploy')
     .example('# Validate local deploy preconditions and planned command')
     .example('infra vault deploy --local --dry-run')
-    .example(
-      '# Run local deploy over a store certificate (infra login first; one Touch ID), deploy inputs in the environment',
-    )
-    .example('infra vault deploy --local')
+    .example('# Recovery deploy, inputs from the offline kit (never the store, never .env)')
+    .example('infra vault deploy --local --kit-file ~/offline-kit/vault.env')
     .action(async options => {
       try {
-        await vaultDeployAction({local: options.local, dryRun: options.dryRun}, defaultDeployDeps())
+        await vaultDeployAction(
+          {local: options.local, dryRun: options.dryRun, kitFile: options.kitFile, kitPrompt: options.kitPrompt},
+          defaultDeployDeps(),
+        )
       } catch (error) {
         console.error(error instanceof Error ? error.message : String(error))
         process.exitCode = 1

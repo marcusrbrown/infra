@@ -133,6 +133,11 @@ export interface StorageOptions {
 
 export interface StorageTeardownOptions extends StorageOptions {
   purgeState?: boolean
+  /**
+   * Remove only the manifest profile's IAM identity and that profile's own GitHub values; leave the
+   * shared variables, lock objects and session objects. The migration path between profiles.
+   */
+  identityOnly?: boolean
   plan?: boolean
 }
 
@@ -156,6 +161,7 @@ export interface StorageSetupDeps {
 
 export interface ProvisionerTeardownOptions {
   purgeState?: boolean
+  identityOnly?: boolean
   plan?: boolean
   /** Verified manifest; lets the hermetic spawn derive the repository identity. */
   manifest?: AnyStorageManifest
@@ -511,9 +517,14 @@ export function buildProvisionerChildEnv(
  *
  * @internal
  */
-export function buildProvisionerSpawnArgs(options: {purgeState?: boolean; plan?: boolean}): string[] {
+export function buildProvisionerSpawnArgs(options: {
+  purgeState?: boolean
+  identityOnly?: boolean
+  plan?: boolean
+}): string[] {
   const args = ['bun', '--env-file=/dev/null', 'run', PROVISIONER_ENTRY, '--teardown', '--manifest', '-']
   if (options.purgeState) args.push('--purge-state')
+  if (options.identityOnly) args.push('--identity-only')
   if (options.plan) args.push('--plan')
   return args
 }
@@ -1251,6 +1262,40 @@ export async function unwireStorageSecrets(repo: string, deps: UnwireDeps = {}):
   await unwireGhNames(repo, 'secret', Object.values(STORAGE_SECRET_NAMES), deps)
 }
 
+/** Values only one profile owns; the other profile's teardown must not remove them. */
+const PROFILE_OWN_VARIABLES = {
+  'fro-bot-storage': [STORAGE_VARIABLE_NAMES.roleToAssume],
+  'single-workflow': [],
+} as const
+const PROFILE_OWN_SECRETS = {
+  'fro-bot-storage': [],
+  'single-workflow': Object.values(STORAGE_SECRET_NAMES),
+} as const
+
+/**
+ * A full teardown removes the four shared variables and the lock objects, which the other profile
+ * would still depend on. Refuse, before any write, while that profile's own values exist.
+ */
+async function assertOtherProfileAbsent(repo: string, profile: StorageProfile, gh: typeof runGh): Promise<void> {
+  const other: StorageProfile = profile === 'single-workflow' ? 'fro-bot-storage' : 'single-workflow'
+  const found: string[] = []
+  const variables = PROFILE_OWN_VARIABLES[other]
+  const secrets = PROFILE_OWN_SECRETS[other]
+  if (variables.length > 0) {
+    const existing = parseGhNames(await gh(['variable', 'list', '--repo', repo, '--json', 'name']), repo, 'variable')
+    found.push(...variables.filter(name => existing.includes(name)))
+  }
+  if (secrets.length > 0) {
+    const existing = parseGhNames(await gh(['secret', 'list', '--repo', repo, '--json', 'name']), repo, 'secret')
+    found.push(...secrets.filter(name => existing.includes(name)))
+  }
+  if (found.length > 0) {
+    throw new Error(
+      `Refusing a full ${profile} teardown: ${repo} still has the ${other} profile's own values (${found.join(', ')}), and a full teardown would remove the shared variables and lock objects that profile depends on. Nothing was changed. To retire only the ${profile} identity, re-run with --identity-only; it leaves the shared variables, locks and sessions in place.`,
+    )
+  }
+}
+
 export async function runStorageTeardown(
   repo: string,
   options: StorageTeardownOptions = {},
@@ -1258,29 +1303,39 @@ export async function runStorageTeardown(
 ): Promise<void> {
   assertRepoFormat(repo)
   assertNoStaticCredentials(options)
+  if (options.identityOnly && options.purgeState) {
+    throw new Error('--identity-only cannot be combined with --purge-state: identity-only leaves all state untouched.')
+  }
 
   const loadManifest = deps.readManifest ?? readManifest
   const rawManifest = await loadManifest(options.manifest ?? '-')
   const manifest = parseManifest(rawManifest)
   assertProfile(options.profile, manifest)
-  await verifyRepoIdentity(repo, manifest, deps.runGh ?? runGh)
+  const gh = deps.runGh ?? runGh
+  await verifyRepoIdentity(repo, manifest, gh)
 
   const runProvisioner = deps.runProvisioner ?? runProvisionerCommand
   const report = deps.log ?? (message => log.info(message))
-  if (manifest.profile !== 'single-workflow') {
-    if (options.plan) {
-      await unwireStorageVariables(repo, {runGh: deps.runGh, log: report, plan: true})
-    } else {
-      await unwireStorageVariables(repo, {runGh: deps.runGh})
-    }
-    await runProvisioner(rawManifest, {purgeState: options.purgeState, plan: options.plan ?? false})
+  const profile: StorageProfile = manifest.profile === 'single-workflow' ? 'single-workflow' : 'fro-bot-storage'
+  const identityOnly = options.identityOnly ?? false
+  if (!identityOnly) await assertOtherProfileAbsent(repo, profile, gh)
+
+  if (profile === 'fro-bot-storage') {
+    // Full: every variable this command owns. Identity-only: just the role variable.
+    const names = identityOnly ? PROFILE_OWN_VARIABLES['fro-bot-storage'] : undefined
+    await unwireStorageVariables(repo, {
+      runGh: deps.runGh,
+      ...(options.plan ? {log: report, plan: true} : {}),
+      ...(names ? {names} : {}),
+    })
+    await runProvisioner(rawManifest, {purgeState: options.purgeState, identityOnly, plan: options.plan ?? false})
     return
   }
 
   const removed: string[] = []
   try {
     const unwire = {runGh: deps.runGh, log: report, plan: options.plan, removed}
-    await unwireStorageVariables(repo, {...unwire, names: SINGLE_WORKFLOW_VARIABLE_NAMES})
+    if (!identityOnly) await unwireStorageVariables(repo, {...unwire, names: SINGLE_WORKFLOW_VARIABLE_NAMES})
     await unwireStorageSecrets(repo, unwire)
   } catch (error) {
     throw new Error(
@@ -1288,11 +1343,16 @@ export async function runStorageTeardown(
     )
   }
   try {
-    await runProvisioner(rawManifest, {purgeState: options.purgeState, plan: options.plan ?? false, manifest})
+    await runProvisioner(rawManifest, {
+      purgeState: options.purgeState,
+      identityOnly,
+      plan: options.plan ?? false,
+      manifest: manifest as SingleWorkflowStorageManifest,
+    })
   } catch (error) {
     if (options.plan) throw error
     throw new Error(
-      `GitHub variables and secrets were removed. AWS teardown failed or is incomplete: ${extractErrorMessage(error)} Re-run the teardown to finish the AWS side; it is idempotent.`,
+      `GitHub ${identityOnly ? 'secrets were' : 'variables and secrets were'} removed. AWS teardown failed or is incomplete: ${extractErrorMessage(error)} Re-run the teardown to finish the AWS side; it is idempotent.`,
     )
   }
 }
@@ -1378,7 +1438,7 @@ export function registerAgentStorageCommand(cli: ReturnType<typeof goke>): void 
   cli
     .command(
       'agent storage teardown',
-      'Unwire S3 variables (and secrets) and remove the repo-scoped storage resources.',
+      "Unwire S3 variables (and secrets) and remove the repo-scoped storage resources. Use --identity-only to retire just the manifest profile's IAM identity and its own GitHub values (the migration path between profiles).",
     )
     .option('--repo [repo]', z.string().describe('Target GitHub repository in owner/repo format.'))
     .option(
@@ -1396,8 +1456,18 @@ export function registerAgentStorageCommand(cli: ReturnType<typeof goke>): void 
       '--purge-state',
       z.boolean().optional().describe('Delete versioned session-prefix objects instead of retaining them.'),
     )
+    .option(
+      '--identity-only',
+      z
+        .boolean()
+        .optional()
+        .describe(
+          "Remove only the manifest profile's IAM identity and its own GitHub values; keep the shared variables, locks and sessions. Incompatible with --purge-state.",
+        ),
+    )
     .option('--plan', z.boolean().optional().describe('Read back and report teardown actions without mutating.'))
     .example('infra agent storage teardown --repo owner/repo --manifest handoff.json')
+    .example('infra agent storage teardown --repo owner/repo --manifest handoff.json --identity-only')
     .example('infra agent storage teardown --repo owner/repo --purge-state --manifest handoff.json')
     .action(async options => {
       if (!options.repo) {
@@ -1407,6 +1477,7 @@ export function registerAgentStorageCommand(cli: ReturnType<typeof goke>): void 
         manifest: options.manifest ?? '-',
         profile: options.profile,
         purgeState: options.purgeState,
+        identityOnly: options.identityOnly,
         plan: options.plan,
       })
       log.success(`S3 storage teardown completed for ${options.repo}.`)

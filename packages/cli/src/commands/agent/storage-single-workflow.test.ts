@@ -740,7 +740,10 @@ function teardownDeps(existing: {variables: string[]; secrets: string[]}, overri
 describe('single-workflow teardown', () => {
   it('unwires the four variables and two secrets, then runs the provisioner teardown', async () => {
     const {calls, deps, runProvisioner} = teardownDeps({
-      variables: [...Object.values(STORAGE_VARIABLE_NAMES), 'UNRELATED'],
+      variables: [
+        ...Object.values(STORAGE_VARIABLE_NAMES).filter(name => name !== STORAGE_VARIABLE_NAMES.roleToAssume),
+        'UNRELATED',
+      ],
       secrets: ['FRO_BOT_S3_ACCESS_KEY_ID', 'FRO_BOT_S3_SECRET_ACCESS_KEY', 'OTHER_SECRET'],
     })
     await runStorageTeardown('owner/repo', {profile: 'single-workflow'}, deps)
@@ -757,6 +760,68 @@ describe('single-workflow teardown', () => {
       ].toSorted(),
     )
     expect(runProvisioner).toHaveBeenCalledTimes(1)
+  })
+
+  it('identity-only removes only the two key secrets and the IAM identity, keeping the shared variables', async () => {
+    const {calls, deps, runProvisioner} = teardownDeps({
+      variables: [...Object.values(STORAGE_VARIABLE_NAMES), 'UNRELATED'],
+      secrets: ['FRO_BOT_S3_ACCESS_KEY_ID', 'FRO_BOT_S3_SECRET_ACCESS_KEY'],
+    })
+    await runStorageTeardown('owner/repo', {identityOnly: true}, deps)
+    const deletes = calls.filter(args => args[1] === 'delete').map(args => `${args[0]}:${args[2]}`)
+    expect(deletes.toSorted()).toEqual(['secret:FRO_BOT_S3_ACCESS_KEY_ID', 'secret:FRO_BOT_S3_SECRET_ACCESS_KEY'])
+    expect(runProvisioner.mock.calls[0]?.[1]).toMatchObject({identityOnly: true, plan: false})
+    expect(runProvisioner.mock.calls[0]?.[1].purgeState).toBeFalsy()
+  })
+
+  it('identity-only is allowed while the OIDC role variable exists (the migration path)', async () => {
+    const {calls, deps, runProvisioner} = teardownDeps({
+      variables: [...Object.values(STORAGE_VARIABLE_NAMES)],
+      secrets: ['FRO_BOT_S3_ACCESS_KEY_ID', 'FRO_BOT_S3_SECRET_ACCESS_KEY'],
+    })
+    await runStorageTeardown('owner/repo', {identityOnly: true}, deps)
+    expect(calls.some(args => args[0] === 'variable' && args[1] === 'delete')).toBe(false)
+    expect(runProvisioner).toHaveBeenCalledTimes(1)
+  })
+
+  it('identity-only --plan lists exactly the two secrets and passes plan and identity-only on', async () => {
+    const {calls, deps, runProvisioner} = teardownDeps({
+      variables: [...Object.values(STORAGE_VARIABLE_NAMES)],
+      secrets: ['FRO_BOT_S3_ACCESS_KEY_ID', 'FRO_BOT_S3_SECRET_ACCESS_KEY'],
+    })
+    await runStorageTeardown('owner/repo', {identityOnly: true, plan: true}, deps)
+    const text = fixture.logs.join('\n')
+    expect(text).toContain('Would delete GitHub secret FRO_BOT_S3_ACCESS_KEY_ID')
+    expect(text).toContain('Would delete GitHub secret FRO_BOT_S3_SECRET_ACCESS_KEY')
+    expect(text).not.toContain('GitHub variable')
+    expect(calls.some(args => args[1] === 'delete')).toBe(false)
+    expect(runProvisioner.mock.calls[0]?.[1]).toMatchObject({identityOnly: true, plan: true})
+  })
+
+  it('full teardown refuses, before any write, while FRO_BOT_S3_ROLE_TO_ASSUME exists', async () => {
+    const {calls, deps, runProvisioner} = teardownDeps({
+      variables: [...Object.values(STORAGE_VARIABLE_NAMES)],
+      secrets: ['FRO_BOT_S3_ACCESS_KEY_ID', 'FRO_BOT_S3_SECRET_ACCESS_KEY'],
+    })
+    await expect(runStorageTeardown('owner/repo', {}, deps)).rejects.toThrow(
+      /FRO_BOT_S3_ROLE_TO_ASSUME.*--identity-only|--identity-only.*FRO_BOT_S3_ROLE_TO_ASSUME/s,
+    )
+    expect(calls.some(args => args[1] === 'delete')).toBe(false)
+    expect(runProvisioner).not.toHaveBeenCalled()
+    await expect(runStorageTeardown('owner/repo', {plan: true}, deps)).rejects.toThrow(/FRO_BOT_S3_ROLE_TO_ASSUME/)
+  })
+
+  it('rejects --identity-only with --purge-state before reading anything', async () => {
+    const {deps} = teardownDeps({variables: [], secrets: []})
+    await expect(runStorageTeardown('owner/repo', {identityOnly: true, purgeState: true}, deps)).rejects.toThrow(
+      /identity-only.*purge-state|purge-state.*identity-only/i,
+    )
+    expect(deps.readManifest).not.toHaveBeenCalled()
+  })
+
+  it('passes --identity-only to the hermetic provisioner spawn', () => {
+    expect(buildProvisionerSpawnArgs({identityOnly: true})).toContain('--identity-only')
+    expect(buildProvisionerSpawnArgs({})).not.toContain('--identity-only')
   })
 
   it('plan mutates nothing and passes plan to the provisioner', async () => {

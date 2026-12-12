@@ -37,11 +37,12 @@ Commands:
     --plan                                       Verify and report storage writes without mutating GitHub.
     --dry-run                                    Alias for --plan.
 
-  agent storage teardown                         Unwire S3 variables (and secrets) and remove the repo-scoped storage resources.
+  agent storage teardown                         Unwire S3 variables (and secrets) and remove the repo-scoped storage resources. Use --identity-only to retire just the manifest profile's IAM identity and its own GitHub values (the migration path between profiles).
     --repo [repo]                                Target GitHub repository in owner/repo format.
     --manifest [manifest]                        Handoff manifest path, or - to read JSON from stdin. (default: -)
     --profile [profile]                          Assert the manifest profile; by default it is read from the manifest.
     --purge-state                                Delete versioned session-prefix objects instead of retaining them.
+    --identity-only                              Remove only the manifest profile's IAM identity and its own GitHub values; keep the shared variables, locks and sessions. Incompatible with --purge-state.
     --plan                                       Read back and report teardown actions without mutating.
 
   agent plugin systematic                        Publish a Systematic routing profile from your user config as each named repository's FRO_BOT_SYSTEMATIC_CONFIG variable. Requires --repo and --profile. Validates every payload before the first write, reports whether each fro-bot/agent step passes the variable, and checks the profile against the Systematic version each step's pinned agent loads (a plan warns; an apply fails the repository before its write). Run one at a time.

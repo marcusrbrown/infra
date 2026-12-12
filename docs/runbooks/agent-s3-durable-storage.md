@@ -92,7 +92,7 @@ bunx @marcusrbrown/infra agent storage \
   --key-file ~/.config/infra/agent-storage/fro-bot-agent-storage-OWNER-REPO.key.json
 ```
 
-`--write-workflow DIR` only edits and re-verifies local files, prints what to commit, and exits; it reads no manifest and writes nothing to GitHub or AWS. The wiring run fetches the workflow (and any local composite) from the repository's default branch through `gh api` and refuses, writing no variable or secret, when it lacks the shape below. A local checkout that already has the shape does not help: only what is on the default branch counts. Both modes resolve the pinned `fro-bot/agent` commit to its release tags and require a `vX.Y.Z` tag at or above `v0.164.1` (the revision whose sandbox isolation was audited). Then the wiring run writes the four variables, sets the two secrets over stdin, and deletes the key file. If the key file cannot be deleted the command exits nonzero saying both secrets are set and the file must be deleted by hand; do not re-run it. Use `--workflow PATH` when the Fro Bot workflow is not `.github/workflows/fro-bot.yaml`.
+`--write-workflow DIR` only edits and re-verifies local files, prints what to commit, and exits; it refuses to read or write through any symlink (file or directory) or any path that resolves outside the checkout, validating every target before the first write; it reads no manifest and writes nothing to GitHub or AWS. The wiring run fetches the workflow (and any local composite) from the repository's default branch through `gh api` and refuses, writing no variable or secret, when it lacks the shape below. A local checkout that already has the shape does not help: only what is on the default branch counts. A local composite runs from the job workspace, so for a credential-bearing local composite the verifier also requires an `actions/checkout` step before it in the same job, and that every such checkout fetches this repository (no `repository:` other than the target repo or `${{ github.repository }}`) into the default path (no `path:`); there is no `ref` restriction. Before any variable or secret is written, the wiring run proves the key file with `aws sts get-caller-identity` (the key supplied in the child environment only, never argv) and requires the returned `Arn` to equal the manifest's `user_arn`. Both modes resolve the pinned `fro-bot/agent` commit to its release tags and require a `vX.Y.Z` tag at or above `v0.164.1` (the revision whose sandbox isolation was audited). Then the wiring run writes the four variables, sets the two secrets over stdin, and deletes the key file. If the key file cannot be deleted the command exits nonzero saying both secrets are set and the file must be deleted by hand; do not re-run it. Use `--workflow PATH` when the Fro Bot workflow is not `.github/workflows/fro-bot.yaml`.
 
 The required workflow shape (the verifier reports each deviation):
 
@@ -173,6 +173,32 @@ bunx @marcusrbrown/infra agent storage teardown --repo OWNER/REPO --manifest han
 ```
 
 Teardown reads the profile from the manifest. It removes the four variables and two secrets, then (through a provisioner child run with `--env-file=/dev/null` and an allowlisted environment) deletes the user's access keys, both locks, the inline policy and the user. Session objects are retained unless you add `--purge-state`; the shared bucket is preserved. If GitHub is unwired but AWS teardown fails, or a requested purge or a lock deletion could not finish, the provisioner completes the scoped IAM cleanup and exits nonzero naming what remains, and the CLI reports the teardown incomplete (nonzero); re-run, the operation is idempotent. `--plan` lists each GitHub variable and secret it would delete. Remove the `agent` workflow edits from the repository separately.
+
+A full teardown refuses, before any write, while the **other** profile's own values are on the repository: an OIDC teardown while `FRO_BOT_S3_ACCESS_KEY_ID` or `FRO_BOT_S3_SECRET_ACCESS_KEY` exist, or a single-workflow teardown while `FRO_BOT_S3_ROLE_TO_ASSUME` exists. It names them and points at `--identity-only`.
+
+### Migrating between profiles (`--identity-only`)
+
+`agent storage teardown --identity-only` removes only the manifest profile's IAM identity and that profile's own GitHub values, and leaves the four shared `FRO_BOT_S3_*` variables, both lock objects and every session object in place. The identity and values per profile:
+
+| Profile | IAM identity removed | GitHub values removed |
+| --- | --- | --- |
+| `fro-bot-storage` | the role and its inline policy | variable `FRO_BOT_S3_ROLE_TO_ASSUME` |
+| `single-workflow` | access keys, inline policy, user | secrets `FRO_BOT_S3_ACCESS_KEY_ID`, `FRO_BOT_S3_SECRET_ACCESS_KEY` |
+
+`--purge-state` with `--identity-only` is an error. `--plan` shows exactly what each mode would remove.
+
+Moving a repository from `fro-bot-storage` to `single-workflow` keeps its session state (same bucket and key layout):
+
+```bash
+bun run provision:agent                      # single-workflow manifest + key file; the role is untouched
+# land the single-workflow workflow shape on the default branch (see Wire), then wire:
+bunx @marcusrbrown/infra agent storage --repo OWNER/REPO --manifest handoff-sw.json --key-file <key file>
+# once a run has succeeded on the new profile, retire the OIDC identity:
+bunx @marcusrbrown/infra agent storage teardown --repo OWNER/REPO --manifest handoff-oidc.json --identity-only --plan
+bunx @marcusrbrown/infra agent storage teardown --repo OWNER/REPO --manifest handoff-oidc.json --identity-only
+```
+
+The reverse direction is the same with the manifests swapped: wire `--profile fro-bot-storage`, then `teardown --identity-only` with the single-workflow manifest, which deletes the user's keys, policy and user and the two secrets. Both profiles can coexist while the migration is in flight; only a full teardown is refused while they do.
 
 ---
 

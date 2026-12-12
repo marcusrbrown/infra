@@ -2258,6 +2258,31 @@ async function remoteGitExists(
 }
 
 /**
+ * The probe's shell script: read-only (no redirect, no write, no `rm`), one line, ending in the marker the tests look for.
+ * It prints exactly one of three answers:
+ * - `PUSH_PRESENT`: one of the four files exists, or is a symlink (a dangling one included: `test -e` follows it and calls
+ *   it absent, and the deploy's `rm -f` would remove it all the same);
+ * - `PUSH_ABSENT`: none is there, and the lookup could really tell: the nearest path that exists above the secrets
+ *   directory is a directory this user can search. A missing tree under a searchable ancestor is plain ENOENT, which is what
+ *   a first install looks like (the deploy creates `/opt/gateway/deploy/secrets` only after the clone, later than this);
+ * - `PUSH_INCONCLUSIVE`, with a non-zero exit: anything else, such as a directory that cannot be searched (a permission
+ *   error reads as "no such file"), a path component that is a file, or a missing tree under a dangling symlink.
+ */
+export function buildPushFilesProbe(secretsDir: string): string {
+  const files = OPERATOR_PUSH_VAPID_SECRET_SPECS.map(spec => `'${secretsDir}/${spec.hostFile}'`).join(' ')
+  return [
+    'present=no',
+    `for p in ${files}; do if [ -e "$p" ] || [ -L "$p" ]; then present=yes; fi; done`,
+    'if [ "$present" = yes ]; then echo PUSH_PRESENT',
+    `else d='${secretsDir}'`,
+    // eslint-disable-next-line no-template-curly-in-string -- a POSIX parameter expansion in the remote script, not a template
+    'while [ ! -e "$d" ] && [ ! -L "$d" ] && [ "$d" != / ]; do d="${d%/*}"; [ -n "$d" ] || d=/; done',
+    'if [ -d "$d" ] && [ -x "$d" ]; then echo PUSH_ABSENT; else echo PUSH_INCONCLUSIVE; exit 1; fi',
+    'fi # PUSH_FILES_PROBE',
+  ].join('; ')
+}
+
+/**
  * Whether the host already holds any of the operator push files, read-only and before anything on the host changes. With
  * the four push inputs empty, the deploy removes those files (`stalePushCleanup`): that is right for a gateway that never
  * had push, and a silent push outage for one that did and whose inputs simply were not supplied (the first deploy that
@@ -2271,26 +2296,23 @@ async function remotePushFilesExist(
   keyPath?: string,
   controlPath?: string,
 ): Promise<boolean> {
-  const tests = OPERATOR_PUSH_VAPID_SECRET_SPECS.map(spec => `test -e '${SECRETS_DIR}/${spec.hostFile}'`).join(' || ')
-  const proc = spawnFn(
-    sshCommand(
-      host,
-      `if ${tests}; then echo PUSH_PRESENT; else echo PUSH_ABSENT; fi # PUSH_FILES_PROBE`,
-      keyPath,
-      controlPath,
-    ),
-    {env: deployEnv, stdout: 'pipe', stderr: 'pipe'},
-  )
+  const proc = spawnFn(sshCommand(host, buildPushFilesProbe(SECRETS_DIR), keyPath, controlPath), {
+    env: deployEnv,
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
   const stdout = (await new Response(proc.stdout).text()).trim()
   const stderr = (await new Response(proc.stderr).text()).trim()
   const exitCode = await proc.exited
 
   if (exitCode === 0 && stdout === 'PUSH_PRESENT') return true
   if (exitCode === 0 && stdout === 'PUSH_ABSENT') return false
+  // Anything else fails closed: `PUSH_INCONCLUSIVE` (a directory that cannot be searched, a path that is a file, a dangling
+  // symlink above the files), an ssh failure, or an answer that is not exactly one of the two.
   throw new Error(
     `Could not determine whether the host holds the operator push files (exit code: ${exitCode}${
-      stderr ? `, stderr: ${stderr}` : ''
-    }). Nothing was changed: treating an inconclusive probe as "no push files" would delete them.`,
+      stdout === 'PUSH_INCONCLUSIVE' ? ', the lookup was inconclusive' : ''
+    }${stderr ? `, stderr: ${stderr}` : ''}). Nothing was changed: treating an inconclusive probe as "no push files" would delete them.`,
   )
 }
 

@@ -791,6 +791,11 @@ describe('main', () => {
         makeSpawnResult({exitCode: 255, stderr: 'ssh: connect to host: Connection refused'}),
         makeSpawnResult({stdout: 'something else'}),
         makeSpawnResult({stdout: ''}),
+        // The probe could not tell (a directory it cannot search, a dangling link above the files): it exits non-zero.
+        makeSpawnResult({stdout: 'PUSH_INCONCLUSIVE', exitCode: 1}),
+        // An exact sentinel with a non-zero exit is still a stop, whichever word it carries.
+        makeSpawnResult({stdout: 'PUSH_ABSENT', exitCode: 1}),
+        makeSpawnResult({stdout: 'PUSH_ABSENT\nPUSH_PRESENT'}),
       ]) {
         const {spawnFn, calls} = makeSpawnMock(cmd =>
           (cmd.at(-1) ?? '').includes('PUSH_FILES_PROBE') ? answer : undefined,
@@ -806,6 +811,21 @@ describe('main', () => {
         ).rejects.toThrow(/push files/i)
         expect(mutations(calls)).toEqual([])
       }
+    })
+
+    test('the probe the deploy sends is the read-only script the probe tests run', async () => {
+      const {main} = await import('./deploy')
+      const {buildPushFilesProbe} = await import('./deploy')
+      const {spawnFn, calls} = makeSpawnMock()
+      await main({
+        env: makeEnv(),
+        args: [],
+        fetch: makeDiscordFetch([{name: 'ping'}]),
+        sleep: async () => {},
+        spawn: spawnFn,
+      })
+      const sent = calls.map(cmd => cmd.at(-1) ?? '').find(cmd => cmd.includes('PUSH_FILES_PROBE')) ?? ''
+      expect(sent).toBe(buildPushFilesProbe('/opt/gateway/deploy/secrets'))
     })
 
     test('with the four inputs set the probe is not needed and the files are kept', async () => {

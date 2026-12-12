@@ -258,7 +258,7 @@ export interface SystematicWiringOptions extends SystematicWiringDeps {
 }
 
 export type FetchOutcome = {kind: 'ok'; content: string} | {kind: 'missing'} | {kind: 'unreachable'; reason: string}
-type FileFetcher = (path: string) => Promise<FetchOutcome>
+export type FileFetcher = (path: string) => Promise<FetchOutcome>
 
 const workflowFileSchema = z.object({
   jobs: z.record(z.string(), z.object({steps: z.array(z.unknown()).nullish()})).nullish(),
@@ -298,7 +298,7 @@ export function classifyGhFetch(result: CommandResult): FetchOutcome {
   return {kind: 'unreachable', reason: result.stderr.trim() || `gh api exited with code ${result.exitCode}`}
 }
 
-function createFileFetcher(
+export function createFileFetcher(
   repo: string,
   ref: string | undefined,
   gh: (args: string[]) => Promise<CommandResult>,
@@ -344,7 +344,7 @@ function isAgentUses(uses: string | undefined): uses is string {
 }
 
 /** A step's `uses:` read as a local action: not local, an in-repo directory, or a local path that cannot be followed. */
-type LocalAction = {kind: 'none'} | {kind: 'dir'; dir: string} | {kind: 'unknown'; reason: string}
+export type LocalAction = {kind: 'none'} | {kind: 'dir'; dir: string} | {kind: 'unknown'; reason: string}
 
 /**
  * Normalizes `parts` the way a filesystem path resolves: drops `.` and empty segments and applies `..`.
@@ -370,7 +370,7 @@ function normalizeRepoPath(parts: readonly string[]): string | undefined {
  * that cannot be resolved (it carries an `@ref`, or climbs out of the repository) is `unknown`,
  * never `none`: it may run the agent.
  */
-function localAction(uses: string | undefined): LocalAction {
+export function localAction(uses: string | undefined): LocalAction {
   if (uses === undefined || !uses.startsWith('./')) return {kind: 'none'}
   if (uses.includes('@')) return {kind: 'unknown', reason: `local action path ${uses} has an @ref`}
 

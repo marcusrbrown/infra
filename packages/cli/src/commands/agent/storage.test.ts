@@ -697,6 +697,7 @@ describe('agent S3 durable storage unwire', () => {
         if (args[0] === 'variable' && args[1] === 'list') {
           return makeGhResult(JSON.stringify([{name: STORAGE_VARIABLE_NAMES.bucket}]))
         }
+        if (args[0] === 'secret' && args[1] === 'list') return makeGhResult('[]')
         if (args[0] === 'variable' && args[1] === 'delete') {
           events.push(`delete:${args[2]}`)
           return makeGhResult('')
@@ -712,5 +713,92 @@ describe('agent S3 durable storage unwire', () => {
     await runStorageTeardown('owner/repo', {manifest: '-', purgeState: true}, deps)
 
     expect(events).toEqual([`delete:${STORAGE_VARIABLE_NAMES.bucket}`, 'provisioner:true:false'])
+  })
+
+  describe('OIDC teardown across profiles', () => {
+    const repoJson = () =>
+      makeGhResult(
+        JSON.stringify({
+          id: Number(manifest.repository_id),
+          name: manifest.repo,
+          owner: {login: manifest.owner, id: Number(manifest.repository_owner_id)},
+        }),
+      )
+
+    function oidcTeardownDeps(existing: {variables: string[]; secrets: string[]}) {
+      const calls: string[][] = []
+      const provisioner: {identityOnly?: boolean; purgeState?: boolean; plan?: boolean}[] = []
+      const logs: string[] = []
+      return {
+        calls,
+        provisioner,
+        logs,
+        deps: {
+          runGh: mock(async (args: string[]) => {
+            calls.push(args)
+            if (args[0] === 'api') return repoJson()
+            if (args[1] === 'list') {
+              const names = args[0] === 'variable' ? existing.variables : existing.secrets
+              return makeGhResult(JSON.stringify(names.map(name => ({name}))))
+            }
+            return makeGhResult('')
+          }),
+          readManifest: mock(async () => JSON.stringify(manifest)),
+          runProvisioner: mock(
+            async (_raw: string, options: {identityOnly?: boolean; purgeState?: boolean; plan?: boolean}) => {
+              provisioner.push(options)
+            },
+          ),
+          log: (message: string) => logs.push(message),
+        },
+      }
+    }
+    const deletes = (calls: string[][]) =>
+      calls.filter(args => args[1] === 'delete').map(args => `${args[0]}:${args[2]}`)
+
+    it('identity-only removes only FRO_BOT_S3_ROLE_TO_ASSUME and the role, keeping the shared variables', async () => {
+      const {calls, deps, provisioner} = oidcTeardownDeps({
+        variables: [...Object.values(STORAGE_VARIABLE_NAMES)],
+        secrets: ['FRO_BOT_S3_ACCESS_KEY_ID', 'FRO_BOT_S3_SECRET_ACCESS_KEY'],
+      })
+      await runStorageTeardown('owner/repo', {manifest: '-', identityOnly: true}, deps)
+      expect(deletes(calls)).toEqual([`variable:${STORAGE_VARIABLE_NAMES.roleToAssume}`])
+      expect(provisioner).toEqual([expect.objectContaining({identityOnly: true})])
+    })
+
+    it('identity-only --plan lists only the profile-owned variable', async () => {
+      const {calls, deps, logs} = oidcTeardownDeps({variables: [...Object.values(STORAGE_VARIABLE_NAMES)], secrets: []})
+      await runStorageTeardown('owner/repo', {manifest: '-', identityOnly: true, plan: true}, deps)
+      expect(logs.join('\n')).toContain(`Would delete GitHub variable ${STORAGE_VARIABLE_NAMES.roleToAssume}`)
+      expect(logs.join('\n')).not.toContain(STORAGE_VARIABLE_NAMES.bucket)
+      expect(deletes(calls)).toEqual([])
+    })
+
+    it('full teardown refuses, before any write, while the single-workflow key secrets exist', async () => {
+      const {calls, deps, provisioner} = oidcTeardownDeps({
+        variables: [...Object.values(STORAGE_VARIABLE_NAMES)],
+        secrets: ['FRO_BOT_S3_ACCESS_KEY_ID', 'FRO_BOT_S3_SECRET_ACCESS_KEY'],
+      })
+      await expect(runStorageTeardown('owner/repo', {manifest: '-'}, deps)).rejects.toThrow(
+        /FRO_BOT_S3_ACCESS_KEY_ID.*FRO_BOT_S3_SECRET_ACCESS_KEY.*--identity-only|--identity-only.*FRO_BOT_S3_ACCESS_KEY_ID/s,
+      )
+      expect(deletes(calls)).toEqual([])
+      expect(provisioner).toEqual([])
+    })
+
+    it('full teardown --plan refuses the same way', async () => {
+      const {deps} = oidcTeardownDeps({variables: [], secrets: ['FRO_BOT_S3_SECRET_ACCESS_KEY']})
+      await expect(runStorageTeardown('owner/repo', {manifest: '-', plan: true}, deps)).rejects.toThrow(
+        /FRO_BOT_S3_SECRET_ACCESS_KEY/,
+      )
+    })
+
+    it('rejects --identity-only with --purge-state before reading anything', async () => {
+      const {deps} = oidcTeardownDeps({variables: [], secrets: []})
+      await expect(
+        runStorageTeardown('owner/repo', {manifest: '-', identityOnly: true, purgeState: true}, deps),
+      ).rejects.toThrow(/identity-only.*purge-state|purge-state.*identity-only/i)
+      expect(deps.readManifest).not.toHaveBeenCalled()
+    })
   })
 })

@@ -1707,6 +1707,67 @@ describe('agent storage teardown', () => {
     expect(s3.calls.some(call => call.name.startsWith('Delete'))).toBe(false)
   })
 
+  it('identity-only deletes the role and inline policy and touches no lock or session object', async () => {
+    const {iam, s3} = makeTeardownClients()
+    const result = await performTeardown({
+      client: iam.client,
+      s3Client: s3.client,
+      manifest: teardownManifest,
+      repository: teardownRepository(),
+      identityOnly: true,
+      log: () => {},
+    })
+    expect(result).toMatchObject({
+      planned: false,
+      roleDeleted: true,
+      policyDeleted: true,
+      lockDeleted: false,
+      sessionObjectsPurged: false,
+      stateRetained: true,
+      incomplete: [],
+    })
+    expect(iam.calls.some(call => call.name === 'DeleteRolePolicyCommand')).toBe(true)
+    expect(iam.calls.some(call => call.name === 'DeleteRoleCommand')).toBe(true)
+    expect(s3.calls.some(call => /^(?:DeleteObject|DeleteObjects|ListObjectVersions)Command$/.test(call.name))).toBe(
+      false,
+    )
+  })
+
+  it('identity-only plan retains locks and sessions, and --purge-state with it is an error', async () => {
+    const {iam, s3} = makeTeardownClients()
+    const report: string[] = []
+    const result = await performTeardown({
+      client: iam.client,
+      s3Client: s3.client,
+      manifest: teardownManifest,
+      repository: teardownRepository(),
+      identityOnly: true,
+      plan: true,
+      log: message => report.push(message),
+    })
+    expect(result.planned).toBe(true)
+    expect(report.join('\n')).toMatch(/would retain.*lock/i)
+    expect(report.join('\n')).not.toContain(`would delete ${teardownManifest.lock_key}`)
+    expect(iam.calls.some(call => call.name.startsWith('Delete'))).toBe(false)
+
+    await expect(
+      performTeardown({
+        client: iam.client,
+        s3Client: s3.client,
+        manifest: teardownManifest,
+        repository: teardownRepository(),
+        identityOnly: true,
+        purgeState: true,
+      }),
+    ).rejects.toThrow(/identity-only/i)
+  })
+
+  it('main rejects --identity-only together with --purge-state before reading anything', async () => {
+    await expect(
+      main(['--teardown', '--identity-only', '--purge-state', '--manifest', '/nonexistent.json'], {}),
+    ).rejects.toThrow(/identity-only.*purge-state|purge-state.*identity-only/i)
+  })
+
   it('continues scoped IAM cleanup when state deletion is impossible', async () => {
     const {iam, s3} = makeTeardownClients({
       stateError: namedError('AccessDenied', 'administrator credentials unavailable'),
@@ -1723,6 +1784,7 @@ describe('agent storage teardown', () => {
 
     expect(result.statePurgeImpossible).toBe(true)
     expect(report.join('\n')).toMatch(/state purge impossible/i)
+    expect(result.incomplete.join('\n')).toMatch(/lock deletion failed/)
     expect(iam.calls.some(call => call.name === 'DeleteRolePolicyCommand')).toBe(true)
     expect(iam.calls.some(call => call.name === 'DeleteRoleCommand')).toBe(true)
   })

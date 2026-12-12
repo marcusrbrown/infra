@@ -45,15 +45,16 @@ Configure model credentials for the Fro Bot agent, wire the optional S3 durable-
 | Subcommand | Description |
 | --- | --- |
 | `agent setup` | Interactive wizard to configure generalized agent model-credential secrets/variables |
-| `agent storage --repo OWNER/REPO --manifest FILE` | Verify the provisioned S3 handoff and wire non-secret GitHub storage variables |
-| `agent storage teardown --repo OWNER/REPO --manifest FILE` | Unwire S3 variables and remove the repo-scoped storage resources |
+| `agent storage --repo OWNER/REPO --manifest FILE` | Verify the provisioned S3 handoff and wire GitHub storage values. `--profile single-workflow` (default) writes four variables plus two key secrets from `--key-file` after verifying the Fro Bot workflow on the default branch (`--write-workflow DIR` is a separate local-only edit step that writes nothing to GitHub or AWS); `--profile fro-bot-storage` writes five non-secret variables for the OIDC role; `agent storage teardown --identity-only` retires one profile's identity and own values for migration |
+| `agent storage teardown --repo OWNER/REPO --manifest FILE` | Unwire the S3 variables (and secrets) and remove the repo-scoped storage resources; the profile comes from the manifest |
 | `agent plugin systematic` | Publish a Systematic routing profile from your user config as each named repository's `FRO_BOT_SYSTEMATIC_CONFIG` variable (`--repo` and `--profile` are both required), and report whether each `fro-bot/agent` step passes it |
 
 ```bash
 bunx @marcusrbrown/infra agent setup
 bunx @marcusrbrown/infra agent setup --repo owner/repo --harness opencode --key sk-existing --force
-bunx @marcusrbrown/infra agent storage --repo owner/repo --manifest handoff.json
-bunx @marcusrbrown/infra agent storage --repo owner/repo --manifest handoff.json --plan  # report without mutating
+bunx @marcusrbrown/infra agent storage --repo owner/repo --manifest handoff.json --key-file KEYFILE --write-workflow ~/src/owner/repo
+bunx @marcusrbrown/infra agent storage --repo owner/repo --manifest handoff.json --key-file KEYFILE --plan  # report without mutating
+bunx @marcusrbrown/infra agent storage --repo owner/repo --manifest handoff.json --profile fro-bot-storage  # OIDC profile
 bunx @marcusrbrown/infra agent storage teardown --repo owner/repo --manifest handoff.json
 bunx @marcusrbrown/infra agent plugin systematic --repo owner/repo --profile mixed --plan  # validate and report without writing
 bunx @marcusrbrown/infra agent plugin systematic --repo owner/repo --profile mixed  # publish the profile

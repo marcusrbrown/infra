@@ -139,6 +139,65 @@ Reading the outcome:
 
 ---
 
+## Operator inputs
+
+The inputs an operator's own commands need (the keys, tokens and addresses that used to sit in the repo-root `.env`) live in the store, as KV records the manifest [`apps/vault/config/inputs.json`](../../apps/vault/config/inputs.json) declares. The manifest holds names only: each input's record, who may read it, whether it is required, optional or derived, and where it is recovered from. `vault configure` refuses to apply a manifest and policies that disagree, and a parity test compares the manifest with what each app and command reads.
+
+| Record | Holds | Readers |
+| --- | --- | --- |
+| `<app>/deploy` | what that app's deploy reads | operator, later the app's CI role |
+| `<app>/provision` | what that app's provision script reads (provisioning-only inputs) | operator only |
+| `shared/cliproxy-management`, `shared/gateway-vpc` | `CLIPROXY_MANAGEMENT_KEY`, `GATEWAY_VPC_IP`: read by more than one app | operator and exactly the roles named in the manifest |
+| `shared/digitalocean` | `DIGITALOCEAN_ACCESS_TOKEN` for the droplet provisioners | operator only |
+| `config/hosts` | host names (non-secret) | operator, status tier |
+| `vpn/address` | `VPN_HOST`, the VPN box's address. Never in `config/hosts` and never in a tracked file; the CLI refuses to write it anywhere else | operator, status tier (`vpn status` and `infra status` SSH to it), later the vpn CI role |
+
+An input that a deploy reads lives in the deploy record even when the provision script reads it too, so a CI deploy role never needs a provisioning record. The vault's own inputs (`VAULT_SSH_KEY`, the two Dex values and `VAULT_OIDC_CLIENT_SECRET`) and the DigitalOcean token for provisioning the vault are never resolved from the store: they come from [the offline kit](#the-offline-kit).
+
+The operator policy gets create, read and update on each declared record by its exact path, and never delete. Apply it before the first import: `bun packages/cli/src/cli.ts vault configure` (an operator session, Touch ID). The exact-path blocks repeat `read` because an exact path replaces the app glob's capabilities in OpenBao.
+
+### Getting the inputs in
+
+```bash
+bun packages/cli/src/cli.ts vault configure                  # applies the policies that grant the records (checkout only)
+bunx @marcusrbrown/infra vault inputs import --dry-run       # which names would go to which record; contacts nothing
+bunx @marcusrbrown/infra vault inputs import                 # Touch ID once; names and counts only
+bunx @marcusrbrown/infra vault inputs status                 # coverage by record, and what is still missing
+```
+
+`import` reads the repo `.env` by name, in memory, and writes each input whose recovery is `env-import` to its record, create-only. It checks that the store is up and unsealed before it asks for Touch ID, reads every record before it writes the first, and reports by name:
+
+| Report | Meaning |
+| --- | --- |
+| created | the field was absent and is now written (the record is created with check-and-set `cas: 0`, or the field is added with the version just read, keeping the record's other fields) |
+| already present | the store holds this value already |
+| conflict | the store holds a different value. It is left as it is: `import` never overwrites. Replace it with `inputs set` |
+| absent at source | the `.env` has no value for it; required ones are named. Add it and run again, or use `inputs set` |
+| skipped | not imported from `.env`: the six keys no code reads (`BRAVE_API_KEY`, `CONTEXT7_API_KEY`, `EXA_API_KEY`, `TAVILY_API_KEY`, `NPM_TOKEN`, `AGENT_ACTION_REF`), per-run overrides, the vault's own inputs, anything that exists only in a GitHub Environment or workflow, and host names `vault configure` writes |
+
+A second import changes nothing. If a response is lost the command reads the record back before it sends anything again, so a retry cannot write twice or overwrite; if even the read-back fails it says the outcome is unknown and to run it again, which is safe. A host-name field that holds an address is refused (`config/hosts` holds names), and `VPN_HOST` goes to `vpn/address` only.
+
+Inputs that exist only in GitHub cannot come from `.env`. Their recovery is shown by `inputs status`: read from the host that holds them (the traces host `.env`, the gateway and dashboard secret files, over an operator certificate, into memory, then `inputs set`), or enter them again with `inputs set`. Nothing is read back from GitHub.
+
+### Rotation
+
+```bash
+bunx @marcusrbrown/infra vault inputs set CLIPROXY_MANAGEMENT_KEY    # the value is typed at a hidden prompt, never an argument
+```
+
+Rotation is one version-checked write: the record is read, the one field changed, and the whole written with `cas: <the version read>`, so the record's other fields are kept and a record that changed in between is a `conflict` (nothing is overwritten; run it again). A record that is not there is created. A refused or sealed store stops before the prompt or the write and names the next step: `infra vault unseal`, `infra login`, or `vault configure` for a record the policy does not cover yet. The command prints the name, the record and the commands that read it, never the value.
+
+When each consumer picks a change up:
+
+| Input group | Picked up |
+| --- | --- |
+| Inputs a local `deploy`, `provision` or daily command reads | the next run of that command, once it resolves from the store (the commands move over one at a time; until one has moved it still reads the `.env`, so a change made here only reaches it after it has moved) |
+| Inputs a host keeps its own copy of (gateway and dashboard secret files, the traces host `.env`, the umami and broker `.env`) | the next deploy of that app: a store change does not reach a running host |
+| Credentials another system holds (`DISCORD_TOKEN`, AWS keys, GitHub App keys, `CLIPROXY_MANAGEMENT_KEY` on the proxy, `UMAMI_DB_PASSWORD`) | rotate upstream first, then `inputs set`, then deploy. `UMAMI_DB_PASSWORD` is volume-coupled: follow the `ALTER USER` runbook in `apps/umami/AGENTS.md` |
+| Values a long-running process reads at start (an MCP server) | a restart of that process |
+
+---
+
 ## Restore
 
 A restore makes a new volume from a volume snapshot, provisions a fresh droplet on it, and brings the store back with public 443 closed until every check passes. Everything below uses only the offline kit. The restore ends with revoke-all, because tokens revoked after the snapshot come back with it.

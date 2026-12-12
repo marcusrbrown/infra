@@ -2,7 +2,7 @@ import {parseInputManifest} from '@marcusrbrown/infra-shared/vault/input-manifes
 import {describe, expect, it} from 'bun:test'
 
 import {createCapturedCtx, MockProcessExit} from '../../lib/mcp-ctx-fixture'
-import {fakeSessionStore, forbiddenFetch} from '../../lib/vault/__fixtures__/fakes'
+import {fakeSessionStore, forbiddenFetch, sessionToken} from '../../lib/vault/__fixtures__/fakes'
 import {fakeKv, type FakeKvOptions} from '../../lib/vault/__fixtures__/kv'
 import {
   runInputsImport,
@@ -573,6 +573,39 @@ describe('inputs status', () => {
     expect(result.ok).toBe(false)
     expect(text(result)).toContain('infra vault unseal')
     expect(sealed.session.calls).toEqual([])
+  })
+})
+
+describe('a session issued by another vault is never sent to this one', () => {
+  const OTHER = 'https://other.example.test'
+
+  function foreign() {
+    const h = harness({prompt: 'a-new-value'})
+    const withToken: string[] = []
+    const kvFetch = h.deps.fetch
+    const watching: NonNullable<InputsDeps['fetch']> = async (url, init) => {
+      if (new Headers(init?.headers).has('x-vault-token')) withToken.push(String(url))
+      return kvFetch?.(url, init) ?? new Response(null, {status: 500})
+    }
+    const session = fakeSessionStore({release: {ok: true, token: sessionToken(), origin: OTHER}})
+    return {h, withToken, deps: {...h.deps, fetch: watching, session: session.store}}
+  }
+
+  it('import, set and status stop on the origin check, with no request that carries the token', async () => {
+    for (const run of [
+      (deps: InputsDeps) => runInputsImport({}, deps),
+      (deps: InputsDeps) => runInputsSet({name: 'UMAMI_APP_SECRET'}, deps),
+      (deps: InputsDeps) => runInputsStatus({}, deps),
+    ]) {
+      const {h, withToken, deps} = foreign()
+      const result = await run(deps)
+      expect(result.ok).toBe(false)
+      expect(text(result)).toContain(
+        `session was issued by ${OTHER}, but VAULT_HOST resolves to https://vault.example.test`,
+      )
+      expect(withToken).toEqual([])
+      expect(h.kv.writes).toEqual([])
+    }
   })
 })
 

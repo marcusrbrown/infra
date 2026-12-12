@@ -2533,6 +2533,8 @@ export interface AgentAccessKeyOptions {
   plan?: boolean
   log?: (message: string) => void
   redactionSecrets?: RedactionSecret[]
+  /** Test seam for the key file operations. */
+  fileOps?: {open?: typeof open; rm?: typeof rm}
 }
 
 export interface AgentAccessKeyResult {
@@ -2919,6 +2921,10 @@ async function listAgentUserAccessKeys(
   }
 }
 
+function errorMessageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
 function isErrnoCode(error: unknown, code: string): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === code
 }
@@ -2953,10 +2959,12 @@ export async function ensureAgentUserAccessKey(
     return {minted: false, existingKeys: keys.length}
   }
 
+  const openFile = options.fileOps?.open ?? open
+  const removeFile = options.fileOps?.rm ?? rm
   await mkdir(dirname(options.keyFile), {recursive: true, mode: 0o700})
   let handle: FileHandle
   try {
-    handle = await open(options.keyFile, 'wx', 0o600)
+    handle = await openFile(options.keyFile, 'wx', 0o600)
   } catch (error: unknown) {
     if (isErrnoCode(error, 'EEXIST')) {
       throw new Error(
@@ -2976,7 +2984,7 @@ export async function ensureAgentUserAccessKey(
     created = {accessKeyId, secretAccessKey}
   } catch (error: unknown) {
     await handle.close().catch(() => undefined)
-    await rm(options.keyFile, {force: true})
+    await removeFile(options.keyFile, {force: true}).catch(() => undefined)
     throw redactAwsError(error, secrets)
   }
 
@@ -2989,16 +2997,34 @@ export async function ensureAgentUserAccessKey(
       })}\n`,
     )
     await handle.sync()
+    await handle.close()
   } catch {
     await handle.close().catch(() => undefined)
-    await rm(options.keyFile, {force: true})
-    await client
-      .send(new DeleteAccessKeyCommand({UserName: options.userName, AccessKeyId: created.accessKeyId}))
-      .catch(() => undefined)
-    throw new Error(`Could not write the access key file ${options.keyFile}; the new access key was deleted.`)
+    // Roll back in full, and report each step truthfully: a failed file removal must not stop the
+    // key delete, and a failed key delete must say the key is still live.
+    let fileProblem: string | undefined
+    try {
+      await removeFile(options.keyFile, {force: true})
+    } catch (removeError) {
+      fileProblem = errorMessageOf(removeError)
+    }
+    let keyProblem: string | undefined
+    try {
+      await client.send(new DeleteAccessKeyCommand({UserName: options.userName, AccessKeyId: created.accessKeyId}))
+    } catch (deleteError) {
+      keyProblem = redactAwsError(deleteError, secrets).message
+    }
+    const parts = [`Could not write the access key file ${options.keyFile}.`]
+    parts.push(
+      keyProblem === undefined
+        ? `The new access key ${created.accessKeyId} was deleted.`
+        : `The new access key ${created.accessKeyId} REMAINS ACTIVE (delete failed: ${keyProblem}). Revoke it manually: aws iam delete-access-key --user-name ${options.userName} --access-key-id ${created.accessKeyId}`,
+    )
+    if (fileProblem !== undefined) {
+      parts.push(`The key file ${options.keyFile} could not be removed (${fileProblem}); delete it by hand.`)
+    }
+    throw new Error(parts.join(' '))
   }
-  await handle.close()
-
   log(
     `Wrote the new access key to ${options.keyFile} (mode 0600). Pass it to 'agent storage --key-file'; the CLI deletes it after both secrets are set.`,
   )

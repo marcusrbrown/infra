@@ -374,6 +374,20 @@ describe('ensureAgentUserPolicy', () => {
   })
 })
 
+function failingFileOps(overrides: {rm?: () => Promise<void>} = {}) {
+  return {
+    open: (async () => ({
+      chmod: async () => {},
+      writeFile: async () => {
+        throw new Error('disk full')
+      },
+      sync: async () => {},
+      close: async () => {},
+    })) as never,
+    rm: (overrides.rm ?? (async () => {})) as never,
+  }
+}
+
 describe('ensureAgentUserAccessKey', () => {
   it('mints the first key into a new 0600 file and never returns key material', async () => {
     const iam = makeIam({user: {UserName: USER_NAME, Arn: USER_ARN, Tags: managedTags()}})
@@ -468,6 +482,70 @@ describe('ensureAgentUserAccessKey', () => {
     const keyFile = join(dir, 'key.json')
     await expect(ensureAgentUserAccessKey(failing, {userName: USER_NAME, keyFile})).rejects.toThrow(/nope/)
     expect(await Bun.file(keyFile).exists()).toBe(false)
+  })
+
+  describe('rollback when the key file cannot be written', () => {
+    it('deletes the new key and says so when the write fails', async () => {
+      const iam = makeIam({user: {UserName: USER_NAME, Arn: USER_ARN, Tags: managedTags()}})
+      await expect(
+        ensureAgentUserAccessKey(iam.client, {
+          userName: USER_NAME,
+          keyFile: join(dir, 'key.json'),
+          fileOps: failingFileOps(),
+          log: () => {},
+        }),
+      ).rejects.toThrow(/new access key .* was deleted/i)
+      expect(iam.state.keys).toHaveLength(0)
+    })
+
+    it('names the live key and the manual revoke step when the delete also fails, without key material', async () => {
+      const iam = makeIam({user: {UserName: USER_NAME, Arn: USER_ARN, Tags: managedTags()}})
+      const flaky: IAMClientLike = {
+        send: (async (command: CommandShape) => {
+          if (command.constructor.name === 'DeleteAccessKeyCommand') throw namedError('ServiceFailure', 'iam down')
+          return iam.client.send(command as never)
+        }) as unknown as IAMClientLike['send'],
+      }
+      let failure: unknown
+      try {
+        await ensureAgentUserAccessKey(flaky, {
+          userName: USER_NAME,
+          keyFile: join(dir, 'key.json'),
+          fileOps: failingFileOps(),
+          log: () => {},
+        })
+      } catch (error) {
+        failure = error
+      }
+      const message = failure instanceof Error ? failure.message : ''
+      const mintedId = iam.state.keys[0]?.AccessKeyId ?? 'missing'
+      expect(message).toMatch(/remains active/i)
+      expect(message).toContain(mintedId)
+      expect(message).toContain(`aws iam delete-access-key --user-name ${USER_NAME} --access-key-id ${mintedId}`)
+      expect(message).not.toContain(SECRET_SENTINEL)
+      expect(message).not.toMatch(/was deleted/i)
+    })
+
+    it('still attempts the key delete when removing the file fails', async () => {
+      const iam = makeIam({user: {UserName: USER_NAME, Arn: USER_ARN, Tags: managedTags()}})
+      const keyFile = join(dir, 'key.json')
+      await expect(
+        ensureAgentUserAccessKey(iam.client, {
+          userName: USER_NAME,
+          keyFile,
+          fileOps: failingFileOps({
+            rm: async () => {
+              throw new Error('EPERM')
+            },
+          }),
+          log: () => {},
+        }),
+      ).rejects.toThrow(
+        new RegExp(`${keyFile.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`)}.*could not be removed`, 's'),
+      )
+      expect(iam.calls.some(call => call.name === 'DeleteAccessKeyCommand')).toBe(true)
+      expect(iam.state.keys).toHaveLength(0)
+    })
   })
 
   it('creates nothing in plan mode', async () => {

@@ -53,13 +53,15 @@ Before provisioning:
 
    `AGENT_AWS_SESSION_TOKEN`, `AGENT_AWS_REGION`, `AGENT_S3_SESSION_PREFIX`, and `AGENT_S3_METADATA_ARTIFACTS_PREFIX` are optional. The provisioner defaults the region to `us-east-1` and derives the key layout from the root prefix unless explicit prefixes are supplied.
 
-4. The key layout (`fro-bot-agent-s3-layout/1`) is the Action's S3 key contract and does not depend on the Action version, so a routine `fro-bot/agent` bump needs no re-provision. The workflow's `fro-bot/agent` step must be pinned to a full 40-hex commit SHA, not a tag or branch. If upstream changes the contract, the daily storage run fails with AccessDenied; update `apps/agent/src/key-layout.ts`, bump the label, and re-provision.
+4. The key layout (`fro-bot-agent-s3-layout/1`) is the Action's S3 key contract and does not depend on the Action version, so a routine `fro-bot/agent` bump needs no re-provision. The workflow's `fro-bot/agent` step must be pinned to a full 40-hex commit SHA, not a tag or branch. If upstream changes the contract, the daily storage run fails with AccessDenied; update `packages/shared/agent/key-layout.ts`, bump the label, and re-provision.
 
 The `AGENT_*` values are operator-local. They are not GitHub Environment values, workflow secrets, or repository variables.
 
 ---
 
 ## `single-workflow` profile
+
+This profile exists so an `issue_comment` mention run can continue the PR review session: the Actions cache is ref-scoped, and only the object store is shared across events. See [Fro Bot mention runs lost the PR review session](../solutions/integration-issues/fro-bot-mention-run-session-continuity-needs-s3-single-workflow-2026-12-12.md).
 
 ### Provision
 
@@ -75,7 +77,7 @@ The manifest (stdout) has `"profile": "single-workflow"`, `user_name`, `user_arn
 
 ### Wire
 
-Wiring is two separate steps, in this order, so the secrets never exist before the workflow that can safely use them:
+Wiring is two separate steps, in this order, so the secrets never exist before the workflow that can safely use them. The first enablement in a repository has one exception, below the commands.
 
 ```bash
 # 1. Local only: edit the workflow in a checkout. Touches no GitHub or AWS state.
@@ -93,6 +95,8 @@ bunx @marcusrbrown/infra agent storage \
 ```
 
 `--write-workflow DIR` only edits and re-verifies local files, prints what to commit, and exits; it refuses to read or write through any symlink (file or directory) or any path that resolves outside the checkout, validating every target before the first write; it reads no manifest and writes nothing to GitHub or AWS. The wiring run resolves the default branch head SHA once and fetches the workflow and every local composite in the chain at that SHA (`?ref=<sha>`), so the verified files are one consistent revision; it prints `repo@sha (branch)` and refuses, writing nothing, when the head cannot be resolved. It reads them through `gh api` and refuses, writing no variable or secret, when it lacks the shape below. A local checkout that already has the shape does not help: only what is on the default branch counts. A local composite runs from the job workspace, so for a credential-bearing local composite the verifier also requires an `actions/checkout` step before it in the same job, and that every such checkout fetches this repository (no `repository:` other than the target repo or `${{ github.repository }}`) into the default path (no `path:`). The verifier does not restrict the checkout `ref`. Operator constraint: a workflow whose checkout before the composite sets `ref:` to a pull request head must refuse fork heads first (for example, a step that fails the job when `head.repo.fork` is not `false`), because Actions then runs the composite from that ref with the repository secrets. Before any variable or secret is written, the wiring run proves the key file with `aws sts get-caller-identity` (the key supplied in the child environment only, never argv) and requires the returned `Arn` to equal the manifest's `user_arn`. The key file is read once; the proven pair is the pair written to the secrets, so replacing the file between the proof and the write cannot change what reaches GitHub. Both modes resolve the pinned `fro-bot/agent` commit to its release tags and require a `vX.Y.Z` tag at or above `v0.164.1` (the revision whose sandbox isolation was audited). Then the wiring run writes the four variables, sets the two secrets over stdin, and deletes the key file. If the key file cannot be deleted the command exits nonzero saying both secrets are set and the file must be deleted by hand; do not re-run it. Use `--workflow PATH` when the Fro Bot workflow is not `.github/workflows/fro-bot.yaml`.
+
+**Bootstrap exception.** A `pull_request` run uses the workflow from the PR head, so the PR that enables S3 runs its own changed workflow and fails with `Invalid inputs: s3-bucket is required` while the variables are unset. For that first PR, set the four variables and two secrets before pushing it: values from the manifest and the key file, with the key proved first by `aws sts get-caller-identity` (the returned `Arn` must equal the manifest's `user_arn`). After the PR merges, run the CLI wiring once (step 2): it verifies the default branch, rewrites the values and deletes the key file. The security prechecks (`isolate-agent`, key reach, checkout shape) still apply to the workflow in that PR; the CLI runs them at step 2.
 
 The required workflow shape (the verifier reports each deviation):
 
@@ -124,6 +128,7 @@ If the agent step sits behind a local composite action, the keys travel as compo
 # workflow: the calling step
 - uses: ./.github/actions/fro-bot
   with:
+    isolate-agent: 'true' # keep passing it; the composite keeps the input declared
     s3-backup: 'true' # plus the five other s3-* / aws-region inputs, as above
     s3-access-key-id: ${{ secrets.FRO_BOT_S3_ACCESS_KEY_ID }}
     s3-secret-access-key: ${{ secrets.FRO_BOT_S3_SECRET_ACCESS_KEY }}
@@ -139,7 +144,7 @@ If the agent step sits behind a local composite action, the keys travel as compo
     # ...the other s3-* inputs forwarded the same way
 ```
 
-The S3 values and key inputs must only be forwarded in the composite (empty or `'false'` defaults, never the real value), so another workflow that calls it is not forced onto S3. `isolate-agent` is the literal `'true'` on the agent step and is never an input: the editor refuses, rather than adds or rewrites it. The verifier refuses `AWS_*` env on the outer composite step, at job or workflow level, and on any other step. Inside each composite it also traces the two key inputs (renamed or nested ones included) and refuses any reference to them other than the forwarding `with:` entry and the agent step's `env.AWS_*`, in any `${{ inputs.NAME }}` / `inputs['NAME']` form (names case-insensitive), and refuses `toJSON(inputs)` or any other whole-`inputs` expression. An existing job `concurrency` that differs is refused, not overwritten; merge by hand. If an edit is planned and a file changes before it is written, nothing is written; regenerate the plan.
+The S3 values and key inputs must only be forwarded in the composite (empty or `'false'` defaults, never the real value), so another workflow that calls it is not forced onto S3. `isolate-agent` is the literal `'true'` on the agent step and is never forwarded from an input: the editor refuses, rather than adds or rewrites it. Callers keep passing `isolate-agent: 'true'` to the composite, and the composite keeps the input declared (ignored by the agent step). A mention on an older PR head checks out that head and runs its old composite; if the caller stopped passing the input, the old composite's default (`'false'`) would run the agent unisolated, and with the input passed it stays isolated. The verifier refuses `AWS_*` env on the outer composite step, at job or workflow level, and on any other step. Inside each composite it also traces the two key inputs (renamed or nested ones included) and refuses any reference to them other than the forwarding `with:` entry and the agent step's `env.AWS_*`, in any `${{ inputs.NAME }}` / `inputs['NAME']` form (names case-insensitive), and refuses `toJSON(inputs)` or any other whole-`inputs` expression. An existing job `concurrency` that differs is refused, not overwritten; merge by hand. If an edit is planned and a file changes before it is written, nothing is written; regenerate the plan.
 
 ### Verify
 
@@ -208,10 +213,10 @@ The order is significant. GitHub auto-creates an environment without protection 
 
 ### 1. Provision AWS
 
-Run the root wrapper from the repository root:
+Run the root wrapper from the repository root. The default profile is `single-workflow`, so pass `--profile fro-bot-storage` explicitly:
 
 ```bash
-bun run provision:agent
+bun run provision:agent -- --profile fro-bot-storage
 ```
 
 The provisioner converges, with readback verification, on:
@@ -224,13 +229,13 @@ The provisioner converges, with readback verification, on:
 Save the manifest to a local operator-controlled file, for example:
 
 ```bash
-bun run provision:agent > handoff.json
+bun run provision:agent -- --profile fro-bot-storage > handoff.json
 ```
 
 If the bucket or role has managed drift, the default behavior is warn-and-halt. Review the diff and use `--force` only to reapply the canonical managed state:
 
 ```bash
-bun run provision:agent -- --force
+bun run provision:agent -- --profile fro-bot-storage --force
 ```
 
 Foreign or shared-resource drift is never overridden by `--force`.
@@ -247,12 +252,13 @@ Verify the deployment-branch policy. Do not rely on the workflow's first referen
 
 ### 3. Wire the repository variables
 
-Run the storage command with the saved manifest:
+Run the storage command with the saved manifest. The command defaults to `single-workflow` and refuses an OIDC manifest without `--profile fro-bot-storage`:
 
 ```bash
 bunx @marcusrbrown/infra agent storage \
   --repo marcusrbrown/infra \
-  --manifest handoff.json
+  --manifest handoff.json \
+  --profile fro-bot-storage
 ```
 
 The command performs fail-closed checks before writing any S3 variable:
@@ -310,7 +316,8 @@ Rerun the storage command after applying the workflow edit:
 ```bash
 bunx @marcusrbrown/infra agent storage \
   --repo marcusrbrown/infra \
-  --manifest handoff.json
+  --manifest handoff.json \
+  --profile fro-bot-storage
 ```
 
 The verifier reads both the workflow YAML and the live GitHub Environment policy. It must report workflow YAML compliant and GitHub Environment policy verified.
@@ -393,7 +400,7 @@ Lifecycle expiry is based on S3 last-modified time, not read activity. The actio
 - noncurrent object versions: approximately 30 days; and
 - incomplete multipart uploads: approximately 7 days.
 
-These rules do not limit state that an active writer continually refreshes. The security boundary is per-repository IAM isolation and exclusion of content runs, not lifecycle expiry.
+These rules do not limit state that an active writer continually refreshes. Under `fro-bot-storage` the security boundary is per-repository IAM isolation and exclusion of content runs; under `single-workflow` it is per-repository IAM isolation and `isolate-agent`. Lifecycle expiry is not a boundary in either profile.
 
 ---
 
@@ -403,7 +410,7 @@ Check at approximately +1 hour, +4 hours, and +24 hours. Alert and stop rollout 
 
 - an unexpected `AssumeRoleWithWebIdentity` failure;
 - S3 access outside the repository prefix;
-- AWS credential presence in a content-triggered job;
+- AWS credential presence in a content-triggered job (`fro-bot-storage` profile; under `single-workflow` the keys reach content-triggered jobs by design, so check instead that the agent step still runs with `isolate-agent: 'true'`);
 - a lock object older than the job timeout plus grace period;
 - unexpected growth of noncurrent object versions;
 - any public-access finding on the bucket; or

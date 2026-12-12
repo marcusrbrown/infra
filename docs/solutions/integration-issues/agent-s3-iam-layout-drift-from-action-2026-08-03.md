@@ -1,7 +1,7 @@
 ---
 title: Agent S3 IAM policy drifts from the Fro Bot Action's object-key contract
 date: 2026-08-03
-last_updated: 2026-10-23
+last_updated: 2026-12-12
 category: docs/solutions/integration-issues/
 module: apps/agent
 problem_type: integration_issue
@@ -38,9 +38,9 @@ tags:
 
 ## Current state
 
-- `buildAgentKeyLayout` (`apps/agent/src/key-layout.ts:73`) derives the session prefix, `lockKey` (`locks/repo.json`) and `actionLockKey` (`apps/agent/src/key-layout.ts:80`, `locks/action.json`) from one place. The manifest and the IAM policy both come from it.
+- `buildAgentKeyLayout` (`packages/shared/agent/key-layout.ts:82`) derives the session prefix, `lockKey` (`locks/repo.json`) and `actionLockKey` (`packages/shared/agent/key-layout.ts:89`, `locks/action.json`) from one place. The manifest and the IAM policy both come from it.
 - `buildAgentStoragePolicy` grants the Action lock in its own statement, `AllowActionCoordinationLock` (`apps/agent/server/provision.ts:1617`), on the exact object ARN built at `apps/agent/server/provision.ts:1584`. Session access is a prefix grant with an explicit delete deny.
-- `KEY_LAYOUT_VERSION` (`apps/agent/src/key-layout.ts:11`) labels the **layout** (`fro-bot-agent-s3-layout/1`), not an Action ref. It changes only when the object layout changes. The earlier ref-based labels survive only as legacy manifest labels accepted by `assertKnownKeyLayout` (`apps/agent/src/key-layout.ts:64`); the CLI keeps a matching list in `isKnownKeyLayoutVersion` (`packages/cli/src/commands/agent/key-layout.ts:15`).
+- `KEY_LAYOUT_VERSION` (`packages/shared/agent/key-layout.ts:11`) labels the **layout** (`fro-bot-agent-s3-layout/1`), not an Action ref. It changes only when the object layout changes. The earlier ref-based labels survive only as legacy manifest labels accepted by `assertKnownKeyLayout` (`packages/shared/agent/key-layout.ts:73`); the CLI keeps a matching list in `isKnownKeyLayoutVersion` (`packages/cli/src/commands/agent/key-layout.ts:15`).
 - `agent storage` verifies only that the storage job pins `fro-bot/agent` to a full 40-hex SHA (`packages/cli/src/commands/agent/workflow-verify.ts:552`, the per-step ref check in the storage-job verifier). Tags and branches are rejected.
 - The retired first-generation layout (no Action lock grant) fails closed.
 
@@ -51,7 +51,7 @@ tags:
 **A new, renamed or moved object the Action reads or writes is a layout change.** Then:
 
 1. Add the object to `buildAgentKeyLayout` and grant its **exact ARN** in `buildAgentStoragePolicy`. Never widen to wildcards.
-2. Bump `KEY_LAYOUT_VERSION` in both `apps/agent/src/key-layout.ts` and `packages/cli/src/commands/agent/key-layout.ts`; keep the legacy-label lists in sync.
+2. Bump `KEY_LAYOUT_VERSION` in both `packages/shared/agent/key-layout.ts` and `packages/cli/src/commands/agent/key-layout.ts`; keep the legacy-label lists in sync.
 3. Re-provision with `bun run provision:agent` (`-- --force` only after reviewing the drift diff and the bucket, OIDC provider and role trust read back as current, so it re-puts just the drifted inline policy), then regenerate the handoff manifest.
 4. Re-run `agent storage` verification and a storage smoke that inspects the run logs for `AccessDenied` (see `docs/runbooks/agent-s3-durable-storage.md`).
 

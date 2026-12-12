@@ -139,7 +139,7 @@ If the agent step sits behind a local composite action, the keys travel as compo
     # ...the other s3-* inputs forwarded the same way
 ```
 
-The S3 values and key inputs must only be forwarded in the composite (empty or `'false'` defaults, never the real value), so another workflow that calls it is not forced onto S3. `isolate-agent` is the literal `'true'` on the agent step and is never an input: the editor refuses, rather than adds or rewrites it. The verifier refuses `AWS_*` env on the outer composite step, at job or workflow level, and on any other step. An existing job `concurrency` that differs is refused, not overwritten; merge by hand. If an edit is planned and a file changes before it is written, nothing is written; regenerate the plan.
+The S3 values and key inputs must only be forwarded in the composite (empty or `'false'` defaults, never the real value), so another workflow that calls it is not forced onto S3. `isolate-agent` is the literal `'true'` on the agent step and is never an input: the editor refuses, rather than adds or rewrites it. The verifier refuses `AWS_*` env on the outer composite step, at job or workflow level, and on any other step. Inside each composite it also traces the two key inputs (renamed or nested ones included) and refuses any reference to them other than the forwarding `with:` entry and the agent step's `env.AWS_*`, in any `${{ inputs.NAME }}` / `inputs['NAME']` form (names case-insensitive), and refuses `toJSON(inputs)` or any other whole-`inputs` expression. An existing job `concurrency` that differs is refused, not overwritten; merge by hand. If an edit is planned and a file changes before it is written, nothing is written; regenerate the plan.
 
 ### Verify
 

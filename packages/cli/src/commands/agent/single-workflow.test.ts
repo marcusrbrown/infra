@@ -159,6 +159,19 @@ function compositeActionAfter(): string {
     .replace("        isolate-agent: 'true'\n", `        isolate-agent: 'true'\n${forwarded}`)
 }
 
+const WRAPPER = '.github/actions/wrapper/action.yaml'
+
+function wrapperAction(extraStep = ''): string {
+  const declare = (name: string, defaultValue: string): string =>
+    `  ${name}:\n    description: Forwarded.\n    required: false\n    default: ${defaultValue}\n`
+  const inputs =
+    FORWARDED_INPUTS.map(name => declare(name, name === 's3-backup' ? "'false'" : "''")).join('') +
+    declare('key-a', "''") +
+    declare('key-b', "''")
+  const forwarded = FORWARDED_INPUTS.map(name => `        ${name}: \${{ inputs.${name} }}\n`).join('')
+  return `name: Wrapper\ndescription: Wraps the agent\ninputs:\n  prompt:\n    description: Prompt\n    required: false\n    default: ''\n${inputs}runs:\n  using: composite\n  steps:\n${extraStep}    - uses: ./.github/actions/fro-bot\n      with:\n        prompt: \${{ inputs.prompt }}\n${forwarded}        s3-access-key-id: \${{ inputs.key-a }}\n        s3-secret-access-key: \${{ inputs.key-b }}\n`
+}
+
 function memoryFetcher(files: Record<string, string>): (path: string) => Promise<FetchOutcome> {
   return async path => {
     const content = files[path]
@@ -337,6 +350,90 @@ describe('verifySingleWorkflowFiles', () => {
         '    runs-on: ubuntu-latest\n    env:\n      AWS_ACCESS_KEY_ID: ${{ secrets.FRO_BOT_S3_ACCESS_KEY_ID }}\n',
       )
       expect(await verifyComposite(jobLevel, compositeActionAfter())).toMatch(/outside the one place/i)
+    })
+
+    describe('credential inputs inside a composite', () => {
+      const leakingStep = (extra: string): string =>
+        compositeActionAfter().replace(
+          'runs:\n  using: composite\n  steps:\n',
+          `runs:\n  using: composite\n  steps:\n    - name: sibling\n${extra}`,
+        )
+
+      it.each([
+        ['a sibling run script', "      run: echo '${{ inputs.s3-secret-access-key }}'\n"],
+        ['a sibling step env', '      env:\n        X: ${{ inputs.s3-access-key-id }}\n      run: ./x.sh\n'],
+        [
+          'a sibling step with:',
+          '      uses: someone/else@v1\n      with:\n        token: ${{ inputs.s3-secret-access-key }}\n',
+        ],
+        ['the bracket form with single quotes', "      run: echo '${{ inputs['s3-secret-access-key'] }}'\n"],
+        ['the bracket form with double quotes and spaces', '      run: echo ${{   inputs[ "s3-access-key-id" ]   }}\n'],
+        ['a differently cased key', '      run: echo ${{ inputs.S3-Secret-Access-Key }}\n'],
+        ['toJSON(inputs)', '      run: echo ${{ toJSON(inputs) }}\n'],
+        ['a bare inputs reference', "      run: echo ${{ format('{0}', inputs) }}\n"],
+        ['a dynamic inputs index', "      run: echo ${{ inputs[format('s3-{0}', 'secret-access-key')] }}\n"],
+        ['an if condition', "      if: inputs.s3-access-key-id != ''\n      run: ./x.sh\n"],
+      ])('refuses %s in a sibling step', async (_name, step) => {
+        const violations = await verifyComposite(COMPOSITE_WORKFLOW_AFTER, leakingStep(step))
+        expect(violations).toMatch(/credential input/i)
+        expect(violations).toContain(COMPOSITE)
+      })
+
+      it('refuses a second reference inside the agent step itself, but accepts the one env mapping', async () => {
+        const extra = compositeActionAfter().replace(
+          "        isolate-agent: 'true'\n",
+          "        isolate-agent: 'true'\n        prompt-extra: ${{ inputs.s3-secret-access-key }}\n",
+        )
+        expect(await verifyComposite(COMPOSITE_WORKFLOW_AFTER, extra)).toMatch(/credential input/i)
+        expect(await verifyComposite(COMPOSITE_WORKFLOW_AFTER, compositeActionAfter())).toBe('')
+      })
+
+      it('allows references to unrelated inputs and does not flag other inputs.* uses', async () => {
+        const benign = leakingStep("      run: echo '${{ inputs.prompt }} ${{ github.event.inputs.note }}'\n")
+        expect(await verifyComposite(COMPOSITE_WORKFLOW_AFTER, benign)).toBe('')
+      })
+    })
+
+    describe('renamed credential inputs through a nested composite', () => {
+      const nestedWorkflow = COMPOSITE_WORKFLOW_AFTER.replace('./.github/actions/fro-bot', './.github/actions/wrapper')
+        .replace('s3-access-key-id:', 'key-a:')
+        .replace('s3-secret-access-key:', 'key-b:')
+
+      const verifyNested = async (wrapper: string, inner: string): Promise<string> =>
+        (
+          await verifySingleWorkflowFiles(
+            memoryFetcher({[WORKFLOW]: nestedWorkflow, [WRAPPER]: wrapper, [COMPOSITE]: inner}),
+            WORKFLOW,
+          )
+        ).join('\n')
+
+      it('accepts the valid nested shape with renamed inputs', async () => {
+        expect(await verifyNested(wrapperAction(), compositeActionAfter())).toBe('')
+      })
+
+      it('refuses a leak of the renamed input in the outer composite', async () => {
+        const leaky = wrapperAction("    - run: echo '${{ inputs.key-a }}'\n")
+        const violations = await verifyNested(leaky, compositeActionAfter())
+        expect(violations).toMatch(/credential input/i)
+        expect(violations).toContain(WRAPPER)
+      })
+
+      it('refuses a leak of the inner name in the inner composite and toJSON(inputs) in the wrapper', async () => {
+        const inner = compositeActionAfter().replace(
+          'runs:\n  using: composite\n  steps:\n',
+          "runs:\n  using: composite\n  steps:\n    - run: echo '${{ inputs.s3-access-key-id }}'\n",
+        )
+        const innerViolations = await verifyNested(wrapperAction(), inner)
+        expect(innerViolations).toMatch(/credential input/i)
+        expect(innerViolations).toContain(COMPOSITE)
+
+        const wrapperViolations = await verifyNested(
+          wrapperAction('    - run: echo ${{ toJSON(inputs) }}\n'),
+          compositeActionAfter(),
+        )
+        expect(wrapperViolations).toMatch(/credential input/i)
+        expect(wrapperViolations).toContain(WRAPPER)
+      })
     })
 
     it('never accepts isolate-agent forwarded from a caller input', async () => {

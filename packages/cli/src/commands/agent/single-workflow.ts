@@ -318,16 +318,35 @@ interface TraceResult {
   problem?: string
   /** The workflow-step `with` key the value came from (composite case only). */
   topKey?: string
+  /** Every composite input that carries the value, with the one place that input may be referenced. */
+  carriers?: CredentialCarrier[]
+}
+
+/** A composite input that carries a credential, and its single permitted reference. */
+interface CredentialCarrier {
+  file: ParsedFile
+  /** Input name, as declared in `file`. */
+  name: string
+  /** The step in `file` that may reference it, and where: `env.AWS_*` on the agent, or `with.<next input>` on a nested composite step. */
+  allowed: {stepPath: NodePath; section: 'with' | 'env'; key: string}
 }
 
 /**
  * Follows `${{ inputs.x }}` references from the agent step's value up through each composite to the
  * calling workflow step. A value that is not forwarded (missing or hard-coded) is a problem.
  */
-function traceThroughComposites(location: AgentLocation, start: unknown, input: string, hint: string): TraceResult {
+function traceThroughComposites(
+  location: AgentLocation,
+  start: unknown,
+  input: string,
+  hint: string,
+  startSpot: {section: 'with' | 'env'; key: string} = {section: 'with', key: input},
+): TraceResult {
   let level = location.chain.length - 1
   let value = start
   let topKey: string | undefined
+  let spot = startSpot
+  const carriers: CredentialCarrier[] = []
   while (level > 0) {
     const composite = location.chain[level]
     const name = forwardedInputName(value)
@@ -342,12 +361,14 @@ function traceThroughComposites(location: AgentLocation, start: unknown, input: 
     }
     const problem = compositeInputDefaultProblem(composite.file, name, !KEY_INPUTS.some(key => key.input === name))
     if (problem) return {problem: `${problem} (input '${name}' for '${input}' default).`}
+    carriers.push({file: composite.file, name, allowed: {stepPath: composite.path, ...spot}})
     level -= 1
     const caller = location.chain[level]
     value = isMapping(caller?.step.with) ? caller.step.with[name] : undefined
     topKey = name
+    spot = {section: 'with', key: name}
   }
-  return {value, topKey}
+  return {value, topKey, carriers}
 }
 
 function isolateProblem(agent: StepRef, where: string): string | undefined {
@@ -364,7 +385,12 @@ interface AllowedCredential {
   key: string
 }
 
-function checkLocation(location: AgentLocation, violations: string[], allowed: AllowedCredential[]): void {
+function checkLocation(
+  location: AgentLocation,
+  violations: string[],
+  allowed: AllowedCredential[],
+  carriers: CredentialCarrier[],
+): void {
   const [workflowStep] = location.chain
   const agent = location.chain.at(-1)
   if (!workflowStep || !agent) return
@@ -416,11 +442,13 @@ function checkLocation(location: AgentLocation, violations: string[], allowed: A
       agentEnv[key.env],
       key.input,
       `set ${key.env}: \${{ inputs.${key.input} }} in the env of the fro-bot/agent step only`,
+      {section: 'env', key: key.env},
     )
     if (traced.problem) {
       violations.push(traced.problem)
       continue
     }
+    carriers.push(...(traced.carriers ?? []))
     const text = typeof traced.value === 'string' ? traced.value.trim() : ''
     if (!expressionPattern('secrets', key.secret).test(text)) {
       violations.push(
@@ -465,6 +493,63 @@ function credentialLeakViolations(files: readonly ParsedFile[], allowed: readonl
   return violations
 }
 
+const INPUTS_REFERENCE = /(?<![\w.-])inputs(?![\w-])/g
+const INPUTS_NAMED = /^(?:\s*\.\s*([\w-]+)|\s*\[\s*(?:'([^']*)'|"([^"]*)")\s*\])/
+
+/** Names `inputs` is read by in one expression; `undefined` marks a whole-object or dynamic reference. */
+function inputReferences(expression: string): (string | undefined)[] {
+  const found: (string | undefined)[] = []
+  for (const match of expression.matchAll(INPUTS_REFERENCE)) {
+    const named = INPUTS_NAMED.exec(expression.slice(match.index + match[0].length))
+    found.push(named === null ? undefined : (named[1] ?? named[2] ?? named[3])?.toLowerCase())
+  }
+  return found
+}
+
+/** Every `${{ }}` body in a string; a bare `if:` condition counts as one without the braces. */
+function expressionBodies(value: string, bare: boolean): string[] {
+  const bodies = [...value.matchAll(/\$\{\{([\s\S]*?)\}\}/g)].map(match => match[1] ?? '')
+  return bare ? [...bodies, value] : bodies
+}
+
+function collectInputReferences(node: unknown, key: string | undefined, found: (string | undefined)[]): void {
+  if (typeof node === 'string') {
+    for (const body of expressionBodies(node, key === 'if')) found.push(...inputReferences(body))
+  } else if (Array.isArray(node)) {
+    for (const item of node) collectInputReferences(item, key, found)
+  } else if (isMapping(node)) {
+    for (const [childKey, child] of Object.entries(node)) collectInputReferences(child, childKey, found)
+  }
+}
+
+/**
+ * A composite that carries the key inputs may read them in exactly one place (the forwarding `with:`
+ * entry on the next composite step, or the agent step's `env.AWS_*`). Any other reference, and any
+ * whole-`inputs` reference such as `toJSON(inputs)`, hands the keys to a step that is not the agent.
+ */
+function credentialInputViolations(carriers: readonly CredentialCarrier[]): string[] {
+  const violations: string[] = []
+  for (const file of new Set(carriers.map(carrier => carrier.file))) {
+    const own = carriers.filter(carrier => carrier.file === file)
+    const names = new Set(own.map(carrier => carrier.name.toLowerCase()))
+    const copy = structuredClone(file.js)
+    for (const {allowed} of own) {
+      const section = stepAt(copy, allowed.stepPath)?.[allowed.section]
+      if (isMapping(section)) delete section[allowed.key]
+    }
+    const found: (string | undefined)[] = []
+    collectInputReferences(copy, undefined, found)
+    const whole = found.includes(undefined)
+    const leaked = [...names].filter(name => found.includes(name))
+    if (whole || leaked.length > 0) {
+      violations.push(
+        `${file.path} references a credential input (${[...names].join(', ')}) ${whole ? 'through a whole-inputs expression such as toJSON(inputs)' : 'outside the one place it may be read'}; only the forwarding with: entry on the next composite step and env.AWS_* on the fro-bot/agent step may use it. Remove every other reference so no step but the agent receives the keys.`,
+      )
+    }
+  }
+  return violations
+}
+
 /** Resolves a pinned fro-bot/agent commit to its highest release version (e.g. `v0.164.1`), or says why not. */
 export type AgentReleaseResolver = (sha: string) => Promise<{version: string} | {problem: string}>
 
@@ -496,10 +581,11 @@ export async function verifySingleWorkflowFiles(
     violations.push(`Expected exactly one job that runs fro-bot/agent; found ${jobIds.join(', ')}.`)
   }
   const allowed: AllowedCredential[] = []
-  for (const location of locations) checkLocation(location, violations, allowed)
+  const carriers: CredentialCarrier[] = []
+  for (const location of locations) checkLocation(location, violations, allowed, carriers)
 
   const files = [...new Set([loaded.file, ...locations.flatMap(location => location.chain.map(step => step.file))])]
-  violations.push(...credentialLeakViolations(files, allowed))
+  violations.push(...credentialLeakViolations(files, allowed), ...credentialInputViolations(carriers))
 
   if (options.resolveAgentRelease) {
     const shas = new Set(

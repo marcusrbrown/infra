@@ -26,7 +26,7 @@ unknown flag: --codex-device-login
 
 The `cliproxy login codex` flow passes `--codex-device-login` to the CLIProxyAPI binary running inside the `cli-proxy-api` Docker container on the droplet. This flag was introduced in **CLIProxyAPI v6.10.9**. If the droplet's `eceasy/cli-proxy-api` image is pinned to an earlier version, the binary does not recognize the flag and exits with a non-zero code.
 
-The production droplet (`cliproxy.fro.bot`) is on a current v7.x image and is not affected. This skew only arises on older or custom pins.
+The production droplet (`cliproxy.fro.bot`) runs the image pinned in `apps/cliproxy/docker-compose.yaml`, which is well past `v6.10.9`, so it is not affected. This skew only arises on older or custom pins.
 
 ---
 
@@ -60,7 +60,7 @@ If the pinned tag is below `v6.10.9`, that is the cause.
 1. **Bump the image pin** in `apps/cliproxy/docker-compose.yaml`. Find the `cli-proxy-api` service image line and update the tag to a version ≥ v6.10.9 (Renovate normally proposes this automatically; it can also be done manually):
 
    ```yaml
-   image: eceasy/cli-proxy-api:v7.x.y  # bump from the old tag to ≥ v6.10.9
+   image: eceasy/cli-proxy-api:<tag>  # bump from the old tag to ≥ v6.10.9
    ```
 
 2. **Deploy** via the standard cliproxy deploy flow:

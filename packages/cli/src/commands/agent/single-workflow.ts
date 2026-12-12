@@ -1,8 +1,8 @@
 import type {Document} from 'yaml'
 
 import type {CommandResult} from './setup-core/gh'
-import {mkdir, readFile, writeFile} from 'node:fs/promises'
-import {dirname, resolve, sep} from 'node:path'
+import {lstat, mkdir, readFile, realpath, writeFile} from 'node:fs/promises'
+import {dirname, join, relative, resolve, sep} from 'node:path'
 
 import {isMap, isScalar, Pair, parseDocument, Scalar, YAMLMap} from 'yaml'
 import {localAction, type FetchOutcome, type FileFetcher} from './setup-core/workflow-analyzer'
@@ -877,11 +877,53 @@ function insideDir(dir: string, path: string): string | undefined {
   return target === root || target.startsWith(`${root}${sep}`) ? target : undefined
 }
 
-/** Reads workflow files from a local checkout, never outside it. */
+function isNotFound(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
+}
+
+/**
+ * Walks every path component from the checkout root down and refuses any symlink (file or directory)
+ * and any target that resolves outside the checkout. Components that do not exist yet are fine: a
+ * write creates them as plain directories. The root itself may be reached through a symlink.
+ */
+async function symlinkProblem(dir: string, path: string): Promise<string | undefined> {
+  const root = resolve(dir)
+  const target = insideDir(dir, path)
+  if (target === undefined) return `${path} is outside the checkout`
+  let realRoot: string
+  try {
+    realRoot = await realpath(root)
+  } catch (error) {
+    return `the checkout ${dir} could not be resolved: ${errorMessage(error)}`
+  }
+  let current = root
+  for (const part of relative(root, target).split(sep).filter(Boolean)) {
+    current = join(current, part)
+    try {
+      if ((await lstat(current)).isSymbolicLink()) {
+        return `${path} passes through a symlink at ${relative(root, current)}; refusing to read or write through it`
+      }
+    } catch (error) {
+      if (isNotFound(error)) return undefined
+      return `${path} could not be inspected: ${errorMessage(error)}`
+    }
+  }
+  try {
+    const real = await realpath(target)
+    if (real !== realRoot && !real.startsWith(`${realRoot}${sep}`)) return `${path} resolves outside the checkout`
+  } catch (error) {
+    if (!isNotFound(error)) return `${path} could not be resolved: ${errorMessage(error)}`
+  }
+  return undefined
+}
+
+/** Reads workflow files from a local checkout, never outside it and never through a symlink. */
 export function localDirFetcher(dir: string): FileFetcher {
   return async path => {
     const target = insideDir(dir, path)
     if (target === undefined) return {kind: 'unreachable', reason: `${path} is outside the checkout`}
+    const problem = await symlinkProblem(dir, path)
+    if (problem !== undefined) return {kind: 'unreachable', reason: problem}
     try {
       return {kind: 'ok', content: await readFile(target, 'utf8')}
     } catch (error) {
@@ -912,6 +954,11 @@ export async function writeWorkflowEdits(dir: string, edits: readonly WorkflowEd
     if (target === undefined) throw new Error(`Refusing to write ${edit.path}: it is outside the checkout.`)
     return {target, edit}
   })
+  // Validate every target before the first write: one symlink stops the whole batch.
+  const problems = (await Promise.all(targets.map(({edit}) => symlinkProblem(dir, edit.path)))).filter(
+    (problem): problem is string => problem !== undefined,
+  )
+  if (problems.length > 0) throw new Error(`Nothing was written: ${problems.join('; ')}.`)
   const stale: string[] = []
   for (const {target, edit} of targets) {
     let current: string | undefined

@@ -1,6 +1,6 @@
 /* eslint-disable no-template-curly-in-string -- GitHub Actions expressions */
 import type {FetchOutcome} from './setup-core/workflow-analyzer'
-import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises'
+import {mkdir, mkdtemp, readFile, rm, symlink, writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {dirname, join} from 'node:path'
 
@@ -675,6 +675,70 @@ describe('unified diff and local files', () => {
       const edits = await planSingleWorkflowEdits(localDirFetcher(dir), WORKFLOW)
       await rm(join(dir, WORKFLOW))
       await expect(writeWorkflowEdits(dir, edits)).rejects.toThrow(/regenerate the plan/i)
+    })
+
+    describe('symlinks', () => {
+      let outside: string
+      beforeEach(async () => {
+        outside = await mkdtemp(join(tmpdir(), 'single-workflow-outside-'))
+      })
+      afterEach(async () => {
+        await rm(outside, {recursive: true, force: true})
+      })
+
+      const edit = (path: string, before: string) => ({path, before, after: `${before}# changed\n`})
+
+      it('refuses a symlinked workflow file for reads and writes, leaving the target untouched', async () => {
+        const external = join(outside, 'real.yaml')
+        await writeFile(external, DIRECT_BEFORE)
+        await mkdir(dirname(join(dir, WORKFLOW)), {recursive: true})
+        await symlink(external, join(dir, WORKFLOW))
+
+        expect((await localDirFetcher(dir)(WORKFLOW)).kind).toBe('unreachable')
+        await expect(planSingleWorkflowEdits(localDirFetcher(dir), WORKFLOW)).rejects.toThrow(/symlink/i)
+        await expect(writeWorkflowEdits(dir, [edit(WORKFLOW, DIRECT_BEFORE)])).rejects.toThrow(/symlink/i)
+        expect(await readFile(external, 'utf8')).toBe(DIRECT_BEFORE)
+      })
+
+      it('refuses a symlinked parent directory that points outside the checkout', async () => {
+        await mkdir(join(outside, 'workflows'), {recursive: true})
+        const external = join(outside, 'workflows', 'fro-bot.yaml')
+        await writeFile(external, DIRECT_BEFORE)
+        await symlink(outside, join(dir, '.github'))
+
+        const outcome = await localDirFetcher(dir)(WORKFLOW)
+        expect(outcome.kind).toBe('unreachable')
+        await expect(writeWorkflowEdits(dir, [edit(WORKFLOW, DIRECT_BEFORE)])).rejects.toThrow(/symlink/i)
+        expect(await readFile(external, 'utf8')).toBe(DIRECT_BEFORE)
+      })
+
+      it('validates every target before the first write, so a symlinked composite stops the whole batch', async () => {
+        const external = join(outside, 'action.yaml')
+        await writeFile(external, COMPOSITE_ACTION_BEFORE)
+        await mkdir(dirname(join(dir, WORKFLOW)), {recursive: true})
+        await writeFile(join(dir, WORKFLOW), COMPOSITE_WORKFLOW_BEFORE)
+        await mkdir(dirname(join(dir, COMPOSITE)), {recursive: true})
+        await symlink(external, join(dir, COMPOSITE))
+
+        await expect(
+          writeWorkflowEdits(dir, [
+            edit(WORKFLOW, COMPOSITE_WORKFLOW_BEFORE),
+            edit(COMPOSITE, COMPOSITE_ACTION_BEFORE),
+          ]),
+        ).rejects.toThrow(/symlink/i)
+        expect(await readFile(join(dir, WORKFLOW), 'utf8')).toBe(COMPOSITE_WORKFLOW_BEFORE)
+        expect(await readFile(external, 'utf8')).toBe(COMPOSITE_ACTION_BEFORE)
+      })
+
+      it('still works when the checkout root itself is reached through a symlink', async () => {
+        const link = join(outside, 'checkout-link')
+        await symlink(dir, link)
+        await mkdir(dirname(join(dir, WORKFLOW)), {recursive: true})
+        await writeFile(join(dir, WORKFLOW), DIRECT_BEFORE)
+        const edits = await planSingleWorkflowEdits(localDirFetcher(link), WORKFLOW)
+        await writeWorkflowEdits(link, edits)
+        expect(await readFile(join(dir, WORKFLOW), 'utf8')).toBe(DIRECT_AFTER)
+      })
     })
 
     it('reports missing files and refuses paths that leave the checkout', async () => {

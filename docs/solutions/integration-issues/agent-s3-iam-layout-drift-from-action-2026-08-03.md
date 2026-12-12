@@ -52,8 +52,8 @@ tags:
 
 1. Add the object to `buildAgentKeyLayout` and grant its **exact ARN** in `buildAgentStoragePolicy`. Never widen to wildcards.
 2. Bump `KEY_LAYOUT_VERSION` in both `packages/shared/agent/key-layout.ts` and `packages/cli/src/commands/agent/key-layout.ts`; keep the legacy-label lists in sync.
-3. Re-provision with `bun run provision:agent` (`-- --force` only after reviewing the drift diff and the bucket, OIDC provider and role trust read back as current, so it re-puts just the drifted inline policy), then regenerate the handoff manifest.
-4. Re-run `agent storage` verification and a storage smoke that inspects the run logs for `AccessDenied` (see `docs/runbooks/agent-s3-durable-storage.md`).
+3. Re-provision with `bun run provision:agent -- --profile fro-bot-storage` (`--force` only after reviewing the drift diff and the bucket, OIDC provider and role trust read back as current, so it re-puts just the drifted inline policy), then regenerate the handoff manifest.
+4. Re-run `agent storage --profile fro-bot-storage` verification and a storage smoke that inspects the run logs for `AccessDenied` (see `docs/runbooks/agent-s3-durable-storage.md`).
 
 ## Which case are you in?
 

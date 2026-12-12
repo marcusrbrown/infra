@@ -175,7 +175,7 @@ bunx @marcusrbrown/infra vault inputs status                 # coverage by recor
 | absent at source | the `.env` has no value for it; required ones are named. Add it and run again, or use `inputs set` |
 | skipped | not imported from `.env`: the six keys no code reads (`BRAVE_API_KEY`, `CONTEXT7_API_KEY`, `EXA_API_KEY`, `TAVILY_API_KEY`, `NPM_TOKEN`, `AGENT_ACTION_REF`), per-run overrides, the vault's own inputs, anything that exists only in a GitHub Environment or workflow, and host names `vault configure` writes |
 
-A second import changes nothing. If a response is lost the command reads the record back before it sends anything again, so a retry cannot write twice or overwrite; if even the read-back fails it says the outcome is unknown and to run it again, which is safe. A host-name field that holds an address is refused (`config/hosts` holds names), and `VPN_HOST` goes to `vpn/address` only.
+`import` exits 1 while a conflict remains: the report is printed, then the failure names the conflicting inputs (never a value) and says the store's existing values were left unchanged. A second import changes nothing. If a response is lost the command reads the record back before it sends anything again, so a retry cannot write twice or overwrite; if even the read-back fails it says the outcome is unknown and to run it again, which is safe. A host-name field that holds an address is refused (`config/hosts` holds names), and `VPN_HOST` goes to `vpn/address` only.
 
 Inputs that exist only in GitHub cannot come from `.env`. Their recovery is shown by `inputs status`: read from the host that holds them (the traces host `.env`, the gateway and dashboard secret files, over an operator certificate, into memory, then `inputs set`), or enter them again with `inputs set`. Nothing is read back from GitHub.
 
@@ -188,6 +188,8 @@ Every operator command that needs an input takes it from the store: one Touch ID
 | `bun run provision:<app>` = `infra run provision:<app> --` (agent, broker, cliproxy, dashboard, gateway, traces, umami, vpn) | the app's `provision` record and the shared records the manifest lists for `provision:<app>`. The script starts under `bun --env-file=/dev/null` with those names plus PATH, HOME and (for scripts that reach a droplet) SSH_AUTH_SOCK; `XDG_CONFIG_HOME` is passed to the scripts that run `doctl` |
 | `bun run deploy:<app>` = `infra <app> deploy --local` (broker, cliproxy, dashboard, gateway, traces, umami, vpn) | the app's `deploy` record and shared records. The same Touch ID signs the operator certificate when the host's certificate flag is on, and the certificate preflight reads the host from the same source. `gateway` takes `--gateway-image-digest` and `--workspace-image-digest`, `traces` takes `--collector-image`: a workflow builds those images, so the store never holds them |
 | `infra cliproxy keys\|config\|reset-quota\|models\|status`, `infra agent setup`, `infra vpn client add` | one declared name each (the management key, the API key, the VPN endpoint and server key) |
+
+A key held in the store is sent only to `https://cliproxy.fro.bot`. With `--url` or `CLIPROXY_URL` pointing anywhere else, `cliproxy keys|config|reset-quota|models|status` and `agent setup` refuse to read the store, and say to pass `--key` (or `--api-key`). `--gateway-image-digest`, `--workspace-image-digest`, `--collector-image`, `--kit-file` and `--kit-prompt` apply to a local deploy only; without `--local` the command stops naming the flag, before it dispatches anything.
 
 If the store cannot answer, the command stops before any remote action and says what to do: a sealed store says `infra vault unseal`, an unreachable one `infra vault status`, a refused session `infra login`. A missing required input is named with its recovery (`infra vault inputs import` or `infra vault inputs set <NAME>`), never its value. Under GitHub Actions the injected environment is used as before and the store is never contacted. Inside `infra mcp` the tools read the environment their host configured, until the service-token unit moves them.
 
@@ -222,9 +224,9 @@ Run every command from the checkout (the repository root). Provisioning writes t
 infra() { bun --env-file=/dev/null packages/cli/src/cli.ts "$@"; }
 ```
 
-Do not run `bun run provision:vault` before step 1 has proved the new volume and closed 443, and never run it for a restore without `VAULT_RESTORE_UUID`. Without that variable provisioning formats a device that has no filesystem signature at all and initialises a store on it: a blank volume looks like a fresh install. With it, provisioning refuses a blank volume, never formats, never initialises and never opens 443.
+Do not run `bun run provision:vault` before step 1 has proved the new volume and closed 443, and never run it for a restore without `--restore-uuid`. Without that flag provisioning formats a device that has no filesystem signature at all and initialises a store on it: a blank volume looks like a fresh install. With it, provisioning refuses a blank volume, never formats, never initialises and never opens 443.
 
-Setup: write the kit's inputs to one file only you can read (`( umask 077; cat > <kit-inputs-file> )`, one `NAME=value` per line): `DIGITALOCEAN_ACCESS_TOKEN`, `VAULT_DEX_GITHUB_CLIENT_ID`, `VAULT_DEX_GITHUB_CLIENT_SECRET` and `VAULT_OIDC_CLIENT_SECRET` (and `VAULT_SSH_KEY` if the key is not in your agent). Provisioning and the recovery deploy read that file by path (`-- --kit-file <kit-inputs-file>`) or take each value at a hidden prompt (`-- --kit-prompt`), and never read the store or `.env`. The volume's filesystem UUID (the last item of the kit's snapshot locations) goes in `VAULT_RESTORE_UUID` in step 2. Delete the file when the restore is done.
+Setup: write the kit's inputs to one file only you can read (`( umask 077; cat > <kit-inputs-file> )`, one `NAME=value` per line): `DIGITALOCEAN_ACCESS_TOKEN`, `VAULT_DEX_GITHUB_CLIENT_ID`, `VAULT_DEX_GITHUB_CLIENT_SECRET` and `VAULT_OIDC_CLIENT_SECRET`, and `VAULT_SSH_KEY` if the key is not in your agent. One file serves both steps: provisioning uses `DIGITALOCEAN_ACCESS_TOKEN`, and the recovery deploy accepts it and never passes it on. Both read the file by path (`-- --kit-file <kit-inputs-file>`) or take each value at a hidden prompt (`-- --kit-prompt`), and never read the store or `.env`. The recovery deploy needs no store, no session and no Touch ID: it connects with the kit's `VAULT_SSH_KEY` (written to a 0600 temporary file and removed afterwards) or, when the kit has none, your ssh agent, over `-F /dev/null`, the pinned `.github/known_hosts`, `StrictHostKeyChecking=yes`, `IdentitiesOnly=yes` and `IdentityAgent=none` for a key file, and no shared connection, whatever the vault certificate flag says. `VAULT_HOST` is the kit's own or `vault.fro.bot`; the shell's is never read. What to restore is named by flags, not exports: `--restore-uuid` (the volume's filesystem UUID, the last item of the kit's snapshot locations), `--data-volume`, and for a rehearsal `--droplet-name` and `--firewall-name`. Delete the file when the restore is done.
 
 1. **Retire the old droplet, pick the snapshot, make the volume, and close 443.**
 
@@ -244,14 +246,14 @@ Setup: write the kit's inputs to one file only you can read (`( umask 077; cat >
 
    Do not continue until the check prints `OK`. Provisioning also refuses, before anything starts, when more than one vault volume is attached to the droplet, when the host shows more than one vault volume device, and when `/mnt/vault` is mounted from a device other than the restored volume; the rename keeps those checks from ever being the first line of defence. If no droplet is named `vault` (the host is gone), skip this.
 
-   Record when the restore starts, and name the volume. The restore volume gets its own name, so the original stays for rollback (DigitalOcean volumes cannot be renamed). Provisioning attaches the volume named by `VAULT_DATA_VOLUME`, and refuses a name other than `vault-data` unless `VAULT_RESTORE_UUID` is set too (step 2):
+   Record when the restore starts, and name the volume. The restore volume gets its own name, so the original stays for rollback (DigitalOcean volumes cannot be renamed). Provisioning attaches the volume named by `VAULT_DATA_VOLUME`, and refuses a name other than `vault-data` unless the restore UUID is given too (`--restore-uuid`, step 2):
 
    ```bash
    RESTORE_START=$(date -u +%Y-%m-%dT%H:%M:%SZ)       # step 6 compares the new snapshot marker against this
    export VAULT_DATA_VOLUME=vault-data-restore-$(date -u +%Y%m%d)
    ```
 
-   If the restore is interrupted and resumed later, set `RESTORE_START` to the original time and `VAULT_DATA_VOLUME` to the name already in use. Provisioning needs both `VAULT_DATA_VOLUME` and `VAULT_RESTORE_UUID` (step 2) in the shell.
+   If the restore is interrupted and resumed later, set `RESTORE_START` to the original time and `VAULT_DATA_VOLUME` to the name already in use. Provisioning needs both as flags (`--data-volume`, `--restore-uuid`, step 2); the shell's exports serve only the `doctl` commands.
 
    Look the snapshot up by name. An empty `--snapshot` silently creates a blank volume, so the volume is created only when the check passes:
 
@@ -277,7 +279,7 @@ Setup: write the kit's inputs to one file only you can read (`( umask 077; cat >
      && echo "OK: $ROW"
    ```
 
-   The listing cannot tell a snapshot-made volume from a blank one: DigitalOcean reports a filesystem only when its own API formatted the volume, and vault volumes are formatted on the host, so the production `vault-data` lists with no filesystem or label too. That is why this check covers only the name, the ID and the size. A blank or wrong volume is caught by provisioning's restore-mode check in step 2: it probes the device's filesystem signature (a blank device, another filesystem or an ambiguous signature is refused) and requires the ext4 filesystem UUID to equal `VAULT_RESTORE_UUID`, all before anything is mounted or started. That check proves the UUID is the kit's, not which snapshot the volume was made from. Do not continue past a `REFUSED`.
+   The listing cannot tell a snapshot-made volume from a blank one: DigitalOcean reports a filesystem only when its own API formatted the volume, and vault volumes are formatted on the host, so the production `vault-data` lists with no filesystem or label too. That is why this check covers only the name, the ID and the size. A blank or wrong volume is caught by provisioning's restore-mode check in step 2: it probes the device's filesystem signature (a blank device, another filesystem or an ambiguous signature is refused) and requires the ext4 filesystem UUID to equal the `--restore-uuid` value (the script's `VAULT_RESTORE_UUID`), all before anything is mounted or started. That check proves the UUID is the kit's, not which snapshot the volume was made from. Do not continue past a `REFUSED`.
 
    Then remove the 443 inbound rule from `vault-fw` and read the rules back. Restore-mode provisioning also refuses, before any SSH, when an attached firewall admits 443; this manual step keeps the rule closed first and shows you the read-back. Outside restore mode, an initialised store with a 443 rule counts as provisioned and provisioning starts Caddy; restore mode never starts Caddy, and refuses before any SSH if any attached firewall admits 443. If `vault-fw` does not exist, provisioning creates it with 22 only: skip to step 2.
 
@@ -297,11 +299,11 @@ Setup: write the kit's inputs to one file only you can read (`( umask 077; cat >
    - Set the kit's filesystem UUID for the volume and run provisioning in restore mode:
 
      ```bash
-     export VAULT_RESTORE_UUID=<filesystem UUID from the kit>
-     bun run provision:vault -- --kit-file <kit-inputs-file>   # or --kit-prompt; the offline kit, never the store or .env
+     bun run provision:vault -- --kit-file <kit-inputs-file> \
+       --restore-uuid <filesystem UUID from the kit> --data-volume "$VAULT_DATA_VOLUME"   # or --kit-prompt; never the store or .env
      ```
 
-     `VAULT_RESTORE_UUID` is what makes this a restore. Provisioning then attaches the existing `VAULT_DATA_VOLUME` volume (it never creates one), creates the droplet, pins the host keys (stop at the fingerprint prompt and compare each with the DigitalOcean console) and hardens the host. Before it attaches the volume it refuses when another vault volume is attached to the droplet, and before it mounts anything or starts a container it requires exactly one vault volume device on the host and reads the volume's filesystem and UUID: unless the volume is ext4 with exactly that UUID, a blank volume, another filesystem, an unreadable UUID or a different UUID stops the run with nothing mounted. It refuses when `/mnt/vault` is already mounted from another device. It then mounts the volume by UUID, checks that the device behind `/mnt/vault` is the selected volume's (by device, not by UUID, since a clone shares the original's), verifies the sentinel, creates the data directories, starts OpenBao alone and reads the store state. A store that is not initialised is stopped and refused: restore mode never runs init, never shows a kit, never adds a 443 rule and never starts Caddy. It also refuses before any SSH unless `vault-fw` is among the firewalls attached to the droplet and no attached firewall admits 443: an empty or missing listing is a refusal, not a pass. A `VAULT_RESTORE_UUID` that is set but empty is an error, and so is a `VAULT_DATA_VOLUME` other than `vault-data` without it. It ends with `Restore provisioning finished` and the next step. Without `VAULT_RESTORE_UUID`, provisioning is the first-install flow and formats and initialises a blank volume: never run it without the variable during a restore.
+     `--restore-uuid` (it reaches the script as `VAULT_RESTORE_UUID`) is what makes this a restore, and `--data-volume` names the restore volume. The command refuses a malformed UUID, an unsafe volume name, and a non-default volume without the UUID, before it reads the kit or starts anything; the shell's `VAULT_RESTORE_UUID`, `VAULT_DATA_VOLUME`, `VAULT_DROPLET_NAME` and `VAULT_FIREWALL_NAME` are never read. Provisioning then attaches the existing data volume (it never creates one), creates the droplet, pins the host keys (stop at the fingerprint prompt and compare each with the DigitalOcean console) and hardens the host. Before it attaches the volume it refuses when another vault volume is attached to the droplet, and before it mounts anything or starts a container it requires exactly one vault volume device on the host and reads the volume's filesystem and UUID: unless the volume is ext4 with exactly that UUID, a blank volume, another filesystem, an unreadable UUID or a different UUID stops the run with nothing mounted. It refuses when `/mnt/vault` is already mounted from another device. It then mounts the volume by UUID, checks that the device behind `/mnt/vault` is the selected volume's (by device, not by UUID, since a clone shares the original's), verifies the sentinel, creates the data directories, starts OpenBao alone and reads the store state. A store that is not initialised is stopped and refused: restore mode never runs init, never shows a kit, never adds a 443 rule and never starts Caddy. It also refuses before any SSH unless `vault-fw` is among the firewalls attached to the droplet and no attached firewall admits 443: an empty or missing listing is a refusal, not a pass. A `VAULT_RESTORE_UUID` that is set but empty is an error, and so is a `VAULT_DATA_VOLUME` other than `vault-data` without it. It ends with `Restore provisioning finished` and the next step. Without `VAULT_RESTORE_UUID`, provisioning is the first-install flow and formats and initialises a blank volume: never run it without the variable during a restore.
 
    - **Cross-check the filesystem UUID** against the kit if you want a second look: provisioning has already refused a mismatch, so this only confirms the value you typed.
 
@@ -310,7 +312,7 @@ Setup: write the kit's inputs to one file only you can read (`( umask 077; cat >
      vault_ssh 'findmnt -n -o UUID --mountpoint /mnt/vault'
      ```
 
-      A different UUID means `VAULT_RESTORE_UUID` was not the kit's: stop. `vault_ssh 'cd /opt/vault && docker compose down'`, and go back to step 1. Provisioning checked the volume's type and UUID before step 3 starts Caddy and before step 6 opens 443.
+      A different UUID means the `--restore-uuid` you passed was not the kit's: stop. `vault_ssh 'cd /opt/vault && docker compose down'`, and go back to step 1. Provisioning checked the volume's type and UUID before step 3 starts Caddy and before step 6 opens 443.
 
    Commit the updated `.github/known_hosts` only when the host key changed on purpose (a new droplet has new host keys).
 
@@ -426,7 +428,7 @@ Setup: write the kit's inputs to one file only you can read (`( umask 077; cat >
 
 ### Interrupted restore
 
-A restored store is never rebuilt on a failure: the volume holds the store. Provisioning with `VAULT_RESTORE_UUID` and `VAULT_DATA_VOLUME` set is safe to run again only while all of these hold:
+A restored store is never rebuilt on a failure: the volume holds the store. Provisioning with `--restore-uuid` and `--data-volume` is safe to run again only while all of these hold:
 
 - one droplet is named `vault`, and it is the one this restore made (not the old one: rename and power off the old droplet as in step 1);
 - the volume named by `VAULT_DATA_VOLUME` is listed once, by its exact name, with its ID and 5 GiB, and is either unattached or attached to that droplet (the listing cannot show its filesystem; provisioning's restore-mode check does, see step 1);
@@ -475,7 +477,7 @@ save_state() { ( umask 077; mkdir -p "$(dirname "$STATE")"; for v in "$@"; do pr
    save_state PROD_DROPLET_ID PROD_FW_ID PROD_VOLUME_ID PROD_IP PROD_RULES RESTORE_START DATE VAULT_DROPLET_NAME VAULT_FIREWALL_NAME VAULT_DATA_VOLUME
    ```
 
-   With `VAULT_RESTORE_UUID` set, a droplet name or a firewall name turns provisioning into rehearsal mode, and then all three names must be set, valid and not production's: it refuses before any cloud call, naming the one that is missing. A droplet or firewall name is `vault-<lower-case words>`, and the data volume is `vault-data-rehearsal-<words>`. That prefix is reserved: rehearsal mode refuses any other volume name (a `vault-data-restore-<date>` volume may be a production rollback copy), and an ordinary restore refuses the prefix, naming the two variables it lacks.
+   With `--restore-uuid` given, a `--droplet-name` or a `--firewall-name` turns provisioning into rehearsal mode, and then all of `--droplet-name`, `--firewall-name` and `--data-volume` must be given, valid and not production's: `infra run` refuses before it reads the kit or starts the script, naming the flag that is missing (the script applies the same rules again before any cloud call). A droplet or firewall name is `vault-<lower-case words>`, and the data volume is `vault-data-rehearsal-<words>`. That prefix is reserved: rehearsal mode refuses any other volume name (a `vault-data-restore-<date>` volume may be a production rollback copy), and an ordinary restore refuses the prefix, naming the two flags it lacks.
 
 2. **Make the volume.** Run step 1's snapshot lookup, volume creation and listing as written; they use only `$VAULT_DATA_VOLUME`. Skip its rename, power-off, `vault` name check and 443 removal, and step 2's DNS bullet: production keeps its name, its firewall and its record. Record the volume's ID now, when it has just been created; teardown deletes this ID and no other:
 
@@ -491,12 +493,15 @@ save_state() { ( umask 077; mkdir -p "$(dirname "$STATE")"; for v in "$@"; do pr
    ```bash
    KIT_DIR=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/vault-kit.XXXXXX"); KIT="$KIT_DIR/kit"
    ( umask 077; cat <kit-key-file> > "$KIT" ) && chmod 600 "$KIT" && echo "OK: kit key file at $KIT"
-   export VAULT_RESTORE_UUID=<filesystem UUID from the kit>
-   save_state KIT_DIR KIT VAULT_RESTORE_UUID
+   REH_UUID=<filesystem UUID from the kit>
+   save_state KIT_DIR KIT REH_UUID
    KIT_INPUTS="$KIT_DIR/inputs.env"
    ( umask 077; { printf 'VAULT_SSH_KEY=%s\n' "$(cat "$KIT")"; cat <kit-inputs-file>; } > "$KIT_INPUTS" )   # kit key + the kit's other inputs, one NAME=value per line
    save_state KIT_INPUTS
-   bun run provision:vault -- --kit-file "$KIT_INPUTS"   # the offline kit, never the store or .env
+   bun run provision:vault -- --kit-file "$KIT_INPUTS" --restore-uuid "$REH_UUID" \
+     --data-volume "$VAULT_DATA_VOLUME" --droplet-name "$VAULT_DROPLET_NAME" --firewall-name "$VAULT_FIREWALL_NAME"
+   # the offline kit, never the store or .env. A rehearsal needs all four flags, each a rehearsal name; with any missing, or
+   # a production name, the command refuses before it starts. The shell's VAULT_* names are not read.
    ```
 
    Right after provisioning, record the droplet's and the firewall's IDs, while they are the ones it just created. Teardown deletes these IDs and no other, never the result of a later lookup by name:
@@ -754,7 +759,7 @@ save_state() { ( umask 077; mkdir -p "$(dirname "$STATE")"; for v in "$@"; do pr
    **Resuming a rehearsal** (a new shell, or a rerun after a failure): load the state file, then redefine `save_state` and `copy_ssh` from steps above. Never fill the `PROD_*` or `REH_*` IDs from a fresh lookup by name. If the file is lost, re-export the same variables from your records, the IDs also show in the DigitalOcean console; quote `PROD_RULES`, which holds spaces (`PROD_RULES='<recorded rules>'`), and re-export it, because step 6 compares against it. Provisioning needs all three names and the UUID; with any missing it refuses (the reserved volume prefix stops it becoming an ordinary restore) and never guesses.
 
    ```bash
-   set -a; . .context/vault-rehearsal/state.env; set +a      # PROD_*, PROD_RULES, REH_*, names, RESTORE_START, VAULT_RESTORE_UUID, KIT, KH, COPY_IP
+   set -a; . .context/vault-rehearsal/state.env; set +a      # PROD_*, PROD_RULES, REH_*, names, RESTORE_START, REH_UUID, KIT, KIT_INPUTS, KH, COPY_IP
    [ -f "$KIT" ] || echo "The kit key file is gone: redo step 3's kit block, then save_state KIT_DIR KIT"
    ```
 

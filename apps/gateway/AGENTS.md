@@ -533,6 +533,8 @@ self-test passes at startup, so a 401 proves the self-test passed **at boot** â€
 re-evaluated, so it is a post-deploy check, not a liveness probe. Enablement, format gates, rotation
 limits, and rollback: [`docs/runbooks/operator-push-enablement.md`](../../docs/runbooks/operator-push-enablement.md).
 
+A deploy with all four VAPID inputs empty first reads the host, read-only and before any command that changes it, for the four push files. If any is there it stops and names the four inputs (`infra vault inputs set <NAME>`): a first deploy that resolves its inputs from the store must not silently remove push. An ssh failure or an unrecognised answer from that probe stops the deploy too. A host with no push files proceeds, and removes none.
+
 The four VAPID files and rendered compose override participate in the existing secrets checksum, so
 content or wiring changes select the existing recreate path. When a previously enabled deploy is
 followed by an absent quartet, the bounded cleanup deletes exactly the four known files under

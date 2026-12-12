@@ -206,6 +206,51 @@ describe('inputs import', () => {
     expect(output).not.toContain('rotated-in-the-store')
   })
 
+  describe('a conflict is a failure', () => {
+    const conflicting = () =>
+      harness({
+        kv: {
+          records: {'umami/deploy': {UMAMI_APP_SECRET: V.UMAMI_APP_SECRET, UMAMI_DB_PASSWORD: 'rotated-in-the-store'}},
+        },
+      })
+
+    it('is not ok: the message lists the conflicting names, says the stored values were left, and shows no value', async () => {
+      const h = conflicting()
+      const result = await runInputsImport({}, h.deps)
+      expect(result.ok).toBe(false)
+      const message = result.ok ? '' : result.message
+      expect(message).toContain('UMAMI_DB_PASSWORD')
+      expect(message).toMatch(/left unchanged|unchanged/)
+      expect(message).toContain('infra vault inputs set')
+      expect(message).not.toContain('rotated-in-the-store')
+      expectNoDecoy(message)
+      // The report still lists everything that was done, so nothing is hidden by the failure.
+      const lines = (result.ok ? [] : (result.lines ?? [])).join('\n')
+      expect(lines).toMatch(/conflict \(1\)[^\n]*UMAMI_DB_PASSWORD/)
+      expect(h.kv.get('umami/deploy')?.data.UMAMI_DB_PASSWORD).toBe('rotated-in-the-store')
+    })
+
+    it('the action prints the report, then the message, and exits 1', async () => {
+      const h = conflicting()
+      const {ctx, captured} = createCapturedCtx()
+      await expect(vaultInputsImportAction({}, ctx, h.deps)).rejects.toThrow(MockProcessExit)
+      expect(captured.exit).toEqual({code: 1})
+      expect(captured.stdout.join('\n')).toMatch(/conflict \(1\)/)
+      expect(captured.stderr.join('\n')).toContain('UMAMI_DB_PASSWORD')
+    })
+
+    it('a clean import, and a second one over it, still succeed', async () => {
+      const h = harness()
+      expect((await runInputsImport({}, h.deps)).ok).toBe(true)
+      expect((await runInputsImport({}, h.deps)).ok).toBe(true)
+    })
+
+    it('a dry run reports no conflict and succeeds', async () => {
+      const h = conflicting()
+      expect((await runInputsImport({dryRun: true}, h.deps)).ok).toBe(true)
+    })
+  })
+
   it('changes nothing the second time', async () => {
     const h = harness()
     await runInputsImport({}, h.deps)

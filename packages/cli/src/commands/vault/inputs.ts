@@ -301,6 +301,14 @@ export async function runInputsImport(options: ImportOptions, deps: InputsDeps =
       report(),
     )
   }
+  if (conflict.length > 0) {
+    // Not a success: a name whose store value differs from the source was not imported, and a script or an operator reading
+    // only the exit status would take the import for complete. The report above still lists everything that was done.
+    return fail(
+      `${conflict.length} input(s) conflict with what the store already holds, so the store's existing values were left unchanged: ${conflict.toSorted().join(', ')}. Compare them, then replace the stored value with \`infra vault inputs set <NAME>\`, or drop the name from the source. No value is shown.`,
+      report(),
+    )
+  }
   return {ok: true, lines: report()}
 }
 

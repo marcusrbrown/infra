@@ -113,6 +113,15 @@ export function getDashboardDeployEnv(
     )
   }
 
+  // A local deploy takes the push setting from the store, where it is required: exactly `true` or `false`. Anything else
+  // stops here, before any remote action, and the value is not shown.
+  const push = source.DASHBOARD_OPERATOR_PUSH_ENABLED
+  if (push !== undefined && push !== 'true' && push !== 'false') {
+    throw new Error(
+      'DASHBOARD_OPERATOR_PUSH_ENABLED must be exactly true or false. Set it with `infra vault inputs set DASHBOARD_OPERATOR_PUSH_ENABLED`.',
+    )
+  }
+
   // Forward only names that are set: validateEnv in deploy.ts treats an empty string as set-but-invalid for the
   // required credentials, and uses presence to pick the SSH context.
   const forwarded: Record<string, string> = {}

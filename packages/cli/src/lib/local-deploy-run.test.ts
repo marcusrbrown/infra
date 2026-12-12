@@ -61,6 +61,8 @@ afterEach(() => {
 
 /** What the store holds for a name: it names itself, and a host name is shaped like one. */
 function valueOf(name: string): string {
+  // A boolean input holds exactly true or false.
+  if (name === 'DASHBOARD_OPERATOR_PUSH_ENABLED') return 'false'
   return /(?:DOMAIN|_HOST)$/.test(name)
     ? `${name.toLowerCase().replaceAll('_', '-')}.example.test`
     : `store-value-of-${name}`
@@ -173,7 +175,7 @@ describe('the builders and the manifest agree', () => {
     const plan = build()
     const declared = new Set(inputsForCommand(manifest, plan.inputs).map(input => input.name))
     const source: Record<string, string> = {PATH: '/usr/bin', HOME: '/home/op', SSH_AUTH_SOCK: '/tmp/a'}
-    for (const name of declared) source[name] = `value-of-${name}`
+    for (const name of declared) source[name] = valueOf(name)
     const forwarded = Object.keys(plan.buildEnv(source, {certificate: false})).filter(name => !BASE.includes(name))
     expect(
       forwarded.filter(name => !declared.has(name)),
@@ -185,7 +187,7 @@ describe('the builders and the manifest agree', () => {
     const plan = build()
     const declared = inputsForCommand(manifest, plan.inputs).filter(input => input.record !== null)
     const source: Record<string, string> = {PATH: '/usr/bin', HOME: '/home/op', SSH_AUTH_SOCK: '/tmp/a'}
-    for (const input of declared) source[input.name] = `value-of-${input.name}`
+    for (const input of declared) source[input.name] = valueOf(input.name)
     const forwarded = new Set(Object.keys(plan.buildEnv(source, {certificate: false})))
     const dropped = declared.map(input => input.name).filter(name => !forwarded.has(name))
     expect(
@@ -244,6 +246,29 @@ describe('a local deploy that cannot start stops before any remote action', () =
     await expect(run).rejects.not.toThrow('store-value-of-')
     expect(h.seen).toEqual([])
   })
+
+  it('a dashboard deploy with the push setting unset stops before the child, naming it', async () => {
+    const records = fullStore() ?? {}
+    delete (records['dashboard/deploy'] ?? {}).DASHBOARD_OPERATOR_PUSH_ENABLED
+    const h = harness(records)
+    const run = runLocalDeploy(stubbed(getDashboardLocalDeployPlan()), h.deps)
+    await expect(run).rejects.toThrow('DASHBOARD_OPERATOR_PUSH_ENABLED')
+    await expect(run).rejects.toThrow('infra vault inputs set')
+    expect(h.seen).toEqual([])
+  })
+
+  it.each(['TRUE', 'yes', '1', ' true'])(
+    'a stored dashboard push setting of %p stops before the child',
+    async value => {
+      const records = fullStore() ?? {}
+      ;(records['dashboard/deploy'] ?? {}).DASHBOARD_OPERATOR_PUSH_ENABLED = value
+      const h = harness(records)
+      await expect(runLocalDeploy(stubbed(getDashboardLocalDeployPlan()), h.deps)).rejects.toThrow(
+        'DASHBOARD_OPERATOR_PUSH_ENABLED',
+      )
+      expect(h.seen).toEqual([])
+    },
+  )
 
   it('under GitHub Actions the injected environment is the source and the store is never touched', async () => {
     const h = harness()

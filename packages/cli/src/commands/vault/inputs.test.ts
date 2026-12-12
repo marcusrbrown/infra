@@ -26,6 +26,7 @@ const manifest = parseInputManifest({
     'shared/gateway-vpc': {readers: ['operator', 'ci:gateway']},
     'umami/deploy': {readers: ['operator', 'ci:umami']},
     'umami/provision': {readers: ['operator']},
+    'dashboard/deploy': {readers: ['operator', 'ci:dashboard']},
   },
   inputs: {
     GATEWAY_HOST: {record: 'config/hosts', requirement: 'derived', recovery: 'configure', uses: ['deploy:gateway']},
@@ -55,6 +56,12 @@ const manifest = parseInputManifest({
       requirement: 'optional',
       recovery: 'env-import',
       uses: ['provision:umami'],
+    },
+    DASHBOARD_OPERATOR_PUSH_ENABLED: {
+      record: 'dashboard/deploy',
+      requirement: 'required',
+      recovery: 're-entry',
+      uses: ['deploy:dashboard'],
     },
     VAULT_SSH_KEY: {record: null, requirement: 'required', recovery: 'offline-kit', uses: ['deploy:vault']},
     VPN_PEERS: {record: null, requirement: 'optional', recovery: 'ci-only', uses: ['deploy:vpn']},
@@ -420,6 +427,24 @@ describe('inputs import', () => {
   })
 })
 
+describe('inputs set: a boolean input', () => {
+  it.each(['TRUE', 'yes', '1', 'true '])('refuses %p before anything is written, never echoing it', async value => {
+    const h = harness({prompt: value, kv: {records: {'dashboard/deploy': {DASHBOARD_DOMAIN: 'd.example.test'}}}})
+    const result = await runInputsSet({name: 'DASHBOARD_OPERATOR_PUSH_ENABLED'}, h.deps)
+    expect(result.ok).toBe(false)
+    const message = result.ok ? '' : result.message
+    expect(message).toContain('true or false')
+    expect(message.includes(`"${value}"`)).toBe(false)
+    expect(h.kv.writes).toEqual([])
+  })
+
+  it.each(['true', 'false'])('stores %p', async value => {
+    const h = harness({prompt: value, kv: {records: {'dashboard/deploy': {DASHBOARD_DOMAIN: 'd.example.test'}}}})
+    expect((await runInputsSet({name: 'DASHBOARD_OPERATOR_PUSH_ENABLED'}, h.deps)).ok).toBe(true)
+    expect(h.kv.get('dashboard/deploy')?.data.DASHBOARD_OPERATOR_PUSH_ENABLED).toBe(value)
+  })
+})
+
 describe('inputs set', () => {
   const NEW_VALUE = 'brand-new-secret-value-zzzz'
 
@@ -584,6 +609,29 @@ describe('inputs status', () => {
     // A read-only command: no write, one session.
     expect(h.kv.writes).toEqual([])
     expect(h.session.reasons).toEqual(['vault inputs status'])
+  })
+
+  it('lists the dashboard push setting as a missing required input until it is set', async () => {
+    const h = harness({kv: {records: {'dashboard/deploy': {DASHBOARD_DOMAIN: 'dashboard.example.test'}}}})
+    const result = await runInputsStatus({json: true}, h.deps)
+    const body = JSON.parse(result.ok ? result.lines.join('\n') : '{}') as {
+      records: {record: string; missing: {name: string; requirement: string}[]}[]
+    }
+    const dashboard = body.records.find(entry => entry.record === 'dashboard/deploy')
+    expect(dashboard?.missing).toContainEqual(
+      expect.objectContaining({name: 'DASHBOARD_OPERATOR_PUSH_ENABLED', requirement: 'required'}),
+    )
+    const set = harness({
+      kv: {
+        records: {'dashboard/deploy': {DASHBOARD_DOMAIN: 'd.example.test', DASHBOARD_OPERATOR_PUSH_ENABLED: 'true'}},
+      },
+    })
+    const after = JSON.parse(
+      (await runInputsStatus({json: true}, set.deps).then(r => (r.ok ? r.lines.join('\n') : '{}'))) as string,
+    ) as typeof body
+    expect(
+      after.records.find(entry => entry.record === 'dashboard/deploy')?.missing.map(entry => entry.name),
+    ).not.toContain('DASHBOARD_OPERATOR_PUSH_ENABLED')
   })
 
   it('counts a record that does not exist as all missing', async () => {

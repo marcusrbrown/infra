@@ -300,7 +300,7 @@
     },
     "DASHBOARD_OPERATOR_PUSH_ENABLED": {
       "record": "dashboard/deploy",
-      "requirement": "optional",
+      "requirement": "required",
       "recovery": "re-entry",
       "uses": ["deploy:dashboard"]
     },

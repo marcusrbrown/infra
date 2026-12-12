@@ -342,6 +342,9 @@ function cannotSet(manifest: InputManifest, name: string): string | undefined {
   }
 }
 
+/** Inputs whose stored value is exactly `true` or `false`; the deploy refuses anything else. */
+const BOOLEAN_INPUTS: readonly string[] = ['DASHBOARD_OPERATOR_PUSH_ENABLED']
+
 export async function runInputsSet(options: SetOptions, deps: InputsDeps = {}): Promise<InputsResult> {
   const manifest = deps.manifest ?? loadInputManifest()
   const {name} = options
@@ -366,6 +369,9 @@ export async function runInputsSet(options: SetOptions, deps: InputsDeps = {}): 
   // The terminal's own line ending is not part of the value. Nothing else is changed.
   const value = answer.replace(/[\r\n]+$/, '')
   if (value === '') return fail('No value was entered. Nothing was sent.')
+  if (BOOLEAN_INPUTS.includes(name) && value !== 'true' && value !== 'false') {
+    return fail(`${name} is exactly true or false. Nothing was sent. The value was not shown.`)
+  }
 
   const opened = await operatorSession(deps, 'vault inputs set', name)
   if (!opened.ok) return fail(opened.message)

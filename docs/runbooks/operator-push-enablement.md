@@ -32,7 +32,7 @@ The gateway deploy classifies the four `GATEWAY_OPERATOR_PUSH_VAPID_*` inputs be
 - **All four absent** → disabled (the deploy also removes stale host secret files).
 - **Anything partial** → the deploy throws `Operator push VAPID inputs must be set together (all-or-none)` and stops.
 
-The dashboard side is **not** a quartet and does **not** fail closed: `DASHBOARD_OPERATOR_PUSH_ENABLED` only enables when it is the exact lowercase string `true`. `True`, `TRUE`, `1`, `yes`, whitespace-padded variants, and absence all silently disable — the dashboard deploy does not error on any of these. This asymmetry is the most likely way to end up half-enabled: gateway quartet valid, dashboard flag typo'd, and nothing tells you.
+The dashboard side is **not** a quartet and does **not** fail closed: `DASHBOARD_OPERATOR_PUSH_ENABLED` only enables when it is the exact lowercase string `true`. A set value that is not exactly `true` or `false` (`True`, `TRUE`, `1`, `yes`, whitespace-padded variants) is now refused: the dashboard deploy stops before any remote action and names the input. Absence, or an empty repository variable, still disables silently under Actions. A local dashboard deploy takes the flag from the store, where it is required (`infra vault inputs set DASHBOARD_OPERATOR_PUSH_ENABLED`, `true` or `false`), so a local deploy never leaves it unset by accident.
 
 ---
 

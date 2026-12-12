@@ -176,6 +176,29 @@ describe('getDashboardDeployEnv', () => {
     expect(env.GATEWAY_VPC_IP).toBe('10.116.0.2')
   })
 
+  it.each(['true', 'false'])('forwards DASHBOARD_OPERATOR_PUSH_ENABLED=%s', value => {
+    setManagedEnv({
+      PATH: '/usr/bin:/bin',
+      HOME: '/home/user',
+      SSH_AUTH_SOCK: '/tmp/a',
+      DASHBOARD_OPERATOR_PUSH_ENABLED: value,
+    })
+    expect(getDashboardDeployEnv(process.env).DASHBOARD_OPERATOR_PUSH_ENABLED).toBe(value)
+  })
+
+  it.each(['TRUE', 'yes', '1', '', ' true'])(
+    'refuses DASHBOARD_OPERATOR_PUSH_ENABLED=%p before any remote action',
+    value => {
+      setManagedEnv({
+        PATH: '/usr/bin:/bin',
+        HOME: '/home/user',
+        SSH_AUTH_SOCK: '/tmp/a',
+        DASHBOARD_OPERATOR_PUSH_ENABLED: value,
+      })
+      expect(() => getDashboardDeployEnv(process.env)).toThrow('DASHBOARD_OPERATOR_PUSH_ENABLED')
+    },
+  )
+
   it('omits deploy inputs that are not set instead of forwarding empty strings', () => {
     setManagedEnv({
       PATH: '/usr/bin:/bin',

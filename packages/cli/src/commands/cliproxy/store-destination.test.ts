@@ -113,7 +113,7 @@ describe('a CLIPROXY_URL that is not the canonical origin gets no stored key', (
     const second = holding()
     await cliproxyKeysListAction({url: `${CANONICAL}/`}, createCapturedCtx().ctx, second.deps)
     expect(requests.map(request => request.key)).toEqual(['store-management-key', 'store-management-key'])
-    expect(requests.every(request => request.url.startsWith(CANONICAL))).toBe(true)
+    expect(requests.every(request => new URL(request.url).origin === CANONICAL)).toBe(true)
   })
 
   it('an explicit --key is the operator’s choice and goes where --url says', async () => {

@@ -398,6 +398,76 @@ export function buildAwsChildEnv(
   return childEnv
 }
 
+/**
+ * Environment for proving a consumer key pair: the same allowlist as the readback, but carrying the
+ * consumer key itself (never the operator's AGENT_AWS_* credentials or any ambient AWS_* value). The
+ * key travels in the child env only, never in argv.
+ *
+ * @internal
+ */
+export function buildKeyProofEnv(
+  manifest: Pick<SingleWorkflowStorageManifest, 'bucket_region'>,
+  key: {accessKeyId: string; secretAccessKey: string},
+  sourceEnv: Record<string, string | undefined> = process.env,
+): Record<string, string> {
+  const childEnv: Record<string, string> = {}
+  for (const [name, value] of Object.entries(sourceEnv)) {
+    if (
+      value !== undefined &&
+      (name === 'PATH' ||
+        name === 'HOME' ||
+        name === 'TMPDIR' ||
+        AWS_CHILD_LOCALE_KEYS.has(name) ||
+        name.startsWith('LC_'))
+    ) {
+      childEnv[name] = value
+    }
+  }
+  childEnv.AWS_CONFIG_FILE = '/dev/null'
+  childEnv.AWS_SHARED_CREDENTIALS_FILE = '/dev/null'
+  childEnv.AWS_ACCESS_KEY_ID = key.accessKeyId
+  childEnv.AWS_SECRET_ACCESS_KEY = key.secretAccessKey
+  childEnv.AWS_REGION = manifest.bucket_region
+  childEnv.AWS_DEFAULT_REGION = manifest.bucket_region
+  return childEnv
+}
+
+function scrubKey(text: string, key: KeyMaterial): string {
+  return text.replaceAll(key.secretAccessKey, '[redacted]').replaceAll(key.accessKeyId, '[redacted]')
+}
+
+/**
+ * Proves the key file authenticates as the manifest's IAM user before any GitHub write, so a wrong,
+ * stale or foreign key never becomes a repository secret. Errors never carry key material.
+ */
+async function proveKeyPair(
+  manifest: SingleWorkflowStorageManifest,
+  key: KeyMaterial,
+  awsCommand: AwsCommandRunner,
+): Promise<void> {
+  const refusal = (reason: string): Error =>
+    new Error(
+      `The key pair in the key file failed the aws sts get-caller-identity check for IAM user ${manifest.user_name}: ${scrubKey(reason, key)} Nothing was written.`,
+    )
+  const result = await awsCommand(['sts', 'get-caller-identity', '--output', 'json'], buildKeyProofEnv(manifest, key), [
+    key.secretAccessKey,
+    key.accessKeyId,
+  ])
+  if (result.exitCode !== 0) {
+    throw refusal(`aws exited with code ${result.exitCode}${result.stderr.trim() ? `: ${result.stderr.trim()}` : ''}.`)
+  }
+  let arn: unknown
+  try {
+    arn = (JSON.parse(result.stdout) as {Arn?: unknown}).Arn
+  } catch {
+    throw refusal('the response was not valid JSON.')
+  }
+  if (typeof arn !== 'string' || arn.length === 0) throw refusal('the response carried no Arn.')
+  if (arn !== manifest.user_arn) {
+    throw refusal(`the key authenticates as ${arn}, expected ${manifest.user_arn}.`)
+  }
+}
+
 const PROVISIONER_ENTRY = 'apps/agent/server/provision.ts'
 const PROVISIONER_PASSTHROUGH_KEYS = new Set(['PATH', 'HOME', 'TMPDIR', 'LANG', 'LANGUAGE'])
 
@@ -916,6 +986,8 @@ async function prepareSingleWorkflowSetup(
       `The key in ${options.keyFile} is not an active access key of IAM user ${manifest.user_name}; it was rotated or deleted. Re-run the provisioner with --rotate-key.`,
     )
   }
+
+  await proveKeyPair(manifest, key, deps.runAwsCommand ?? runAwsCommand)
 
   // The workflow must already be in place on the default branch: the secrets are useless (and the
   // run unsafe) otherwise, so verify what GitHub holds, never a local checkout.

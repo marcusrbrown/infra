@@ -9,6 +9,7 @@ import {buildAgentStoragePolicy} from '@marcusrbrown/infra-shared/agent/storage-
 import {afterEach, beforeEach, describe, expect, it, mock, spyOn} from 'bun:test'
 
 import {
+  buildKeyProofEnv,
   buildProvisionerChildEnv,
   buildProvisionerSpawnArgs,
   runProvisionerCommand,
@@ -157,6 +158,9 @@ function makeDeps(
     runGh,
     readManifest: mock(async () => JSON.stringify(manifest)),
     verifyUserResources: mock(async () => ({activeAccessKeyIds: [KEY_ID]})),
+    runAwsCommand: mock(async () =>
+      ghResult(JSON.stringify({UserId: 'AIDAFIXTURE', Account: '123456789012', Arn: manifest.user_arn})),
+    ),
     applyGhValue: mock(async (kind: 'secret' | 'variable', name: string, _repo: string, value: string) => {
       fixture.writes.push({kind, name, value})
     }),
@@ -164,6 +168,102 @@ function makeDeps(
     ...overrides,
   }
 }
+
+describe('key pair proof (aws sts get-caller-identity)', () => {
+  type ProofRunner = NonNullable<StorageSetupDeps['runAwsCommand']>
+  const proofCalls = (deps: StorageSetupDeps) => (deps.runAwsCommand as ReturnType<typeof mock>).mock.calls
+
+  it('runs sts get-caller-identity with the key in the child env only, never in argv', async () => {
+    const deps = makeDeps()
+    await runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps)
+    const call = proofCalls(deps)[0] as [string[], Record<string, string>, readonly string[]]
+    const [args, env, redact] = call
+    expect(args).toEqual(['sts', 'get-caller-identity', '--output', 'json'])
+    expect(args.join(' ')).not.toContain(SECRET)
+    expect(args.join(' ')).not.toContain(KEY_ID)
+    expect(env.AWS_ACCESS_KEY_ID).toBe(KEY_ID)
+    expect(env.AWS_SECRET_ACCESS_KEY).toBe(SECRET)
+    expect(env.AWS_REGION).toBe(manifest.bucket_region)
+    expect(env.AWS_CONFIG_FILE).toBe('/dev/null')
+    expect(env.AWS_SHARED_CREDENTIALS_FILE).toBe('/dev/null')
+    expect(redact).toContain(SECRET)
+    expect(fixture.writes.filter(write => write.kind === 'secret')).toHaveLength(2)
+  })
+
+  it('builds the proof env from an allowlist: no operator AGENT_AWS_* credentials, no ambient AWS_* or tokens', () => {
+    const env = buildKeyProofEnv(
+      manifest,
+      {accessKeyId: KEY_ID, secretAccessKey: SECRET},
+      {
+        PATH: '/bin',
+        HOME: '/home/op',
+        LANG: 'C',
+        AGENT_AWS_ACCESS_KEY_ID: 'operator-id',
+        AGENT_AWS_SECRET_ACCESS_KEY: 'operator-secret',
+        AGENT_AWS_SESSION_TOKEN: 'operator-token',
+        AWS_PROFILE: 'ambient',
+        AWS_SESSION_TOKEN: 'ambient-token',
+        GITHUB_TOKEN: 'ghp_ambient',
+      },
+    )
+    expect(Object.keys(env).toSorted()).toEqual(
+      [
+        'AWS_ACCESS_KEY_ID',
+        'AWS_CONFIG_FILE',
+        'AWS_DEFAULT_REGION',
+        'AWS_REGION',
+        'AWS_SECRET_ACCESS_KEY',
+        'AWS_SHARED_CREDENTIALS_FILE',
+        'HOME',
+        'LANG',
+        'PATH',
+      ].toSorted(),
+    )
+    expect(Object.values(env)).not.toContain('operator-secret')
+  })
+
+  it('refuses a key that authenticates as a different principal, before any write', async () => {
+    const deps = makeDeps(undefined, {
+      runAwsCommand: mock(async () =>
+        ghResult(JSON.stringify({Arn: 'arn:aws:iam::123456789012:user/someone-else'})),
+      ) as ProofRunner,
+    })
+    await expect(
+      runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps),
+    ).rejects.toThrow(/authenticates as .*someone-else.*expected/i)
+    expect(fixture.writes).toEqual([])
+    expect(existsSync(fixture.keyFile)).toBe(true)
+  })
+
+  it('refuses when sts fails or answers with junk, without printing key material', async () => {
+    for (const result of [
+      ghResult('', 255, `InvalidClientTokenId for ${KEY_ID} / ${SECRET}`),
+      ghResult('not json'),
+      ghResult(JSON.stringify({Account: '123456789012'})),
+    ]) {
+      const deps = makeDeps(undefined, {runAwsCommand: mock(async () => result) as ProofRunner})
+      let failure: unknown
+      try {
+        await runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps)
+      } catch (error) {
+        failure = error
+      }
+      const message = failure instanceof Error ? failure.message : ''
+      expect(message).toMatch(/sts get-caller-identity|key pair/i)
+      expect(message).not.toContain(SECRET)
+      expect(message).not.toContain(KEY_ID)
+      expect(fixture.writes).toEqual([])
+    }
+  })
+
+  it('still proves the key under --plan, because --plan already reads and validates the key file', async () => {
+    const deps = makeDeps()
+    await runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile, plan: true}, deps)
+    expect(proofCalls(deps)).toHaveLength(1)
+    expect(fixture.writes).toEqual([])
+    expect(fixture.logs.join('\n')).not.toContain(SECRET)
+  })
+})
 
 describe('single-workflow storage setup', () => {
   it('writes four variables, two secrets from the key file, then deletes the key file', async () => {

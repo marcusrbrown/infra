@@ -1,0 +1,885 @@
+{
+  "$comment": "Names only: no value, no secret. Each input maps to the store record that holds it, its requirement, and where it is recovered from. Read by `infra vault inputs`, checked against the policies by `vault configure` and by apps/vault/config/configuration.test.ts.",
+  "version": 1,
+  "records": {
+    "agent/provision": {
+      "readers": ["operator"]
+    },
+    "broker/deploy": {
+      "readers": ["operator", "ci:broker"]
+    },
+    "broker/provision": {
+      "readers": ["operator"]
+    },
+    "cliproxy/deploy": {
+      "readers": ["operator", "ci:cliproxy"]
+    },
+    "cliproxy/provision": {
+      "readers": ["operator"]
+    },
+    "config/hosts": {
+      "readers": ["operator", "status"]
+    },
+    "dashboard/deploy": {
+      "readers": ["operator", "ci:dashboard"]
+    },
+    "dashboard/provision": {
+      "readers": ["operator"]
+    },
+    "gateway/deploy": {
+      "readers": ["operator", "ci:gateway"]
+    },
+    "gateway/provision": {
+      "readers": ["operator"]
+    },
+    "shared/cliproxy-management": {
+      "readers": ["operator", "ci:broker", "ci:cliproxy"]
+    },
+    "shared/digitalocean": {
+      "readers": ["operator"]
+    },
+    "shared/gateway-vpc": {
+      "readers": ["operator", "ci:dashboard", "ci:gateway"]
+    },
+    "traces/deploy": {
+      "readers": ["operator", "ci:traces"]
+    },
+    "traces/provision": {
+      "readers": ["operator"]
+    },
+    "umami/deploy": {
+      "readers": ["operator", "ci:umami"]
+    },
+    "umami/provision": {
+      "readers": ["operator"]
+    },
+    "vpn/address": {
+      "readers": ["operator", "status", "ci:vpn"]
+    },
+    "vpn/deploy": {
+      "readers": ["operator", "ci:vpn"]
+    },
+    "vpn/provision": {
+      "readers": ["operator"]
+    }
+  },
+  "inputs": {
+    "AGENT_AWS_ACCESS_KEY_ID": {
+      "record": "agent/provision",
+      "requirement": "required",
+      "recovery": "env-import",
+      "uses": ["provision:agent"]
+    },
+    "AGENT_AWS_REGION": {
+      "record": "agent/provision",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["provision:agent"]
+    },
+    "AGENT_AWS_SECRET_ACCESS_KEY": {
+      "record": "agent/provision",
+      "requirement": "required",
+      "recovery": "env-import",
+      "uses": ["provision:agent"]
+    },
+    "AGENT_AWS_SESSION_TOKEN": {
+      "record": "agent/provision",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["provision:agent"]
+    },
+    "AGENT_REPOSITORY_ID": {
+      "record": "agent/provision",
+      "requirement": "required",
+      "recovery": "env-import",
+      "uses": ["provision:agent"]
+    },
+    "AGENT_REPOSITORY_NAME": {
+      "record": "agent/provision",
+      "requirement": "required",
+      "recovery": "env-import",
+      "uses": ["provision:agent"]
+    },
+    "AGENT_REPOSITORY_OWNER": {
+      "record": "agent/provision",
+      "requirement": "required",
+      "recovery": "env-import",
+      "uses": ["provision:agent"]
+    },
+    "AGENT_REPOSITORY_OWNER_ID": {
+      "record": "agent/provision",
+      "requirement": "required",
+      "recovery": "env-import",
+      "uses": ["provision:agent"]
+    },
+    "AGENT_S3_BUCKET": {
+      "record": "agent/provision",
+      "requirement": "required",
+      "recovery": "env-import",
+      "uses": ["provision:agent"]
+    },
+    "AGENT_S3_EXPECTED_BUCKET_OWNER": {
+      "record": "agent/provision",
+      "requirement": "required",
+      "recovery": "env-import",
+      "uses": ["provision:agent"]
+    },
+    "AGENT_S3_METADATA_ARTIFACTS_PREFIX": {
+      "record": "agent/provision",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["provision:agent"]
+    },
+    "AGENT_S3_PREFIX": {
+      "record": "agent/provision",
+      "requirement": "required",
+      "recovery": "env-import",
+      "uses": ["provision:agent"]
+    },
+    "AGENT_S3_SESSION_PREFIX": {
+      "record": "agent/provision",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["provision:agent"]
+    },
+    "AGENT_WORKFLOW_NAME": {
+      "record": "agent/provision",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["provision:agent"]
+    },
+    "AWS_ACCESS_KEY_ID": {
+      "record": "gateway/deploy",
+      "requirement": "required",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway", "provision:gateway"]
+    },
+    "AWS_SECRET_ACCESS_KEY": {
+      "record": "gateway/deploy",
+      "requirement": "required",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway", "provision:gateway"]
+    },
+    "AWS_SESSION_TOKEN": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway", "provision:gateway"]
+    },
+    "BROKER_AUD": {
+      "record": "broker/deploy",
+      "requirement": "required",
+      "recovery": "env-import",
+      "uses": ["deploy:broker", "provision:broker"]
+    },
+    "BROKER_DOMAIN": {
+      "record": "config/hosts",
+      "requirement": "derived",
+      "recovery": "configure",
+      "uses": ["deploy:broker", "provision:broker", "daily:broker"]
+    },
+    "BROKER_HOST": {
+      "record": "config/hosts",
+      "requirement": "required",
+      "recovery": "env-import",
+      "uses": ["deploy:broker", "daily:broker"]
+    },
+    "BROKER_SSH_KEY": {
+      "record": "broker/deploy",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["deploy:broker", "provision:broker"]
+    },
+    "BROKER_SSH_KEY_NAME": {
+      "record": "broker/provision",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["provision:broker"]
+    },
+    "CLIPROXY_API_KEY": {
+      "record": "cliproxy/deploy",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["deploy:cliproxy", "daily:cliproxy"]
+    },
+    "CLIPROXY_AUTH_MONITOR_DISCORD_WEBHOOK": {
+      "record": null,
+      "requirement": "optional",
+      "recovery": "ci-only",
+      "uses": ["daily:cliproxy"]
+    },
+    "CLIPROXY_DOMAIN": {
+      "record": "config/hosts",
+      "requirement": "derived",
+      "recovery": "configure",
+      "uses": ["deploy:cliproxy", "provision:cliproxy", "daily:cliproxy"]
+    },
+    "CLIPROXY_MANAGEMENT_KEY": {
+      "record": "shared/cliproxy-management",
+      "requirement": "required",
+      "recovery": "env-import",
+      "uses": ["deploy:broker", "provision:broker", "deploy:cliproxy", "daily:cliproxy"]
+    },
+    "CLIPROXY_MANAGEMENT_URL": {
+      "record": null,
+      "requirement": "optional",
+      "recovery": "ci-only",
+      "uses": ["deploy:broker"]
+    },
+    "CLIPROXY_OPENCODE_GO_KEY": {
+      "record": "cliproxy/deploy",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["deploy:cliproxy"]
+    },
+    "CLIPROXY_SSH_KEY": {
+      "record": "cliproxy/deploy",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["deploy:cliproxy", "provision:cliproxy", "daily:cliproxy"]
+    },
+    "CLIPROXY_SSH_KEY_NAME": {
+      "record": "cliproxy/provision",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["provision:cliproxy"]
+    },
+    "DASHBOARD_COOKIE_KEY": {
+      "record": "dashboard/deploy",
+      "requirement": "required",
+      "recovery": "re-entry",
+      "uses": ["deploy:dashboard"]
+    },
+    "DASHBOARD_DOMAIN": {
+      "record": "config/hosts",
+      "requirement": "derived",
+      "recovery": "configure",
+      "uses": ["deploy:dashboard", "provision:dashboard"]
+    },
+    "DASHBOARD_FRO_BOT_APP_ID": {
+      "record": "dashboard/deploy",
+      "requirement": "required",
+      "recovery": "re-entry",
+      "uses": ["deploy:dashboard"]
+    },
+    "DASHBOARD_FRO_BOT_APP_KEY": {
+      "record": "dashboard/deploy",
+      "requirement": "required",
+      "recovery": "host-file",
+      "uses": ["deploy:dashboard"]
+    },
+    "DASHBOARD_GITHUB_APP_ID": {
+      "record": "dashboard/deploy",
+      "requirement": "required",
+      "recovery": "re-entry",
+      "uses": ["deploy:dashboard"]
+    },
+    "DASHBOARD_GITHUB_APP_KEY": {
+      "record": "dashboard/deploy",
+      "requirement": "required",
+      "recovery": "host-file",
+      "uses": ["deploy:dashboard"]
+    },
+    "DASHBOARD_OAUTH_CLIENT_ID": {
+      "record": "dashboard/deploy",
+      "requirement": "required",
+      "recovery": "re-entry",
+      "uses": ["deploy:dashboard"]
+    },
+    "DASHBOARD_OAUTH_CLIENT_SECRET": {
+      "record": "dashboard/deploy",
+      "requirement": "required",
+      "recovery": "re-entry",
+      "uses": ["deploy:dashboard"]
+    },
+    "DASHBOARD_OPERATOR_LOGIN": {
+      "record": "dashboard/deploy",
+      "requirement": "required",
+      "recovery": "re-entry",
+      "uses": ["deploy:dashboard"]
+    },
+    "DASHBOARD_OPERATOR_PUSH_ENABLED": {
+      "record": "dashboard/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:dashboard"]
+    },
+    "DASHBOARD_SSH_KEY": {
+      "record": "dashboard/deploy",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["deploy:dashboard", "provision:dashboard", "daily:dashboard"]
+    },
+    "DASHBOARD_SSH_KEY_NAME": {
+      "record": "dashboard/provision",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["provision:dashboard"]
+    },
+    "DASHBOARD_VPC_IP": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway", "provision:gateway"]
+    },
+    "DIGITALOCEAN_ACCESS_TOKEN": {
+      "record": "shared/digitalocean",
+      "requirement": "required",
+      "recovery": "env-import",
+      "uses": ["provision:dashboard", "provision:gateway", "provision:traces", "provision:umami"],
+      "offlineKit": ["provision:vault"]
+    },
+    "DISCORD_APPLICATION_ID": {
+      "record": "gateway/deploy",
+      "requirement": "required",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "DISCORD_GUILD_ID": {
+      "record": "gateway/deploy",
+      "requirement": "required",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "DISCORD_PRIVILEGED_INTENTS": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "DISCORD_TOKEN": {
+      "record": "gateway/deploy",
+      "requirement": "required",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "GATEWAY_BINDER_ALLOWLIST": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "GATEWAY_HOST": {
+      "record": "config/hosts",
+      "requirement": "derived",
+      "recovery": "configure",
+      "uses": ["deploy:gateway", "provision:gateway"]
+    },
+    "GATEWAY_IMAGE_DIGEST": {
+      "record": null,
+      "requirement": "derived",
+      "recovery": "ci-only",
+      "uses": ["deploy:gateway"]
+    },
+    "GATEWAY_OPERATOR_ALLOWLIST": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "host-file",
+      "uses": ["deploy:gateway"]
+    },
+    "GATEWAY_OPERATOR_BIND_HOST": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "GATEWAY_OPERATOR_BIND_PORT": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "GATEWAY_OPERATOR_CSRF_SECRET": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "host-file",
+      "uses": ["deploy:gateway"]
+    },
+    "GATEWAY_OPERATOR_GITHUB_CLIENT_ID": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "host-file",
+      "uses": ["deploy:gateway"]
+    },
+    "GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "host-file",
+      "uses": ["deploy:gateway"]
+    },
+    "GATEWAY_OPERATOR_OAUTH_ALLOWED_RETURN_PATHS": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "GATEWAY_OPERATOR_OAUTH_MAX_OUTSTANDING_ATTEMPTS": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "GATEWAY_OPERATOR_OAUTH_STATE_TTL_MS": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "GATEWAY_OPERATOR_PUBLIC_ORIGIN": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "host-file",
+      "uses": ["deploy:gateway"]
+    },
+    "GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "host-file",
+      "uses": ["deploy:gateway"]
+    },
+    "GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "host-file",
+      "uses": ["deploy:gateway"]
+    },
+    "GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "host-file",
+      "uses": ["deploy:gateway"]
+    },
+    "GATEWAY_PRESENCE_CHANNEL_ID": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "host-file",
+      "uses": ["deploy:gateway"]
+    },
+    "GATEWAY_SSH_KEY": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["deploy:gateway", "provision:gateway", "daily:gateway"]
+    },
+    "GATEWAY_SSH_KEY_NAME": {
+      "record": "gateway/provision",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["provision:gateway"]
+    },
+    "GATEWAY_TRIGGER_ROLE_ID": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "GATEWAY_VPC_IP": {
+      "record": "shared/gateway-vpc",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway", "provision:gateway", "deploy:dashboard"]
+    },
+    "GATEWAY_WEBHOOK_SECRET": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "host-file",
+      "uses": ["deploy:gateway"]
+    },
+    "GH_APP_ID": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "GH_APP_PRIVATE_KEY": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "OBJECT_STORE_HOSTS": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "S3_BUCKET": {
+      "record": "gateway/deploy",
+      "requirement": "required",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway", "provision:gateway"]
+    },
+    "S3_ENDPOINT": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway", "provision:gateway"]
+    },
+    "S3_PREFIX": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "S3_REGION": {
+      "record": "gateway/deploy",
+      "requirement": "required",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway", "provision:gateway"]
+    },
+    "TRACES_CLICKHOUSE_PASSWORD": {
+      "record": "traces/deploy",
+      "requirement": "required",
+      "recovery": "host-file",
+      "uses": ["deploy:traces"]
+    },
+    "TRACES_CLICKHOUSE_READER_PASSWORD": {
+      "record": "traces/deploy",
+      "requirement": "required",
+      "recovery": "host-file",
+      "uses": ["deploy:traces"]
+    },
+    "TRACES_COLLECTOR_IMAGE": {
+      "record": null,
+      "requirement": "derived",
+      "recovery": "ci-only",
+      "uses": ["deploy:traces"]
+    },
+    "TRACES_DISCORD_WEBHOOK_URL": {
+      "record": "traces/deploy",
+      "requirement": "required",
+      "recovery": "host-file",
+      "uses": ["deploy:traces"]
+    },
+    "TRACES_DOMAIN": {
+      "record": "config/hosts",
+      "requirement": "derived",
+      "recovery": "configure",
+      "uses": ["deploy:traces"]
+    },
+    "TRACES_ENCRYPTION_KEY": {
+      "record": "traces/deploy",
+      "requirement": "required",
+      "recovery": "host-file",
+      "uses": ["deploy:traces"]
+    },
+    "TRACES_GRAFANA_ADMIN_PASSWORD": {
+      "record": "traces/deploy",
+      "requirement": "required",
+      "recovery": "host-file",
+      "uses": ["deploy:traces"]
+    },
+    "TRACES_GRAFANA_SECRET_KEY": {
+      "record": "traces/deploy",
+      "requirement": "required",
+      "recovery": "host-file",
+      "uses": ["deploy:traces"]
+    },
+    "TRACES_HOST": {
+      "record": "config/hosts",
+      "requirement": "derived",
+      "recovery": "configure",
+      "uses": ["deploy:traces", "provision:traces"]
+    },
+    "TRACES_INGEST_OPEN": {
+      "record": "traces/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:traces"]
+    },
+    "TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY": {
+      "record": "traces/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:traces"]
+    },
+    "TRACES_LANGFUSE_BOOTSTRAP_SECRET_KEY": {
+      "record": "traces/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:traces"]
+    },
+    "TRACES_LANGFUSE_PUBLIC_KEY": {
+      "record": "traces/deploy",
+      "requirement": "optional",
+      "recovery": "host-file",
+      "uses": ["deploy:traces"]
+    },
+    "TRACES_LANGFUSE_SECRET_KEY": {
+      "record": "traces/deploy",
+      "requirement": "optional",
+      "recovery": "host-file",
+      "uses": ["deploy:traces"]
+    },
+    "TRACES_LANGFUSE_USER_EMAIL": {
+      "record": "traces/deploy",
+      "requirement": "required",
+      "recovery": "host-file",
+      "uses": ["deploy:traces"]
+    },
+    "TRACES_LANGFUSE_USER_PASSWORD": {
+      "record": "traces/deploy",
+      "requirement": "required",
+      "recovery": "host-file",
+      "uses": ["deploy:traces"]
+    },
+    "TRACES_MINIO_PASSWORD": {
+      "record": "traces/deploy",
+      "requirement": "required",
+      "recovery": "host-file",
+      "uses": ["deploy:traces"]
+    },
+    "TRACES_NEXTAUTH_SECRET": {
+      "record": "traces/deploy",
+      "requirement": "required",
+      "recovery": "host-file",
+      "uses": ["deploy:traces"]
+    },
+    "TRACES_POSTGRES_PASSWORD": {
+      "record": "traces/deploy",
+      "requirement": "required",
+      "recovery": "host-file",
+      "uses": ["deploy:traces"]
+    },
+    "TRACES_REDIS_PASSWORD": {
+      "record": "traces/deploy",
+      "requirement": "required",
+      "recovery": "host-file",
+      "uses": ["deploy:traces"]
+    },
+    "TRACES_SALT": {
+      "record": "traces/deploy",
+      "requirement": "required",
+      "recovery": "host-file",
+      "uses": ["deploy:traces"]
+    },
+    "TRACES_SSH_KEY": {
+      "record": "traces/deploy",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["deploy:traces", "provision:traces", "daily:traces"]
+    },
+    "TRACES_SSH_KEY_NAME": {
+      "record": "traces/provision",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["provision:traces"]
+    },
+    "UMAMI_ADMIN_PASSWORD": {
+      "record": "umami/deploy",
+      "requirement": "required",
+      "recovery": "env-import",
+      "uses": ["deploy:umami"]
+    },
+    "UMAMI_APP_SECRET": {
+      "record": "umami/deploy",
+      "requirement": "required",
+      "recovery": "env-import",
+      "uses": ["deploy:umami"]
+    },
+    "UMAMI_DB_PASSWORD": {
+      "record": "umami/deploy",
+      "requirement": "required",
+      "recovery": "env-import",
+      "uses": ["deploy:umami"]
+    },
+    "UMAMI_DOMAIN": {
+      "record": "config/hosts",
+      "requirement": "derived",
+      "recovery": "configure",
+      "uses": ["deploy:umami", "provision:umami"]
+    },
+    "UMAMI_SSH_KEY": {
+      "record": "umami/deploy",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["deploy:umami", "provision:umami", "daily:umami"]
+    },
+    "UMAMI_SSH_KEY_NAME": {
+      "record": "umami/provision",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["provision:umami"]
+    },
+    "VAULT_DEX_GITHUB_CLIENT_ID": {
+      "record": null,
+      "requirement": "required",
+      "recovery": "offline-kit",
+      "uses": ["deploy:vault", "provision:vault"]
+    },
+    "VAULT_DEX_GITHUB_CLIENT_SECRET": {
+      "record": null,
+      "requirement": "required",
+      "recovery": "offline-kit",
+      "uses": ["deploy:vault", "provision:vault"]
+    },
+    "VAULT_HOST": {
+      "record": "config/hosts",
+      "requirement": "derived",
+      "recovery": "configure",
+      "uses": [],
+      "offlineKit": ["deploy:vault", "provision:vault", "configure:vault"]
+    },
+    "VAULT_OIDC_CLIENT_SECRET": {
+      "record": null,
+      "requirement": "required",
+      "recovery": "offline-kit",
+      "uses": ["deploy:vault", "provision:vault", "configure:vault"]
+    },
+    "VAULT_SSH_KEY": {
+      "record": null,
+      "requirement": "required",
+      "recovery": "offline-kit",
+      "uses": ["deploy:vault", "provision:vault"]
+    },
+    "VPN_ALLOW_EMPTY_ROSTER": {
+      "record": null,
+      "requirement": "optional",
+      "recovery": "ci-only",
+      "uses": ["deploy:vpn"]
+    },
+    "VPN_AWS_ACCESS_KEY_ID": {
+      "record": "vpn/provision",
+      "requirement": "required",
+      "recovery": "env-import",
+      "uses": ["provision:vpn"]
+    },
+    "VPN_AWS_REGION": {
+      "record": "vpn/provision",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["provision:vpn"]
+    },
+    "VPN_AWS_SECRET_ACCESS_KEY": {
+      "record": "vpn/provision",
+      "requirement": "required",
+      "recovery": "env-import",
+      "uses": ["provision:vpn"]
+    },
+    "VPN_HOST": {
+      "record": "vpn/address",
+      "requirement": "required",
+      "recovery": "env-import",
+      "uses": ["deploy:vpn", "daily:vpn", "daily:status"]
+    },
+    "VPN_PEERS": {
+      "record": null,
+      "requirement": "optional",
+      "recovery": "ci-only",
+      "uses": ["deploy:vpn"]
+    },
+    "VPN_PROBE_HOST": {
+      "record": null,
+      "requirement": "derived",
+      "recovery": "ci-only",
+      "uses": ["daily:status"]
+    },
+    "VPN_PUBLIC_KEY": {
+      "record": "vpn/provision",
+      "requirement": "required",
+      "recovery": "env-import",
+      "uses": ["provision:vpn"]
+    },
+    "VPN_SERVER_PUBKEY": {
+      "record": "vpn/deploy",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["daily:vpn"]
+    },
+    "VPN_SSH_KEY": {
+      "record": "vpn/deploy",
+      "requirement": "optional",
+      "recovery": "env-import",
+      "uses": ["deploy:vpn", "provision:vpn", "daily:vpn"]
+    },
+    "WORKSPACE_IMAGE_DIGEST": {
+      "record": null,
+      "requirement": "derived",
+      "recovery": "ci-only",
+      "uses": ["deploy:gateway"]
+    },
+    "WORKSPACE_OPENCODE_AUTH": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "WORKSPACE_OPENCODE_CONFIG": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "WORKSPACE_OPENCODE_MODEL": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "WORKSPACE_OPENCODE_TOKEN": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "WORKSPACE_OPENCODE_URL": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    }
+  },
+  "skipped": {
+    "AGENT_ACTION_REF": {
+      "reason": "unread"
+    },
+    "BRAVE_API_KEY": {
+      "reason": "unread"
+    },
+    "CLIPROXY_URL": {
+      "reason": "per-run-override"
+    },
+    "CONTEXT7_API_KEY": {
+      "reason": "unread"
+    },
+    "EXA_API_KEY": {
+      "reason": "unread"
+    },
+    "HOST": {
+      "reason": "per-run-override"
+    },
+    "NPM_TOKEN": {
+      "reason": "unread"
+    },
+    "REMOTE_USER": {
+      "reason": "per-run-override"
+    },
+    "SITE_DIR": {
+      "reason": "per-run-override"
+    },
+    "TAVILY_API_KEY": {
+      "reason": "unread"
+    },
+    "VAULT_DATA_VOLUME": {
+      "reason": "per-run-override"
+    },
+    "VAULT_DROPLET_NAME": {
+      "reason": "per-run-override"
+    },
+    "VAULT_FIREWALL_NAME": {
+      "reason": "per-run-override"
+    },
+    "VAULT_RESTORE_UUID": {
+      "reason": "per-run-override"
+    },
+    "VAULT_SSH_KEY_NAME": {
+      "reason": "per-run-override"
+    }
+  }
+}

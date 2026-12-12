@@ -31,8 +31,16 @@
 // role that reads back a field that is neither declared nor in `ROLE_IGNORED_FIELDS` is refused, not skipped: a field
 // nothing compares is a field a role can be loosened in by hand.
 
+import type {InputManifest} from '@marcusrbrown/infra-shared/vault/input-manifest'
+
 import {readFileSync} from 'node:fs'
 import {join} from 'node:path'
+import {
+  checkManifestAgainstPolicies,
+  HOSTS_RECORD,
+  inputsInRecord,
+  parseInputManifest,
+} from '@marcusrbrown/infra-shared/vault/input-manifest'
 
 import {validateVaultHost, VAULT_DEFAULT_HOST} from './host'
 import {readOidcClientSecret} from './inputs'
@@ -124,6 +132,8 @@ export interface Configuration {
   hosts: Record<string, string>
   /** The numeric GitHub user ID the OIDC role binds, which is also the operator entity alias. */
   githubUserId: string
+  /** Which record holds each operator input. Names only; checked against the policies, never applied to the store. */
+  inputs: InputManifest
 }
 
 const USER_ID_POINTER = '/federated_claims/user_id'
@@ -161,6 +171,7 @@ export function loadConfiguration(configDir: string = DEFAULT_CONFIG_DIR): Confi
     },
     hosts,
     githubUserId: String(bound[USER_ID_POINTER] ?? ''),
+    inputs: parseInputManifest(readJson(configDir, 'inputs.json')),
   }
 }
 
@@ -222,6 +233,34 @@ export function validateConfiguration(config: Configuration): void {
     } catch {
       throw new Error(`hosts.json: ${key} is not a DNS name (an address must never be in a tracked file)`)
     }
+  }
+
+  // The manifest and the policies must agree before either reaches the store: a record no policy grants would be an
+  // input the operator can never write, and a grant for no record would be a write nothing declares.
+  const problems = checkManifestAgainstPolicies(config.inputs, {
+    operator: config.policies.operator ?? '',
+    status: config.policies.status ?? '',
+  })
+  if (problems.length > 0) {
+    throw new Error(
+      `apps/vault/config/inputs.json and the policies disagree:\n${problems.map(line => `  - ${line}`).join('\n')}`,
+    )
+  }
+  // `vault configure` writes config/hosts from hosts.json, so the manifest names the same set as `configure` inputs.
+  const declared = Object.keys(config.hosts).toSorted()
+  const configured = inputsInRecord(config.inputs, HOSTS_RECORD)
+    .filter(input => input.recovery === 'configure')
+    .map(input => input.name)
+    .toSorted()
+  const undeclared = declared.filter(name => !configured.includes(name))
+  if (undeclared.length > 0) {
+    throw new Error(`hosts.json declares ${undeclared.join(', ')}, which inputs.json does not list in ${HOSTS_RECORD}`)
+  }
+  const unwritten = configured.filter(name => !declared.includes(name))
+  if (unwritten.length > 0) {
+    throw new Error(
+      `inputs.json expects \`vault configure\` to write ${unwritten.join(', ')} to ${HOSTS_RECORD}, and hosts.json does not declare it`,
+    )
   }
 }
 

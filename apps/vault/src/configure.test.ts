@@ -70,6 +70,12 @@ describe('loadConfiguration', () => {
     expect(loaded.hosts.VAULT_HOST).toBe('vault.fro.bot')
     expect(loaded.githubUserId).toMatch(/^\d+$/)
   })
+
+  it('reads the operator-input manifest beside them, names only', () => {
+    const {inputs} = config()
+    expect(inputs.records['vpn/address']?.readers).toEqual(['operator', 'status', 'ci:vpn'])
+    expect(inputs.inputs.CLIPROXY_MANAGEMENT_KEY?.record).toBe('shared/cliproxy-management')
+  })
 })
 
 describe('validateConfiguration: refused before any request', () => {
@@ -124,6 +130,45 @@ describe('validateConfiguration: refused before any request', () => {
     expect(() => validateConfiguration({...base, hosts: {...base.hosts, VPN_HOST: 'vpn.example.test'}})).toThrow(
       'VPN_HOST',
     )
+  })
+
+  it('rejects a manifest record that no policy grants, naming the record', () => {
+    const base = config()
+    const dropped = base.policies.operator?.replace(/path "kv\/data\/traces\/deploy" \{[^}]*\}/, '') ?? ''
+    expect(dropped).not.toBe(base.policies.operator)
+    expect(() => validateConfiguration({...base, policies: {...base.policies, operator: dropped}})).toThrow(
+      'traces/deploy',
+    )
+  })
+
+  it('rejects an operator grant that lost read, delete-capable grants, and a status grant beyond read', () => {
+    const base = config()
+    const noRead = base.policies.operator?.replace(
+      /(path "kv\/data\/umami\/deploy" \{\s*capabilities = \[)"create", "read", "update"/,
+      '$1"create", "update"',
+    )
+    expect(noRead).not.toBe(base.policies.operator)
+    expect(() => validateConfiguration({...base, policies: {...base.policies, operator: noRead ?? ''}})).toThrow('read')
+    const deletable = base.policies.operator?.replace(
+      /(path "kv\/data\/umami\/deploy" \{\s*capabilities = \["create", "read", "update")/,
+      '$1, "delete"',
+    )
+    expect(() => validateConfiguration({...base, policies: {...base.policies, operator: deletable ?? ''}})).toThrow(
+      'delete',
+    )
+    const wideStatus = `${base.policies.status}\npath "kv/data/umami/deploy" {\n  capabilities = ["read"]\n}\n`
+    expect(() => validateConfiguration({...base, policies: {...base.policies, status: wideStatus}})).toThrow(
+      'umami/deploy',
+    )
+  })
+
+  it('rejects a host name hosts.json declares that the manifest does not, and the other way round', () => {
+    const base = config()
+    expect(() => validateConfiguration({...base, hosts: {...base.hosts, STRAY_HOST: 'stray.example.test'}})).toThrow(
+      'STRAY_HOST',
+    )
+    const {GATEWAY_HOST: _removed, ...fewer} = base.hosts
+    expect(() => validateConfiguration({...base, hosts: fewer})).toThrow('GATEWAY_HOST')
   })
 
   it('accepts the checked-in configuration', () => {

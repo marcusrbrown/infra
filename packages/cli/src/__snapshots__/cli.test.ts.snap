@@ -33,7 +33,7 @@ Commands:
     --profile [profile]                          Storage profile: single-workflow (IAM user keys, default) or fro-bot-storage (GitHub OIDC role). (default: single-workflow)
     --key-file [path]                            single-workflow: the 0600 key file the provisioner wrote; deleted after both secrets are set.
     --workflow [path]                            single-workflow: workflow path in the repository (default .github/workflows/fro-bot.yaml).
-    --write-workflow [dir]                       single-workflow: a local checkout whose workflow files are edited in place.
+    --write-workflow [dir]                       single-workflow: edit the workflow files in a local checkout and verify them; writes nothing to GitHub or AWS. Commit and push, then run again without it.
     --plan                                       Verify and report storage writes without mutating GitHub.
     --dry-run                                    Alias for --plan.
 

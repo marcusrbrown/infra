@@ -2,7 +2,6 @@
 
 import type {goke} from 'goke'
 
-import {createHash} from 'node:crypto'
 import {lstat, readFile, rm} from 'node:fs/promises'
 
 import {log} from '@clack/prompts'
@@ -13,6 +12,7 @@ import {isKnownKeyLayoutVersion, KEY_LAYOUT_VERSION} from './key-layout'
 import {applyGhValue, runCommand, runGh, type CommandResult} from './setup-core/gh'
 import {createFileFetcher, type FileFetcher} from './setup-core/workflow-analyzer'
 import {
+  createAgentReleaseResolver,
   formatUnifiedDiff,
   localDirFetcher,
   overlayFetcher,
@@ -20,7 +20,6 @@ import {
   SingleWorkflowEditRefusal,
   verifySingleWorkflowFiles,
   writeWorkflowEdits,
-  type WorkflowEdit,
 } from './single-workflow'
 import {verifyWorkflow} from './workflow-verify'
 
@@ -110,7 +109,11 @@ export interface StorageOptions {
   keyFile?: string
   /** single-workflow: workflow path in the repository; defaults to .github/workflows/fro-bot.yaml. */
   workflow?: string
-  /** single-workflow: a local checkout of the consumer repository whose workflow files are edited in place. */
+  /**
+   * single-workflow: a local checkout of the consumer repository. Switches the run to a local-only step:
+   * the workflow files are edited and re-verified in place, and nothing is written to GitHub or AWS.
+   * Commit and push the edits, then run again without it to wire the repository.
+   */
   writeWorkflow?: string
   /** Verify all preconditions and report writes without mutating GitHub. */
   plan?: boolean
@@ -173,10 +176,8 @@ export interface PreparedSingleWorkflowStorageSetup extends PreparedBase {
   manifest: SingleWorkflowStorageManifest
   /** Path of the key file; bytes are re-read at apply time and never held here. */
   keyFile: string
-  /** Edits to apply to `writeWorkflow` before any GitHub write. Empty when none are needed. */
-  workflowEdits: readonly WorkflowEdit[]
-  writeWorkflow?: string
-  workflowPath: string
+  /** The `agent storage` invocation that retries this wiring (the key file is kept on failure). */
+  retryCommand: string
 }
 
 export type PreparedStorageSetup = PreparedOidcStorageSetup | PreparedSingleWorkflowStorageSetup
@@ -800,7 +801,7 @@ const keyFileSchema = z.object({
 })
 
 function fingerprintOf(accessKeyId: string): string {
-  return createHash('sha256').update(accessKeyId).digest('hex').slice(0, 16)
+  return new Bun.CryptoHasher('sha256').update(accessKeyId).digest('hex').slice(0, 16)
 }
 
 /**
@@ -848,27 +849,42 @@ async function formatWorkflowFailure(
   repo: string,
   workflowPath: string,
   violations: readonly string[],
-  context: {edited: boolean; fetcher: FileFetcher},
+  fetcher: FileFetcher,
 ): Promise<string> {
   const report = [
-    `Workflow single-workflow verification failed for ${repo} (${workflowPath}).`,
+    `Workflow single-workflow verification failed for ${repo} (${workflowPath}, as on the default branch).`,
     ...violations.map(violation => `- ${violation}`),
   ]
-  if (!context.edited) {
-    try {
-      const edits = await planSingleWorkflowEdits(context.fetcher, workflowPath)
-      if (edits.length > 0) {
-        report.push(
-          'Suggested unified diff (the workflow was not modified; re-run with --write-workflow DIR on a checkout to apply it):',
-          formatUnifiedDiff(edits),
-        )
-      }
-    } catch (error) {
-      if (!(error instanceof SingleWorkflowEditRefusal)) throw error
-      report.push(`No automatic edit is possible: ${error.message}`)
+  try {
+    const edits = await planSingleWorkflowEdits(fetcher, workflowPath)
+    if (edits.length > 0) {
+      report.push(
+        'Suggested unified diff (the workflow was not modified; apply it with --write-workflow DIR on a checkout, commit and push it to the default branch, then run this command again):',
+        formatUnifiedDiff(edits),
+      )
     }
+  } catch (error) {
+    if (!(error instanceof SingleWorkflowEditRefusal)) throw error
+    report.push(`No automatic edit is possible: ${error.message}`)
   }
   return report.join('\n')
+}
+
+function quoteArg(value: string): string {
+  return /^[\w./:@=+~-]+$/.test(value) ? value : `'${value.replaceAll("'", String.raw`'\''`)}'`
+}
+
+function buildRetryCommand(repo: string, options: StorageOptions, keyFile: string): string {
+  const source = options.manifest ?? '-'
+  const manifest = source.trim().startsWith('{') ? '<manifest.json>' : source
+  const parts = [
+    'bunx @marcusrbrown/infra agent storage',
+    `--repo ${quoteArg(repo)}`,
+    `--manifest ${quoteArg(manifest)}`,
+    `--key-file ${quoteArg(keyFile)}`,
+  ]
+  if (options.workflow) parts.push(`--workflow ${quoteArg(options.workflow)}`)
+  return parts.join(' ')
 }
 
 async function prepareSingleWorkflowSetup(
@@ -894,30 +910,16 @@ async function prepareSingleWorkflowSetup(
     )
   }
 
+  // The workflow must already be in place on the default branch: the secrets are useless (and the
+  // run unsafe) otherwise, so verify what GitHub holds, never a local checkout.
   const workflowPath = options.workflow ?? DEFAULT_WORKFLOW_PATH
-  const baseFetcher: FileFetcher = options.writeWorkflow
-    ? localDirFetcher(options.writeWorkflow)
-    : createFileFetcher(repo, undefined, deps.runGh ?? runGh)
-  let workflowEdits: WorkflowEdit[] = []
-  if (options.writeWorkflow) {
-    try {
-      workflowEdits = await planSingleWorkflowEdits(baseFetcher, workflowPath)
-    } catch (error) {
-      if (error instanceof SingleWorkflowEditRefusal) {
-        throw new TypeError(`Cannot edit the workflow in ${options.writeWorkflow}: ${error.message}`)
-      }
-      throw error
-    }
-  }
-  const verified = options.writeWorkflow ? overlayFetcher(baseFetcher, workflowEdits) : baseFetcher
-  const violations = await verifySingleWorkflowFiles(verified, workflowPath)
+  const gh = deps.runGh ?? runGh
+  const remote = createFileFetcher(repo, undefined, gh)
+  const violations = await verifySingleWorkflowFiles(remote, workflowPath, {
+    resolveAgentRelease: createAgentReleaseResolver(gh),
+  })
   if (violations.length > 0) {
-    throw new Error(
-      await formatWorkflowFailure(repo, workflowPath, violations, {
-        edited: Boolean(options.writeWorkflow),
-        fetcher: baseFetcher,
-      }),
-    )
+    throw new Error(await formatWorkflowFailure(repo, workflowPath, violations, remote))
   }
 
   return {
@@ -926,9 +928,7 @@ async function prepareSingleWorkflowSetup(
     manifest,
     variables: buildVariables(manifest),
     keyFile: options.keyFile,
-    workflowEdits,
-    ...(options.writeWorkflow ? {writeWorkflow: options.writeWorkflow} : {}),
-    workflowPath,
+    retryCommand: buildRetryCommand(repo, options, options.keyFile),
   }
 }
 
@@ -944,6 +944,11 @@ export async function prepareStorageSetup(
 ): Promise<PreparedStorageSetup> {
   assertRepoFormat(repo)
   assertNoStaticCredentials(options)
+  if (options.writeWorkflow) {
+    throw new Error(
+      '--write-workflow is a separate local step (it edits files and writes nothing to GitHub or AWS); run it first, push the result, then wire without it.',
+    )
+  }
 
   const loadManifest = deps.readManifest ?? readManifest
   const rawManifest = await loadManifest(options.manifest ?? '-')
@@ -970,20 +975,6 @@ async function applySingleWorkflowSetup(
   prepared: PreparedSingleWorkflowStorageSetup,
   deps: StorageSetupDeps,
 ): Promise<void> {
-  const report = deps.log ?? (message => log.info(message))
-  if (prepared.writeWorkflow && prepared.workflowEdits.length > 0) {
-    await writeWorkflowEdits(prepared.writeWorkflow, prepared.workflowEdits)
-    const violations = await verifySingleWorkflowFiles(localDirFetcher(prepared.writeWorkflow), prepared.workflowPath)
-    if (violations.length > 0) {
-      throw new Error(
-        `The edited workflow files still fail verification:\n${violations.map(item => `- ${item}`).join('\n')}`,
-      )
-    }
-    report(
-      `Edited ${prepared.workflowEdits.map(edit => edit.path).join(', ')} in ${prepared.writeWorkflow}. Review the change, then commit and push it to the default branch; the workflow cannot use the new secrets until it lands.`,
-    )
-  }
-
   // Read the key before the first GitHub write so an unreadable file leaves nothing half-wired.
   const key = await readKeyFile(prepared.keyFile, prepared.manifest)
   const apply = deps.applyGhValue ?? applyGhValue
@@ -995,12 +986,17 @@ async function applySingleWorkflowSetup(
     }
     await apply('secret', STORAGE_SECRET_NAMES.accessKeyId, prepared.repo, key.accessKeyId)
     written.push(STORAGE_SECRET_NAMES.accessKeyId)
-    await apply('secret', STORAGE_SECRET_NAMES.secretAccessKey, prepared.repo, key.secretAccessKey)
-    written.push(STORAGE_SECRET_NAMES.secretAccessKey)
   } catch (error) {
     const partial = written.length > 0 ? written.join(', ') : 'none'
     throw new Error(
-      `Repository left partially wired: ${partial}. The key file ${prepared.keyFile} was kept so you can retry. ${extractErrorMessage(error)}`,
+      `Repository left partially wired: ${partial}. The key file ${prepared.keyFile} was kept. Retry: ${prepared.retryCommand}. ${extractErrorMessage(error)}`,
+    )
+  }
+  try {
+    await apply('secret', STORAGE_SECRET_NAMES.secretAccessKey, prepared.repo, key.secretAccessKey)
+  } catch (error) {
+    throw new Error(
+      `Repository now holds a mismatched pair: ${STORAGE_SECRET_NAMES.accessKeyId} was updated to the new key but ${STORAGE_SECRET_NAMES.secretAccessKey} was not, so runs will fail to authenticate until it is. The key file ${prepared.keyFile} was kept. Retry exactly: ${prepared.retryCommand}. ${extractErrorMessage(error)}`,
     )
   }
 
@@ -1008,8 +1004,8 @@ async function applySingleWorkflowSetup(
   try {
     await deleteKeyFile(prepared.keyFile)
   } catch (error) {
-    report(
-      `Could not delete the key file ${prepared.keyFile}: ${extractErrorMessage(error)}. Delete it manually; it holds the secret access key.`,
+    throw new Error(
+      `Both secrets were written successfully, but the key file ${prepared.keyFile} could not be deleted (${extractErrorMessage(error)}). Delete the file by hand now; it holds the secret access key. Do not re-run this command: the secrets are already set.`,
     )
   }
 }
@@ -1030,11 +1026,66 @@ export async function applyStorageSetup(prepared: PreparedStorageSetup, deps: St
   }
 }
 
+/**
+ * Local-only step: edit the workflow files in a checkout and verify the result. Writes nothing to
+ * GitHub or AWS and needs neither manifest nor key file; the wiring run verifies what lands on the
+ * default branch afterwards.
+ */
+async function runWriteWorkflow(repo: string, options: StorageOptions, deps: StorageSetupDeps): Promise<void> {
+  const dir = options.writeWorkflow ?? ''
+  if ((options.profile ?? DEFAULT_STORAGE_PROFILE) !== 'single-workflow') {
+    throw new Error('--write-workflow applies only to the single-workflow profile.')
+  }
+  const report = deps.log ?? (message => log.info(message))
+  const workflowPath = options.workflow ?? DEFAULT_WORKFLOW_PATH
+  const local = localDirFetcher(dir)
+  const verifyOptions = {resolveAgentRelease: createAgentReleaseResolver(deps.runGh ?? runGh)}
+
+  let edits
+  try {
+    edits = await planSingleWorkflowEdits(local, workflowPath)
+  } catch (error) {
+    if (error instanceof SingleWorkflowEditRefusal) {
+      throw new TypeError(`Cannot edit the workflow in ${dir}: ${error.message}`)
+    }
+    throw error
+  }
+
+  const violations = await verifySingleWorkflowFiles(overlayFetcher(local, edits), workflowPath, verifyOptions)
+  if (violations.length > 0) {
+    throw new Error(
+      `The workflow in ${dir} would still fail verification for ${repo}:\n${violations.map(item => `- ${item}`).join('\n')}`,
+    )
+  }
+  if (edits.length === 0) {
+    report(`${workflowPath} in ${dir} already has the single-workflow shape; nothing to edit.`)
+    return
+  }
+  if (options.plan) {
+    report(`Would edit ${edits.map(edit => edit.path).join(', ')} in ${dir}:`)
+    report(formatUnifiedDiff(edits))
+    return
+  }
+
+  await writeWorkflowEdits(dir, edits)
+  const after = await verifySingleWorkflowFiles(local, workflowPath, verifyOptions)
+  if (after.length > 0) {
+    throw new Error(`The edited workflow files still fail verification:\n${after.map(item => `- ${item}`).join('\n')}`)
+  }
+  report(
+    `Edited ${edits.map(edit => edit.path).join(', ')} in ${dir}. Review the diff, then commit and push the change to the default branch of ${repo}. Nothing was written to GitHub or AWS. Once it has landed, run this command again without --write-workflow to set the variables and secrets.`,
+  )
+}
+
 export async function runStorageSetup(
   repo: string,
   options: StorageOptions = {},
   deps: StorageSetupDeps = {},
 ): Promise<void> {
+  assertRepoFormat(repo)
+  assertNoStaticCredentials(options)
+  if (options.writeWorkflow) return runWriteWorkflow(repo, options, deps)
+
   const prepared = await prepareStorageSetup(repo, options, deps)
   if (options.plan) {
     const report = deps.log ?? (message => log.info(message))
@@ -1042,10 +1093,6 @@ export async function runStorageSetup(
       report(`Would write GitHub variable ${variable.name} to ${prepared.repo}.`)
     }
     if (prepared.profile === 'single-workflow') {
-      if (prepared.workflowEdits.length > 0) {
-        report(`Would edit ${prepared.workflowEdits.map(edit => edit.path).join(', ')} in ${prepared.writeWorkflow}:`)
-        report(formatUnifiedDiff(prepared.workflowEdits))
-      }
       for (const name of Object.values(STORAGE_SECRET_NAMES)) {
         report(`Would set GitHub secret ${name} on ${prepared.repo} from the key file ${prepared.keyFile}.`)
       }
@@ -1139,9 +1186,10 @@ export async function runStorageTeardown(
   await verifyRepoIdentity(repo, manifest, deps.runGh ?? runGh)
 
   const runProvisioner = deps.runProvisioner ?? runProvisionerCommand
+  const report = deps.log ?? (message => log.info(message))
   if (manifest.profile !== 'single-workflow') {
     if (options.plan) {
-      await unwireStorageVariables(repo, {runGh: deps.runGh, log: deps.log, plan: true})
+      await unwireStorageVariables(repo, {runGh: deps.runGh, log: report, plan: true})
     } else {
       await unwireStorageVariables(repo, {runGh: deps.runGh})
     }
@@ -1151,7 +1199,7 @@ export async function runStorageTeardown(
 
   const removed: string[] = []
   try {
-    const unwire = {runGh: deps.runGh, log: deps.log, plan: options.plan, removed}
+    const unwire = {runGh: deps.runGh, log: report, plan: options.plan, removed}
     await unwireStorageVariables(repo, {...unwire, names: SINGLE_WORKFLOW_VARIABLE_NAMES})
     await unwireStorageSecrets(repo, unwire)
   } catch (error) {
@@ -1208,7 +1256,12 @@ export function registerAgentStorageCommand(cli: ReturnType<typeof goke>): void 
     )
     .option(
       '--write-workflow [dir]',
-      z.string().optional().describe('single-workflow: a local checkout whose workflow files are edited in place.'),
+      z
+        .string()
+        .optional()
+        .describe(
+          'single-workflow: edit the workflow files in a local checkout and verify them; writes nothing to GitHub or AWS. Commit and push, then run again without it.',
+        ),
     )
     .option('--plan', z.boolean().optional().describe('Verify and report storage writes without mutating GitHub.'))
     .option('--dry-run', z.boolean().optional().describe('Alias for --plan.'))
@@ -1232,7 +1285,13 @@ export function registerAgentStorageCommand(cli: ReturnType<typeof goke>): void 
         writeWorkflow: options.writeWorkflow,
         plan,
       })
-      if (plan) log.info(`S3 storage plan complete for ${options.repo}; nothing was written.`)
+      if (options.writeWorkflow) {
+        log.info(
+          plan
+            ? `Workflow edit plan complete for ${options.repo}; nothing was written.`
+            : `Workflow files edited in ${options.writeWorkflow}; nothing was written to GitHub or AWS.`,
+        )
+      } else if (plan) log.info(`S3 storage plan complete for ${options.repo}; nothing was written.`)
       else log.success(`S3 storage wired for ${options.repo}.`)
     })
 

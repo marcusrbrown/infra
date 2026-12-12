@@ -4,8 +4,9 @@ import {createHash} from 'node:crypto'
 import {chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {dirname, join} from 'node:path'
+import {log as clackLog} from '@clack/prompts'
 import {buildAgentStoragePolicy} from '@marcusrbrown/infra-shared/agent/storage-policy'
-import {afterEach, beforeEach, describe, expect, it, mock} from 'bun:test'
+import {afterEach, beforeEach, describe, expect, it, mock, spyOn} from 'bun:test'
 
 import {
   buildProvisionerChildEnv,
@@ -56,6 +57,8 @@ jobs:
           prompt: hello
           isolate-agent: 'true'
 `
+
+const WORKFLOW_BEFORE_NO_ISOLATE_HINT = WORKFLOW_BEFORE
 
 const WORKFLOW_COMPLIANT = `name: Fro Bot
 on:
@@ -123,13 +126,19 @@ afterEach(() => {
   rmSync(fixture.dir, {recursive: true, force: true})
 })
 
+const RELEASED_AT_FLOOR = [{name: 'v0.164.1', commit: {sha: SHA}}]
+
 function makeDeps(
   files: Record<string, string> = {[WORKFLOW]: WORKFLOW_COMPLIANT},
   overrides: Partial<StorageSetupDeps> = {},
+  agentTags: readonly unknown[] = RELEASED_AT_FLOOR,
 ): StorageSetupDeps {
   const runGh = mock(async (args: string[]) => {
     if (args[0] !== 'api') return ghResult('', 1, 'unexpected gh command')
     const target = args.at(-1) ?? ''
+    if (target.startsWith('/repos/fro-bot/agent/tags')) {
+      return ghResult(JSON.stringify(target.endsWith('&page=1') ? agentTags : []))
+    }
     const contents = /\/contents\/(.+)$/.exec(target)?.[1]
     if (contents !== undefined) {
       const content = files[contents]
@@ -187,27 +196,61 @@ describe('single-workflow storage setup', () => {
     expect(report).not.toContain(KEY_ID)
   })
 
-  it('keeps the key file and reports partial state when the second secret fails', async () => {
+  it('reports a mismatched pair and the exact retry command when the second secret write fails', async () => {
     const deps = makeDeps(undefined, {
       applyGhValue: mock(async (kind: 'secret' | 'variable', name: string, _repo: string, value: string) => {
         if (name === 'FRO_BOT_S3_SECRET_ACCESS_KEY') throw new Error('gh secret set failed')
         fixture.writes.push({kind, name, value})
       }),
     })
-    await expect(
-      runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps),
-    ).rejects.toThrow(/partially wired:.*FRO_BOT_S3_ACCESS_KEY_ID/)
+    let failure: unknown
+    try {
+      await runStorageSetup(
+        'owner/repo',
+        {profile: 'single-workflow', manifest: 'handoff.json', keyFile: fixture.keyFile},
+        deps,
+      )
+    } catch (error) {
+      failure = error
+    }
+    const message = failure instanceof Error ? failure.message : ''
+    expect(message).toMatch(/mismatched pair/i)
+    expect(message).toMatch(/FRO_BOT_S3_ACCESS_KEY_ID was updated/)
+    expect(message).toMatch(/FRO_BOT_S3_SECRET_ACCESS_KEY was not/)
+    expect(message).toContain(`agent storage --repo owner/repo --manifest handoff.json --key-file ${fixture.keyFile}`)
+    expect(message).not.toContain(SECRET)
     expect(existsSync(fixture.keyFile)).toBe(true)
   })
 
-  it('reports, without failing, when the key file cannot be deleted', async () => {
+  it('reports partial variables (no mismatched-pair claim) when a variable write fails', async () => {
+    const deps = makeDeps(undefined, {
+      applyGhValue: mock(async (_kind: 'secret' | 'variable', name: string) => {
+        if (name === STORAGE_VARIABLE_NAMES.region) throw new Error('boom')
+      }),
+    })
+    await expect(
+      runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps),
+    ).rejects.toThrow(/partially wired: FRO_BOT_S3_BUCKET/)
+    expect(existsSync(fixture.keyFile)).toBe(true)
+  })
+
+  it('fails nonzero, stating both secrets were written and the file must be deleted by hand', async () => {
     const deps = makeDeps(undefined, {
       deleteKeyFile: mock(async () => {
         throw new Error('EPERM')
       }),
     })
-    await runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps)
-    expect(fixture.logs.join('\n')).toMatch(/could not delete.*key\.json.*delete it manually/i)
+    let failure: unknown
+    try {
+      await runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps)
+    } catch (error) {
+      failure = error
+    }
+    const message = failure instanceof Error ? failure.message : ''
+    expect(message).toMatch(/both secrets were written successfully/i)
+    expect(message).toContain(fixture.keyFile)
+    expect(message).toMatch(/delete (?:it|the file) by hand/i)
+    expect(message).toMatch(/do not re-run/i)
     expect(fixture.writes.filter(write => write.kind === 'secret')).toHaveLength(2)
   })
 
@@ -307,9 +350,23 @@ describe('single-workflow storage setup', () => {
   })
 })
 
+function untouchedDeps(): StorageSetupDeps {
+  return makeDeps(undefined, {
+    readManifest: mock(async () => {
+      throw new Error('the manifest must not be read in --write-workflow mode')
+    }),
+    verifyUserResources: mock(async () => {
+      throw new Error('AWS must not be touched in --write-workflow mode')
+    }),
+    applyGhValue: mock(async () => {
+      throw new Error('GitHub must not be written in --write-workflow mode')
+    }),
+  })
+}
+
 describe('single-workflow workflow verification', () => {
-  it('fails closed with the unified diff and writes nothing when the workflow is not compliant', async () => {
-    const deps = makeDeps({[WORKFLOW]: WORKFLOW_BEFORE})
+  it('fails closed with the unified diff and writes nothing when the default-branch workflow is not compliant', async () => {
+    const deps = makeDeps({[WORKFLOW]: WORKFLOW_BEFORE_NO_ISOLATE_HINT})
     let failure: unknown
     try {
       await runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps)
@@ -317,12 +374,20 @@ describe('single-workflow workflow verification', () => {
       failure = error
     }
     const message = failure instanceof Error ? failure.message : ''
-    expect(message).toMatch(/isolate-agent/)
+    expect(message).toMatch(/concurrency/)
     expect(message).toContain(`--- a/${WORKFLOW}`)
     expect(message).toContain('+    concurrency:')
     expect(message).toMatch(/not modified/i)
     expect(fixture.writes).toEqual([])
     expect(existsSync(fixture.keyFile)).toBe(true)
+  })
+
+  it('refuses a workflow without isolate-agent and explains the editor will not add it', async () => {
+    const deps = makeDeps({[WORKFLOW]: WORKFLOW_BEFORE.replace("          isolate-agent: 'true'\n", '')})
+    await expect(
+      runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps),
+    ).rejects.toThrow(/isolate-agent/)
+    expect(fixture.writes).toEqual([])
   })
 
   it('honours a --workflow override', async () => {
@@ -333,6 +398,31 @@ describe('single-workflow workflow verification', () => {
       deps,
     )
     expect(fixture.writes.filter(write => write.kind === 'secret')).toHaveLength(2)
+  })
+
+  it('refuses a pin that does not resolve to a release at or above v0.164.1, naming the version', async () => {
+    const older = makeDeps(undefined, {}, [{name: 'v0.163.2', commit: {sha: SHA}}])
+    await expect(
+      runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, older),
+    ).rejects.toThrow(/v0\.163\.2.*v0\.164\.1/)
+    const unknown = makeDeps(undefined, {}, [{name: 'v0.200.0', commit: {sha: 'f'.repeat(40)}}])
+    await expect(
+      runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, unknown),
+    ).rejects.toThrow(/not a published/)
+    expect(fixture.writes).toEqual([])
+  })
+
+  it('wiring verifies the default-branch workflow, not a local checkout that already has the shape', async () => {
+    const checkout = join(fixture.dir, 'checkout')
+    mkdirSync(join(checkout, '.github', 'workflows'), {recursive: true})
+    writeFileSync(join(checkout, WORKFLOW), WORKFLOW_COMPLIANT)
+
+    const deps = makeDeps({[WORKFLOW]: WORKFLOW_BEFORE})
+    await expect(
+      runStorageSetup('owner/repo', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps),
+    ).rejects.toThrow(/concurrency/)
+    expect(fixture.writes).toEqual([])
+    expect(existsSync(fixture.keyFile)).toBe(true)
   })
 
   describe('--write-workflow', () => {
@@ -346,31 +436,23 @@ describe('single-workflow workflow verification', () => {
     it('plan prints the diff and leaves the checkout untouched', async () => {
       await runStorageSetup(
         'owner/repo',
-        {profile: 'single-workflow', keyFile: fixture.keyFile, writeWorkflow: checkout, plan: true},
-        makeDeps(),
+        {profile: 'single-workflow', writeWorkflow: checkout, plan: true},
+        untouchedDeps(),
       )
       expect(readFileSync(join(checkout, WORKFLOW), 'utf8')).toBe(WORKFLOW_BEFORE)
       expect(fixture.logs.join('\n')).toContain('+    concurrency:')
       expect(fixture.writes).toEqual([])
     })
 
-    it('edits the checkout, re-verifies it from disk, then wires GitHub', async () => {
-      const events: string[] = []
-      const deps = makeDeps(undefined, {
-        applyGhValue: mock(async (kind: 'secret' | 'variable', name: string, _repo: string, value: string) => {
-          events.push(`${kind}:${name}`)
-          expect(readFileSync(join(checkout, WORKFLOW), 'utf8')).toBe(WORKFLOW_COMPLIANT)
-          fixture.writes.push({kind, name, value})
-        }),
-      })
-      await runStorageSetup(
-        'owner/repo',
-        {profile: 'single-workflow', keyFile: fixture.keyFile, writeWorkflow: checkout},
-        deps,
-      )
+    it('edits and re-verifies the local files, prints what to commit, and writes nothing remote', async () => {
+      await runStorageSetup('owner/repo', {profile: 'single-workflow', writeWorkflow: checkout}, untouchedDeps())
       expect(readFileSync(join(checkout, WORKFLOW), 'utf8')).toBe(WORKFLOW_COMPLIANT)
-      expect(events.length).toBe(6)
-      expect(fixture.logs.join('\n')).toMatch(/commit and push/i)
+      const report = fixture.logs.join('\n')
+      expect(report).toMatch(/commit and push/i)
+      expect(report).toContain(WORKFLOW)
+      expect(report).toMatch(/without --write-workflow/)
+      expect(fixture.writes).toEqual([])
+      expect(existsSync(fixture.keyFile)).toBe(true)
     })
 
     it('refuses and writes nothing when the job already has a different concurrency', async () => {
@@ -382,13 +464,14 @@ describe('single-workflow workflow verification', () => {
         ),
       )
       await expect(
-        runStorageSetup(
-          'owner/repo',
-          {profile: 'single-workflow', keyFile: fixture.keyFile, writeWorkflow: checkout},
-          makeDeps(),
-        ),
+        runStorageSetup('owner/repo', {profile: 'single-workflow', writeWorkflow: checkout}, untouchedDeps()),
       ).rejects.toThrow(/concurrency/i)
-      expect(fixture.writes).toEqual([])
+    })
+
+    it('refuses the OIDC profile', async () => {
+      await expect(
+        runStorageSetup('owner/repo', {profile: 'fro-bot-storage', writeWorkflow: checkout}, untouchedDeps()),
+      ).rejects.toThrow(/single-workflow/)
     })
   })
 })
@@ -584,6 +667,28 @@ describe('single-workflow teardown', () => {
     expect(calls.some(args => args[1] === 'delete')).toBe(false)
     expect(fixture.logs.join('\n')).toContain('Would delete GitHub secret FRO_BOT_S3_ACCESS_KEY_ID')
     expect(runProvisioner.mock.calls[0]?.[1]).toMatchObject({plan: true})
+  })
+
+  it('plan lists every existing GitHub variable and secret it would delete through the default logger', async () => {
+    const info = spyOn(clackLog, 'info').mockImplementation(() => {})
+    try {
+      const {deps} = teardownDeps(
+        {
+          variables: [STORAGE_VARIABLE_NAMES.bucket, STORAGE_VARIABLE_NAMES.region, 'UNRELATED'],
+          secrets: ['FRO_BOT_S3_ACCESS_KEY_ID', 'FRO_BOT_S3_SECRET_ACCESS_KEY'],
+        },
+        {log: undefined},
+      )
+      await runStorageTeardown('owner/repo', {plan: true}, deps)
+      const printed = info.mock.calls.map(call => String(call[0])).join('\n')
+      expect(printed).toContain('Would delete GitHub variable FRO_BOT_S3_BUCKET')
+      expect(printed).toContain('Would delete GitHub variable FRO_BOT_S3_REGION')
+      expect(printed).toContain('Would delete GitHub secret FRO_BOT_S3_ACCESS_KEY_ID')
+      expect(printed).toContain('Would delete GitHub secret FRO_BOT_S3_SECRET_ACCESS_KEY')
+      expect(printed).not.toContain('UNRELATED')
+    } finally {
+      info.mockRestore()
+    }
   })
 
   it('reports precisely what was removed when the provisioner teardown fails', async () => {

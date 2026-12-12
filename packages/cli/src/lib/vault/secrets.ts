@@ -1,9 +1,15 @@
 import type {VaultReply} from './client'
 
+import {isIP} from 'node:net'
+
 /**
- * Reads of KV v2 paths through the store. A command declares the paths it reads; this module reads one path at a time
- * and returns its string values. The status token can read `config/hosts` and nothing else, and the store enforces it:
- * a refused read is `denied`, never a retry on another path.
+ * Reads and writes of KV v2 paths through the store. A command declares the paths it touches; this module handles one
+ * path at a time. The status token can read `config/hosts` and the VPN address record and nothing else, and the store
+ * enforces it: a refused read is `denied`, never a retry on another path.
+ *
+ * Writes are never blind. A record is created with check-and-set `cas: 0` (it must not exist), and an existing record is
+ * changed with `cas: <the version just read>`, keeping every field the change does not name. A lost response is followed
+ * by a read-back before anything is sent again, so a retry cannot overwrite what the first attempt wrote.
  */
 
 export const KV_MOUNT = 'kv'
@@ -39,4 +45,219 @@ export async function readSecret(api: ReadApi, path: string): Promise<SecretRead
 
 export function readHosts(api: ReadApi): Promise<SecretRead> {
   return readSecret(api, HOSTS_PATH)
+}
+
+// ─── Writes ───
+
+/** The VPN box's address lives in this record and nowhere else. */
+export const VPN_ADDRESS_PATH = 'vpn/address'
+const VPN_ADDRESS_FIELD = 'VPN_HOST'
+
+type RecordApi = (method: 'GET' | 'PUT', path: string, body?: unknown) => Promise<VaultReply>
+
+/** One record as the store holds it: every field (not only strings, so a write keeps them all) and its version. */
+export type SecretRecord =
+  {ok: true; fields: Record<string, unknown>; version: number} | {ok: false; reason: SecretReadFailure}
+
+export type SecretWriteFailure =
+  | SecretReadFailure
+  /** The value or field may not go in this record at all: an address in `config/hosts`, or the VPN address elsewhere. */
+  | 'refused'
+  /** A create found the record already there (`cas: 0` was refused). */
+  | 'exists'
+  /** The record changed between the read and the write (`cas` did not match). */
+  | 'conflict'
+  /** The request was sent and its answer lost, and the read-back could not say what the store holds. */
+  | 'unknown-outcome'
+
+export type SecretWrite = {ok: true; version: number | undefined} | {ok: false; reason: SecretWriteFailure}
+
+function validPath(path: string): boolean {
+  return SECRET_PATH.test(path) && !path.split('/').some(segment => segment === '.' || segment === '..')
+}
+
+/**
+ * The two placement rules for an address. The VPN address is never in `config/hosts` or any record but its own, and
+ * `config/hosts` holds host NAMES, so an IP literal there is refused whatever the field is called. A refusal is by
+ * field name: the value is never shown.
+ */
+export function refuseField(path: string, name: string, value: string): boolean {
+  if (name === VPN_ADDRESS_FIELD && path !== VPN_ADDRESS_PATH) return true
+  if (path === HOSTS_PATH && isIP(value.trim()) !== 0) return true
+  return false
+}
+
+function refuses(path: string, fields: Record<string, unknown>): boolean {
+  return Object.entries(fields).some(([name, value]) => typeof value === 'string' && refuseField(path, name, value))
+}
+
+/** Reads one record whole, with its version. */
+export async function readSecretRecord(api: RecordApi, path: string): Promise<SecretRecord> {
+  if (!validPath(path)) return {ok: false, reason: 'invalid-path'}
+  const reply = await api('GET', `${KV_MOUNT}/data/${path}`)
+  if (reply.kind === 'unreachable') return {ok: false, reason: 'unreachable'}
+  if (reply.status === 403) return {ok: false, reason: 'denied'}
+  if (reply.status === 404) return {ok: false, reason: 'not-found'}
+  if (reply.status !== 200) return {ok: false, reason: 'unexpected'}
+  const body = reply.body as {data?: {data?: unknown; metadata?: {version?: unknown}}} | null
+  const fields = body?.data?.data
+  const version = body?.data?.metadata?.version
+  if (typeof fields !== 'object' || fields === null || Array.isArray(fields) || typeof version !== 'number') {
+    return {ok: false, reason: 'unexpected'}
+  }
+  return {ok: true, fields: {...fields}, version}
+}
+
+type PutOutcome =
+  {kind: 'ok'; version: number | undefined} | {kind: 'cas'} | {kind: 'denied'} | {kind: 'lost'} | {kind: 'other'}
+
+async function put(api: RecordApi, path: string, fields: Record<string, unknown>, cas: number): Promise<PutOutcome> {
+  const reply = await api('PUT', `${KV_MOUNT}/data/${path}`, {options: {cas}, data: fields})
+  if (reply.kind === 'unreachable') return {kind: 'lost'}
+  if (reply.status === 200) {
+    const version = (reply.body as {data?: {version?: unknown}} | null)?.data?.version
+    return {kind: 'ok', version: typeof version === 'number' ? version : undefined}
+  }
+  if (reply.status === 403) return {kind: 'denied'}
+  // OpenBao answers a check-and-set mismatch with a 400. Only that sentence says the record moved: any other 400 is not it.
+  if (reply.status === 400) {
+    const errors = (reply.body as {errors?: unknown} | null)?.errors
+    const mismatch =
+      Array.isArray(errors) && errors.some(line => typeof line === 'string' && /check-and-set/i.test(line))
+    return mismatch ? {kind: 'cas'} : {kind: 'other'}
+  }
+  return {kind: 'other'}
+}
+
+const WRITE_FAILURE = {denied: 'denied', lost: 'unreachable', other: 'unexpected'} as const satisfies Record<
+  'denied' | 'lost' | 'other',
+  SecretWriteFailure
+>
+
+/** A create-only write: `cas: 0`, so a record that exists is never overwritten (`exists`). */
+export async function createSecret(api: RecordApi, path: string, fields: Record<string, string>): Promise<SecretWrite> {
+  if (!validPath(path)) return {ok: false, reason: 'invalid-path'}
+  if (refuses(path, fields)) return {ok: false, reason: 'refused'}
+  const outcome = await put(api, path, fields, 0)
+  if (outcome.kind === 'ok') return {ok: true, version: outcome.version}
+  if (outcome.kind === 'cas') return {ok: false, reason: 'exists'}
+  return {ok: false, reason: WRITE_FAILURE[outcome.kind]}
+}
+
+/**
+ * A version-checked write to an existing record: the record is read, `changes` are merged over every field it holds
+ * (non-string ones too), and the whole is written with `cas: <the version read>`. A record that is not there is
+ * `not-found` (it is the caller's to create), and one that moved in between is `conflict`. Nothing is retried here.
+ */
+export async function updateSecret(
+  api: RecordApi,
+  path: string,
+  changes: Record<string, string>,
+): Promise<SecretWrite> {
+  if (!validPath(path)) return {ok: false, reason: 'invalid-path'}
+  if (refuses(path, changes)) return {ok: false, reason: 'refused'}
+  const current = await readSecretRecord(api, path)
+  if (!current.ok) return {ok: false, reason: current.reason}
+  const outcome = await put(api, path, {...current.fields, ...changes}, current.version)
+  if (outcome.kind === 'ok') return {ok: true, version: outcome.version}
+  if (outcome.kind === 'cas') return {ok: false, reason: 'conflict'}
+  return {ok: false, reason: WRITE_FAILURE[outcome.kind]}
+}
+
+export type FieldOutcome = 'created' | 'present' | 'conflict'
+
+export type EnsureResult =
+  | {ok: true; outcomes: Record<string, FieldOutcome>}
+  | {ok: false; reason: Exclude<SecretWriteFailure, 'exists' | 'conflict'>}
+
+const ENSURE_ATTEMPTS = 3
+
+/**
+ * Makes each of `desired` present in the record without ever replacing a value. Per field:
+ * - `created`: the field was absent and is now there (the record is created with `cas: 0`, or the field is added with
+ *   the version just read, keeping every other field);
+ * - `present`: the field holds this value already;
+ * - `conflict`: the field holds a different value, and is left alone (`infra vault inputs set` rotates it).
+ *
+ * A write the store refuses because the record moved is read again and worked out again, up to three times. A write
+ * whose answer was lost is read back before anything is sent: a field that now holds the value this call tried to add
+ * is `created`, not written twice, and a field that is still absent is tried again with a fresh version.
+ */
+export async function ensureFields(
+  api: RecordApi,
+  path: string,
+  desired: Record<string, string>,
+): Promise<EnsureResult> {
+  if (!validPath(path)) return {ok: false, reason: 'invalid-path'}
+  if (refuses(path, desired)) return {ok: false, reason: 'refused'}
+
+  /** Fields this call has tried to add: after a lost answer, a match on one of them is this call's own write. */
+  const attempted = new Set<string>()
+  let answerLost = false
+  for (let attempt = 0; attempt < ENSURE_ATTEMPTS; attempt += 1) {
+    const current = await readSecretRecord(api, path)
+    if (!current.ok && current.reason !== 'not-found') {
+      // After a lost answer, a read-back that fails too leaves the record's state unknown, which is its own outcome.
+      return {ok: false, reason: answerLost && current.reason === 'unreachable' ? 'unknown-outcome' : current.reason}
+    }
+    const held = current.ok ? current.fields : {}
+
+    const outcomes: Record<string, FieldOutcome> = {}
+    const missing: Record<string, string> = {}
+    for (const [name, value] of Object.entries(desired)) {
+      if (!(name in held)) missing[name] = value
+      else if (held[name] === value) outcomes[name] = attempted.has(name) ? 'created' : 'present'
+      else outcomes[name] = 'conflict'
+    }
+    if (Object.keys(missing).length === 0) return {ok: true, outcomes}
+
+    for (const name of Object.keys(missing)) attempted.add(name)
+    const written = await put(api, path, {...held, ...missing}, current.ok ? current.version : 0)
+    if (written.kind === 'ok') {
+      for (const name of Object.keys(missing)) outcomes[name] = 'created'
+      return {ok: true, outcomes}
+    }
+    if (written.kind === 'denied' || written.kind === 'other') return {ok: false, reason: WRITE_FAILURE[written.kind]}
+    // `cas` (the record moved) and `lost` (the answer never came) both go round again, from a read.
+    if (written.kind === 'lost') answerLost = true
+  }
+  // Three rounds that each ended in a moved record or a lost answer: say the state is not known.
+  return {ok: false, reason: 'unknown-outcome'}
+}
+
+export type SetResult =
+  | {ok: true; created: boolean; confirmedByReadBack: boolean}
+  | {ok: false; reason: Exclude<SecretWriteFailure, 'exists'>}
+
+/**
+ * Rotation: sets one field to a new value, version-checked, keeping the record's other fields. A record that is not
+ * there is created (`cas: 0`). If the record moved between the read and the write that is `conflict`: nothing is
+ * retried, because the operator's value was entered against what was there. A lost answer is read back, and a field that
+ * holds the new value then counts as written.
+ */
+export async function setSecretField(api: RecordApi, path: string, name: string, value: string): Promise<SetResult> {
+  if (!validPath(path)) return {ok: false, reason: 'invalid-path'}
+  if (refuses(path, {[name]: value})) return {ok: false, reason: 'refused'}
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const current = await readSecretRecord(api, path)
+    if (!current.ok && current.reason !== 'not-found') return {ok: false, reason: current.reason}
+    const created = !current.ok
+    const outcome = await put(
+      api,
+      path,
+      {...(current.ok ? current.fields : {}), [name]: value},
+      current.ok ? current.version : 0,
+    )
+    if (outcome.kind === 'ok') return {ok: true, created, confirmedByReadBack: false}
+    if (outcome.kind === 'cas') return {ok: false, reason: 'conflict'}
+    if (outcome.kind !== 'lost') return {ok: false, reason: WRITE_FAILURE[outcome.kind]}
+
+    // The answer was lost. Read back before anything more is sent.
+    const after = await readSecretRecord(api, path)
+    if (after.ok && after.fields[name] === value) return {ok: true, created, confirmedByReadBack: true}
+    if (!after.ok && after.reason !== 'not-found') return {ok: false, reason: 'unknown-outcome'}
+    // Reachable, and the new value is not there: the request never landed. One more try from this fresh read.
+  }
+  return {ok: false, reason: 'unknown-outcome'}
 }

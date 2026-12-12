@@ -266,7 +266,8 @@ export interface DeployOptions {
    * The recovery deploy, run from the offline kit (`--offline-kit` on the command line). The store may be what is being
    * rebuilt, so no certificate can be signed: the kit's `VAULT_SSH_KEY` (or the agent, when the kit has none) is the
    * identity, over `-F /dev/null`, the pinned host keys, `IdentitiesOnly`, `IdentityAgent=none` when a key file is used,
-   * and no shared connection. It cannot be combined with a certificate directory.
+   * and no shared connection. It cannot be combined with a certificate directory. It also skips CA trust reconciliation,
+   * which would fetch the CA key from the store and may change the host's trust.
    */
   offlineKit?: boolean | undefined
 }
@@ -363,7 +364,11 @@ echo VAULT_PRUNED`,
       // deploying (it still fails the run), and it uses this session and its control socket: no second connection. It
       // never touches `authorized_keys`, so the CI deploy key and the kit key keep working through every run.
       if (edgeStarted) await checkPublicRoute(inputs.host, deps)
-      if (options.caTrust) {
+      if (options.offlineKit === true) {
+        // The recovery deploy needs no store: reconciling trust reads the CA key from it (`/v1/ssh/public_key`), so it is
+        // skipped whatever `caTrust` says, and the host's trust is not touched. A run that can reach the store reconciles it.
+        log('Offline kit deploy: host trust was left alone (no store call; run an ordinary deploy to reconcile it).')
+      } else if (options.caTrust) {
         await ensureCaTrust({
           hostType: 'vault',
           mode: 'reconcile',

@@ -37,6 +37,19 @@ export interface InputsDeps extends ClientDeps {
   readEnvFile?: ((path: string) => string | undefined) | undefined
   /** A hidden prompt. `undefined` is no terminal, or a cancel. */
   prompt?: ((message: string) => Promise<string | undefined>) | undefined
+  /** Standard input for `--stdin`: whether it is a terminal, and its whole text. Tests inject it. */
+  stdin?: StdinSource | undefined
+}
+
+export interface StdinSource {
+  isTTY: boolean
+  read: () => Promise<string>
+}
+
+/** The process's standard input, read once as UTF-8 and never trimmed. A byte sequence that is not UTF-8 is an error. */
+const processStdin: StdinSource = {
+  isTTY: process.stdin.isTTY === true,
+  read: async () => new TextDecoder('utf8', {fatal: true}).decode(await Bun.stdin.arrayBuffer()),
 }
 
 export type InputsResult = {ok: true; lines: string[]} | {ok: false; message: string; lines?: string[]}
@@ -316,6 +329,8 @@ export async function runInputsImport(options: ImportOptions, deps: InputsDeps =
 
 export interface SetOptions {
   name: string
+  /** Read the value from standard input, exactly as piped (no trimming), instead of the hidden prompt. */
+  stdin?: boolean | undefined
 }
 
 /** Where a name that cannot be set comes from, in the manifest's words. */
@@ -357,20 +372,43 @@ export async function runInputsSet(options: SetOptions, deps: InputsDeps = {}): 
   if (input === undefined || record === null || record === undefined)
     return fail(`${name} has no store record. Nothing was sent.`)
 
-  const ready = await storeReady(deps, 'vault inputs set')
-  if (!ready.ok) return fail(ready.message)
-
-  const answer = await (deps.prompt ?? promptHidden)(`Value for ${name} (hidden; it is stored in ${record})`)
-  if (answer === undefined) {
+  let value: string
+  if (options.stdin === true) {
+    // The exact bytes that were piped: a PEM keeps its newlines, trailing one included. A terminal is refused, so a value
+    // is never typed where it would echo and never lands in shell history; and it is never an argument.
+    const stdin = deps.stdin ?? processStdin
+    if (stdin.isTTY) {
+      return fail(
+        '--stdin reads a piped value and standard input here is a terminal. Pipe the value in (`printf %s "$VALUE" | infra vault inputs set <NAME> --stdin`, or `infra vault inputs set <NAME> --stdin < file`), or leave --stdin off for the hidden prompt. Nothing was sent.',
+      )
+    }
+    try {
+      value = await stdin.read()
+    } catch {
+      return fail('Standard input could not be read as UTF-8 text. Nothing was sent.')
+    }
+    if (value === '') return fail('Standard input was empty: an empty value is never stored. Nothing was sent.')
+  } else {
+    const ready = await storeReady(deps, 'vault inputs set')
+    if (!ready.ok) return fail(ready.message)
+    const answer = await (deps.prompt ?? promptHidden)(`Value for ${name} (hidden; it is stored in ${record})`)
+    if (answer === undefined) {
+      return fail(
+        'No value was entered: this needs a terminal for the hidden prompt, and a cancel enters nothing. Nothing was sent.',
+      )
+    }
+    // The terminal's own line ending is not part of the value. Nothing else is changed.
+    value = answer.replace(/[\r\n]+$/, '')
+    if (value === '') return fail('No value was entered. Nothing was sent.')
+  }
+  if (BOOLEAN_INPUTS.includes(name) && value !== 'true' && value !== 'false') {
     return fail(
-      'No value was entered: this needs a terminal for the hidden prompt, and a cancel enters nothing. Nothing was sent.',
+      `${name} is exactly true or false${options.stdin === true ? ' (pipe it without a newline: printf true)' : ''}. Nothing was sent. The value was not shown.`,
     )
   }
-  // The terminal's own line ending is not part of the value. Nothing else is changed.
-  const value = answer.replace(/[\r\n]+$/, '')
-  if (value === '') return fail('No value was entered. Nothing was sent.')
-  if (BOOLEAN_INPUTS.includes(name) && value !== 'true' && value !== 'false') {
-    return fail(`${name} is exactly true or false. Nothing was sent. The value was not shown.`)
+  if (options.stdin === true) {
+    const ready = await storeReady(deps, 'vault inputs set')
+    if (!ready.ok) return fail(ready.message)
   }
 
   const opened = await operatorSession(deps, 'vault inputs set', name)
@@ -526,8 +564,13 @@ export function registerVaultInputs(cli: ReturnType<typeof goke>): void {
       'vault inputs set <name>',
       "Set one input in the store at a hidden prompt (the value is never an argument): a version-checked write that keeps the record's other fields, and creates the record if it is not there. Refuses an input the store never holds (the vault's own, or only in GitHub) and a host name `vault configure` owns. Needs the operator session (Touch ID once).",
     )
+    .option(
+      '--stdin',
+      'Read the value from standard input, exactly as piped, instead of the hidden prompt: no trimming, so a PEM keeps its newlines and the trailing one. Refused on a terminal and for an empty value. The value is never an argument.',
+    )
     .example('infra vault inputs set CLIPROXY_MANAGEMENT_KEY')
-    .action((name, _options, ctx) => vaultInputsSetAction({name}, ctx))
+    .example('infra vault inputs set DASHBOARD_GITHUB_APP_KEY --stdin < app-key.pem')
+    .action((name, options, ctx) => vaultInputsSetAction({name, stdin: options.stdin}, ctx))
 
   cli
     .command(

@@ -314,6 +314,8 @@ Commands:
     --dry-run                                    Show which names would be written to which record, from the .env alone. Contacts nothing.
 
   vault inputs set <name>                        Set one input in the store at a hidden prompt (the value is never an argument): a version-checked write that keeps the record's other fields, and creates the record if it is not there. Refuses an input the store never holds (the vault's own, or only in GitHub) and a host name \`vault configure\` owns. Needs the operator session (Touch ID once).
+    --stdin                                      Read the value from standard input, exactly as piped, instead of the hidden prompt: no trimming, so a PEM keeps its newlines and the trailing one. Refused on a terminal and for an empty value. The value is never an argument.
+
   vault inputs status                            List the manifest's inputs by store record: how many are present, which required ones are missing and their recovery source. Names and coverage only, never a value. Needs the operator session (Touch ID once).
     --json                                       Output one JSON object: records (present, missing with requirement and recovery), neverStored, skipped.
 

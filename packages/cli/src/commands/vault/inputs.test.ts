@@ -427,6 +427,116 @@ describe('inputs import', () => {
   })
 })
 
+describe('inputs set --stdin', () => {
+  const PEM = `-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAx\n0123456789abcdef\n-----END RSA PRIVATE KEY-----\n`
+  const piped = (text: string, isTTY = false) => ({isTTY, read: async () => text})
+  const withStdin = (
+    stdin: ReturnType<typeof piped>,
+    records: FakeKvOptions['records'] = {'umami/deploy': {UMAMI_APP_SECRET: 'old'}},
+  ) => {
+    const h = harness({kv: {records}, prompt: 'must-not-be-used'})
+    return {...h, deps: {...h.deps, stdin}}
+  }
+
+  it('stores a multiline PEM byte for byte, trailing newline and all, through the write and the read-back', async () => {
+    const h = withStdin(piped(PEM))
+    h.kv.state.loseResponses = 1
+    const result = await runInputsSet({name: 'UMAMI_APP_SECRET', stdin: true}, h.deps)
+    expect(result.ok).toBe(true)
+    expect(h.kv.get('umami/deploy')?.data.UMAMI_APP_SECRET).toBe(PEM)
+    // The answer was lost, so the read-back is what confirmed it, and it compared the exact bytes.
+    expect(text(result)).toContain('a read back confirmed it')
+    expect(h.kv.writes).toHaveLength(1)
+  })
+
+  it('keeps a value with no trailing newline as it is, and does not add one', async () => {
+    const h = withStdin(piped('value-without-newline'))
+    await runInputsSet({name: 'UMAMI_APP_SECRET', stdin: true}, h.deps)
+    expect(h.kv.get('umami/deploy')?.data.UMAMI_APP_SECRET).toBe('value-without-newline')
+  })
+
+  it('keeps every trailing newline it was given (the hidden prompt strips them; --stdin does not)', async () => {
+    const h = withStdin(piped('line\n\n'))
+    await runInputsSet({name: 'UMAMI_APP_SECRET', stdin: true}, h.deps)
+    expect(h.kv.get('umami/deploy')?.data.UMAMI_APP_SECRET).toBe('line\n\n')
+  })
+
+  it('never asks for the hidden prompt', async () => {
+    const h = withStdin(piped(PEM))
+    await runInputsSet({name: 'UMAMI_APP_SECRET', stdin: true}, h.deps)
+    expect(h.prompts).toEqual([])
+  })
+
+  it('refuses an empty value, before the store is contacted', async () => {
+    const h = withStdin(piped(''))
+    const result = await runInputsSet({name: 'UMAMI_APP_SECRET', stdin: true}, h.deps)
+    expect(result.ok).toBe(false)
+    expect(result.ok ? '' : result.message).toContain('empty')
+    expect(h.kv.writes).toEqual([])
+    expect(h.session.calls).toEqual([])
+  })
+
+  it('refuses a terminal, telling the operator to pipe, and reads nothing', async () => {
+    let read = false
+    const h = withStdin({
+      isTTY: true,
+      read: async () => {
+        read = true
+        return 'typed'
+      },
+    })
+    const result = await runInputsSet({name: 'UMAMI_APP_SECRET', stdin: true}, h.deps)
+    expect(result.ok).toBe(false)
+    expect(result.ok ? '' : result.message).toContain('pipe')
+    expect(read).toBe(false)
+    expect(h.kv.writes).toEqual([])
+    expect(h.session.calls).toEqual([])
+  })
+
+  it('never shows the value, in the result or the error, and never puts it in argv', async () => {
+    const h = withStdin(piped(PEM))
+    const ok = await runInputsSet({name: 'UMAMI_APP_SECRET', stdin: true}, h.deps)
+    expect(text(ok)).not.toContain('MIIEowIBAAKCAQEAx')
+    // A denied record fails the write: the message names the record and never the value.
+    const secret = 'denied-write-value-zzzz'
+    const refused = withStdin(piped(secret))
+    const denied = harness({kv: {records: {'umami/deploy': {UMAMI_APP_SECRET: 'old'}}, denied: ['umami/deploy']}})
+    const bad = await runInputsSet({name: 'UMAMI_APP_SECRET', stdin: true}, {...denied.deps, stdin: piped(secret)})
+    expect(bad.ok).toBe(false)
+    expect(text(bad)).not.toContain(secret)
+    expect(refused.kv.writes).toEqual([])
+  })
+
+  it('is refused for a name that cannot be set, before stdin is read', async () => {
+    let read = false
+    const h = withStdin({
+      isTTY: false,
+      read: async () => {
+        read = true
+        return 'v'
+      },
+    })
+    const result = await runInputsSet({name: 'VAULT_SSH_KEY', stdin: true}, h.deps)
+    expect(result.ok).toBe(false)
+    expect(read).toBe(false)
+  })
+
+  it('a boolean input is checked on the exact bytes: a newline makes it invalid', async () => {
+    const h = withStdin(piped('true\n'), {'dashboard/deploy': {DASHBOARD_DOMAIN: 'd.example.test'}})
+    const result = await runInputsSet({name: 'DASHBOARD_OPERATOR_PUSH_ENABLED', stdin: true}, h.deps)
+    expect(result.ok).toBe(false)
+    expect(result.ok ? '' : result.message).toContain('printf')
+    const exact = withStdin(piped('true'), {'dashboard/deploy': {DASHBOARD_DOMAIN: 'd.example.test'}})
+    expect((await runInputsSet({name: 'DASHBOARD_OPERATOR_PUSH_ENABLED', stdin: true}, exact.deps)).ok).toBe(true)
+  })
+
+  it('the default prompt path is unchanged: it strips the terminal line ending', async () => {
+    const h = harness({prompt: 'typed-value\n', kv: {records: {'umami/deploy': {UMAMI_APP_SECRET: 'old'}}}})
+    await runInputsSet({name: 'UMAMI_APP_SECRET'}, h.deps)
+    expect(h.kv.get('umami/deploy')?.data.UMAMI_APP_SECRET).toBe('typed-value')
+  })
+})
+
 describe('inputs set: a boolean input', () => {
   it.each(['TRUE', 'yes', '1', 'true '])('refuses %p before anything is written, never echoing it', async value => {
     const h = harness({prompt: value, kv: {records: {'dashboard/deploy': {DASHBOARD_DOMAIN: 'd.example.test'}}}})

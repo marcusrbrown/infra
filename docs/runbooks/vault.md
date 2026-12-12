@@ -177,7 +177,7 @@ bunx @marcusrbrown/infra vault inputs status                 # coverage by recor
 
 `import` exits 1 while a conflict remains: the report is printed, then the failure names the conflicting inputs (never a value) and says the store's existing values were left unchanged. A second import changes nothing. If a response is lost the command reads the record back before it sends anything again, so a retry cannot write twice or overwrite; if even the read-back fails it says the outcome is unknown and to run it again, which is safe. A host-name field that holds an address is refused (`config/hosts` holds names), and `VPN_HOST` goes to `vpn/address` only.
 
-Inputs that exist only in GitHub cannot come from `.env`. Their recovery is shown by `inputs status`: read from the host that holds them (the traces host `.env`, the gateway and dashboard secret files, over an operator certificate, into memory, then `inputs set`), or enter them again with `inputs set`. Nothing is read back from GitHub.
+Inputs that exist only in GitHub cannot come from `.env`. Their recovery is shown by `inputs status`: read from the host that holds them (the traces host `.env`, the gateway and dashboard secret files, over an operator certificate, into memory, then `inputs set`), or enter them again with `inputs set`. Nothing is read back from GitHub. A PEM (a GitHub App key, a deploy key) has newlines the hidden prompt cannot take, so pipe it: `infra vault inputs set DASHBOARD_GITHUB_APP_KEY --stdin < app-key.pem`. `--stdin` stores the exact bytes it is given, the trailing newline of a PEM included, refuses an empty value and refuses a terminal (it never takes the value from an argument and never echoes it). Do not pipe it from a command that adds a newline you do not want (`echo`); use `printf %s` for a single-line value. The hidden prompt stays the default and strips only the line ending the terminal adds.
 
 ### Running from the store
 
@@ -199,6 +199,7 @@ The vault's own inputs never come from the store. `provision:vault` and the reco
 
 ```bash
 bunx @marcusrbrown/infra vault inputs set CLIPROXY_MANAGEMENT_KEY    # the value is typed at a hidden prompt, never an argument
+bunx @marcusrbrown/infra vault inputs set DASHBOARD_GITHUB_APP_KEY --stdin < app-key.pem   # a PEM: exact bytes, newlines kept
 ```
 
 Rotation is one version-checked write: the record is read, the one field changed, and the whole written with `cas: <the version read>`, so the record's other fields are kept and a record that changed in between is a `conflict` (nothing is overwritten; run it again). A record that is not there is created. A refused or sealed store stops before the prompt or the write and names the next step: `infra vault unseal`, `infra login`, or `vault configure` for a record the policy does not cover yet. The command prints the name, the record and the commands that read it, never the value.

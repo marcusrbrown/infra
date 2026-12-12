@@ -1,5 +1,27 @@
 # @marcusrbrown/infra
 
+## 0.33.2
+
+### Patch Changes
+
+- The broker host uses certificate SSH. `broker logs` and `broker deploy --local` now sign a short-lived operator certificate from the store, with no static-key fallback on a workstation (CI deploys keep their injected key). If the certificate cannot be signed, the command stops. `broker status` is unchanged: it checks `/healthz` over HTTPS and uses no SSH. ([#2297](https://github.com/marcusrbrown/infra/pull/2297))
+
+- The cliproxy host uses certificate SSH. Every `cliproxy` command that connects to it over SSH now uses a short-lived certificate from the store, with no static-key fallback on a workstation (CI deploys keep their injected key). `cliproxy status` reads the running image through a status certificate; if it cannot be signed, status reports the image as unavailable and still runs its HTTPS checks. `cliproxy open`, `cliproxy login` and `cliproxy deploy --local` sign an operator certificate, so re-authenticating a provider needs the store unsealed, `infra login` and a Touch ID. If the certificate cannot be signed, those commands stop. ([#2299](https://github.com/marcusrbrown/infra/pull/2299))
+
+- The dashboard host uses certificate SSH. Every `dashboard` command that connects to it over SSH now uses a short-lived certificate from the store, with no static-key fallback on a workstation (CI deploys keep their injected key). `dashboard status` uses a status certificate. `dashboard logs` and `dashboard deploy --local` sign an operator certificate. If the certificate cannot be signed, the command stops. ([#2295](https://github.com/marcusrbrown/infra/pull/2295))
+
+- The gateway host uses certificate SSH. Every `gateway` command that connects to it over SSH now uses a short-lived certificate from the store, with no static-key fallback on a workstation (CI deploys keep their injected key). `gateway status` uses a status certificate. `gateway logs`, `gateway backup` and `gateway restore` sign an operator certificate, and `gateway deploy --local` does too. If the certificate cannot be signed, the command stops. ([#2291](https://github.com/marcusrbrown/infra/pull/2291))
+
+- The traces host uses certificate SSH. Every `traces` command that connects to it over SSH now uses a short-lived certificate from the store, with no static-key fallback. `traces status` uses a status certificate. `traces logs`, `traces open`, `traces ingest`, `traces sender`, `traces reader`, `traces reader backend` and `traces deploy --local` sign an operator certificate. If the certificate cannot be signed, the command stops. ([#2289](https://github.com/marcusrbrown/infra/pull/2289))
+
+- The umami host uses certificate SSH. Three commands connect to it over SSH, and all three now use a short-lived certificate from the store with no static-key fallback: `umami status` and `umami logs` use a status or operator certificate, and `umami deploy --local` signs an operator certificate. If the certificate cannot be signed, the command stops. ([#2286](https://github.com/marcusrbrown/infra/pull/2286))
+
+- The vpn host uses certificate SSH. Every `vpn` command that connects to it over SSH now uses a short-lived certificate from the store, with no static-key fallback on a workstation (CI deploys keep their injected key). `vpn status` uses a status certificate and connects as `infra-status`. `vpn logs` and `vpn deploy --local` sign an operator certificate and connect as `ubuntu`; `vpn logs` used to build its own static `ssh` command and now goes through the same certificate path as every other host's logs. If the certificate cannot be signed, those commands stop. `vpn client add|list|remove` touch no host and are unchanged. ([#2301](https://github.com/marcusrbrown/infra/pull/2301))
+
+- The `deploy --local` help example for the hosts on certificate SSH (vault, umami, traces, gateway, dashboard, broker) now says the run signs a store certificate after `infra login` and one Touch ID, instead of pointing at an SSH agent. ([#2298](https://github.com/marcusrbrown/infra/pull/2298))
+
+- `infra auth status-token issue` help shows the `workstation` consumer; the `mcp` consumer no longer exists. ([#2303](https://github.com/marcusrbrown/infra/pull/2303))
+
 ## 0.33.1
 
 ### Patch Changes

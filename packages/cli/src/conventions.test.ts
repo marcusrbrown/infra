@@ -52,6 +52,7 @@ const AGENT_MUTATING_COMMANDS = [
 //   vault unseal         — secret-bearing: takes the store's unseal share
 //   vault configure      — secret-bearing: takes the init root token and shows the operator's TOTP seed
 //   vault snapshot-token — secret-bearing: issues a snapshot token and installs it on the vault host
+//   vault inputs *       — secret-bearing: import reads the repo .env, set takes a value at a hidden prompt, and all three open the operator session
 //   agent plugin systematic — mutating: writes FRO_BOT_SYSTEMATIC_CONFIG repository variables across repositories
 //
 // Defense-in-depth (secondary layer — opencode.jsonc `permission: deny`):
@@ -99,6 +100,9 @@ const SENSITIVE_MCP_COMMANDS: readonly string[] = [
   'vault unseal',
   'vault configure',
   'vault snapshot-token',
+  'vault inputs import',
+  'vault inputs set',
+  'vault inputs status',
   'cliproxy monitor',
   'cliproxy reset-quota',
   // Auth: secret-bearing / mutating / sensitive — CLI-only. No auth command is in MCP_ALLOWLIST.
@@ -8179,6 +8183,10 @@ describe('vault: the CLI commands are gated like the other sensitive commands', 
     expect(MCP_ALLOWLIST.has('vault unseal')).toBe(false)
     expect(MCP_ALLOWLIST.has('vault configure')).toBe(false)
     expect(MCP_ALLOWLIST.has('vault snapshot-token')).toBe(false)
+    for (const command of ['vault inputs import', 'vault inputs set', 'vault inputs status']) {
+      expect(MCP_ALLOWLIST.has(command), command).toBe(false)
+      expect(SENSITIVE_MCP_COMMANDS, command).toContain(command)
+    }
     expect(SENSITIVE_MCP_COMMANDS).toContain('vault snapshot-token')
     expect(SENSITIVE_MCP_COMMANDS).toContain('vault deploy')
     expect(SENSITIVE_MCP_COMMANDS).toContain('vault unseal')

@@ -188,7 +188,7 @@
       "record": "broker/deploy",
       "requirement": "optional",
       "recovery": "env-import",
-      "uses": ["deploy:broker", "provision:broker"]
+      "uses": ["provision:broker"]
     },
     "BROKER_SSH_KEY_NAME": {
       "record": "broker/provision",
@@ -236,7 +236,7 @@
       "record": "cliproxy/deploy",
       "requirement": "optional",
       "recovery": "env-import",
-      "uses": ["deploy:cliproxy", "provision:cliproxy", "daily:cliproxy"]
+      "uses": ["provision:cliproxy", "daily:cliproxy"]
     },
     "CLIPROXY_SSH_KEY_NAME": {
       "record": "cliproxy/provision",
@@ -817,6 +817,12 @@
       "uses": ["deploy:gateway"]
     },
     "WORKSPACE_OPENCODE_MODEL": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "re-entry",
+      "uses": ["deploy:gateway"]
+    },
+    "WORKSPACE_OPENCODE_READY_TIMEOUT_MS": {
       "record": "gateway/deploy",
       "requirement": "optional",
       "recovery": "re-entry",

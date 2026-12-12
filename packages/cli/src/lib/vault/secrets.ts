@@ -168,7 +168,7 @@ export type FieldOutcome = 'created' | 'present' | 'conflict'
 
 export type EnsureResult =
   | {ok: true; outcomes: Record<string, FieldOutcome>}
-  | {ok: false; reason: Exclude<SecretWriteFailure, 'exists' | 'conflict'>}
+  | {ok: false; reason: Exclude<SecretWriteFailure, 'exists' | 'conflict' | 'not-found'>}
 
 const ENSURE_ATTEMPTS = 3
 

@@ -2,6 +2,7 @@ import type {goke} from 'goke'
 
 import {registerVaultConfigure} from './configure'
 import {registerVaultDeploy} from './deploy'
+import {registerVaultInputs} from './inputs'
 import {registerVaultSnapshotToken} from './snapshot-token'
 import {registerVaultStatus} from './status'
 import {registerVaultUnseal} from './unseal'
@@ -12,4 +13,5 @@ export function registerVaultCommands(cli: ReturnType<typeof goke>): void {
   registerVaultUnseal(cli)
   registerVaultConfigure(cli)
   registerVaultSnapshotToken(cli)
+  registerVaultInputs(cli)
 }

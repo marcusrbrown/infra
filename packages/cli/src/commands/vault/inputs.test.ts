@@ -1,0 +1,604 @@
+import {parseInputManifest} from '@marcusrbrown/infra-shared/vault/input-manifest'
+import {describe, expect, it} from 'bun:test'
+
+import {createCapturedCtx, MockProcessExit} from '../../lib/mcp-ctx-fixture'
+import {fakeSessionStore, forbiddenFetch} from '../../lib/vault/__fixtures__/fakes'
+import {fakeKv, type FakeKvOptions} from '../../lib/vault/__fixtures__/kv'
+import {
+  runInputsImport,
+  runInputsSet,
+  runInputsStatus,
+  vaultInputsImportAction,
+  vaultInputsSetAction,
+  vaultInputsStatusAction,
+  type InputsDeps,
+  type InputsResult,
+} from './inputs'
+
+// A small manifest with every kind of input: a host name the import adds, one `vault configure` owns, the VPN address,
+// the shared records, a provision record, and inputs the store never holds.
+const manifest = parseInputManifest({
+  version: 1,
+  records: {
+    'config/hosts': {readers: ['operator', 'status']},
+    'vpn/address': {readers: ['operator', 'status', 'ci:vpn']},
+    'shared/cliproxy-management': {readers: ['operator', 'ci:broker']},
+    'shared/gateway-vpc': {readers: ['operator', 'ci:gateway']},
+    'umami/deploy': {readers: ['operator', 'ci:umami']},
+    'umami/provision': {readers: ['operator']},
+  },
+  inputs: {
+    GATEWAY_HOST: {record: 'config/hosts', requirement: 'derived', recovery: 'configure', uses: ['deploy:gateway']},
+    BROKER_HOST: {record: 'config/hosts', requirement: 'required', recovery: 'env-import', uses: ['deploy:broker']},
+    VPN_HOST: {record: 'vpn/address', requirement: 'required', recovery: 'env-import', uses: ['deploy:vpn']},
+    CLIPROXY_MANAGEMENT_KEY: {
+      record: 'shared/cliproxy-management',
+      requirement: 'required',
+      recovery: 'env-import',
+      uses: ['deploy:broker'],
+    },
+    GATEWAY_VPC_IP: {
+      record: 'shared/gateway-vpc',
+      requirement: 'optional',
+      recovery: 're-entry',
+      uses: ['deploy:gateway'],
+    },
+    UMAMI_APP_SECRET: {record: 'umami/deploy', requirement: 'required', recovery: 'env-import', uses: ['deploy:umami']},
+    UMAMI_DB_PASSWORD: {
+      record: 'umami/deploy',
+      requirement: 'required',
+      recovery: 'env-import',
+      uses: ['deploy:umami'],
+    },
+    UMAMI_SSH_KEY_NAME: {
+      record: 'umami/provision',
+      requirement: 'optional',
+      recovery: 'env-import',
+      uses: ['provision:umami'],
+    },
+    VAULT_SSH_KEY: {record: null, requirement: 'required', recovery: 'offline-kit', uses: ['deploy:vault']},
+    VPN_PEERS: {record: null, requirement: 'optional', recovery: 'ci-only', uses: ['deploy:vpn']},
+  },
+  skipped: {
+    BRAVE_API_KEY: {reason: 'unread'},
+    NPM_TOKEN: {reason: 'unread'},
+    REMOTE_USER: {reason: 'per-run-override'},
+  },
+})
+
+// Every value below is a decoy: no output may carry one.
+const V = {
+  BROKER_HOST: 'broker.decoy.test',
+  VPN_HOST: '203.0.113.77',
+  CLIPROXY_MANAGEMENT_KEY: 'decoy-management-key-aaaa',
+  UMAMI_APP_SECRET: 'decoy-umami-app-secret-bbbb',
+  UMAMI_DB_PASSWORD: 'decoy-umami-db-password-cccc',
+  UMAMI_SSH_KEY_NAME: 'decoy-ssh-key-name',
+  BRAVE_API_KEY: 'decoy-brave-key-dddd',
+  NPM_TOKEN: 'decoy-npm-token-eeee',
+  VPN_PEERS: '[{"decoy":"peers"}]',
+  VAULT_SSH_KEY: 'decoy-vault-ssh-key-ffff',
+  GATEWAY_HOST: 'gateway.decoy.test',
+  UNRELATED: 'decoy-unrelated-gggg',
+}
+const dotenv = (names: readonly (keyof typeof V)[] = Object.keys(V) as (keyof typeof V)[]): string =>
+  names.map(name => `${name}=${V[name]}`).join('\n')
+
+interface Options {
+  kv?: FakeKvOptions
+  env?: string | undefined
+  prompt?: string | undefined
+  extraEnv?: Record<string, string>
+}
+
+function harness(options: Options = {}) {
+  const kv = fakeKv(options.kv)
+  const session = fakeSessionStore()
+  const read: string[] = []
+  const prompts: string[] = []
+  const env = 'env' in options ? options.env : dotenv()
+  const deps: InputsDeps = {
+    env: {VAULT_HOST: 'vault.example.test', ...options.extraEnv},
+    fetch: kv.fetch,
+    session: session.store,
+    manifest,
+    repoRoot: () => '/checkout',
+    readEnvFile: path => {
+      read.push(path)
+      return env
+    },
+    prompt: async message => {
+      prompts.push(message)
+      return options.prompt
+    },
+  }
+  return {kv, session, deps, read, prompts}
+}
+
+const text = (result: InputsResult): string =>
+  result.ok ? result.lines.join('\n') : [...(result.lines ?? []), result.message].join('\n')
+
+function expectNoDecoy(output: string): void {
+  for (const value of Object.values(V)) expect(output).not.toContain(value)
+}
+
+describe('inputs import', () => {
+  it('writes each name to its manifest record and prints names and counts only', async () => {
+    const h = harness()
+    const result = await runInputsImport({}, h.deps)
+    expect(result.ok).toBe(true)
+    const output = text(result)
+    expectNoDecoy(output)
+
+    expect(h.kv.get('umami/deploy')?.data).toEqual({
+      UMAMI_APP_SECRET: V.UMAMI_APP_SECRET,
+      UMAMI_DB_PASSWORD: V.UMAMI_DB_PASSWORD,
+    })
+    expect(h.kv.get('umami/provision')?.data).toEqual({UMAMI_SSH_KEY_NAME: V.UMAMI_SSH_KEY_NAME})
+    // Host names go to config/hosts, the VPN address to its own record, the shared input to its shared record.
+    expect(h.kv.get('config/hosts')?.data).toEqual({BROKER_HOST: V.BROKER_HOST})
+    expect(h.kv.get('vpn/address')?.data).toEqual({VPN_HOST: V.VPN_HOST})
+    expect(h.kv.get('shared/cliproxy-management')?.data).toEqual({CLIPROXY_MANAGEMENT_KEY: V.CLIPROXY_MANAGEMENT_KEY})
+    // Nothing was written that the manifest does not list: no decoy, no other record.
+    expect([...h.kv.records.keys()].toSorted()).toEqual([
+      'config/hosts',
+      'shared/cliproxy-management',
+      'umami/deploy',
+      'umami/provision',
+      'vpn/address',
+    ])
+    // Names and counts, by category.
+    expect(output).toMatch(/created \(6\)/)
+    for (const name of ['BROKER_HOST', 'VPN_HOST', 'CLIPROXY_MANAGEMENT_KEY', 'UMAMI_APP_SECRET']) {
+      expect(output).toContain(name)
+    }
+    expect(output).not.toContain('UNRELATED')
+  })
+
+  it('writes every record create-only or with the version it read, never blind', async () => {
+    const h = harness({kv: {records: {'config/hosts': {GATEWAY_HOST: 'gateway.example.test'}}}})
+    await runInputsImport({}, h.deps)
+    expect(h.kv.writes.every(write => write.cas !== undefined)).toBe(true)
+    expect(h.kv.writes.find(write => write.path === 'config/hosts')).toEqual({
+      path: 'config/hosts',
+      cas: 1,
+      fields: ['GATEWAY_HOST', 'BROKER_HOST'],
+    })
+    expect(h.kv.writes.find(write => write.path === 'umami/deploy')?.cas).toBe(0)
+    // The host name `vault configure` wrote is kept.
+    expect(h.kv.get('config/hosts')?.data).toEqual({GATEWAY_HOST: 'gateway.example.test', BROKER_HOST: V.BROKER_HOST})
+  })
+
+  it('reports the six unread keys, the offline kit, the ci-only and the configure-owned names as skipped, by name', async () => {
+    const result = await runInputsImport({}, harness().deps)
+    const output = text(result)
+    const skipped = output.slice(output.indexOf('skipped'))
+    for (const name of [
+      'BRAVE_API_KEY',
+      'NPM_TOKEN',
+      'REMOTE_USER',
+      'VAULT_SSH_KEY',
+      'VPN_PEERS',
+      'GATEWAY_HOST',
+      'GATEWAY_VPC_IP',
+    ]) {
+      expect(skipped, name).toContain(name)
+    }
+    expectNoDecoy(output)
+  })
+
+  it('reports an existing value as already present, a different one as conflict, and does not overwrite it', async () => {
+    const h = harness({
+      kv: {
+        records: {'umami/deploy': {UMAMI_APP_SECRET: V.UMAMI_APP_SECRET, UMAMI_DB_PASSWORD: 'rotated-in-the-store'}},
+      },
+    })
+    const output = text(await runInputsImport({}, h.deps))
+    expect(output).toMatch(/already present \(\d+\)[^\n]*UMAMI_APP_SECRET/)
+    expect(output).toMatch(/conflict \(1\)[^\n]*UMAMI_DB_PASSWORD/)
+    expect(output).toContain('infra vault inputs set')
+    expect(h.kv.get('umami/deploy')?.data).toEqual({
+      UMAMI_APP_SECRET: V.UMAMI_APP_SECRET,
+      UMAMI_DB_PASSWORD: 'rotated-in-the-store',
+    })
+    expect(h.kv.writes.some(write => write.path === 'umami/deploy')).toBe(false)
+    expectNoDecoy(output)
+    expect(output).not.toContain('rotated-in-the-store')
+  })
+
+  it('changes nothing the second time', async () => {
+    const h = harness()
+    await runInputsImport({}, h.deps)
+    const before = structuredClone([...h.kv.records.entries()])
+    const writes = h.kv.writes.length
+    const second = text(await runInputsImport({}, h.deps))
+    expect(h.kv.writes).toHaveLength(writes)
+    expect([...h.kv.records.entries()]).toEqual(before)
+    expect(second).toMatch(/already present \(6\)/)
+    expect(second).not.toMatch(/created \(/)
+  })
+
+  it('reads back after a lost write response and does not write the record twice', async () => {
+    const h = harness()
+    h.kv.state.loseResponses = 1
+    const result = await runInputsImport({}, h.deps)
+    expect(result.ok).toBe(true)
+    expect(text(result)).toMatch(/created \(6\)/)
+    // Five records, five writes: the one whose answer was lost is not sent again.
+    expect(h.kv.writes).toHaveLength(5)
+    expect(h.kv.get('config/hosts')?.version).toBe(1)
+  })
+
+  it('writes again from a fresh read when a request never arrived', async () => {
+    const h = harness()
+    h.kv.state.loseRequests = 1
+    const result = await runInputsImport({}, h.deps)
+    expect(result.ok).toBe(true)
+    expect(text(result)).toMatch(/created \(6\)/)
+    expect(h.kv.writes).toHaveLength(5)
+  })
+
+  it('names an input absent at the source, and says whether it is required, and never a value', async () => {
+    const h = harness({env: dotenv(['UMAMI_APP_SECRET', 'VPN_HOST'])})
+    const result = await runInputsImport({}, h.deps)
+    const output = text(result)
+    expect(output).toMatch(/absent at source \(\d+\)/)
+    expect(output).toContain('CLIPROXY_MANAGEMENT_KEY (required)')
+    expect(output).toContain('UMAMI_SSH_KEY_NAME (optional)')
+    expect(output).toContain('BROKER_HOST (required)')
+    expectNoDecoy(output)
+    expect(h.kv.get('umami/deploy')?.data).toEqual({UMAMI_APP_SECRET: V.UMAMI_APP_SECRET})
+  })
+
+  it('treats a blank value as absent', async () => {
+    const h = harness({env: 'UMAMI_APP_SECRET=\nUMAMI_DB_PASSWORD=   \n'})
+    const result = await runInputsImport({}, h.deps)
+    expect(text(result)).toContain('UMAMI_APP_SECRET (required)')
+    expect(h.session.calls).toEqual([])
+    expect(h.kv.writes).toEqual([])
+  })
+
+  it('refuses the VPN address in config/hosts: a host name field that holds an address is not written', async () => {
+    const h = harness({env: 'BROKER_HOST=198.51.100.20\nVPN_HOST=203.0.113.77\n'})
+    const result = await runInputsImport({}, h.deps)
+    expect(result.ok).toBe(false)
+    const output = text(result)
+    expect(output).toMatch(/refused[^\n]*BROKER_HOST/)
+    expect(output).not.toContain('198.51.100.20')
+    expect(output).not.toContain('203.0.113.77')
+    expect(h.kv.get('config/hosts')).toBeUndefined()
+    // The address that belongs in its own record is still written there.
+    expect(h.kv.get('vpn/address')?.data).toEqual({VPN_HOST: '203.0.113.77'})
+  })
+
+  it('opens one operator session for the whole run, named for the command', async () => {
+    const h = harness()
+    await runInputsImport({}, h.deps)
+    expect(h.session.calls).toEqual(['release'])
+    expect(h.session.reasons).toEqual(['vault inputs import'])
+  })
+
+  it('stops before the session and any write when the store is sealed, and names the next step', async () => {
+    const h = harness()
+    h.kv.state.seal = 'sealed'
+    const result = await runInputsImport({}, h.deps)
+    expect(result.ok).toBe(false)
+    expect(text(result)).toContain('infra vault unseal')
+    expect(h.session.calls).toEqual([])
+    expect(h.kv.writes).toEqual([])
+  })
+
+  it('stops before the session when the store cannot be reached, naming `infra vault status`', async () => {
+    const h = harness()
+    h.kv.state.seal = 'unreachable'
+    const result = await runInputsImport({}, h.deps)
+    expect(result.ok).toBe(false)
+    expect(text(result)).toContain('infra vault status')
+    expect(h.session.calls).toEqual([])
+  })
+
+  it('stops before any write when one record is denied, even if the others could be written', async () => {
+    const h = harness({kv: {denied: ['umami/provision']}})
+    const result = await runInputsImport({}, h.deps)
+    expect(result.ok).toBe(false)
+    const output = text(result)
+    expect(output).toContain('umami/provision')
+    expect(output).toContain('infra login')
+    expect(output).toMatch(/Nothing was written/)
+    expect(h.kv.writes).toEqual([])
+    expectNoDecoy(output)
+  })
+
+  it('stops when the session is gone, with nothing sent', async () => {
+    const h = harness()
+    const session = fakeSessionStore({
+      release: {ok: false, failure: {kind: 'no-session', message: 'No session. Run `infra login`.'}},
+    })
+    const result = await runInputsImport({}, {...h.deps, session: session.store})
+    expect(result.ok).toBe(false)
+    expect(text(result)).toContain('infra login')
+    expect(h.kv.writes).toEqual([])
+  })
+
+  it('does not run in GitHub Actions: there is no operator session there, and no store request is made', async () => {
+    const h = harness({extraEnv: {GITHUB_ACTIONS: 'true'}})
+    const result = await runInputsImport({}, h.deps)
+    expect(result.ok).toBe(false)
+    expect(text(result)).toContain('GitHub Actions')
+    expect(h.kv.writes).toEqual([])
+  })
+
+  it('names the missing .env and sends nothing', async () => {
+    const h = harness({env: undefined})
+    const result = await runInputsImport({}, h.deps)
+    expect(result.ok).toBe(false)
+    expect(text(result)).toContain('/checkout/.env')
+    expect(text(result)).toContain('infra vault inputs set')
+    expect(h.session.calls).toEqual([])
+  })
+
+  it('reads the .env at the repository root and nothing else', async () => {
+    const h = harness()
+    await runInputsImport({}, h.deps)
+    expect(h.read).toEqual(['/checkout/.env'])
+  })
+
+  it('stops on an unknown outcome and says to run it again, which is safe', async () => {
+    const h = harness()
+    h.kv.state.loseResponses = 99
+    let calls = 0
+    const fetch = h.deps.fetch
+    const flaky: InputsDeps['fetch'] = async (url, init) => {
+      calls += 1
+      // Past the preflight and the access pass, the store drops out for good.
+      if (calls > 12) throw new Error('connection refused')
+      return fetch?.(url, init) ?? new Response(null, {status: 500})
+    }
+    const result = await runInputsImport({}, {...h.deps, fetch: flaky})
+    expect(result.ok).toBe(false)
+    expect(text(result)).toMatch(/run (it|this) again/i)
+    expectNoDecoy(text(result))
+  })
+
+  it('--dry-run lists what would be written, by record and name, and contacts nothing', async () => {
+    const h = harness()
+    const forbidden = forbiddenFetch()
+    const result = await runInputsImport({dryRun: true}, {...h.deps, fetch: forbidden.fetch})
+    expect(result.ok).toBe(true)
+    const output = text(result)
+    expect(output).toContain('Dry run')
+    expect(output).toContain('umami/deploy: UMAMI_APP_SECRET, UMAMI_DB_PASSWORD')
+    expect(output).toContain('vpn/address: VPN_HOST')
+    expectNoDecoy(output)
+    expect(forbidden.calls()).toBe(0)
+    expect(h.session.calls).toEqual([])
+  })
+})
+
+describe('inputs set', () => {
+  const NEW_VALUE = 'brand-new-secret-value-zzzz'
+
+  it('updates one field with a version check and keeps the record’s other fields', async () => {
+    const h = harness({
+      prompt: NEW_VALUE,
+      kv: {records: {'umami/deploy': {UMAMI_APP_SECRET: 'old', UMAMI_DB_PASSWORD: 'keep-me', EXTRA: 7}}},
+    })
+    const result = await runInputsSet({name: 'UMAMI_APP_SECRET'}, h.deps)
+    expect(result.ok).toBe(true)
+    expect(h.kv.get('umami/deploy')?.data).toEqual({
+      UMAMI_APP_SECRET: NEW_VALUE,
+      UMAMI_DB_PASSWORD: 'keep-me',
+      EXTRA: 7,
+    })
+    expect(h.kv.writes).toEqual([
+      {path: 'umami/deploy', cas: 1, fields: ['UMAMI_APP_SECRET', 'UMAMI_DB_PASSWORD', 'EXTRA']},
+    ])
+    const output = text(result)
+    expect(output).toContain('UMAMI_APP_SECRET')
+    expect(output).toContain('umami/deploy')
+    expect(output).not.toContain(NEW_VALUE)
+    // Which command picks the change up.
+    expect(output).toContain('deploy:umami')
+  })
+
+  it('asks for the value at a hidden prompt that names the input, never a value from argv', async () => {
+    const h = harness({prompt: NEW_VALUE})
+    await runInputsSet({name: 'UMAMI_APP_SECRET'}, h.deps)
+    expect(h.prompts).toHaveLength(1)
+    expect(h.prompts[0]).toContain('UMAMI_APP_SECRET')
+    expect(h.prompts[0]).not.toContain(NEW_VALUE)
+  })
+
+  it('creates the record when it is not there yet', async () => {
+    const h = harness({prompt: '10.116.0.2'})
+    const result = await runInputsSet({name: 'GATEWAY_VPC_IP'}, h.deps)
+    expect(result.ok).toBe(true)
+    expect(h.kv.get('shared/gateway-vpc')?.data).toEqual({GATEWAY_VPC_IP: '10.116.0.2'})
+    expect(h.kv.writes).toEqual([{path: 'shared/gateway-vpc', cas: 0, fields: ['GATEWAY_VPC_IP']}])
+  })
+
+  it('puts the VPN address in its own record', async () => {
+    const h = harness({prompt: '203.0.113.9'})
+    const result = await runInputsSet({name: 'VPN_HOST'}, h.deps)
+    expect(result.ok).toBe(true)
+    expect(h.kv.get('vpn/address')?.data).toEqual({VPN_HOST: '203.0.113.9'})
+    expect(h.kv.get('config/hosts')).toBeUndefined()
+  })
+
+  it('refuses an address as a host name in config/hosts', async () => {
+    const h = harness({prompt: '203.0.113.9'})
+    const result = await runInputsSet({name: 'BROKER_HOST'}, h.deps)
+    expect(result.ok).toBe(false)
+    expect(text(result)).toContain('BROKER_HOST')
+    expect(text(result)).not.toContain('203.0.113.9')
+    expect(h.kv.writes).toEqual([])
+  })
+
+  it('reports a conflict when the record moved, keeps the other writer’s change, and does not retry', async () => {
+    const h = harness({prompt: NEW_VALUE, kv: {records: {'umami/deploy': {UMAMI_APP_SECRET: 'old'}}}})
+    h.kv.state.beforeWrite = path => h.kv.put(path, {UMAMI_DB_PASSWORD: 'theirs'})
+    const result = await runInputsSet({name: 'UMAMI_APP_SECRET'}, h.deps)
+    expect(result.ok).toBe(false)
+    expect(text(result)).toMatch(/changed|moved/)
+    expect(text(result)).toContain('again')
+    expect(h.kv.get('umami/deploy')?.data).toEqual({UMAMI_APP_SECRET: 'old', UMAMI_DB_PASSWORD: 'theirs'})
+    expect(h.kv.writes).toHaveLength(1)
+  })
+
+  it('confirms a write whose answer was lost by reading it back', async () => {
+    const h = harness({prompt: NEW_VALUE, kv: {records: {'umami/deploy': {UMAMI_APP_SECRET: 'old'}}}})
+    h.kv.state.loseResponses = 1
+    const result = await runInputsSet({name: 'UMAMI_APP_SECRET'}, h.deps)
+    expect(result.ok).toBe(true)
+    expect(text(result)).toContain('read back')
+    expect(h.kv.writes).toHaveLength(1)
+  })
+
+  it('refuses a name the store never holds, saying where it comes from instead', async () => {
+    for (const [name, hint] of [
+      ['VAULT_SSH_KEY', 'offline kit'],
+      ['VPN_PEERS', 'GitHub'],
+      ['GATEWAY_HOST', 'vault configure'],
+      ['BRAVE_API_KEY', 'no code reads'],
+      ['SOMETHING_ELSE', 'not in apps/vault/config/inputs.json'],
+    ] as const) {
+      const h = harness({prompt: NEW_VALUE})
+      const result = await runInputsSet({name}, h.deps)
+      expect(result.ok, name).toBe(false)
+      expect(text(result), name).toContain(hint)
+      expect(h.prompts, name).toEqual([])
+      expect(h.session.calls, name).toEqual([])
+    }
+  })
+
+  it('refuses a lower-case or malformed name before anything else', async () => {
+    const h = harness({prompt: NEW_VALUE})
+    expect((await runInputsSet({name: 'umami_app_secret'}, h.deps)).ok).toBe(false)
+    expect(h.prompts).toEqual([])
+  })
+
+  it('needs a terminal for the prompt, and an empty value writes nothing', async () => {
+    const noTerminal = harness({prompt: undefined})
+    const refused = await runInputsSet({name: 'UMAMI_APP_SECRET'}, noTerminal.deps)
+    expect(refused.ok).toBe(false)
+    expect(text(refused)).toMatch(/terminal|no value/i)
+    expect(noTerminal.session.calls).toEqual([])
+
+    const empty = harness({prompt: ''})
+    expect((await runInputsSet({name: 'UMAMI_APP_SECRET'}, empty.deps)).ok).toBe(false)
+    expect(empty.kv.writes).toEqual([])
+    expect(empty.session.calls).toEqual([])
+  })
+
+  it('stops before the prompt when the store is sealed or unreachable', async () => {
+    const sealed = harness({prompt: NEW_VALUE})
+    sealed.kv.state.seal = 'sealed'
+    const result = await runInputsSet({name: 'UMAMI_APP_SECRET'}, sealed.deps)
+    expect(result.ok).toBe(false)
+    expect(text(result)).toContain('infra vault unseal')
+    expect(sealed.prompts).toEqual([])
+    expect(sealed.session.calls).toEqual([])
+  })
+
+  it('names the next step when the store refuses the record', async () => {
+    const h = harness({prompt: NEW_VALUE, kv: {denied: ['umami/deploy']}})
+    const result = await runInputsSet({name: 'UMAMI_APP_SECRET'}, h.deps)
+    expect(result.ok).toBe(false)
+    expect(text(result)).toContain('infra login')
+    expect(text(result)).not.toContain(NEW_VALUE)
+  })
+
+  it('strips the terminal’s trailing newline and nothing else from the value', async () => {
+    const h = harness({prompt: ' spaced value \r\n'})
+    await runInputsSet({name: 'UMAMI_APP_SECRET'}, h.deps)
+    expect(h.kv.get('umami/deploy')?.data.UMAMI_APP_SECRET).toBe(' spaced value ')
+  })
+})
+
+describe('inputs status', () => {
+  it('lists names and coverage by record, with the recovery source for what is missing, and no value', async () => {
+    const h = harness({
+      kv: {
+        records: {
+          'umami/deploy': {UMAMI_APP_SECRET: V.UMAMI_APP_SECRET},
+          'config/hosts': {GATEWAY_HOST: V.GATEWAY_HOST},
+        },
+      },
+    })
+    const result = await runInputsStatus({}, h.deps)
+    expect(result.ok).toBe(true)
+    const output = text(result)
+    expect(output).toMatch(/umami\/deploy[^\n]*1 of 2/)
+    expect(output).toMatch(/UMAMI_DB_PASSWORD[^\n]*required[^\n]*env-import/)
+    expect(output).toMatch(/vpn\/address[^\n]*0 of 1/)
+    expect(output).toMatch(/GATEWAY_VPC_IP[^\n]*re-entry/)
+    expect(output).toContain('infra vault inputs set')
+    expect(output).toMatch(/offline-kit[^\n]*VAULT_SSH_KEY/)
+    expectNoDecoy(output)
+    expect(output).not.toContain('gateway.decoy.test')
+    // A read-only command: no write, one session.
+    expect(h.kv.writes).toEqual([])
+    expect(h.session.reasons).toEqual(['vault inputs status'])
+  })
+
+  it('counts a record that does not exist as all missing', async () => {
+    const result = await runInputsStatus({}, harness().deps)
+    expect(text(result)).toMatch(/shared\/cliproxy-management[^\n]*0 of 1/)
+  })
+
+  it('emits names only as JSON', async () => {
+    const h = harness({kv: {records: {'umami/deploy': {UMAMI_APP_SECRET: V.UMAMI_APP_SECRET}}}})
+    const result = await runInputsStatus({json: true}, h.deps)
+    expect(result.ok).toBe(true)
+    const parsed = JSON.parse(text(result)) as {
+      records: {record: string; present: string[]; missing: {name: string; requirement: string; recovery: string}[]}[]
+      neverStored: Record<string, string[]>
+    }
+    const umami = parsed.records.find(entry => entry.record === 'umami/deploy')
+    expect(umami?.present).toEqual(['UMAMI_APP_SECRET'])
+    expect(umami?.missing).toEqual([{name: 'UMAMI_DB_PASSWORD', requirement: 'required', recovery: 'env-import'}])
+    expect(parsed.neverStored['offline-kit']).toEqual(['VAULT_SSH_KEY'])
+    expectNoDecoy(text(result))
+  })
+
+  it('stops with the next step when a record is denied, and when the store is sealed', async () => {
+    const denied = await runInputsStatus({}, harness({kv: {denied: ['vpn/address']}}).deps)
+    expect(denied.ok).toBe(false)
+    expect(text(denied)).toContain('vpn/address')
+    expect(text(denied)).toContain('infra login')
+
+    const sealed = harness()
+    sealed.kv.state.seal = 'sealed'
+    const result = await runInputsStatus({}, sealed.deps)
+    expect(result.ok).toBe(false)
+    expect(text(result)).toContain('infra vault unseal')
+    expect(sealed.session.calls).toEqual([])
+  })
+})
+
+describe('the actions', () => {
+  it('print lines to stdout and exit nonzero, with the message on stderr, when a run fails', async () => {
+    const {ctx, captured} = createCapturedCtx()
+    const h = harness()
+    h.kv.state.seal = 'sealed'
+    await expect(vaultInputsImportAction({}, ctx, h.deps)).rejects.toBeInstanceOf(MockProcessExit)
+    expect(captured.exit).toEqual({code: 1})
+    expect(captured.stderr.join('\n')).toContain('infra vault unseal')
+  })
+
+  it('print the report and do not exit on success', async () => {
+    const {ctx, captured} = createCapturedCtx()
+    await vaultInputsImportAction({}, ctx, harness().deps)
+    expect(captured.exit).toBeNull()
+    expectNoDecoy(captured.stdout.join('\n'))
+
+    const set = createCapturedCtx()
+    await vaultInputsSetAction({name: 'UMAMI_APP_SECRET'}, set.ctx, harness({prompt: 'a-new-value'}).deps)
+    expect(set.captured.exit).toBeNull()
+
+    const status = createCapturedCtx()
+    await vaultInputsStatusAction({}, status.ctx, harness().deps)
+    expect(status.captured.exit).toBeNull()
+    expect(status.captured.stdout.join('\n')).toContain('umami/deploy')
+  })
+})

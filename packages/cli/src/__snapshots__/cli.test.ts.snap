@@ -305,6 +305,13 @@ Commands:
   vault snapshot-token                           Issue the snapshot-only token the vault host's Raft snapshot timer reads, install it on the host over SSH stdin (root, 0600), prove it there, revoke the token it replaces once the install is confirmed, and run one snapshot (a failed run exits nonzero, with the new token installed). Needs the operator session (Touch ID). The token lives on the host only and is never printed. It lasts 360 days and is not renewable: reissue before then, and after every restore or revoke-all.
     --address [address]                          Connect to this IPv4 address or DNS name instead of the name VAULT_HOST resolves to. Host keys are still checked against the pinned name.
 
+  vault inputs import                            Write the operator inputs the manifest (apps/vault/config/inputs.json) lists from the repo .env into the store, create-only: a record is created with check-and-set, and a field already there is never overwritten (same value: already present; different: conflict, left alone). Reads the .env by name in memory and prints names and counts only. Reports created, already present, conflict, absent at source and skipped, and is safe to run again. The six keys no code reads, the vault's own inputs and anything that exists only in GitHub are skipped by name. Runs from a checkout. Needs the operator session (Touch ID once).
+    --dry-run                                    Show which names would be written to which record, from the .env alone. Contacts nothing.
+
+  vault inputs set <name>                        Set one input in the store at a hidden prompt (the value is never an argument): a version-checked write that keeps the record's other fields, and creates the record if it is not there. Refuses an input the store never holds (the vault's own, or only in GitHub) and a host name \`vault configure\` owns. Needs the operator session (Touch ID once).
+  vault inputs status                            List the manifest's inputs by store record: how many are present, which required ones are missing and their recovery source. Names and coverage only, never a value. Needs the operator session (Touch ID once).
+    --json                                       Output one JSON object: records (present, missing with requirement and recovery), neverStored, skipped.
+
   status                                         Show status of all deployments
     --json                                       Output a schema-versioned JSON envelope: schemaVersion, generatedAt, and one entry per app with typed observations (id, kind, result, observedAt, source) and facts. The gateway workspace memory status is in facts.workspace.
 

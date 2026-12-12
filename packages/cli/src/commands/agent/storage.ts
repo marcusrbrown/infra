@@ -6,6 +6,7 @@ import {createHash} from 'node:crypto'
 import {lstat, readFile, rm} from 'node:fs/promises'
 
 import {log} from '@clack/prompts'
+import {buildAgentStoragePolicy, storagePolicyMatches} from '@marcusrbrown/infra-shared/agent/storage-policy'
 import {z} from 'zod'
 
 import {isKnownKeyLayoutVersion, KEY_LAYOUT_VERSION} from './key-layout'
@@ -590,7 +591,6 @@ export async function verifyProvisionedResources(
   await verifyBucketReadback(manifest, executeAws)
 }
 
-const S3_ACTIONS_CEILING = new Set(['s3:ListBucket', 's3:GetObject', 's3:PutObject', 's3:DeleteObject'])
 const MANAGED_BY_TAG_VALUE = 'fro-bot-agent-storage'
 
 function asArray(value: unknown): unknown[] {
@@ -603,46 +603,26 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * The user's inline policy must stay inside the repo-scoped ceiling the provisioner grants: only the
- * four S3 actions, only the bucket, the session prefix and the two lock objects. A readback that
- * widens any Allow statement is refused. Deny statements only narrow and are not inspected.
+ * The read-back inline policy must equal the canonical storage policy the provisioner builds from
+ * the manifest (same builder, shared module), Deny statements and conditions included. Equality, not
+ * a ceiling: a policy that drops the session-delete deny or the ListBucket prefix condition differs.
  */
-function assertPolicyWithinCeiling(document: unknown, manifest: SingleWorkflowStorageManifest): void {
-  const parsed: unknown = typeof document === 'string' ? JSON.parse(decodeURIComponent(document)) : document
-  if (!isRecord(parsed)) throw new Error('IAM inline policy readback was not a policy document.')
-
-  const bucketArn = `arn:aws:s3:::${manifest.bucket}`
-  const allowedResources = new Set([
-    bucketArn,
-    `${bucketArn}/${manifest.session_prefix}*`,
-    `${bucketArn}/${manifest.lock_key}`,
-    `${bucketArn}/${manifest.lock_key.replace(/repo\.json$/, 'action.json')}`,
-  ])
-  let allowsSession = false
-  for (const statement of asArray(parsed.Statement)) {
-    if (!isRecord(statement)) throw new Error('IAM inline policy contains a malformed statement.')
-    if (statement.Effect !== 'Allow') continue
-    if ('NotAction' in statement || 'NotResource' in statement || 'Principal' in statement) {
-      throw new Error('IAM inline policy exceeds the repo-scoped ceiling (NotAction, NotResource or Principal).')
-    }
-    const actions = asArray(statement.Action)
-    const resources = asArray(statement.Resource)
-    if (actions.length === 0 || actions.some(action => typeof action !== 'string' || !S3_ACTIONS_CEILING.has(action))) {
-      throw new Error(
-        'IAM inline policy exceeds the repo-scoped ceiling: an Allow statement grants unexpected actions.',
-      )
-    }
-    if (
-      resources.length === 0 ||
-      resources.some(resource => typeof resource !== 'string' || !allowedResources.has(resource))
-    ) {
-      throw new Error(
-        'IAM inline policy exceeds the repo-scoped ceiling: an Allow statement covers unexpected resources.',
-      )
-    }
-    if (resources.includes(`${bucketArn}/${manifest.session_prefix}*`)) allowsSession = true
+function assertPolicyCanonical(document: unknown, manifest: SingleWorkflowStorageManifest): void {
+  const expected = buildAgentStoragePolicy({
+    roleName: manifest.policy_name,
+    bucket: manifest.bucket,
+    owner: manifest.owner,
+    repo: manifest.repo,
+    s3Prefix: manifest.s3_prefix,
+  })
+  if (expected.layout.sessionPrefix !== manifest.session_prefix || expected.layout.lockKey !== manifest.lock_key) {
+    throw new Error('Handoff manifest key layout does not match the repository; refusing to wire storage.')
   }
-  if (!allowsSession) throw new Error('IAM inline policy does not allow the repository session prefix.')
+  if (!storagePolicyMatches(document, expected.document)) {
+    throw new Error(
+      `AWS IAM user ${manifest.user_name} inline policy is not the canonical storage policy for ${manifest.owner}/${manifest.repo} (Deny statements and conditions included); re-run the provisioner with --force after reviewing the drift.`,
+    )
+  }
 }
 
 /**
@@ -701,7 +681,7 @@ export async function verifySingleWorkflowResources(
     '--policy-name',
     manifest.policy_name,
   ])
-  assertPolicyWithinCeiling(policyPayload.PolicyDocument, manifest)
+  assertPolicyCanonical(policyPayload.PolicyDocument, manifest)
 
   const attached = asArray(
     (await read('IAM attached policies', ['iam', 'list-attached-user-policies', ...userArgs])).AttachedPolicies,

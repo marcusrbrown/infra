@@ -4,6 +4,7 @@ import {createHash} from 'node:crypto'
 import {chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {dirname, join} from 'node:path'
+import {buildAgentStoragePolicy} from '@marcusrbrown/infra-shared/agent/storage-policy'
 import {afterEach, beforeEach, describe, expect, it, mock} from 'bun:test'
 
 import {
@@ -392,34 +393,18 @@ describe('single-workflow workflow verification', () => {
 })
 
 describe('verifySingleWorkflowResources', () => {
-  const bucketArn = `arn:aws:s3:::${manifest.bucket}`
-  const policyDocument = {
-    Version: '2012-10-17',
-    Statement: [
-      {
-        Sid: 'AllowListRepoPrefixes',
-        Effect: 'Allow',
-        Action: ['s3:ListBucket'],
-        Resource: [bucketArn],
-        Condition: {StringLike: {'s3:prefix': [`${manifest.session_prefix}*`]}},
-      },
-      {
-        Effect: 'Allow',
-        Action: ['s3:GetObject', 's3:PutObject'],
-        Resource: [`${bucketArn}/${manifest.session_prefix}*`],
-      },
-      {
-        Effect: 'Allow',
-        Action: ['s3:DeleteObject', 's3:GetObject', 's3:PutObject'],
-        Resource: [`${bucketArn}/${manifest.lock_key}`],
-      },
-      {
-        Effect: 'Allow',
-        Action: ['s3:DeleteObject', 's3:GetObject', 's3:PutObject'],
-        Resource: [`${bucketArn}/fro-bot-state/coordination/owner/repo/locks/action.json`],
-      },
-      {Effect: 'Deny', Action: ['s3:DeleteObject'], Resource: [`${bucketArn}/${manifest.session_prefix}*`]},
-    ],
+  const policyDocument = buildAgentStoragePolicy({
+    roleName: manifest.user_name,
+    bucket: manifest.bucket,
+    owner: manifest.owner,
+    repo: manifest.repo,
+    s3Prefix: manifest.s3_prefix,
+  }).document as {Version: string; Statement: Record<string, unknown>[]}
+
+  function drifted(mutate: (document: {Version: string; Statement: Record<string, unknown>[]}) => void) {
+    const copy = structuredClone(policyDocument)
+    mutate(copy)
+    return {'iam get-user-policy': {PolicyDocument: copy}}
   }
 
   function makeAws(overrides: Record<string, unknown> = {}) {
@@ -491,13 +476,37 @@ describe('verifySingleWorkflowResources', () => {
       /active access key/i,
     ],
     [
-      'a policy wider than the ceiling',
+      'a policy wider than the canonical one',
       {
         'iam get-user-policy': {
           PolicyDocument: {Version: '2012-10-17', Statement: [{Effect: 'Allow', Action: 's3:*', Resource: '*'}]},
         },
       },
-      /ceiling|policy/i,
+      /canonical/i,
+    ],
+    [
+      'a session DeleteObject allow with the deny removed',
+      drifted(document => {
+        document.Statement = document.Statement.filter(statement => statement.Sid !== 'DenySessionDeletes')
+        const session = document.Statement.find(statement => statement.Sid === 'AllowSessionObjects')
+        if (session) session.Action = ['s3:GetObject', 's3:PutObject', 's3:DeleteObject']
+      }),
+      /canonical/i,
+    ],
+    [
+      'a ListBucket without the prefix condition',
+      drifted(document => {
+        const list = document.Statement.find(statement => statement.Sid === 'AllowListRepoPrefixes')
+        if (list) delete list.Condition
+      }),
+      /canonical/i,
+    ],
+    [
+      'an extra statement',
+      drifted(document => {
+        document.Statement.push({Effect: 'Allow', Action: ['s3:GetObject'], Resource: ['arn:aws:s3:::other/*']})
+      }),
+      /canonical/i,
     ],
     [
       'an unmanaged user',

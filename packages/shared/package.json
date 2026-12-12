@@ -12,6 +12,8 @@
     "./server/ssh-ca-trust": "./server/ssh-ca-trust.ts",
     "./server/status-script": "./server/status-script.ts",
     "./cliproxy/management": "./cliproxy/management.ts",
+    "./agent/key-layout": "./agent/key-layout.ts",
+    "./agent/storage-policy": "./agent/storage-policy.ts",
     "./docs/frontmatter": "./docs/frontmatter.ts",
     "./status/history-schema": "./status/history-schema.ts",
     "./status/vault-snapshot-marker": "./status/vault-snapshot-marker.ts",

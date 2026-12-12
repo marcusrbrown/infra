@@ -58,7 +58,10 @@ import {
   type BucketLocationConstraint,
   type LifecycleRule,
 } from '@aws-sdk/client-s3'
-import {assertKnownKeyLayout, buildAgentKeyLayout, KEY_LAYOUT_VERSION, type AgentKeyLayout} from '../src/key-layout'
+import {buildAgentStoragePolicy, type AgentStoragePolicyConfig} from '@marcusrbrown/infra-shared/agent/storage-policy'
+import {assertKnownKeyLayout, buildAgentKeyLayout, type AgentKeyLayout} from '../src/key-layout'
+
+export {buildAgentStoragePolicy, type AgentStoragePolicyConfig}
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -158,14 +161,6 @@ export interface AgentRoleProvisionResult {
   changed: boolean
   roleName: string
   roleArn: string
-}
-
-export interface AgentStoragePolicyConfig {
-  roleName: string
-  bucket: string
-  owner: string
-  repo: string
-  s3Prefix: string
 }
 
 export interface AgentStoragePolicyProvisionOptions {
@@ -1572,92 +1567,6 @@ export async function ensureAgentStorageRole(
     changed: true,
     roleName,
     roleArn: roleArn(created, roleName),
-  }
-}
-
-interface BuiltAgentStoragePolicy {
-  policyName: string
-  keyLayoutVersion: string
-  layout: AgentKeyLayout
-  document: Record<string, unknown>
-}
-
-/**
- * Builds the exact S3 action set used by fro-bot/agent's pinned adapter.
- *
- * Required: ListBucket (only for the session and lock prefixes), GetObject and
- * PutObject (session + locks), and DeleteObject (the exact coordination lock
- * objects: the Action lock the Action acquires and releases, and the
- * shared-checkout lock).
- * HeadObject rides on GetObject in the pinned adapter. GetObjectAttributes,
- * GetObjectVersion, GetObjectVersionAttributes, ListBucketVersions, and
- * GetBucketLocation are not used by the pinned adapter and are explicitly
- * denied. DeleteObjectVersion is never allowed and is explicitly denied on the
- * session prefix.
- */
-export function buildAgentStoragePolicy(config: AgentStoragePolicyConfig): BuiltAgentStoragePolicy {
-  const layout = buildAgentKeyLayout(config.owner, config.repo, config.s3Prefix)
-  const bucketArn = `arn:aws:s3:::${config.bucket}`
-  const sessionObjectArn = `${bucketArn}/${layout.sessionPrefix}*`
-  const lockObjectArn = `${bucketArn}/${layout.lockKey}`
-  const actionLockObjectArn = `${bucketArn}/${layout.actionLockKey}`
-
-  return {
-    policyName: config.roleName,
-    keyLayoutVersion: KEY_LAYOUT_VERSION,
-    layout,
-    document: {
-      Version: '2012-10-17',
-      Statement: [
-        {
-          Sid: 'AllowListRepoPrefixes',
-          Effect: 'Allow',
-          Action: ['s3:ListBucket'],
-          Resource: [bucketArn],
-          Condition: {
-            StringLike: {
-              's3:prefix': layout.listBucketPrefixes.map(prefix => `${prefix}*`),
-            },
-          },
-        },
-        {
-          Sid: 'AllowSessionObjects',
-          Effect: 'Allow',
-          Action: ['s3:GetObject', 's3:PutObject'],
-          Resource: [sessionObjectArn],
-        },
-        {
-          Sid: 'AllowCoordinationLock',
-          Effect: 'Allow',
-          Action: ['s3:DeleteObject', 's3:GetObject', 's3:PutObject'],
-          Resource: [lockObjectArn],
-        },
-        {
-          Sid: 'AllowActionCoordinationLock',
-          Effect: 'Allow',
-          Action: ['s3:DeleteObject', 's3:GetObject', 's3:PutObject'],
-          Resource: [actionLockObjectArn],
-        },
-        {
-          Sid: 'DenySessionDeletes',
-          Effect: 'Deny',
-          Action: ['s3:DeleteObject', 's3:DeleteObjectVersion'],
-          Resource: [sessionObjectArn],
-        },
-        {
-          Sid: 'DenyUnsupportedS3Actions',
-          Effect: 'Deny',
-          Action: [
-            's3:GetBucketLocation',
-            's3:GetObjectAttributes',
-            's3:GetObjectVersion',
-            's3:GetObjectVersionAttributes',
-            's3:ListBucketVersions',
-          ],
-          Resource: [bucketArn, `${bucketArn}/*`],
-        },
-      ],
-    },
   }
 }
 

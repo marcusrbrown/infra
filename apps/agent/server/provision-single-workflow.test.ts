@@ -13,6 +13,7 @@ import {
   buildAgentRoleName,
   buildAgentStoragePolicy,
   buildAgentUserName,
+  buildGitHubOidcTrustPolicy,
   ensureAgentStorageUser,
   ensureAgentUserAccessKey,
   ensureAgentUserPolicy,
@@ -288,6 +289,95 @@ describe('buildAgentUserName', () => {
     const long = buildAgentUserName('marcusrbrown', 'a-very-long-repository-name-that-exceeds-the-iam-limit')
     expect(long.length).toBeLessThanOrEqual(64)
     expect(long).toBe(buildAgentRoleName('marcusrbrown', 'a-very-long-repository-name-that-exceeds-the-iam-limit'))
+  })
+})
+
+describe('repository name validation', () => {
+  const trust = (owner: string, repo: string) =>
+    buildGitHubOidcTrustPolicy({...repository, owner, repo}, 'arn:aws:iam::111122223333:oidc-provider/fixture')
+
+  it.each(['.github', '.dotfiles', 'a', 'infra', 'my.repo', 'my_repo', 'a-b', 'repo.', 'x'.repeat(100)])(
+    'accepts repository name %s',
+    repo => {
+      expect(() => trust('marcusrbrown', repo)).not.toThrow()
+    },
+  )
+
+  it.each(['.', '..', 'a/b', '*', '?', 'a*', '', 'x'.repeat(101), 'a b', 'a@b', '.github/'])(
+    'rejects repository name %j',
+    repo => {
+      expect(() => trust('marcusrbrown', repo)).toThrow(/repo must be a single GitHub path segment/)
+    },
+  )
+
+  it.each(['.github', '-a', 'a-', 'a/b', '*', '?', ''])('rejects owner %j', owner => {
+    expect(() => trust(owner, 'infra')).toThrow(/owner must be a single GitHub path segment/)
+  })
+
+  it.each(['marcusrbrown', 'fro-bot', 'a', 'a'.repeat(39)])('still accepts owner %s', owner => {
+    expect(() => trust(owner, 'infra')).not.toThrow()
+  })
+})
+
+describe('dot-prefixed repository (fro-bot/.github)', () => {
+  const dotRepository: AgentRepositoryConfig = {...repository, owner: 'fro-bot', repo: '.github'}
+  const dotUserName = 'fro-bot-agent-storage-fro-bot-.github'
+  const dotBucket: AgentBucketConfig = {
+    ...bucketConfig,
+    sessionPrefix: 'fro-bot-state/github/fro-bot/.github',
+    metadataArtifactsPrefix: 'fro-bot-state/github/fro-bot/.github/metadata',
+  }
+
+  it('derives the IAM user name within the 64 character limit', () => {
+    expect(buildAgentUserName('fro-bot', '.github')).toBe(dotUserName)
+    expect(dotUserName.length).toBeLessThanOrEqual(64)
+  })
+
+  it('scopes the policy to the verbatim session prefix and lock keys', () => {
+    const {layout, document} = buildAgentStoragePolicy({
+      roleName: dotUserName,
+      bucket: bucketConfig.bucket,
+      owner: 'fro-bot',
+      repo: '.github',
+      s3Prefix: 'fro-bot-state',
+    })
+    expect(layout.sessionPrefix).toBe('fro-bot-state/github/fro-bot/.github/')
+    expect(layout.lockKey).toBe('fro-bot-state/coordination/fro-bot/.github/locks/repo.json')
+    expect(layout.actionLockKey).toBe('fro-bot-state/coordination/fro-bot/.github/locks/action.json')
+    const resources = JSON.stringify(document)
+    expect(resources).toContain(`arn:aws:s3:::${bucketConfig.bucket}/fro-bot-state/github/fro-bot/.github/*`)
+    expect(resources).toContain(
+      `arn:aws:s3:::${bucketConfig.bucket}/fro-bot-state/coordination/fro-bot/.github/locks/repo.json`,
+    )
+  })
+
+  it('plans end to end with injected clients and no mutation', async () => {
+    const iam = makeIam()
+    const s3 = makeS3()
+    const printed: string[] = []
+    const logs: string[] = []
+    const manifest = await performSingleWorkflowProvisioning({
+      client: iam.client,
+      s3Client: s3.client,
+      repository: dotRepository,
+      bucket: dotBucket,
+      keyFile: join(dir, 'dot-key.json'),
+      plan: true,
+      env: {},
+      printLine: line => printed.push(line),
+      log: line => logs.push(line),
+    })
+    expect(iam.calls.filter(call => /^(?:Create|Put|Tag|Delete)/.test(call.name))).toEqual([])
+    expect(manifest).toMatchObject({
+      owner: 'fro-bot',
+      repo: '.github',
+      user_name: dotUserName,
+      user_arn: `arn:aws:iam::${ACCOUNT}:user/${dotUserName}`,
+      policy_name: dotUserName,
+      session_prefix: 'fro-bot-state/github/fro-bot/.github/',
+      lock_key: 'fro-bot-state/coordination/fro-bot/.github/locks/repo.json',
+    })
+    expect(logs.join('\n')).toContain(dotUserName)
   })
 })
 

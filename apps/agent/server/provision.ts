@@ -1206,15 +1206,17 @@ interface RoleState {
   managedDrift: string[]
 }
 
+const GITHUB_OWNER_SEGMENT = /^[A-Z0-9](?:[\w.-]*[A-Z0-9])?$/i
+/** GitHub repository names may start with a dot (`.github`) but are never `.` or `..`. */
+const GITHUB_REPO_NAME = /^[\w.-]{1,100}$/
+const GITHUB_REPO_NAME_RESERVED: ReadonlySet<string> = new Set(['.', '..'])
+
 function validateRepositoryConfig(repository: AgentRepositoryConfig): void {
-  const githubSegment = /^[A-Z0-9](?:[\w.-]*[A-Z0-9])?$/i
-  for (const [label, value] of [
-    ['owner', repository.owner],
-    ['repo', repository.repo],
-  ] as const) {
-    if (!githubSegment.test(value)) {
-      throw new Error(`Agent repository ${label} must be a single GitHub path segment without wildcard characters`)
-    }
+  if (!GITHUB_OWNER_SEGMENT.test(repository.owner)) {
+    throw new Error('Agent repository owner must be a single GitHub path segment without wildcard characters')
+  }
+  if (!GITHUB_REPO_NAME.test(repository.repo) || GITHUB_REPO_NAME_RESERVED.has(repository.repo)) {
+    throw new Error('Agent repository repo must be a single GitHub path segment without wildcard characters')
   }
 
   for (const [label, value] of [

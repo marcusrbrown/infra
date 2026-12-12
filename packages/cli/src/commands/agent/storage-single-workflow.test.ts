@@ -139,6 +139,7 @@ function makeDeps(
   files: Record<string, string> = {[WORKFLOW]: WORKFLOW_COMPLIANT},
   overrides: Partial<StorageSetupDeps> = {},
   agentTags: readonly unknown[] = RELEASED_AT_FLOOR,
+  subject: SingleWorkflowStorageManifest = manifest,
 ): StorageSetupDeps {
   const runGh = mock(async (args: string[]) => {
     if (args[0] !== 'api') return ghResult('', 1, 'unexpected gh command')
@@ -146,7 +147,7 @@ function makeDeps(
     if (target.startsWith('/repos/fro-bot/agent/tags')) {
       return ghResult(JSON.stringify(target.endsWith('&page=1') ? agentTags : []))
     }
-    if (target === `/repos/${manifest.owner}/${manifest.repo}/commits/main`)
+    if (target === `/repos/${subject.owner}/${subject.repo}/commits/main`)
       return ghResult(JSON.stringify({sha: HEAD_SHA}))
     const contents = /\/contents\/([^?]+)(?:\?.*)?$/.exec(target)?.[1]
     if (contents !== undefined) {
@@ -155,19 +156,19 @@ function makeDeps(
     }
     return ghResult(
       JSON.stringify({
-        id: Number(manifest.repository_id),
-        name: manifest.repo,
+        id: Number(subject.repository_id),
+        name: subject.repo,
         default_branch: 'main',
-        owner: {login: manifest.owner, id: Number(manifest.repository_owner_id)},
+        owner: {login: subject.owner, id: Number(subject.repository_owner_id)},
       }),
     )
   })
   return {
     runGh,
-    readManifest: mock(async () => JSON.stringify(manifest)),
+    readManifest: mock(async () => JSON.stringify(subject)),
     verifyUserResources: mock(async () => ({activeAccessKeyIds: [KEY_ID]})),
     runAwsCommand: mock(async () =>
-      ghResult(JSON.stringify({UserId: 'AIDAFIXTURE', Account: '123456789012', Arn: manifest.user_arn})),
+      ghResult(JSON.stringify({UserId: 'AIDAFIXTURE', Account: '123456789012', Arn: subject.user_arn})),
     ),
     applyGhValue: mock(async (kind: 'secret' | 'variable', name: string, _repo: string, value: string) => {
       fixture.writes.push({kind, name, value})
@@ -176,6 +177,35 @@ function makeDeps(
     ...overrides,
   }
 }
+
+describe('dot-prefixed repository names', () => {
+  const dotManifest: SingleWorkflowStorageManifest = {
+    ...manifest,
+    owner: 'fro-bot',
+    repo: '.github',
+    session_prefix: 'fro-bot-state/github/fro-bot/.github/',
+    lock_key: 'fro-bot-state/coordination/fro-bot/.github/locks/repo.json',
+    user_name: 'fro-bot-agent-storage-fro-bot-.github',
+    user_arn: 'arn:aws:iam::111122223333:user/fro-bot-agent-storage-fro-bot-.github',
+    policy_name: 'fro-bot-agent-storage-fro-bot-.github',
+  }
+
+  it('wires storage from a .github manifest and matches the canonical policy layout', async () => {
+    writeKeyFile(fixture.keyFile, {user_name: dotManifest.user_name})
+    const deps = makeDeps(undefined, {}, RELEASED_AT_FLOOR, dotManifest)
+    await runStorageSetup('fro-bot/.github', {profile: 'single-workflow', keyFile: fixture.keyFile}, deps)
+    expect(fixture.writes.filter(write => write.kind === 'secret')).toHaveLength(2)
+    const built = buildAgentStoragePolicy({
+      roleName: dotManifest.policy_name,
+      bucket: dotManifest.bucket,
+      owner: dotManifest.owner,
+      repo: dotManifest.repo,
+      s3Prefix: dotManifest.s3_prefix,
+    })
+    expect(built.layout.sessionPrefix).toBe(dotManifest.session_prefix)
+    expect(built.layout.lockKey).toBe(dotManifest.lock_key)
+  })
+})
 
 describe('key pair proof (aws sts get-caller-identity)', () => {
   type ProofRunner = NonNullable<StorageSetupDeps['runAwsCommand']>

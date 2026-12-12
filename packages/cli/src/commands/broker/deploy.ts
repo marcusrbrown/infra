@@ -4,7 +4,7 @@ import {existsSync} from 'node:fs'
 import {join} from 'node:path'
 import {z} from 'zod'
 import {getScriptLocalDeployArgv} from '../../lib/local-deploy'
-import {localDeployUsesCertificate, openLocalDeployIdentity} from '../../lib/local-deploy-identity'
+import {runLocalDeploy, type LocalDeployPlan} from '../../lib/local-deploy-run'
 import {findRepoRoot} from '../../lib/repo-root'
 
 const REPO = 'marcusrbrown/infra'
@@ -22,10 +22,13 @@ export function getLocalDeployCommand(deployScriptPath: string): string[] {
   return getScriptLocalDeployArgv(deployScriptPath)
 }
 
-export function getLocalDeployEnv(options: {certificate?: boolean} = {}): Record<string, string> {
-  const path = process.env.PATH
-  const home = process.env.HOME
-  const sshAuthSock = process.env.SSH_AUTH_SOCK
+export function getLocalDeployEnv(
+  source: Record<string, string | undefined>,
+  options: {certificate?: boolean} = {},
+): Record<string, string> {
+  const path = source.PATH
+  const home = source.HOME
+  const sshAuthSock = source.SSH_AUTH_SOCK
 
   if (!path) {
     throw new Error('PATH is required for local deploy')
@@ -44,22 +47,32 @@ export function getLocalDeployEnv(options: {certificate?: boolean} = {}): Record
     PATH: path,
     HOME: home,
     ...(sshAuthSock ? {SSH_AUTH_SOCK: sshAuthSock} : {}),
-    BROKER_DOMAIN: process.env.BROKER_DOMAIN ?? '',
-    BROKER_HOST: process.env.BROKER_HOST ?? '',
-    CLIPROXY_MANAGEMENT_KEY: process.env.CLIPROXY_MANAGEMENT_KEY ?? '',
-    BROKER_AUD: process.env.BROKER_AUD ?? '',
+    BROKER_DOMAIN: source.BROKER_DOMAIN ?? '',
+    BROKER_HOST: source.BROKER_HOST ?? '',
+    CLIPROXY_MANAGEMENT_KEY: source.CLIPROXY_MANAGEMENT_KEY ?? '',
+    BROKER_AUD: source.BROKER_AUD ?? '',
   }
 }
 
-export function validateLocalPreconditions(options: {certificate?: boolean} = {}): {deployScriptPath: string} {
+/** The script is where it should be. The inputs and the SSH context are checked once the store has answered. */
+export function validateLocalPreconditions(): {deployScriptPath: string} {
   const deployScriptPath = resolveLocalDeployScriptPath()
   if (!existsSync(deployScriptPath)) {
     throw new Error(`Local deploy script not found at expected path: ${deployScriptPath}`)
   }
 
-  getLocalDeployEnv(options)
-
   return {deployScriptPath}
+}
+
+/** The local deploy as `runLocalDeploy` runs it: the inputs `deploy:broker` declares, from the store. */
+export function getLocalDeployPlan(deployScriptPath: string): LocalDeployPlan {
+  return {
+    app: 'broker',
+    inputs: 'deploy:broker',
+    command: 'broker deploy',
+    argv: getLocalDeployCommand(deployScriptPath),
+    buildEnv: getLocalDeployEnv,
+  }
 }
 
 export function validateRemotePreconditions(): void {
@@ -100,34 +113,18 @@ export function registerBrokerDeploy(cli: CliInstance): void {
     .example('infra broker deploy --local')
     .action(async options => {
       if (options.local) {
-        const certificate = localDeployUsesCertificate('broker')
-        const {deployScriptPath} = validateLocalPreconditions({certificate})
-        const env = getLocalDeployEnv({certificate})
+        const {deployScriptPath} = validateLocalPreconditions()
         const command = getLocalDeployCommand(deployScriptPath)
 
         if (options.dryRun) {
           console.log('Dry run: local broker deploy')
           console.log(`- deploy script: ${deployScriptPath}`)
           console.log(`- command: ${command.join(' ')}`)
-          console.log(`- BROKER_DOMAIN=${env.BROKER_DOMAIN || '(unset)'}`)
+          console.log('- inputs: read from the store at run time (deploy:broker); a dry run opens no session')
           return
         }
 
-        const identity = await openLocalDeployIdentity({app: 'broker', command: 'broker deploy'})
-        try {
-          const child = Bun.spawn(command, {
-            env: identity.apply(env),
-            stdout: 'inherit',
-            stderr: 'inherit',
-          })
-
-          const exitCode = await child.exited
-          if (exitCode !== 0) {
-            throw new Error(`Local deploy failed with exit code ${exitCode}`)
-          }
-        } finally {
-          identity.cleanup()
-        }
+        await runLocalDeploy(getLocalDeployPlan(deployScriptPath))
 
         return
       }

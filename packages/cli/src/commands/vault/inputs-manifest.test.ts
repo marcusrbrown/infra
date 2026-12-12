@@ -42,7 +42,7 @@ const manifest = loadInputManifest()
 
 const source = (path: string): string => readFileSync(join(root, path), 'utf8')
 
-/** Reads of `env.NAME`, `process.env.NAME`, `env['NAME']` and a helper called as `read(env, 'NAME')`, in code (comments removed). */
+/** Reads of `env.NAME`, `process.env.NAME`, `source.NAME` (a builder's resolved source), `env['NAME']` and a helper called as `read(env, 'NAME')`, in code (comments removed). */
 function envReads(path: string): Set<string> {
   const code = source(path)
     .replaceAll(/\/\*[\s\S]*?\*\//g, '')
@@ -50,7 +50,9 @@ function envReads(path: string): Set<string> {
     .filter(line => !/^\s*(?:\/\/|\*)/.test(line))
     .join('\n')
   const names = new Set<string>()
-  for (const match of code.matchAll(/\benv\.([A-Z][A-Z\d_]{2,})\b|\benv\[['"]([A-Z][A-Z\d_]+)['"]\]/g)) {
+  for (const match of code.matchAll(
+    /\b(?:env|source)\.([A-Z][A-Z\d_]{2,})\b|\b(?:env|source)\[['"]([A-Z][A-Z\d_]+)['"]\]/g,
+  )) {
     names.add(match[1] ?? match[2] ?? '')
   }
   for (const match of code.matchAll(/\b\w+\(env, '([A-Z][A-Z\d_]+)'/g)) names.add(match[1] ?? '')

@@ -29,11 +29,11 @@ afterEach(() => {
 })
 
 const BUILDERS: [string, (options?: {certificate?: boolean}) => Record<string, string>][] = [
-  ['gateway', options => getGatewayDeployEnv(options)],
-  ['umami', options => getUmamiDeployEnv(options)],
-  ['dashboard', options => getDashboardDeployEnv(options)],
-  ['cliproxy', options => getCliproxyEnv(options)],
-  ['broker', options => getBrokerEnv(options)],
+  ['gateway', options => getGatewayDeployEnv(process.env, options)],
+  ['umami', options => getUmamiDeployEnv(process.env, options)],
+  ['dashboard', options => getDashboardDeployEnv(process.env, options)],
+  ['cliproxy', options => getCliproxyEnv(process.env, options)],
+  ['broker', options => getBrokerEnv(process.env, options)],
 ]
 
 describe('the static path still needs an SSH context', () => {
@@ -85,26 +85,37 @@ function vaultDeps(
   }
 }
 
+// The vault's own inputs: the offline kit stands in for the store, so no session and no request is made.
+const KIT_TEXT = [
+  'VAULT_SSH_KEY=static-key',
+  'VAULT_DEX_GITHUB_CLIENT_ID=id',
+  'VAULT_DEX_GITHUB_CLIENT_SECRET=secret',
+].join('\n')
+const FULL_KIT_TEXT = `${KIT_TEXT}\nVAULT_OIDC_CLIENT_SECRET=oidc`
+const kitDeps = {readKitFile: () => ({ok: true as const, text: FULL_KIT_TEXT})}
+
 describe('the vault and traces actions in certificate mode', () => {
   it('vault: validates with no SSH_AUTH_SOCK, opens the identity after the dry run, and runs on the certificate', async () => {
     const record = {opened: [] as string[], env: [] as Record<string, string>[]}
-    const base = {
-      PATH: '/usr/bin:/bin',
-      HOME: '/home/op',
-      VAULT_HOST: 'vault.example.test',
-      VAULT_SSH_KEY: 'static-key',
-    }
-    await vaultDeployAction({local: true, dryRun: true}, vaultDeps(record, base))
+    const base = {PATH: '/usr/bin:/bin', HOME: '/home/op', VAULT_HOST: 'vault.example.test'}
+    await vaultDeployAction({local: true, dryRun: true, kitFile: '/kit'}, {...vaultDeps(record, base), kit: kitDeps})
     expect(record.opened).toEqual([])
-    await vaultDeployAction({local: true, dryRun: false}, vaultDeps(record, base))
+    await vaultDeployAction({local: true, dryRun: false, kitFile: '/kit'}, {...vaultDeps(record, base), kit: kitDeps})
     expect(record.opened).toEqual(['vault', 'cleanup'])
     expect(record.env[0]?.INFRA_SSH_CERT_DIR).toBe('/tmp/identity')
   })
 
-  it('vault: with the flag off, still refuses with no SSH context', async () => {
+  it('vault: with the flag off, still refuses with no SSH context and no static key', async () => {
     const record = {opened: [] as string[], env: [] as Record<string, string>[]}
-    const deps = {...vaultDeps(record, {PATH: '/usr/bin:/bin', HOME: '/home/op'}), identityFlags: NO_CERT_HOSTS}
-    await expect(vaultDeployAction({local: true, dryRun: false}, deps)).rejects.toThrow('SSH context')
+    const noKey = {
+      readKitFile: () => ({ok: true as const, text: FULL_KIT_TEXT.replace('VAULT_SSH_KEY=static-key\n', '')}),
+    }
+    const deps = {
+      ...vaultDeps(record, {PATH: '/usr/bin:/bin', HOME: '/home/op'}),
+      identityFlags: NO_CERT_HOSTS,
+      kit: noKey,
+    }
+    await expect(vaultDeployAction({local: true, dryRun: false, kitFile: '/kit'}, deps)).rejects.toThrow('SSH context')
     expect(record.opened).toEqual([])
   })
 
@@ -112,7 +123,7 @@ describe('the vault and traces actions in certificate mode', () => {
     const opened: string[] = []
     const spawned: Record<string, string>[] = []
     const deps: TracesDeps = {
-      env: {PATH: '/usr/bin:/bin', HOME: '/home/op', TRACES_COLLECTOR_IMAGE: 'ghcr.io/x/y@sha256:abc'},
+      env: {PATH: '/usr/bin:/bin', HOME: '/home/op'},
       which: () => '/usr/bin/gh',
       spawn: (_command, options) => {
         spawned.push(options.env ?? {})
@@ -122,6 +133,7 @@ describe('the vault and traces actions in certificate mode', () => {
       repoRoot: () => '/repo',
       log: () => undefined,
       identityFlags: certHostsOn('traces'),
+      resolveSource: async () => ({PATH: '/usr/bin:/bin', HOME: '/home/op'}),
       openIdentity: async request => {
         opened.push(request.app)
         return {
@@ -131,7 +143,7 @@ describe('the vault and traces actions in certificate mode', () => {
         }
       },
     }
-    await tracesDeployAction({local: true, dryRun: false}, deps)
+    await tracesDeployAction({local: true, dryRun: false, collectorImage: 'ghcr.io/x/y@sha256:abc'}, deps)
     expect(opened).toEqual(['traces', 'cleanup'])
     expect(spawned[0]?.INFRA_SSH_CERT_DIR).toBe('/tmp/identity')
   })

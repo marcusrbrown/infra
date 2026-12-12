@@ -118,7 +118,7 @@ describe('broker deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
 
-      expect(getLocalDeployEnv()).toEqual({
+      expect(getLocalDeployEnv(process.env)).toEqual({
         BROKER_AUD: 'broker.fro.bot',
         BROKER_DOMAIN: 'broker.example.com',
         BROKER_HOST: '',
@@ -136,7 +136,7 @@ describe('broker deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
 
-      expect(() => getLocalDeployEnv()).toThrow(/PATH/)
+      expect(() => getLocalDeployEnv(process.env)).toThrow(/PATH/)
     })
 
     it('throws when HOME is missing', () => {
@@ -146,7 +146,7 @@ describe('broker deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
 
-      expect(() => getLocalDeployEnv()).toThrow(/HOME/)
+      expect(() => getLocalDeployEnv(process.env)).toThrow(/HOME/)
     })
 
     it('throws when SSH_AUTH_SOCK is missing', () => {
@@ -156,7 +156,7 @@ describe('broker deploy', () => {
         SSH_AUTH_SOCK: undefined,
       })
 
-      expect(() => getLocalDeployEnv()).toThrow(/SSH_AUTH_SOCK/)
+      expect(() => getLocalDeployEnv(process.env)).toThrow(/SSH_AUTH_SOCK/)
     })
   })
 
@@ -187,7 +187,7 @@ describe('broker deploy', () => {
       expect(stderr).toBe('')
       expect(stdout).toContain('Dry run: local broker deploy')
       expect(stdout).toContain(deployScriptPath)
-      expect(stdout).toContain('BROKER_DOMAIN=')
+      expect(stdout).toContain('inputs: read from the store at run time (deploy:broker)')
       expect(stdout).toContain('--env-file=/dev/null')
       expect(stdout).not.toContain('--no-env-file')
     })

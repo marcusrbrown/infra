@@ -40,6 +40,8 @@ function makeDeps(
     },
     ...overrides,
   }
+  // The store is the source of a local run's inputs; a test hands it the same names its `env` holds.
+  deps.resolveSource ??= async () => ({...deps.env})
   return {deps, spawned, lines}
 }
 
@@ -200,7 +202,7 @@ describe('tracesDeployAction: --local', () => {
       },
     })
 
-    await tracesDeployAction({local: true, dryRun: false}, deps)
+    await tracesDeployAction({local: true, dryRun: false, collectorImage: IMAGE}, deps)
 
     expect(spawned).toEqual([
       {
@@ -219,7 +221,7 @@ describe('tracesDeployAction: --local', () => {
   it('does not dispatch the workflow', async () => {
     const {deps, spawned} = makeDeps()
 
-    await tracesDeployAction({local: true, dryRun: false}, deps)
+    await tracesDeployAction({local: true, dryRun: false, collectorImage: IMAGE}, deps)
 
     expect(spawned.flatMap(call => call.command)).not.toContain('gh')
   })
@@ -248,7 +250,7 @@ describe('tracesDeployAction: --local', () => {
   it('fails when the deploy script is not where the repository says', async () => {
     const {deps, spawned} = makeDeps({exists: () => false})
 
-    await expect(tracesDeployAction({local: true, dryRun: false}, deps)).rejects.toThrow(
+    await expect(tracesDeployAction({local: true, dryRun: false, collectorImage: IMAGE}, deps)).rejects.toThrow(
       'Local deploy script not found',
     )
     expect(spawned).toEqual([])
@@ -257,14 +259,32 @@ describe('tracesDeployAction: --local', () => {
   it('fails before spawning when there is no SSH context', async () => {
     const {deps, spawned} = makeDeps({env: {PATH: '/usr/bin', HOME: '/home/op', TRACES_COLLECTOR_IMAGE: IMAGE}})
 
-    await expect(tracesDeployAction({local: true, dryRun: false}, deps)).rejects.toThrow('SSH context')
+    await expect(tracesDeployAction({local: true, dryRun: false, collectorImage: IMAGE}, deps)).rejects.toThrow(
+      'SSH context',
+    )
+    expect(spawned).toEqual([])
+  })
+
+  it('needs the collector image from the flag: the environment and the store never supply it', async () => {
+    const {deps, spawned} = makeDeps({
+      resolveSource: async () => ({
+        PATH: '/usr/bin',
+        HOME: '/home/op',
+        SSH_AUTH_SOCK: '/tmp/agent.sock',
+        TRACES_COLLECTOR_IMAGE: undefined,
+      }),
+    })
+
+    await expect(tracesDeployAction({local: true, dryRun: false}, deps)).rejects.toThrow('--collector-image')
     expect(spawned).toEqual([])
   })
 
   it('fails when the script exits non-zero', async () => {
     const {deps} = makeDeps({}, 3)
 
-    await expect(tracesDeployAction({local: true, dryRun: false}, deps)).rejects.toThrow('exit code 3')
+    await expect(tracesDeployAction({local: true, dryRun: false, collectorImage: IMAGE}, deps)).rejects.toThrow(
+      'exit code 3',
+    )
   })
 })
 

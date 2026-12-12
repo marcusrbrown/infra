@@ -159,6 +159,8 @@ Commands:
     --local                                      Run local deployment with Bun using apps/gateway instead of triggering GitHub Actions. (default: false)
     --dry-run                                    Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow. (default: false)
     --force-recreate                             Force recreate containers. Forwarded only in local mode. (default: false)
+    --gateway-image-digest <digest>              GATEWAY_IMAGE_DIGEST for this local run (sha256:<64 hex>). A workflow builds the image, so the store does not hold it. Local mode only.
+    --workspace-image-digest <digest>            WORKSPACE_IMAGE_DIGEST for this local run (sha256:<64 hex>). A workflow builds the image, so the store does not hold it. Local mode only.
 
   gateway logs [service]                         Stream logs from a gateway service via SSH and docker compose.
     --tail [n]                                   Number of log lines to tail from each service. (default: 100)
@@ -227,6 +229,7 @@ Commands:
   traces deploy                                  Deploy the trace collection stack. Default mode triggers the GitHub Deploy Traces workflow, while --local runs apps/traces/src/deploy.ts directly with Bun.
     --local                                      Run local deployment with Bun using apps/traces/src/deploy.ts instead of triggering GitHub Actions. (default: false)
     --dry-run                                    Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow. (default: false)
+    --collector-image <image>                    TRACES_COLLECTOR_IMAGE for this local run (ghcr.io/<owner>/<repo>/traces-collector@sha256:<digest>). The workflow builds the image, so the store does not hold it. Local mode only.
 
   traces logs [service]                          Stream logs from a trace-stack service via SSH and docker compose.
     --tail [n]                                   Number of log lines to tail from the service. (default: 100)
@@ -293,6 +296,8 @@ Commands:
   vault deploy                                   Deploy the secret store stack. Default mode triggers the GitHub Deploy Vault workflow, while --local runs apps/vault/src/deploy.ts directly with Bun.
     --local                                      Run local deployment with Bun using apps/vault/src/deploy.ts instead of triggering GitHub Actions. (default: false)
     --dry-run                                    Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow. (default: false)
+    --kit-file <path>                            Local mode: the offline kit's inputs from a file only you can read (0600, one NAME=value per line). The vault's own deploy never takes the store or .env.
+    --kit-prompt                                 Local mode: the offline kit's inputs, each at a hidden prompt, instead of a file. (default: false)
 
   vault unseal                                   Unseal the secret store with its unseal share. The share is read at a hidden prompt (or from stdin) and sent over HTTPS only.
   vault configure                                Apply the secret store's configuration from apps/vault/config: auth, policies, SSH roles, host names and login MFA. Runs from a marcusrbrown/infra checkout only (\`bun packages/cli/src/cli.ts vault configure ...\`): the published package does not ship apps/vault. The first run (--root) also enrols the operator's TOTP and leaves the root token valid; revoking it is a separate step (--revoke-root). Exit codes: 0 success; 1 failure (any other, including a token that is valid but not root); 3 --revoke-root: the root token's state is unknown (also a signal or an unexpected exit of the script); 4 --revoke-root: the supplied token was rejected (HTTP 403), which proves nothing about the real root token.
@@ -312,6 +317,7 @@ Commands:
   vault inputs status                            List the manifest's inputs by store record: how many are present, which required ones are missing and their recovery source. Names and coverage only, never a value. Needs the operator session (Touch ID once).
     --json                                       Output one JSON object: records (present, missing with requirement and recovery), neverStored, skipped.
 
+  run <command>                                  Run an app's provision script with exactly the inputs the manifest declares for it. Opens the operator session once (one Touch ID), reads the declared records and starts the script under \`bun --env-file=/dev/null\` with those names and the process basics only: no \`.env\`, no \`process.env\` spread. A missing required input stops the run before the script starts and is named, never its value. The vault's provisioning never takes the store: pass \`--kit-file <path>\` (a 0600 file) or \`--kit-prompt\` after \`--\`. Arguments after \`--\` go to the script.
   status                                         Show status of all deployments
     --json                                       Output a schema-versioned JSON envelope: schemaVersion, generatedAt, and one entry per app with typed observations (id, kind, result, observedAt, source) and facts. The gateway workspace memory status is in facts.workspace.
 

@@ -31,9 +31,9 @@ It does not deploy an application or publish a package. The provisioner never wr
 
 The `AGENT_AWS_*` identity is the IAM user `infra-agent-provisioner`. The policy below is the minimum `server/provision.ts` calls; keep it in step with the `*Command` imports.
 
-- **Role, OIDC provider (both profiles):** `iam:CreateRole`, `iam:GetRole`, `iam:ListRoles`, `iam:UpdateRole`, `iam:UpdateAssumeRolePolicy`, `iam:TagRole`, `iam:PutRolePolicy`, `iam:GetRolePolicy`, `iam:DeleteRolePolicy`, `iam:DeleteRole`, `iam:CreateOpenIDConnectProvider`, `iam:GetOpenIDConnectProvider`, `iam:ListOpenIDConnectProviders`, `iam:AddClientIDToOpenIDConnectProvider`.
+- **Role, OIDC provider (`fro-bot-storage` only):** `iam:CreateRole`, `iam:GetRole`, `iam:ListRoles`, `iam:UpdateRole`, `iam:UpdateAssumeRolePolicy`, `iam:TagRole`, `iam:PutRolePolicy`, `iam:GetRolePolicy`, `iam:DeleteRolePolicy`, `iam:DeleteRole`, `iam:CreateOpenIDConnectProvider`, `iam:GetOpenIDConnectProvider`, `iam:ListOpenIDConnectProviders`, `iam:AddClientIDToOpenIDConnectProvider`.
 - **S3 bucket and objects (both profiles):** `s3:CreateBucket`, `s3:ListBucket` (also covers `HeadBucket`), `s3:GetBucketPublicAccessBlock`, `s3:PutBucketPublicAccessBlock`, `s3:GetBucketVersioning`, `s3:PutBucketVersioning`, `s3:GetEncryptionConfiguration`, `s3:PutEncryptionConfiguration`, `s3:GetBucketPolicy`, `s3:PutBucketPolicy`, `s3:GetLifecycleConfiguration`, `s3:PutLifecycleConfiguration`, `s3:ListBucketVersions`, `s3:ListBucketMultipartUploads`, `s3:DeleteObject`, `s3:DeleteObjectVersion`.
-- **IAM users and access keys (`single-workflow` only):** needed in addition to the above. Without them the first `single-workflow` run fails with `not authorized to perform: iam:GetUser`. Attach as an inline policy, replacing `<account-id>`:
+- **IAM users and access keys (`single-workflow` only):** needed in addition to the S3 permissions; this profile never touches roles or the OIDC provider. `iam:ListUsers` and `iam:ListUserTags` are used only by the audit; a provisioner that only provisions and tears down can omit them. Without the rest the first `single-workflow` run fails with `not authorized to perform: iam:GetUser`. Attach as an inline policy, replacing `<account-id>`:
 
 ```json
 {

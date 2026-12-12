@@ -52,3 +52,36 @@ describe('dailyInput', () => {
     )
   })
 })
+
+describe('dailyInput: where a stored key may be sent', () => {
+  const CANONICAL = 'https://cliproxy.fro.bot'
+  const holding = () => {
+    const kv = fakeKv({records: {'cliproxy/deploy': {CLIPROXY_API_KEY: 'from-store'}}})
+    return {kv, deps: {env: {VAULT_HOST: 'vault.example.test'}, fetch: kv.fetch, session: fakeSessionStore().store}}
+  }
+
+  it('reads the store for the canonical origin, whatever trailing slash the URL has', async () => {
+    const h = holding()
+    const request = {...REQUEST, destination: {url: `${CANONICAL}/`, canonical: CANONICAL}}
+    expect(await dailyInput(request, h.deps)).toBe('from-store')
+  })
+
+  it('refuses another origin before any store read or prompt, naming the flag and never the key', async () => {
+    const h = holding()
+    const request = {
+      ...REQUEST,
+      destination: {url: 'https://decoy.example.test', canonical: CANONICAL},
+      flag: '--api-key',
+    }
+    const run = dailyInput(request, h.deps)
+    await expect(run).rejects.toThrow('--api-key')
+    await expect(run).rejects.toThrow(CANONICAL)
+    expect(h.kv.reads).toEqual([])
+  })
+
+  it('under GitHub Actions and inside MCP the destination is not restricted: the environment is the source', async () => {
+    const request = {...REQUEST, destination: {url: 'https://ci.example.test', canonical: CANONICAL}}
+    expect(await dailyInput(request, {env: {GITHUB_ACTIONS: 'true', CLIPROXY_API_KEY: 'injected'}})).toBe('injected')
+    expect(await dailyInput(request, {mcp: true, env: {CLIPROXY_API_KEY: 'mcp-env'}})).toBe('mcp-env')
+  })
+})

@@ -22,7 +22,7 @@ import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {redactHost} from '../../lib/redact'
 import {buildIdentityArgs, type SshAccessDeps} from '../../lib/ssh-identity'
 import {fetchStatusSections} from '../../lib/status-ssh'
-import {dailyInput} from '../../lib/vault/daily-input'
+import {CANONICAL_CLIPROXY_URL, dailyInput, usesStore} from '../../lib/vault/daily-input'
 import {observe} from '../../status/collect'
 import {declaredObservation} from '../../status/declared'
 import {httpGet} from '../../status/public-probes'
@@ -1282,11 +1282,14 @@ export async function cliproxyStatusAction(
     const verbose = options.verbose === true
     const baseUrl = stripTrailingSlash(options.url ?? process.env.CLIPROXY_URL ?? DEFAULT_CLIPROXY_URL)
 
-    // Trusted URL: the canonical configured/default host, trailing-slash-normalized.
-    // Ambient env keys must ONLY follow to this trusted destination to prevent
-    // secret exfiltration when an agent passes an attacker-controlled --url.
-    const trustedUrl = stripTrailingSlash(process.env.CLIPROXY_URL ?? DEFAULT_CLIPROXY_URL)
-    const urlIsExplicitlyOverridden = options.url !== undefined && baseUrl !== trustedUrl
+    // Trusted URL, trailing-slash-normalized. A key held in the store follows ONLY to the canonical origin, so neither an
+    // attacker-controlled --url nor a CLIPROXY_URL in the shell can receive it. Under GitHub Actions and inside MCP the
+    // environment is the source and its CLIPROXY_URL is trusted, as before.
+    const storeSource = usesStore(inputs)
+    const trustedUrl = stripTrailingSlash(
+      storeSource ? CANONICAL_CLIPROXY_URL : (process.env.CLIPROXY_URL ?? DEFAULT_CLIPROXY_URL),
+    )
+    const urlIsExplicitlyOverridden = baseUrl !== trustedUrl && (storeSource || options.url !== undefined)
 
     // An explicit --key is always honored (operator knows what they're doing).
     // An ambient env key is only forwarded when the resolved baseUrl is trusted.

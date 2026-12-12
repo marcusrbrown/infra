@@ -85,7 +85,7 @@ export async function cliproxyResetQuotaAction(
 ): Promise<ResetQuotaResponse | AuthFile[]> {
   try {
     const baseUrl = resolveBaseUrl(options.url)
-    const managementKey = await resolveManagementKey(options.key, 'cliproxy reset-quota', inputs)
+    const managementKey = await resolveManagementKey(options.key, 'cliproxy reset-quota', inputs, baseUrl)
 
     if (options.list) {
       const files = (

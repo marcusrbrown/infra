@@ -117,7 +117,7 @@ export async function cliproxyConfigGetAction(
 ): Promise<unknown> {
   try {
     const baseUrl = resolveBaseUrl(options.url)
-    const managementKey = await resolveManagementKey(options.key, 'cliproxy config get', inputs)
+    const managementKey = await resolveManagementKey(options.key, 'cliproxy config get', inputs, baseUrl)
     const endpoint = `${baseUrl}/v0/management/config`
     const payload = await requestJson(endpoint, {
       method: 'GET',
@@ -168,7 +168,7 @@ export async function cliproxyConfigSetAction(
 ): Promise<void> {
   try {
     const baseUrl = resolveBaseUrl(options.url)
-    const managementKey = await resolveManagementKey(options.key, 'cliproxy config set', inputs)
+    const managementKey = await resolveManagementKey(options.key, 'cliproxy config set', inputs, baseUrl)
     const request = buildSetRequest(baseUrl, field, value)
 
     const payload = await requestJson(request.endpoint, {

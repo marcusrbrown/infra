@@ -229,7 +229,7 @@ describe('cliproxy keys take the management key from the store', () => {
     process.env.CLIPROXY_MANAGEMENT_KEY = 'decoy-ambient-key-must-not-be-used'
     const {ctx} = createCapturedCtx()
     await cliproxyKeysListAction(
-      {url: 'https://cliproxy.example.com'},
+      {url: 'https://cliproxy.fro.bot'},
       ctx,
       emptyStore({'shared/cliproxy-management': {CLIPROXY_MANAGEMENT_KEY: 'store-mgmt-key'}}),
     )
@@ -260,7 +260,7 @@ describe('cliproxy keys take the management key from the store', () => {
     kv.state.seal = 'sealed'
     const {ctx, captured} = createCapturedCtx()
     await expect(
-      cliproxyKeysListAction({url: 'https://cliproxy.example.com'}, ctx, {
+      cliproxyKeysListAction({url: 'https://cliproxy.fro.bot'}, ctx, {
         env: {VAULT_HOST: 'vault.example.test'},
         fetch: kv.fetch,
         session: fakeSessionStore().store,
@@ -287,9 +287,7 @@ describe('cliproxyKeysListAction (Tier-2 failure-path parity)', () => {
     process.env.CLIPROXY_MANAGEMENT_KEY = 'decoy-ambient-key-must-not-be-used'
 
     const {ctx, captured} = createCapturedCtx()
-    await expect(
-      cliproxyKeysListAction({url: 'https://cliproxy.example.com'}, ctx, emptyStore()),
-    ).rejects.toMatchObject({
+    await expect(cliproxyKeysListAction({url: 'https://cliproxy.fro.bot'}, ctx, emptyStore())).rejects.toMatchObject({
       name: 'MockProcessExit',
       code: 1,
     })
@@ -330,7 +328,7 @@ describe('cliproxyKeysAddAction (Tier-2 failure-path parity)', () => {
 
     const {ctx, captured} = createCapturedCtx()
     await expect(
-      cliproxyKeysAddAction('sk-live-new', {url: 'https://cliproxy.example.com'}, ctx, emptyStore()),
+      cliproxyKeysAddAction('sk-live-new', {url: 'https://cliproxy.fro.bot'}, ctx, emptyStore()),
     ).rejects.toMatchObject({
       name: 'MockProcessExit',
       code: 1,
@@ -372,7 +370,7 @@ describe('cliproxyKeysRemoveAction (Tier-2 failure-path parity)', () => {
 
     const {ctx, captured} = createCapturedCtx()
     await expect(
-      cliproxyKeysRemoveAction('sk-live-old', {url: 'https://cliproxy.example.com'}, ctx, emptyStore()),
+      cliproxyKeysRemoveAction('sk-live-old', {url: 'https://cliproxy.fro.bot'}, ctx, emptyStore()),
     ).rejects.toMatchObject({
       name: 'MockProcessExit',
       code: 1,

@@ -39,7 +39,7 @@ export async function cliproxyKeysListAction(
 ): Promise<string[]> {
   try {
     const baseUrl = resolveBaseUrl(options.url)
-    const managementKey = await resolveManagementKey(options.key, 'cliproxy keys list', inputs)
+    const managementKey = await resolveManagementKey(options.key, 'cliproxy keys list', inputs, baseUrl)
     const endpoint = `${baseUrl}/v0/management/api-keys`
     const payload = await requestJson(endpoint, {
       method: 'GET',
@@ -81,7 +81,7 @@ export async function cliproxyKeysAddAction(
 ): Promise<void> {
   try {
     const baseUrl = resolveBaseUrl(options.url)
-    const managementKey = await resolveManagementKey(options.key, 'cliproxy keys add', inputs)
+    const managementKey = await resolveManagementKey(options.key, 'cliproxy keys add', inputs, baseUrl)
     const endpoint = `${baseUrl}/v0/management/api-keys`
 
     const currentPayload = await requestJson(endpoint, {
@@ -126,7 +126,7 @@ export async function cliproxyKeysRemoveAction(
 ): Promise<void> {
   try {
     const baseUrl = resolveBaseUrl(options.url)
-    const managementKey = await resolveManagementKey(options.key, 'cliproxy keys remove', inputs)
+    const managementKey = await resolveManagementKey(options.key, 'cliproxy keys remove', inputs, baseUrl)
     const params = new URLSearchParams({value: apiKeyToRemove})
     const endpoint = `${baseUrl}/v0/management/api-keys?${params.toString()}`
 

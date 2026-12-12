@@ -17,6 +17,9 @@ declare const process: {
  *
  * Under GitHub Actions the environment Actions injected is the source, as before, and the store is never touched.
  */
+/** The one origin a key held in the store may be sent to. */
+export const CANONICAL_CLIPROXY_URL = 'https://cliproxy.fro.bot'
+
 export interface DailyInputDeps extends OperatorInputsDeps {
   /**
    * The command is running as a tool of `infra mcp` (goke's `matchedCommandName` is `mcp`). The MCP server is a long-lived
@@ -34,6 +37,22 @@ export interface DailyInputRequest {
   inputs: string
   /** The infra command without `infra`; it names the Touch ID prompt. */
   command: string
+  /**
+   * Where the secret is about to be sent. A key held in the store goes only to the canonical origin: a request aimed
+   * anywhere else (a `CLIPROXY_URL` or `--url` that is not it) is refused before the store is read, and the caller passes
+   * the key explicitly. Not applied under GitHub Actions or inside MCP, where the environment is the source.
+   */
+  destination?: {url: string; canonical: string} | undefined
+  /** The flag that passes the key explicitly, named in the refusal. */
+  flag?: string | undefined
+}
+
+const stripTrailingSlash = (value: string): string => (value.endsWith('/') ? value.slice(0, -1) : value)
+
+/** Whether this run reads the store (neither GitHub Actions nor an MCP tool). */
+export function usesStore(deps: DailyInputDeps = {}): boolean {
+  const env = deps.env ?? process.env
+  return env.GITHUB_ACTIONS !== 'true' && deps.mcp !== true
 }
 
 export async function dailyInput(request: DailyInputRequest, deps: DailyInputDeps = {}): Promise<string | undefined> {
@@ -41,6 +60,14 @@ export async function dailyInput(request: DailyInputRequest, deps: DailyInputDep
   if (env.GITHUB_ACTIONS === 'true' || deps.mcp === true) {
     const value = env[request.name]
     return value === undefined || value.trim() === '' ? undefined : value
+  }
+  if (
+    request.destination !== undefined &&
+    stripTrailingSlash(request.destination.url) !== stripTrailingSlash(request.destination.canonical)
+  ) {
+    throw new Error(
+      `${request.name} is held in the store and is sent only to ${request.destination.canonical}, and this run targets another URL (--url or CLIPROXY_URL). Pass the key explicitly${request.flag === undefined ? '' : ` with ${request.flag}`}. The store was not read.`,
+    )
   }
   // A test never reaches the real store or the real Touch ID helper: it injects both, or it stops here.
   if (isBunTestRun() && deps.fetch === undefined) {

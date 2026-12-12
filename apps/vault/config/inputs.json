@@ -152,19 +152,19 @@
       "record": "gateway/deploy",
       "requirement": "required",
       "recovery": "re-entry",
-      "uses": ["deploy:gateway", "provision:gateway"]
+      "uses": ["deploy:gateway"]
     },
     "AWS_SECRET_ACCESS_KEY": {
       "record": "gateway/deploy",
       "requirement": "required",
       "recovery": "re-entry",
-      "uses": ["deploy:gateway", "provision:gateway"]
+      "uses": ["deploy:gateway"]
     },
     "AWS_SESSION_TOKEN": {
       "record": "gateway/deploy",
       "requirement": "optional",
       "recovery": "re-entry",
-      "uses": ["deploy:gateway", "provision:gateway"]
+      "uses": ["deploy:gateway"]
     },
     "BROKER_AUD": {
       "record": "broker/deploy",

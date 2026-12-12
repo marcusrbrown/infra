@@ -286,6 +286,20 @@ function kitFile(text: string, mode = 0o600): string {
   return path
 }
 
+describe('provision:gateway takes no AWS credential', () => {
+  // provision-droplet.ts never uses them (the lifecycle rule is an operator procedure that is not called from
+  // provisioning), and they are the gateway's runtime S3 keys: they belong to deploy:gateway only.
+  it('hands the child none of the gateway runtime AWS names, though the store holds them', async () => {
+    const h = harness()
+    await runProvision({command: 'provision:gateway', args: []}, h.deps)
+    const names = Object.keys(h.captured[0]?.env ?? {})
+    for (const name of ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN']) {
+      expect(names, name).not.toContain(name)
+    }
+    expect(inputsForCommand(manifest, 'deploy:gateway').map(input => input.name)).toContain('AWS_ACCESS_KEY_ID')
+  })
+})
+
 describe('run provision:vault never resolves from the store', () => {
   const KIT = {
     VAULT_SSH_KEY: 'kit-ssh-key-aaaa',

@@ -186,7 +186,8 @@ describe('vaultDeployAction: --local', () => {
           PATH: '/usr/bin',
           HOME: '/home/op',
           SSH_AUTH_SOCK: '/tmp/agent.sock',
-          VAULT_HOST: 'vault.example.test',
+          // The kit names no host: the fixed public name, never the shell's VAULT_HOST.
+          VAULT_HOST: 'vault.fro.bot',
           ...KIT,
         },
       },

@@ -329,8 +329,8 @@ describe('run provision:vault never resolves from the store', () => {
     expect(h.session.calls).toEqual([])
     const env = h.captured[0]?.env ?? {}
     for (const [name, value] of Object.entries(KIT)) expect(env[name], name).toBe(value)
-    // The store's public name comes from the environment the vault commands already use, not from the kit.
-    expect(env.VAULT_HOST).toBe('vault.example.test')
+    // The kit names no host, so it is the fixed public name: the shell's VAULT_HOST (a decoy here) never redirects it.
+    expect(env.VAULT_HOST).toBe('vault.fro.bot')
     for (const name of [...Object.keys(DECOY), ...Object.keys(SHELL_DECOY)]) {
       // The decoy .env also names DIGITALOCEAN_ACCESS_TOKEN: the kit's value wins and the .env's never appears.
       if (name === 'DIGITALOCEAN_ACCESS_TOKEN') expect(env[name]).toBe(KIT.DIGITALOCEAN_ACCESS_TOKEN)

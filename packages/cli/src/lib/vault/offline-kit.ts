@@ -4,7 +4,7 @@ import {readFileSync, statSync} from 'node:fs'
 import {parseEnv} from 'node:util'
 import {inputsForCommand} from '@marcusrbrown/infra-shared/vault/input-manifest'
 
-import {resolveVaultHost} from '../../commands/vault/host'
+import {validateVaultHost, VAULT_DEFAULT_HOST} from '../../commands/vault/host'
 import {promptHidden} from '../prompt-hidden'
 
 declare const process: {
@@ -100,8 +100,8 @@ export function defaultReadKitFile(path: string): {ok: true; text: string} | {ok
 export type KitResult = {ok: true; values: Record<string, string>} | {ok: false; message: string}
 
 /**
- * The kit's values by name. `VAULT_HOST`, when the command takes it, defaults to the name every vault command already
- * resolves (the public name or a `VAULT_HOST` override): it is an address, not a secret.
+ * The kit's values by name. `VAULT_HOST`, when the command takes it, is the kit's own or the fixed public name
+ * (`vault.fro.bot`), validated. The parent environment is never consulted.
  */
 export async function readOfflineKit(
   names: readonly KitName[],
@@ -147,8 +147,19 @@ export async function readOfflineKit(
     }
   }
 
-  if (names.some(entry => entry.name === 'VAULT_HOST') && values.VAULT_HOST === undefined) {
-    values.VAULT_HOST = resolveVaultHost(deps.env ?? process.env)
+  if (names.some(entry => entry.name === 'VAULT_HOST')) {
+    // The store's name is an address, not a secret, but a vault command run from a kit must not be redirected by the shell
+    // it was started from: the kit names it, or it is the fixed public name. Never the environment.
+    if (values.VAULT_HOST === undefined) values.VAULT_HOST = VAULT_DEFAULT_HOST
+    try {
+      validateVaultHost(values.VAULT_HOST)
+    } catch {
+      return {
+        ok: false,
+        message:
+          'The offline kit’s VAULT_HOST is not a valid DNS name (lower-case letters, digits, dots and hyphens, at least two labels). Nothing was run.',
+      }
+    }
   }
 
   const missing = names.filter(entry => entry.required && values[entry.name] === undefined).map(entry => entry.name)

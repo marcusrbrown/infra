@@ -129,6 +129,13 @@ describe('createSecret: create-only (cas 0)', () => {
     expect(await createSecret(apiFor(store.fetch), 'a/b', {X: '1'})).toEqual({ok: false, reason: 'unexpected'})
   })
 
+  it('does not read a malformed cas (a different 400 on a real OpenBao) as an existing record', async () => {
+    const store = fakeStore({
+      'PUT kv/data/a/b': {status: 400, body: {errors: ['error parsing check-and-set parameter']}},
+    })
+    expect(await createSecret(apiFor(store.fetch), 'a/b', {X: '1'})).toEqual({ok: false, reason: 'unexpected'})
+  })
+
   it('refuses a bad path, before any request', async () => {
     const kv = fakeKv()
     expect(await createSecret(apiFor(kv.fetch), '../x/y', {X: '1'})).toEqual({ok: false, reason: 'invalid-path'})

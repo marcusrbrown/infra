@@ -20,6 +20,7 @@ export interface FakeKvOptions {
   denied?: readonly string[]
 }
 
+// The text and the statuses are what a real OpenBao 2.7.3 answered (`openbao/kv-cas.json`, held to by `kv.test.ts`).
 const CAS_MISMATCH = 'check-and-set parameter did not match the current version'
 
 export function fakeKv(options: FakeKvOptions = {}) {
@@ -53,7 +54,7 @@ export function fakeKv(options: FakeKvOptions = {}) {
       if (state.seal === 'unreachable') throw new Error('connection refused')
       return json(200, {initialized: true, sealed: state.seal === 'sealed'})
     }
-    if (path === 'sys/mounts') return json(403, {errors: ['permission denied']})
+    if (path === 'sys/mounts') return json(403, {errors: ['1 error occurred:\n\t* permission denied\n\n']})
     if (path === 'auth/token/renew-self') return json(200, {auth: {lease_duration: 3600}})
 
     const record = /^kv\/data\/(.+)$/.exec(path)?.[1]
@@ -61,18 +62,34 @@ export function fakeKv(options: FakeKvOptions = {}) {
     if (state.seal === 'unreachable') throw new Error('connection refused')
     if (state.seal === 'sealed') return json(503, {errors: ['Vault is sealed']})
     if (state.failWith !== undefined) return json(state.failWith, {errors: ['internal error']})
-    if (denied.has(record)) return json(403, {errors: ['permission denied']})
+    if (denied.has(record)) return json(403, {errors: ['1 error occurred:\n\t* permission denied\n\n']})
 
     if (method === 'GET') {
       reads.push(record)
       const held = records.get(record)
       if (held === undefined) return json(404, {errors: []})
-      return json(200, {data: {data: held.data, metadata: {version: held.version}}})
+      return json(200, {
+        data: {
+          data: held.data,
+          metadata: {
+            created_time: '2026-12-12T00:00:00Z',
+            custom_metadata: null,
+            deletion_time: '',
+            destroyed: false,
+            version: held.version,
+          },
+        },
+      })
     }
 
+    // The operator policy has no delete: every way of deleting or destroying a version is a 403 (recorded in kv-cas.json).
+    if (method === 'DELETE') return json(403, {errors: ['1 error occurred:\n\t* permission denied\n\n']})
+
     // A write.
-    const body = JSON.parse(String(init?.body ?? '{}')) as {options?: {cas?: number}; data?: Record<string, unknown>}
+    const body = JSON.parse(String(init?.body ?? '{}')) as {options?: {cas?: unknown}; data?: Record<string, unknown>}
     const cas = body.options?.cas
+    if (cas !== undefined && typeof cas !== 'number')
+      return json(400, {errors: ['error parsing check-and-set parameter']})
     if (state.loseRequests > 0) {
       state.loseRequests -= 1
       throw new Error('connection reset')
@@ -87,7 +104,15 @@ export function fakeKv(options: FakeKvOptions = {}) {
       state.loseResponses -= 1
       throw new Error('connection reset')
     }
-    return json(200, {data: {version, created_time: '2026-12-12T00:00:00Z', deletion_time: '', destroyed: false}})
+    return json(200, {
+      data: {
+        created_time: '2026-12-12T00:00:00Z',
+        custom_metadata: null,
+        deletion_time: '',
+        destroyed: false,
+        version,
+      },
+    })
   }
 
   return {

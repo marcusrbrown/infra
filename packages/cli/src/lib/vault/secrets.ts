@@ -119,11 +119,16 @@ async function put(api: RecordApi, path: string, fields: Record<string, unknown>
     return {kind: 'ok', version: typeof version === 'number' ? version : undefined}
   }
   if (reply.status === 403) return {kind: 'denied'}
-  // OpenBao answers a check-and-set mismatch with a 400. Only that sentence says the record moved: any other 400 is not it.
+  // OpenBao 2.7.3 answers a check-and-set mismatch (a `cas: 0` on an existing record, a stale or future version, any
+  // non-zero `cas` on a missing record) with HTTP 400 and exactly this error. A malformed `cas` is a different 400
+  // (`error parsing check-and-set parameter`), so only the full sentence says the record moved.
   if (reply.status === 400) {
     const errors = (reply.body as {errors?: unknown} | null)?.errors
     const mismatch =
-      Array.isArray(errors) && errors.some(line => typeof line === 'string' && /check-and-set/i.test(line))
+      Array.isArray(errors) &&
+      errors.some(
+        line => typeof line === 'string' && line.includes('check-and-set parameter did not match the current version'),
+      )
     return mismatch ? {kind: 'cas'} : {kind: 'other'}
   }
   return {kind: 'other'}

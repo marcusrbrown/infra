@@ -3,6 +3,7 @@
 import type {goke} from 'goke'
 
 import type {ActionCtx} from '../../../lib/action-ctx'
+import type {OperatorInputsDeps} from '../../../lib/vault/operator-inputs'
 import type {RepoResult, SystematicSyncDeps, SystematicSyncResult} from '../plugin/systematic'
 import type {ProfileErrorDetail} from '../plugin/systematic-profile'
 import type {StepVersionCheck} from '../plugin/systematic-version-check'
@@ -93,8 +94,10 @@ export interface RunSetupDeps {
   interactive?: boolean
   baseUrl?: string
   commandLabel?: string
+  /** The store behind the management key. Tests inject a fetch and a session store. */
+  inputs?: OperatorInputsDeps
   ctx?: ActionCtx
-  resolveManagementKey?: typeof resolveManagementKey
+  resolveManagementKey?: () => string | Promise<string>
   gh?: {
     assertGhInstalled: typeof assertGhInstalled
     assertGhAuthenticated: typeof assertGhAuthenticated
@@ -790,8 +793,9 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
   const smoke = deps.smoke ?? realSmoke
   const validation = deps.validation ?? realValidation
   const workflowChecker = deps.workflow?.checkFroBotWorkflow ?? checkFroBotWorkflow
-  const mgmtKeyResolver = deps.resolveManagementKey ?? resolveManagementKey
   const commandLabel = deps.commandLabel ?? 'cliproxy setup'
+  const mgmtKeyResolver =
+    deps.resolveManagementKey ?? (() => resolveManagementKey(undefined, commandLabel, deps.inputs))
 
   // --dry-run: short-circuit before validation so it works with no flags.
   // Never blocks on stdin — safe to run anywhere.
@@ -972,7 +976,7 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
     }
 
     let keyCreatedByThisRun = false
-    const managementKey = plan.createKey ? mgmtKeyResolver() : undefined
+    const managementKey = plan.createKey ? await mgmtKeyResolver() : undefined
 
     if (plan.createKey && managementKey) {
       await withSpinner('Creating a new CLIProxyAPI key', async () => {

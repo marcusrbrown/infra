@@ -217,8 +217,8 @@ Commands:
   vpn client add <name>                          Add a new VPN client peer. Generates a keypair, assigns a tunnel IP, writes the client .conf to apps/vpn/clients/, and syncs the roster to the VPN_PEERS GitHub secret (best-effort).
     --split-tunnel [cidrs]                       Comma-separated CIDRs for split-tunnel routing. Defaults to 0.0.0.0/0 (full tunnel).
     --dns [dns]                                  DNS server for the client config.
-    --server-pubkey [key]                        Server public key. Falls back to VPN_SERVER_PUBKEY env var.
-    --endpoint [host]                            VPN server endpoint (IP or hostname). Falls back to VPN_HOST env var.
+    --server-pubkey [key]                        Server public key. Falls back to VPN_SERVER_PUBKEY from the store.
+    --endpoint [host]                            VPN server endpoint (IP or hostname). Falls back to VPN_HOST from the store.
 
   vpn client list                                List all VPN client peers from peers.json.
   vpn client remove <name>                       Remove a VPN client peer from peers.json and sync the roster to the VPN_PEERS GitHub secret (best-effort). Run \`infra vpn deploy\` to revoke access.

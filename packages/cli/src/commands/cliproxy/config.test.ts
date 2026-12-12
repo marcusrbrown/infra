@@ -1,7 +1,11 @@
+import type {OperatorInputsDeps} from '../../lib/vault/operator-inputs'
 import {existsSync, statSync} from 'node:fs'
+
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
 import {createCapturedCtx, expectCapturedToInclude} from '../../lib/mcp-ctx-fixture'
+import {fakeSessionStore} from '../../lib/vault/__fixtures__/fakes'
+import {fakeKv} from '../../lib/vault/__fixtures__/kv'
 import {
   buildSetRequest,
   cliproxyConfigGetAction,
@@ -9,12 +13,20 @@ import {
   formatConfigAsColumns,
   parseBoolean,
   parseNumber,
-  resolveManagementKey,
 } from './config'
 import {toStringArray} from './keys'
 import {requireSshAuthSock, resolveHost} from './login'
 
 const originalFetch = globalThis.fetch
+
+/** A store with no management key in it: the shell's environment must not stand in. */
+function storeWithout(): OperatorInputsDeps {
+  return {
+    env: {VAULT_HOST: 'vault.example.test'},
+    fetch: fakeKv({records: {}}).fetch,
+    session: fakeSessionStore().store,
+  }
+}
 
 type FetchReplacement = (url: string, init?: RequestInit) => Promise<Response>
 
@@ -92,38 +104,6 @@ describe('cliproxy config helpers', () => {
 
     it('throws for unsupported fields', () => {
       expect(() => buildSetRequest('https://cliproxy.example.com', 'provider', 'claude')).toThrow()
-    })
-  })
-
-  describe('resolveManagementKey', () => {
-    const originalManagementKey = process.env.CLIPROXY_MANAGEMENT_KEY
-
-    beforeEach(() => {
-      delete process.env.CLIPROXY_MANAGEMENT_KEY
-    })
-
-    afterEach(() => {
-      if (originalManagementKey === undefined) {
-        delete process.env.CLIPROXY_MANAGEMENT_KEY
-      } else {
-        process.env.CLIPROXY_MANAGEMENT_KEY = originalManagementKey
-      }
-    })
-
-    it('returns explicit input when provided', () => {
-      process.env.CLIPROXY_MANAGEMENT_KEY = 'env-key'
-
-      expect(resolveManagementKey('explicit-key')).toBe('explicit-key')
-    })
-
-    it('falls back to CLIPROXY_MANAGEMENT_KEY', () => {
-      process.env.CLIPROXY_MANAGEMENT_KEY = 'env-key'
-
-      expect(resolveManagementKey()).toBe('env-key')
-    })
-
-    it('throws when no key is available', () => {
-      expect(() => resolveManagementKey()).toThrow()
     })
   })
 })
@@ -295,14 +275,16 @@ describe('cliproxyConfigGetAction (Tier-2 failure-path parity)', () => {
   })
 
   it('Tier-2: missing CLIPROXY_MANAGEMENT_KEY routes to ctx.console.error + exit(1)', async () => {
-    delete process.env.CLIPROXY_MANAGEMENT_KEY
+    process.env.CLIPROXY_MANAGEMENT_KEY = 'decoy-ambient-key-must-not-be-used'
 
     const {ctx, captured} = createCapturedCtx()
-    await expect(cliproxyConfigGetAction({url: 'https://cliproxy.example.com'}, ctx)).rejects.toMatchObject({
+    await expect(
+      cliproxyConfigGetAction({url: 'https://cliproxy.example.com'}, ctx, storeWithout()),
+    ).rejects.toMatchObject({
       name: 'MockProcessExit',
       code: 1,
     })
-    expect(captured.stderr.join('')).toContain('Management API key')
+    expect(captured.stderr.join('')).toContain('CLIPROXY_MANAGEMENT_KEY')
     expect(captured.exit).toEqual({code: 1})
   })
 
@@ -359,16 +341,16 @@ describe('cliproxyConfigSetAction (Tier-2 failure-path parity)', () => {
   })
 
   it('Tier-2: missing CLIPROXY_MANAGEMENT_KEY routes to ctx.console.error + exit(1)', async () => {
-    delete process.env.CLIPROXY_MANAGEMENT_KEY
+    process.env.CLIPROXY_MANAGEMENT_KEY = 'decoy-ambient-key-must-not-be-used'
 
     const {ctx, captured} = createCapturedCtx()
     await expect(
-      cliproxyConfigSetAction('debug', 'true', {url: 'https://cliproxy.example.com'}, ctx),
+      cliproxyConfigSetAction('debug', 'true', {url: 'https://cliproxy.example.com'}, ctx, storeWithout()),
     ).rejects.toMatchObject({
       name: 'MockProcessExit',
       code: 1,
     })
-    expect(captured.stderr.join('')).toContain('Management API key')
+    expect(captured.stderr.join('')).toContain('CLIPROXY_MANAGEMENT_KEY')
     expect(captured.exit).toEqual({code: 1})
   })
 

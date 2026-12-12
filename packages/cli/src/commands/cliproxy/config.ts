@@ -1,10 +1,11 @@
 import type {goke} from 'goke'
 import type {ActionCtx} from '../../lib/action-ctx'
+import type {OperatorInputsDeps} from '../../lib/vault/operator-inputs'
 import {chmodSync} from 'node:fs'
 import {managementHeaders, requestJson} from '@marcusrbrown/infra-shared/cliproxy/management'
 import {z} from 'zod'
 
-import {resolveManagementKey as resolveSetupManagementKey} from '../agent/setup-core/management'
+import {resolveManagementKey} from '../agent/setup-core/management'
 
 /** Minimal ctx surface consumed by cliproxy config actions. Satisfied by both GokeExecutionContext and CapturedCtx. */
 // ActionCtx imported from lib/action-ctx — single source of truth for action ctx shape
@@ -18,8 +19,6 @@ function stripTrailingSlash(value: string): string {
 function resolveBaseUrl(input?: string): string {
   return stripTrailingSlash(input ?? process.env.CLIPROXY_URL ?? DEFAULT_CLIPROXY_URL)
 }
-
-export const resolveManagementKey = resolveSetupManagementKey
 
 export function parseBoolean(value: string): boolean {
   const normalized = value.toLowerCase()
@@ -111,10 +110,14 @@ export interface ConfigGetOptions {
   json?: boolean
 }
 
-export async function cliproxyConfigGetAction(options: ConfigGetOptions, ctx: ActionCtx): Promise<unknown> {
+export async function cliproxyConfigGetAction(
+  options: ConfigGetOptions,
+  ctx: ActionCtx,
+  inputs: OperatorInputsDeps = {},
+): Promise<unknown> {
   try {
     const baseUrl = resolveBaseUrl(options.url)
-    const managementKey = resolveManagementKey(options.key)
+    const managementKey = await resolveManagementKey(options.key, 'cliproxy config get', inputs)
     const endpoint = `${baseUrl}/v0/management/config`
     const payload = await requestJson(endpoint, {
       method: 'GET',
@@ -161,10 +164,11 @@ export async function cliproxyConfigSetAction(
   value: string,
   options: ConfigSetOptions,
   ctx: ActionCtx,
+  inputs: OperatorInputsDeps = {},
 ): Promise<void> {
   try {
     const baseUrl = resolveBaseUrl(options.url)
-    const managementKey = resolveManagementKey(options.key)
+    const managementKey = await resolveManagementKey(options.key, 'cliproxy config set', inputs)
     const request = buildSetRequest(baseUrl, field, value)
 
     const payload = await requestJson(request.endpoint, {

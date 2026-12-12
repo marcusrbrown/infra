@@ -4,7 +4,16 @@ import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
-import {vpnClientAdd, vpnClientList, vpnClientRemove, type KeypairGenFn, type SpawnFn} from './client'
+import {fakeSessionStore} from '../../lib/vault/__fixtures__/fakes'
+import {fakeKv} from '../../lib/vault/__fixtures__/kv'
+import {
+  resolveVpnClientInputs,
+  vpnClientAdd,
+  vpnClientList,
+  vpnClientRemove,
+  type KeypairGenFn,
+  type SpawnFn,
+} from './client'
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -945,5 +954,40 @@ describe('vpnClientAdd: client .conf file permissions', () => {
     const fileStat = await stat(result.confPath)
     const permBits = fileStat.mode & 0o777
     expect(permBits).toBe(0o600)
+  })
+})
+
+describe('resolveVpnClientInputs', () => {
+  const holding = (records: Record<string, Record<string, unknown>>) => ({
+    env: {
+      VAULT_HOST: 'vault.example.test',
+      VPN_HOST: 'decoy-ambient-host.example',
+      VPN_SERVER_PUBKEY: 'decoy-ambient-key',
+    },
+    fetch: fakeKv({records}).fetch,
+    session: fakeSessionStore().store,
+  })
+  const RECORDS = {'vpn/deploy': {VPN_SERVER_PUBKEY: 'store-pubkey'}, 'vpn/address': {VPN_HOST: '203.0.113.7'}}
+
+  it('reads both from the store with one Touch ID and ignores the shell environment', async () => {
+    const deps = holding(RECORDS)
+    expect(await resolveVpnClientInputs({}, deps)).toEqual({
+      ok: true,
+      serverPublicKey: 'store-pubkey',
+      endpoint: '203.0.113.7',
+    })
+  })
+
+  it('a flag wins and the store is not asked for that name', async () => {
+    const kv = fakeKv({records: RECORDS})
+    const deps = {env: {VAULT_HOST: 'vault.example.test'}, fetch: kv.fetch, session: fakeSessionStore().store}
+    const result = await resolveVpnClientInputs({serverPubkey: 'flag-key', endpoint: 'flag.example.test'}, deps)
+    expect(result).toEqual({ok: true, serverPublicKey: 'flag-key', endpoint: 'flag.example.test'})
+    expect(kv.reads).toEqual([])
+  })
+
+  it('names the missing input and how to store it, never a value', async () => {
+    const result = await resolveVpnClientInputs({}, holding({'vpn/deploy': {VPN_SERVER_PUBKEY: 'store-pubkey'}}))
+    expect(result).toMatchObject({ok: false, message: expect.stringContaining('infra vault inputs set VPN_HOST')})
   })
 })

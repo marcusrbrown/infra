@@ -31,6 +31,11 @@ export interface OperatorInputsRequest {
   command: string
   /** What it acts on. Never a secret. */
   target?: string | undefined
+  /**
+   * Only these declared names. A daily command that needs one secret (the management key) reads that name's record and
+   * stops only on that name, not on every other input the manifest lists under the command.
+   */
+  only?: readonly string[] | undefined
 }
 
 export interface OperatorInputsDeps extends ClientDeps {
@@ -59,6 +64,14 @@ export function recoveryStep(recovery: string, name: string): string {
   return ` — \`infra vault inputs set ${name}\``
 }
 
+function narrow(manifest: InputManifest, only: readonly string[] | undefined): InputManifest {
+  if (only === undefined) return manifest
+  const kept = new Set(only)
+  const unknown = only.filter(name => !(name in manifest.inputs))
+  if (unknown.length > 0) throw new Error(`The manifest has no input named ${unknown.join(', ')}.`)
+  return {...manifest, inputs: Object.fromEntries(Object.entries(manifest.inputs).filter(([name]) => kept.has(name)))}
+}
+
 export async function resolveOperatorInputs(
   request: OperatorInputsRequest,
   deps: OperatorInputsDeps = {},
@@ -66,7 +79,8 @@ export async function resolveOperatorInputs(
   const env = deps.env ?? process.env
   if (env.GITHUB_ACTIONS === 'true') return {ok: true, source: 'actions', env}
 
-  const manifest = deps.manifest ?? loadInputManifest()
+  const whole = deps.manifest ?? loadInputManifest()
+  const manifest = narrow(whole, request.only)
   const ready = await storeReady(deps, request.command)
   if (!ready.ok) return {ok: false, message: ready.message}
 

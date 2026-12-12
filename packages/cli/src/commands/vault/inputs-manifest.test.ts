@@ -56,6 +56,8 @@ function envReads(path: string): Set<string> {
     names.add(match[1] ?? match[2] ?? '')
   }
   for (const match of code.matchAll(/\b\w+\(env, '([A-Z][A-Z\d_]+)'/g)) names.add(match[1] ?? '')
+  // A daily command's own secret, asked of the store by name: `dailyInput({name: 'CLIPROXY_API_KEY', ...})`.
+  for (const match of code.matchAll(/\bname: '([A-Z][A-Z\d_]+)', inputs: 'daily:/g)) names.add(match[1] ?? '')
   return names
 }
 
@@ -117,6 +119,7 @@ const SOURCES: Record<string, Set<string>> = {
   'provision:agent': new Set(AGENT_NAMES),
   'daily:broker': reads(cli('broker/status.ts'), cli('broker/logs.ts')),
   'daily:cliproxy': reads(
+    'packages/cli/src/commands/agent/setup-core/management.ts',
     cli('cliproxy/keys.ts'),
     cli('cliproxy/config.ts'),
     cli('cliproxy/models.ts'),

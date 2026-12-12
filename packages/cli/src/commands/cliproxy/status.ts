@@ -1,5 +1,6 @@
 import type {goke} from 'goke'
 import type {ActionCtx} from '../../lib/action-ctx'
+import type {DailyInputDeps} from '../../lib/vault/daily-input'
 import type {AppCollection} from '../../status/collect'
 import type {JsonValue} from '../../status/observation'
 
@@ -21,6 +22,7 @@ import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {redactHost} from '../../lib/redact'
 import {buildIdentityArgs, type SshAccessDeps} from '../../lib/ssh-identity'
 import {fetchStatusSections} from '../../lib/status-ssh'
+import {dailyInput} from '../../lib/vault/daily-input'
 import {observe} from '../../status/collect'
 import {declaredObservation} from '../../status/declared'
 import {httpGet} from '../../status/public-probes'
@@ -1273,6 +1275,7 @@ export async function cliproxyStatusAction(
   goSettings?: OpenCodeGoSettings,
   goSnapshot?: ParsedSnapshot,
   access?: SshAccessDeps,
+  inputs: DailyInputDeps = {},
 ): Promise<void> {
   let errorCount = 0
   try {
@@ -1287,11 +1290,24 @@ export async function cliproxyStatusAction(
 
     // An explicit --key is always honored (operator knows what they're doing).
     // An ambient env key is only forwarded when the resolved baseUrl is trusted.
-    const managementKey = options.key ?? (urlIsExplicitlyOverridden ? undefined : process.env.CLIPROXY_MANAGEMENT_KEY)
+    // The keys come from the store (CI: the injected environment). A store that cannot answer does not stop the status:
+    // the checks that need no key still run and the skipped ones say why.
+    const storeNotes: string[] = []
+    const fromStore = async (name: string): Promise<string | undefined> => {
+      if (urlIsExplicitlyOverridden) return undefined
+      try {
+        return await dailyInput({name, inputs: 'daily:cliproxy', command: 'cliproxy status'}, inputs)
+      } catch (error) {
+        const note = error instanceof Error ? error.message : String(error)
+        if (!storeNotes.includes(note)) storeNotes.push(note)
+        return undefined
+      }
+    }
+    const managementKey = options.key ?? (await fromStore('CLIPROXY_MANAGEMENT_KEY'))
 
     // Provider (downstream) API key for the upstream provider-auth probe.
-    // Same trusted-URL guard: ambient CLIPROXY_API_KEY only follows to the trusted URL.
-    const providerKey = options.apiKey ?? (urlIsExplicitlyOverridden ? undefined : process.env.CLIPROXY_API_KEY)
+    // Same trusted-URL guard: the stored CLIPROXY_API_KEY only follows to the trusted URL.
+    const providerKey = options.apiKey ?? (await fromStore('CLIPROXY_API_KEY'))
 
     ctx.console.log('CLIProxyAPI status')
     ctx.console.log('')
@@ -1315,7 +1331,9 @@ export async function cliproxyStatusAction(
         title: 'Management checks',
         level: 'warning',
         summary:
-          'CLIPROXY_MANAGEMENT_KEY is not set. Skipping usage stats and version checks. Provide --key or set env var.',
+          storeNotes.length > 0
+            ? `CLIPROXY_MANAGEMENT_KEY could not be read: ${storeNotes.join(' ')} Skipping usage stats and version checks. Provide --key to use one directly.`
+            : 'CLIPROXY_MANAGEMENT_KEY is not in the store. Skipping usage stats and version checks. Provide --key, or run `infra vault inputs set CLIPROXY_MANAGEMENT_KEY`.',
       })
     } else if (mgmt.kind === 'auth-failure') {
       results.push(mgmt.result)
@@ -1396,5 +1414,9 @@ export function registerCliproxyStatus(cli: ReturnType<typeof goke>): void {
         ),
     )
     .option('--verbose', 'Enable verbose output for all commands')
-    .action(cliproxyStatusAction)
+    .action((options, ctx) =>
+      cliproxyStatusAction(options, ctx, undefined, undefined, undefined, undefined, {
+        mcp: cli.matchedCommandName === 'mcp',
+      }),
+    )
 }

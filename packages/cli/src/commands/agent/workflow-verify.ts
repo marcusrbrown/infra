@@ -27,6 +27,8 @@ const REQUIRED_S3_INPUTS = {
   's3-prefix': 'FRO_BOT_S3_PREFIX',
   's3-expected-bucket-owner': 'FRO_BOT_S3_EXPECTED_BUCKET_OWNER',
 } as const
+// The action defaults to aws:kms on AWS S3; the bucket default and the storage policy assume SSE-S3.
+const REQUIRED_S3_SSE = 'AES256'
 
 type Mapping = Record<string, unknown>
 type TriState = 'true' | 'false' | 'unknown'
@@ -572,6 +574,14 @@ function checkStorageAction(jobId: string, job: Mapping, manifest: StorageManife
         )
       }
     }
+    const sse = step.with['s3-sse-encryption']
+    if (sse === undefined || sse === null || sse === '') {
+      violations.push(`Storage job '${jobId}' agent step ${index + 1} is missing S3 input 's3-sse-encryption'.`)
+    } else if (sse !== REQUIRED_S3_SSE) {
+      violations.push(
+        `Storage job '${jobId}' agent step ${index + 1} must set s3-sse-encryption: ${REQUIRED_S3_SSE} (SSE-S3).`,
+      )
+    }
   }
 }
 
@@ -692,7 +702,8 @@ function formatStorageWorkflowSnippet(): string {
           s3-bucket: \${{ vars.FRO_BOT_S3_BUCKET }}
           aws-region: \${{ vars.FRO_BOT_S3_REGION }}
           s3-prefix: \${{ vars.FRO_BOT_S3_PREFIX }}
-          s3-expected-bucket-owner: \${{ vars.FRO_BOT_S3_EXPECTED_BUCKET_OWNER }}`
+          s3-expected-bucket-owner: \${{ vars.FRO_BOT_S3_EXPECTED_BUCKET_OWNER }}
+          s3-sse-encryption: AES256`
 }
 
 function formatWorkflowDiff(workflow: string, violations: readonly string[]): string {

@@ -4621,6 +4621,7 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
     expect(agent.with?.['aws-region']).toBe('$' + '{{ vars.FRO_BOT_S3_REGION }}')
     expect(agent.with?.['s3-prefix']).toBe('$' + '{{ vars.FRO_BOT_S3_PREFIX }}')
     expect(agent.with?.['s3-expected-bucket-owner']).toBe('$' + '{{ vars.FRO_BOT_S3_EXPECTED_BUCKET_OWNER }}')
+    expect(agent.with?.['s3-sse-encryption']).toBe('AES256')
     expect(agent.with?.timeout).toBe(0)
   })
 

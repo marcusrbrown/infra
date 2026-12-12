@@ -289,7 +289,7 @@ The operator applies the verifier's diff to `.github/workflows/fro-bot.yaml`. Th
 - content-triggered jobs with no `id-token` permission and no storage environment;
 - no workflow-level `id-token` permission or `write-all` permissions;
 - no `needs:` or artifact/cache/output handoff from a content-reachable job into the storage job;
-- a SHA-pinned `fro-bot/agent` action with all five S3 inputs wired from the `FRO_BOT_S3_*` variables; and
+- a SHA-pinned `fro-bot/agent` action with all five S3 inputs wired from the `FRO_BOT_S3_*` variables and `s3-sse-encryption: AES256` (the action defaults to `aws:kms` on AWS S3; the bucket default and the storage policy assume SSE-S3); and
 - no unverified job-level reusable-workflow indirection for the storage job.
 
 The storage job must also have an explicit positive `timeout-minutes` value. Replace `timeout: 0`; an unbounded job is not an acceptable storage contract. The `aws-actions/configure-aws-credentials` step must request `role-duration-seconds` of at least `7200`, and its `role-session-name` must include the GitHub run ID (and attempt when available) for CloudTrail attribution.

@@ -21,7 +21,8 @@ const AGENT_STEP = `      - uses: fro-bot/agent@${SHA}
           s3-bucket: \${{ vars.FRO_BOT_S3_BUCKET }}
           aws-region: \${{ vars.FRO_BOT_S3_REGION }}
           s3-prefix: \${{ vars.FRO_BOT_S3_PREFIX }}
-          s3-expected-bucket-owner: \${{ vars.FRO_BOT_S3_EXPECTED_BUCKET_OWNER }}`
+          s3-expected-bucket-owner: \${{ vars.FRO_BOT_S3_EXPECTED_BUCKET_OWNER }}
+          s3-sse-encryption: AES256`
 
 /** Renders a GitHub Actions expression without tripping no-template-curly-in-string. */
 const EXPR = (body: string): string => `$` + `{{ ${body} }}`
@@ -335,6 +336,16 @@ describe('workflow storage verifier', () => {
 
     expect(report.workflowYamlCompliant).toBe(false)
     expect(report.violations.join('\n')).toMatch(/SHA|S3/i)
+  })
+
+  it('requires s3-sse-encryption: AES256 on the agent action', async () => {
+    const missing = workflowJob().replace('          s3-sse-encryption: AES256\n', '')
+    await expect(verifyWorkflow('owner/repo', manifest, makeDeps(missing))).rejects.toThrow(/s3-sse-encryption/i)
+
+    const kms = workflowJob().replace('s3-sse-encryption: AES256', 's3-sse-encryption: aws:kms')
+    await expect(verifyWorkflow('owner/repo', manifest, makeDeps(kms))).rejects.toThrow(/s3-sse-encryption.*AES256/i)
+
+    await expect(verifyWorkflow('owner/repo', manifest, makeDeps(workflowJob()))).resolves.toBeUndefined()
   })
 
   it('requires s3-backup true on the agent action', async () => {

@@ -42,10 +42,10 @@ A store that is initialised while 443 is closed is not trusted: this run did not
 ## PROVISIONING
 
 ```bash
-bun run provision:vault
+bun run provision:vault -- --kit-file ~/offline-kit/vault.env   # or --kit-prompt
 ```
 
-Run it through the root wrapper (it loads the repo-root `.env`; `--cwd apps/vault` would miss it). Prerequisites: `doctl` authenticated, an `fro-bot-vault` SSH key registered with DigitalOcean, `VAULT_HOST`, `VAULT_DEX_GITHUB_CLIENT_ID`, `VAULT_DEX_GITHUB_CLIENT_SECRET` and `VAULT_OIDC_CLIENT_SECRET` in `.env`, and the `vault` GitHub Environment created with a required reviewer and a main-only branch policy before any deploy runs.
+Run it through the root wrapper, which is `infra run provision:vault` under `--env-file=/dev/null`. The vault's provisioning and its recovery deploy never take their inputs from the store (the store may be what is being rebuilt) and never from `.env`: they take them from the offline kit, by `--kit-file <path>` (a regular file you own, mode 0600, one `NAME=value` per line, only the names the manifest lists for `provision:vault` plus `DIGITALOCEAN_ACCESS_TOKEN`) or by `--kit-prompt` (each value at a hidden prompt). With neither option nothing runs; there is no fallback. The child gets those names, `VAULT_HOST` (the public name, from the environment the vault commands already use) and PATH, HOME, XDG_CONFIG_HOME and SSH_AUTH_SOCK. Prerequisites: `doctl` authenticated, an `fro-bot-vault` SSH key registered with DigitalOcean, `VAULT_DEX_GITHUB_CLIENT_ID`, `VAULT_DEX_GITHUB_CLIENT_SECRET` and `VAULT_OIDC_CLIENT_SECRET` in the kit, and the `vault` GitHub Environment created with a required reviewer and a main-only branch policy before any deploy runs.
 
 Steps:
 
@@ -112,7 +112,7 @@ Never passed to the deploy: the root token, the unseal share, a snapshot token a
 | `bunx @marcusrbrown/infra vault inputs import [--dry-run]` | Writes each manifest input whose recovery is `env-import` from the repo `.env` (read by name, in memory) to its record, create-only: absent field → created, same value → already present, different value → conflict and left alone. Resumable, reads back after a lost response, a second run changes nothing. Names and counts only. Needs the store up and unsealed and the operator session. CLI-only |
 | `bunx @marcusrbrown/infra vault inputs set <NAME>` | One value at a hidden prompt, one version-checked write (`cas` = the version just read) that keeps the record's other fields; creates a missing record. Refuses the vault's own inputs, CI-only ones and `vault configure`-owned host names. CLI-only |
 | `bunx @marcusrbrown/infra vault inputs status [--json]` | Present/missing by record, required ones named with their recovery source. CLI-only |
-| `bunx @marcusrbrown/infra vault deploy` | Triggers the Deploy Vault workflow (default) or runs `src/deploy.ts` with `--local`. CLI-only |
+| `bunx @marcusrbrown/infra vault deploy` | Triggers the Deploy Vault workflow (default) or runs `src/deploy.ts` with `--local --kit-file <path>` (or `--kit-prompt`): the local form takes its inputs from the offline kit, never the store or `.env`. CLI-only |
 | `bun packages/cli/src/cli.ts vault configure --root` | **Checkout only** (the published package does not ship `apps/vault`; elsewhere it fails with "vault configure runs from a marcusrbrown/infra checkout"). First run: reads the init root token at a hidden prompt, applies `config/`, enrols the operator's TOTP (seed shown once, terminal only). It does NOT revoke the root token. Later runs take the operator session (`infra login`, Touch ID on each run). CLI-only |
 | `… vault configure --revoke-root` | Reads the root token at a hidden prompt, revokes it (`revoke-self`) and confirms a 403. Does nothing else. Run it once `infra login` works with the TOTP code. CLI-only |
 | `… vault configure --root --reenrol` | Destroys the operator's TOTP secret (`admin-destroy`), generates a new one and shows the seed once. For a first run whose seed never arrived. CLI-only |
@@ -132,6 +132,7 @@ Never passed to the deploy: the root token, the unseal share, a snapshot token a
 - **Never put an address in `config/hosts` or the VPN address anywhere but `vpn/address`.** The CLI refuses both before any request, and `vpn/address` is the one non-hosts record the status policy reads.
 - **Never resolve a vault input from the store.** `VAULT_SSH_KEY`, the Dex values and `VAULT_OIDC_CLIENT_SECRET` are offline-kit only: a store that is down must never be needed to bring the store up. The manifest and its parser enforce it.
 - **Never print a value from `vault inputs`.** Reports are names, counts and the manifest's own words; the tests plant decoy values and assert none reaches output.
+- **Never resolve the vault's own inputs from the store, `.env` or `process.env`.** `provision:vault` and `vault deploy --local` take them from the offline kit (`--kit-file` or `--kit-prompt`) and refuse to run without one; the tests run them with a decoy `.env`, a forbidden fetch and no session store, and assert none was touched.
 - **Never use `ssh-keyscan` in CI.** Host keys are pinned in `.github/known_hosts` at provision time.
 - **Never run `docker compose down -v` or delete anything under `/mnt/vault`.** That is the store.
 

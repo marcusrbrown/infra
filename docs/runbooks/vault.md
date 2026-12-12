@@ -179,6 +179,20 @@ A second import changes nothing. If a response is lost the command reads the rec
 
 Inputs that exist only in GitHub cannot come from `.env`. Their recovery is shown by `inputs status`: read from the host that holds them (the traces host `.env`, the gateway and dashboard secret files, over an operator certificate, into memory, then `inputs set`), or enter them again with `inputs set`. Nothing is read back from GitHub.
 
+### Running from the store
+
+Every operator command that needs an input takes it from the store: one Touch ID per command, the records the manifest declares for it, and nothing from `.env` or the shell.
+
+| Command | What it reads |
+| --- | --- |
+| `bun run provision:<app>` = `infra run provision:<app> --` (agent, broker, cliproxy, dashboard, gateway, traces, umami, vpn) | the app's `provision` record and the shared records the manifest lists for `provision:<app>`. The script starts under `bun --env-file=/dev/null` with those names plus PATH, HOME and (for scripts that reach a droplet) SSH_AUTH_SOCK; `XDG_CONFIG_HOME` is passed to the scripts that run `doctl` |
+| `bun run deploy:<app>` = `infra <app> deploy --local` (broker, cliproxy, dashboard, gateway, traces, umami, vpn) | the app's `deploy` record and shared records. The same Touch ID signs the operator certificate when the host's certificate flag is on, and the certificate preflight reads the host from the same source. `gateway` takes `--gateway-image-digest` and `--workspace-image-digest`, `traces` takes `--collector-image`: a workflow builds those images, so the store never holds them |
+| `infra cliproxy keys\|config\|reset-quota\|models\|status`, `infra agent setup`, `infra vpn client add` | one declared name each (the management key, the API key, the VPN endpoint and server key) |
+
+If the store cannot answer, the command stops before any remote action and says what to do: a sealed store says `infra vault unseal`, an unreachable one `infra vault status`, a refused session `infra login`. A missing required input is named with its recovery (`infra vault inputs import` or `infra vault inputs set <NAME>`), never its value. Under GitHub Actions the injected environment is used as before and the store is never contacted. Inside `infra mcp` the tools read the environment their host configured, until the service-token unit moves them.
+
+The vault's own inputs never come from the store. `provision:vault` and the recovery form of the deploy take them from the offline kit: `bun run provision:vault -- --kit-file <path>` or `bun run deploy:vault -- --kit-file <path>` (a regular file you own, mode 0600, one `NAME=value` per line), or `--kit-prompt` to type each value at a hidden prompt. With neither the command refuses and nothing runs; it does not fall back to the store, `.env` or the shell.
+
 ### Rotation
 
 ```bash
@@ -191,7 +205,7 @@ When each consumer picks a change up:
 
 | Input group | Picked up |
 | --- | --- |
-| Inputs a local `deploy`, `provision` or daily command reads | the next run of that command, once it resolves from the store (the commands move over one at a time; until one has moved it still reads the `.env`, so a change made here only reaches it after it has moved) |
+| Inputs a local `deploy`, `provision` or daily command reads | the next run of that command: it reads the store, never `.env` or the shell, so a change made here is what the next run uses |
 | Inputs a host keeps its own copy of (gateway and dashboard secret files, the traces host `.env`, the umami and broker `.env`) | the next deploy of that app: a store change does not reach a running host |
 | Credentials another system holds (`DISCORD_TOKEN`, AWS keys, GitHub App keys, `CLIPROXY_MANAGEMENT_KEY` on the proxy, `UMAMI_DB_PASSWORD`) | rotate upstream first, then `inputs set`, then deploy. `UMAMI_DB_PASSWORD` is volume-coupled: follow the `ALTER USER` runbook in `apps/umami/AGENTS.md` |
 | Values a long-running process reads at start (an MCP server) | a restart of that process |
@@ -210,7 +224,7 @@ infra() { bun --env-file=/dev/null packages/cli/src/cli.ts "$@"; }
 
 Do not run `bun run provision:vault` before step 1 has proved the new volume and closed 443, and never run it for a restore without `VAULT_RESTORE_UUID`. Without that variable provisioning formats a device that has no filesystem signature at all and initialises a store on it: a blank volume looks like a fresh install. With it, provisioning refuses a blank volume, never formats, never initialises and never opens 443.
 
-Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's host key in the agent. The volume's filesystem UUID (the last item of the kit's snapshot locations) goes in `VAULT_RESTORE_UUID` in step 2. Provisioning reads the other inputs from the checkout's `.env`; while the store is being restored, set them from the kit.
+Setup: write the kit's inputs to one file only you can read (`( umask 077; cat > <kit-inputs-file> )`, one `NAME=value` per line): `DIGITALOCEAN_ACCESS_TOKEN`, `VAULT_DEX_GITHUB_CLIENT_ID`, `VAULT_DEX_GITHUB_CLIENT_SECRET` and `VAULT_OIDC_CLIENT_SECRET` (and `VAULT_SSH_KEY` if the key is not in your agent). Provisioning and the recovery deploy read that file by path (`-- --kit-file <kit-inputs-file>`) or take each value at a hidden prompt (`-- --kit-prompt`), and never read the store or `.env`. The volume's filesystem UUID (the last item of the kit's snapshot locations) goes in `VAULT_RESTORE_UUID` in step 2. Delete the file when the restore is done.
 
 1. **Retire the old droplet, pick the snapshot, make the volume, and close 443.**
 
@@ -284,7 +298,7 @@ Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's
 
      ```bash
      export VAULT_RESTORE_UUID=<filesystem UUID from the kit>
-     bun run provision:vault
+     bun run provision:vault -- --kit-file <kit-inputs-file>   # or --kit-prompt; the offline kit, never the store or .env
      ```
 
      `VAULT_RESTORE_UUID` is what makes this a restore. Provisioning then attaches the existing `VAULT_DATA_VOLUME` volume (it never creates one), creates the droplet, pins the host keys (stop at the fingerprint prompt and compare each with the DigitalOcean console) and hardens the host. Before it attaches the volume it refuses when another vault volume is attached to the droplet, and before it mounts anything or starts a container it requires exactly one vault volume device on the host and reads the volume's filesystem and UUID: unless the volume is ext4 with exactly that UUID, a blank volume, another filesystem, an unreadable UUID or a different UUID stops the run with nothing mounted. It refuses when `/mnt/vault` is already mounted from another device. It then mounts the volume by UUID, checks that the device behind `/mnt/vault` is the selected volume's (by device, not by UUID, since a clone shares the original's), verifies the sentinel, creates the data directories, starts OpenBao alone and reads the store state. A store that is not initialised is stopped and refused: restore mode never runs init, never shows a kit, never adds a 443 rule and never starts Caddy. It also refuses before any SSH unless `vault-fw` is among the firewalls attached to the droplet and no attached firewall admits 443: an empty or missing listing is a refusal, not a pass. A `VAULT_RESTORE_UUID` that is set but empty is an error, and so is a `VAULT_DATA_VOLUME` other than `vault-data` without it. It ends with `Restore provisioning finished` and the next step. Without `VAULT_RESTORE_UUID`, provisioning is the first-install flow and formats and initialises a blank volume: never run it without the variable during a restore.
@@ -303,7 +317,7 @@ Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's
 3. **Start Caddy and reach the store while 443 stays closed.** Run the deploy from the checkout. It installs the snapshot timer, starts Caddy (the store is initialised) and ends by failing its public-route check, because 443 is closed. That final error is expected; everything before it ran.
 
    ```bash
-   bun run deploy:vault
+   bun run deploy:vault -- --kit-file <kit-inputs-file>   # or --kit-prompt
    ```
 
    Then open the access path. `infra login` and `infra vault` commands reach `https://vault.fro.bot`, Dex's issuer is `https://vault.fro.bot/dex`, and GitHub sends the browser back to `https://vault.fro.bot/dex/callback`. All three must work with port 443 closed at the firewall, so the workstation sends `vault.fro.bot` to a forward into Caddy. Caddy holds the real certificate for that name (restored from the volume), so TLS validates.
@@ -346,7 +360,7 @@ Setup: the kit's DigitalOcean token as `DIGITALOCEAN_ACCESS_TOKEN` and the kit's
    unset VAULT_OIDC_CLIENT_SECRET
    ```
 
-   Then log in with the new seed ([TOTP](#totp-enrolment-and-lost-phone)) and continue with step 5. Every other restore-time command needs no kit secret in its environment: `login`, `vault unseal` (hidden prompt), `vault status`, `vault snapshot-token`, `auth revoke-all` and `vault configure --revoke-root` use the session, a prompt or the SSH agent. Provisioning and `bun run deploy:vault` read their inputs (`VAULT_HOST`, `VAULT_DEX_GITHUB_CLIENT_ID`, `VAULT_DEX_GITHUB_CLIENT_SECRET`, `VAULT_OIDC_CLIENT_SECRET`) from the checkout's `.env`, set from the kit as in the setup above.
+   Then log in with the new seed ([TOTP](#totp-enrolment-and-lost-phone)) and continue with step 5. Every other restore-time command needs no kit secret in its environment: `login`, `vault unseal` (hidden prompt), `vault status`, `vault snapshot-token`, `auth revoke-all` and `vault configure --revoke-root` use the session, a prompt or the SSH agent. Provisioning and `bun run deploy:vault` read their inputs (`VAULT_DEX_GITHUB_CLIENT_ID`, `VAULT_DEX_GITHUB_CLIENT_SECRET`, `VAULT_OIDC_CLIENT_SECRET`, `DIGITALOCEAN_ACCESS_TOKEN`) from the offline kit only: `--kit-file <kit-inputs-file>` (a 0600 file with one `NAME=value` per line, made from the kit as in the setup above) or `--kit-prompt`. `VAULT_HOST` is the public name and comes from the environment the other vault commands use. Neither command reads the store or `.env`.
 
 5. **Retire a recovered root token.** Skip this step when you logged in with a TOTP code. After the recovery work is done:
 
@@ -427,7 +441,7 @@ If the filesystem UUID check fails, `docker compose down` first. If `vault-fw` s
 
 A rehearsal restores the latest volume snapshot onto a throwaway droplet while production (`vault`, `vault-data`, `vault-fw`, `vault.fro.bot`) keeps serving. It reaches the copy by IP address only, over `ssh -F /dev/null` with a temporary `known_hosts`, and runs its checks on the box. Nothing in it uses the name `vault.fro.bot`.
 
-**Forbidden:** `/etc/hosts` edits, the ssh forward, `bun run deploy:vault`, `infra login`, `infra auth revoke-all`, `vault configure`, `vault snapshot-token` (each reaches a store by hostname, so it can land on production), any action on another host, CA rotation, step 6's `add-rules`, and opening 443 on any firewall. It changes no production droplet, volume, firewall rule or DNS record.
+**Forbidden:** `/etc/hosts` edits, the ssh forward, `bun run deploy:vault`, `infra run`, `infra login`, `infra auth revoke-all`, `vault configure`, `vault snapshot-token` (each reaches a store by hostname, so it can land on production), any action on another host, CA rotation, step 6's `add-rules`, and opening 443 on any firewall. It changes no production droplet, volume, firewall rule or DNS record.
 
 **State file.** Run every command from the checkout. Keep the IDs of steps 1 to 3 in a 0600 state file in the ignored `.context/vault-rehearsal/` directory, so a resume reads them instead of retyping them. Each step below appends to it with `save_state`; define the helper once per shell:
 
@@ -479,7 +493,10 @@ save_state() { ( umask 077; mkdir -p "$(dirname "$STATE")"; for v in "$@"; do pr
    ( umask 077; cat <kit-key-file> > "$KIT" ) && chmod 600 "$KIT" && echo "OK: kit key file at $KIT"
    export VAULT_RESTORE_UUID=<filesystem UUID from the kit>
    save_state KIT_DIR KIT VAULT_RESTORE_UUID
-   VAULT_SSH_KEY="$(cat "$KIT")" bun run provision:vault
+   KIT_INPUTS="$KIT_DIR/inputs.env"
+   ( umask 077; { printf 'VAULT_SSH_KEY=%s\n' "$(cat "$KIT")"; cat <kit-inputs-file>; } > "$KIT_INPUTS" )   # kit key + the kit's other inputs, one NAME=value per line
+   save_state KIT_INPUTS
+   bun run provision:vault -- --kit-file "$KIT_INPUTS"   # the offline kit, never the store or .env
    ```
 
    Right after provisioning, record the droplet's and the firewall's IDs, while they are the ones it just created. Teardown deletes these IDs and no other, never the result of a later lookup by name:

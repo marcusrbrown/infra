@@ -13,13 +13,9 @@ import {promptHidden} from '../../lib/prompt-hidden'
 import {findRepoRoot} from '../../lib/repo-root'
 import {openSession} from '../../lib/vault/client'
 import {loadInputManifest} from '../../lib/vault/input-manifest'
+import {recoveryStep} from '../../lib/vault/operator-inputs'
 import {ensureFields, readSecretRecord, setSecretField} from '../../lib/vault/secrets'
-import {resolveVaultOrigin} from './host'
-import {readVaultStatus} from './status'
-
-declare const process: {
-  env: Record<string, string | undefined>
-}
+import {storeReady} from '../../lib/vault/store-ready'
 
 /**
  * `infra vault inputs import | set | status`: how the operator's own inputs get into the store, and how to see what is
@@ -54,62 +50,6 @@ const fail = (message: string, lines?: string[]): InputsResult => ({
 const INPUT_NAME = /^[A-Z][A-Z\d_]*$/
 
 // ─── The store: state, session, access ────────────────────────────────────────
-
-async function storeReady(
-  deps: InputsDeps,
-  command: string,
-): Promise<{ok: true; origin: string} | {ok: false; message: string}> {
-  const env = deps.env ?? process.env
-  if (env.GITHUB_ACTIONS === 'true') {
-    return {
-      ok: false,
-      message: `\`infra ${command}\` is an operator command and does not run in GitHub Actions. Nothing was sent.`,
-    }
-  }
-  let origin: string
-  try {
-    origin = resolveVaultOrigin(env)
-  } catch (error) {
-    return {ok: false, message: `${error instanceof Error ? error.message : String(error)} Nothing was sent.`}
-  }
-  const status = await readVaultStatus(origin, {
-    ...(deps.fetch === undefined ? {} : {fetch: deps.fetch}),
-    ...(deps.timeoutMs === undefined ? {} : {timeoutMs: deps.timeoutMs}),
-  })
-  switch (status.state) {
-    case 'unreachable': {
-      return {
-        ok: false,
-        message: 'The store could not be reached. Check it with `infra vault status`. Nothing was sent.',
-      }
-    }
-    case 'sealed': {
-      return {
-        ok: false,
-        message: 'The store is sealed. Unseal it with `infra vault unseal`, then run this again. Nothing was sent.',
-      }
-    }
-    case 'uninitialized': {
-      return {ok: false, message: 'The store is not initialised. Check it with `infra vault status`. Nothing was sent.'}
-    }
-    case 'unknown': {
-      return {
-        ok: false,
-        message: 'The store did not answer as a running store. Check it with `infra vault status`. Nothing was sent.',
-      }
-    }
-    case 'unsealed': {
-      if (status.audit === 'blocked') {
-        return {
-          ok: false,
-          message:
-            "The store's audit device cannot write, so it refuses every request. Check it with `infra vault status`. Nothing was sent.",
-        }
-      }
-      return {ok: true, origin}
-    }
-  }
-}
 
 async function operatorSession(
   deps: InputsDeps,
@@ -447,14 +387,6 @@ export async function runInputsSet(options: SetOptions, deps: InputsDeps = {}): 
 
 export interface StatusOptions {
   json?: boolean | undefined
-}
-
-/** The command that fills a missing input, by its recovery source. */
-function recoveryStep(recovery: string, name: string): string {
-  if (recovery === 'env-import') return ` — \`infra vault inputs import\`, or \`infra vault inputs set ${name}\``
-  if (recovery === 'configure') return ' — `vault configure`'
-  if (recovery === 'host-file') return ` — read it from its host, or \`infra vault inputs set ${name}\``
-  return ` — \`infra vault inputs set ${name}\``
 }
 
 export async function runInputsStatus(options: StatusOptions, deps: InputsDeps = {}): Promise<InputsResult> {

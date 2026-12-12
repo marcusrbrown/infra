@@ -4,7 +4,7 @@ import type {DailyInputDeps} from '../../lib/vault/daily-input'
 import type {AppCollection} from '../../status/collect'
 import type {JsonValue} from '../../status/observation'
 
-import {HTTP_TIMEOUT_MS, managementHeaders} from '@marcusrbrown/infra-shared/cliproxy/management'
+import {fetchWithKey, HTTP_TIMEOUT_MS, managementHeaders} from '@marcusrbrown/infra-shared/cliproxy/management'
 import {
   computeEligibility,
   parseSettings,
@@ -168,7 +168,7 @@ export async function checkUsageStats(baseUrl: string, key: string): Promise<Che
   const endpoint = `${baseUrl}/v0/management/usage-queue?count=50`
 
   try {
-    const response = await fetch(endpoint, {
+    const response = await fetchWithKey(endpoint, {
       headers: managementHeaders(key),
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
     })
@@ -229,7 +229,7 @@ export async function checkVersion(baseUrl: string, key: string): Promise<CheckR
   const endpoint = `${baseUrl}/v0/management/latest-version`
 
   try {
-    const response = await fetch(endpoint, {
+    const response = await fetchWithKey(endpoint, {
       headers: managementHeaders(key),
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
     })
@@ -444,7 +444,7 @@ async function runProviderAuthProbe(
   const endpoint = `${baseUrl}/v1/chat/completions`
 
   try {
-    const response = await fetch(endpoint, {
+    const response = await fetchWithKey(endpoint, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${apiKey}`,
@@ -805,7 +805,7 @@ async function probeGoRoutePolicy(
   const details: string[] = verbose ? [`URL: ${modelsEndpoint}`] : []
 
   try {
-    const listResponse = await fetch(modelsEndpoint, {
+    const listResponse = await fetchWithKey(modelsEndpoint, {
       headers: {authorization: `Bearer ${apiKey}`},
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
     })
@@ -885,7 +885,7 @@ async function probeGoRoutePolicy(
     }
     if (verbose) details.push(`Model: ${model}`)
 
-    const response = await fetch(endpoint, {
+    const response = await fetchWithKey(endpoint, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${apiKey}`,
@@ -969,11 +969,15 @@ async function probeGoRoutePolicy(
     const message = error instanceof Error ? error.message : String(error)
     const errorName = error instanceof Error ? error.name : ''
     const isTimeout = /timeout|timed out|aborted/i.test(`${errorName} ${message}`)
+    // A redirect was not followed (a request that carries a key never is): say which status it was.
+    const redirected = /answered HTTP (3\d\d), a redirect/.exec(message)
     return goResult(
       'unknown',
       isTimeout ? 'timeout' : 'network',
       'warning',
-      `Go probe failed: ${isTimeout ? 'timed out' : 'network error'}`,
+      redirected === null
+        ? `Go probe failed: ${isTimeout ? 'timed out' : 'network error'}`
+        : `Go probe answered HTTP ${redirected[1]}, a redirect, and it was not followed`,
       verbose ? [`URL: ${modelsEndpoint}`] : undefined,
     )
   }
@@ -1067,7 +1071,7 @@ async function probeManagementAuth(baseUrl: string, key: string): Promise<Manage
   const endpoint = `${baseUrl}/v0/management/config`
 
   try {
-    const response = await fetch(endpoint, {
+    const response = await fetchWithKey(endpoint, {
       headers: managementHeaders(key),
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
     })

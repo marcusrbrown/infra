@@ -1,7 +1,7 @@
 import type {goke} from 'goke'
 import type {ActionCtx} from '../../lib/action-ctx'
 import type {OperatorInputsDeps} from '../../lib/vault/operator-inputs'
-import {HTTP_TIMEOUT_MS, managementHeaders} from '@marcusrbrown/infra-shared/cliproxy/management'
+import {fetchWithKey, HTTP_TIMEOUT_MS, managementHeaders} from '@marcusrbrown/infra-shared/cliproxy/management'
 import {z} from 'zod'
 
 import {resolveManagementKey} from '../agent/setup-core/management'
@@ -48,7 +48,7 @@ export interface ResetQuotaOptions {
 }
 
 async function requestParsedJson<T>(endpoint: string, init: RequestInit, schema: z.ZodType<T>): Promise<T> {
-  const response = await fetch(endpoint, {
+  const response = await fetchWithKey(endpoint, {
     ...init,
     signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
   })

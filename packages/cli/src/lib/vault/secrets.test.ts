@@ -271,6 +271,84 @@ describe('ensureFields', () => {
     expect(result).toEqual({ok: false, reason: 'unknown-outcome'})
   })
 
+  describe('after a lost answer, any later failure is an unknown outcome (the lost write may have committed)', () => {
+    type Fetch = typeof fakeKv extends (...args: never[]) => infer K ? (K extends {fetch: infer F} ? F : never) : never
+    /** Call 1 reads, call 2 is a write whose answer is lost; `after` answers every call from the third on. */
+    function lostThen(
+      after: (
+        n: number,
+        method: string,
+        kv: ReturnType<typeof fakeKv>,
+        args: Parameters<Fetch>,
+      ) => Promise<Response> | undefined,
+    ) {
+      const kv = fakeKv()
+      kv.state.loseResponses = 1
+      let calls = 0
+      const wrapped: Fetch = async (url, init) => {
+        calls += 1
+        if (calls > 2) {
+          const answer = after(calls, init?.method ?? 'GET', kv, [url, init])
+          if (answer !== undefined) return answer
+        }
+        return kv.fetch(url, init)
+      }
+      return {kv, fetch: wrapped}
+    }
+    const status = (code: number) => Promise.resolve(new Response(JSON.stringify({errors: ['no']}), {status: code}))
+
+    it('a read-back refused (403) is unknown-outcome, not denied', async () => {
+      const h = lostThen(() => status(403))
+      expect(await ensureFields(apiFor(h.fetch), 'umami/deploy', {A: '1'})).toEqual({
+        ok: false,
+        reason: 'unknown-outcome',
+      })
+    })
+
+    it('a read-back that errors (500) is unknown-outcome, not unexpected', async () => {
+      const h = lostThen(() => status(500))
+      expect(await ensureFields(apiFor(h.fetch), 'umami/deploy', {A: '1'})).toEqual({
+        ok: false,
+        reason: 'unknown-outcome',
+      })
+    })
+
+    it('a later write that is refused is unknown-outcome, not denied', async () => {
+      // The first write never arrived, so the read-back shows the field absent and it is sent again; that one is refused.
+      const kv = fakeKv()
+      kv.state.loseRequests = 1
+      const wrapped: Fetch = async (url, init) => {
+        if (init?.method === 'PUT' && kv.state.loseRequests === 0) return status(403)
+        return kv.fetch(url, init)
+      }
+      expect(await ensureFields(apiFor(wrapped), 'umami/deploy', {A: '1'})).toEqual({
+        ok: false,
+        reason: 'unknown-outcome',
+      })
+    })
+
+    it('a later write the store answers oddly (500) is unknown-outcome, not unexpected', async () => {
+      const kv = fakeKv()
+      kv.state.loseRequests = 1
+      const wrapped: Fetch = async (url, init) => {
+        if (init?.method === 'PUT' && kv.state.loseRequests === 0) return status(500)
+        return kv.fetch(url, init)
+      }
+      expect(await ensureFields(apiFor(wrapped), 'umami/deploy', {A: '1'})).toEqual({
+        ok: false,
+        reason: 'unknown-outcome',
+      })
+    })
+
+    it('keeps the plain reasons when no answer was lost', async () => {
+      const kv = fakeKv()
+      const refusing: Fetch = async (url, init) => (init?.method === 'PUT' ? status(403) : kv.fetch(url, init))
+      expect(await ensureFields(apiFor(refusing), 'umami/deploy', {A: '1'})).toEqual({ok: false, reason: 'denied'})
+      const erroring: Fetch = async (url, init) => (init?.method === 'PUT' ? status(500) : kv.fetch(url, init))
+      expect(await ensureFields(apiFor(erroring), 'umami/deploy', {A: '1'})).toEqual({ok: false, reason: 'unexpected'})
+    })
+  })
+
   it('stops on a refusal or an unreachable store before writing', async () => {
     const denied = fakeKv({denied: ['umami/deploy']})
     expect(await ensureFields(apiFor(denied.fetch), 'umami/deploy', {A: '1'})).toEqual({ok: false, reason: 'denied'})

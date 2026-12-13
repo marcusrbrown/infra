@@ -202,8 +202,9 @@ export async function ensureFields(
   for (let attempt = 0; attempt < ENSURE_ATTEMPTS; attempt += 1) {
     const current = await readSecretRecord(api, path)
     if (!current.ok && current.reason !== 'not-found') {
-      // After a lost answer, a read-back that fails too leaves the record's state unknown, which is its own outcome.
-      return {ok: false, reason: answerLost && current.reason === 'unreachable' ? 'unknown-outcome' : current.reason}
+      // After a lost answer the earlier write may have committed, so a read-back that fails for any reason (refused, an
+      // error, unreachable) leaves the record's state unknown, which is its own outcome.
+      return {ok: false, reason: answerLost ? 'unknown-outcome' : current.reason}
     }
     const held = current.ok ? current.fields : {}
 
@@ -222,7 +223,10 @@ export async function ensureFields(
       for (const name of Object.keys(missing)) outcomes[name] = 'created'
       return {ok: true, outcomes}
     }
-    if (written.kind === 'denied' || written.kind === 'other') return {ok: false, reason: WRITE_FAILURE[written.kind]}
+    if (written.kind === 'denied' || written.kind === 'other') {
+      // Refused or odd, but an earlier write whose answer was lost may have landed: that is not "nothing was written".
+      return {ok: false, reason: answerLost ? 'unknown-outcome' : WRITE_FAILURE[written.kind]}
+    }
     // `cas` (the record moved) and `lost` (the answer never came) both go round again, from a read.
     if (written.kind === 'lost') answerLost = true
   }

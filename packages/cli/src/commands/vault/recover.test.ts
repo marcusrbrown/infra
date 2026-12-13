@@ -353,6 +353,36 @@ describe('inputs recover: create-only writes', () => {
       expectNoValue(output, h.gateway, h.dashboard, h.traces)
     })
 
+    it('a lost answer followed by a refused read-back is still `outcome unknown`, never `not written`', async () => {
+      const h = harness({kv: {records: {}}})
+      const base = h.deps.fetch
+      if (base === undefined) throw new Error('the harness has a fetch')
+      let sharedPuts = 0
+      let lostSeen = false
+      h.deps.fetch = async (url, init) => {
+        const path = new URL(String(url)).pathname
+        if (path === '/v1/kv/data/shared/gateway-vpc') {
+          if (init?.method === 'PUT') {
+            sharedPuts += 1
+            // The write lands, the answer is lost.
+            await base(url, init)
+            lostSeen = true
+            throw new Error('connection reset')
+          }
+          // Every read of this record after the lost answer is refused.
+          if (lostSeen) return new Response(JSON.stringify({errors: ['permission denied']}), {status: 403})
+        }
+        return base(url, init)
+      }
+      const result = await runInputsRecover({}, h.deps)
+      expect(result.ok).toBe(false)
+      const output = text(result)
+      expect(sharedPuts).toBe(1)
+      expect(output).toMatch(/GATEWAY_VPC_IP\s.*outcome unknown/)
+      expect(output).not.toMatch(/GATEWAY_VPC_IP\s.*not written/)
+      expect(output).toMatch(/TRACES_SALT\s.*not attempted/)
+    })
+
     it('a store that answers 500 to everything stops the run with no value in the message', async () => {
       const h = harness()
       h.kv.state.failWith = 500

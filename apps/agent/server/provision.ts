@@ -1211,6 +1211,27 @@ const GITHUB_OWNER_SEGMENT = /^[A-Z0-9](?:[\w.-]*[A-Z0-9])?$/i
 const GITHUB_REPO_NAME = /^[\w.-]{1,100}$/
 const GITHUB_REPO_NAME_RESERVED: ReadonlySet<string> = new Set(['.', '..'])
 
+const WORKFLOW_NAME_MAX_LENGTH = 100
+
+/**
+ * The one rule for a workflow name, whether it came from `--workflow-name`, `AGENT_WORKFLOW_NAME` or a built config.
+ * The `workflow` OIDC claim is the workflow's display name (`name:` in the file, e.g. `Fro Bot`) and the trust
+ * policy matches it exactly, so it must not contain `*` or `?`, which would read as wildcards. Spaces are
+ * allowed; control, format, line-break and non-ASCII space characters, a leading `-`, and leading or trailing
+ * spaces are not. Returns why the name is unusable, or undefined when it is fine.
+ */
+export function workflowNameProblem(value: string): string | undefined {
+  if (value.length === 0) return 'must not be empty'
+  if (value.length > WORKFLOW_NAME_MAX_LENGTH) return `must be at most ${WORKFLOW_NAME_MAX_LENGTH} characters`
+  if (value.includes('*') || value.includes('?')) return 'must not contain wildcard characters (* or ?)'
+  if (value.startsWith('-')) return "must not start with '-'"
+  if (value !== value.trim()) return 'must not start or end with a space'
+  if (/[\p{C}\p{Z}]/u.test(value.replaceAll(' ', ''))) {
+    return 'must be printable: no control, line-break or non-ASCII space characters'
+  }
+  return undefined
+}
+
 function validateRepositoryConfig(repository: AgentRepositoryConfig): void {
   if (!GITHUB_OWNER_SEGMENT.test(repository.owner)) {
     throw new Error('Agent repository owner must be a single GitHub path segment without wildcard characters')
@@ -1228,13 +1249,8 @@ function validateRepositoryConfig(repository: AgentRepositoryConfig): void {
     }
   }
 
-  if (
-    repository.workflow.trim().length === 0 ||
-    repository.workflow.includes('*') ||
-    repository.workflow.includes('?')
-  ) {
-    throw new Error('Agent workflow name must be non-empty and must not contain wildcard characters')
-  }
+  const workflowProblem = workflowNameProblem(repository.workflow)
+  if (workflowProblem !== undefined) throw new Error(`Agent workflow name ${workflowProblem}`)
 }
 
 function sanitizeIamRoleSegment(value: string): string {
@@ -2391,7 +2407,10 @@ export function readRepositoryConfigFromEnv(
   if (!owner || !repo || !repositoryId || !repositoryOwnerId || !workflow) {
     throw new Error('Dedicated agent repository configuration is incomplete')
   }
-  return {owner, repo, repositoryId, repositoryOwnerId, workflow}
+  const config = {owner, repo, repositoryId, repositoryOwnerId, workflow}
+  // Before any AWS client exists: a bad value from the store must stop here, not after the shared resources converge.
+  validateRepositoryConfig(config)
+  return config
 }
 
 function readArgumentValue(args: string[], name: string): string | undefined {
@@ -2425,6 +2444,7 @@ export async function performProvisioning(deps: ProvisionDeps = {}): Promise<Age
   ]
 
   const repository = deps.repository ?? readRepositoryConfigFromEnv(env)
+  validateRepositoryConfig(repository)
   const bucketConfig = deps.bucket ?? readBucketConfigFromEnv(env)
   if (!bucketConfig) {
     throw new Error(
@@ -3616,22 +3636,6 @@ export interface GitHubRepositoryIdentity extends RepositorySlug {
 const OWNER_PATTERN = /^[A-Z0-9][A-Z0-9-]{0,38}$/i
 // Repository names may start with a dot (`.github`) but never a hyphen, and `.` and `..` are path segments.
 const REPO_NAME_PATTERN = /^[\w.][\w.-]{0,99}$/
-const WORKFLOW_NAME_MAX_LENGTH = 100
-
-/**
- * The `workflow` OIDC claim is the workflow's display name (`name:` in the file, e.g. `Fro Bot`), and the trust
- * policy matches it exactly. Spaces are allowed; control, format, line-break and non-ASCII space characters, a
- * leading `-`, and leading or trailing spaces are not.
- */
-export function isValidWorkflowName(value: string): boolean {
-  return (
-    value.length > 0 &&
-    value.length <= WORKFLOW_NAME_MAX_LENGTH &&
-    !value.startsWith('-') &&
-    value === value.trim() &&
-    !/[\p{C}\p{Z}]/u.test(value.replaceAll(' ', ''))
-  )
-}
 
 export function parseRepositorySlug(value: string): RepositorySlug {
   const parts = value.split('/')
@@ -3724,9 +3728,10 @@ export async function applyRepositoryFlags(
   if (repoFlag === undefined && workflowFlag === undefined) return env
 
   const slug = repoFlag === undefined ? undefined : parseRepositorySlug(repoFlag)
-  if (workflowFlag !== undefined && !isValidWorkflowName(workflowFlag)) {
+  const workflowProblem = workflowFlag === undefined ? undefined : workflowNameProblem(workflowFlag)
+  if (workflowFlag !== undefined && workflowProblem !== undefined) {
     throw new Error(
-      `--workflow-name must be the workflow's display name (its \`name:\`, up to ${WORKFLOW_NAME_MAX_LENGTH} printable characters; no leading '-', no control characters, no leading or trailing space); got ${JSON.stringify(workflowFlag)}`,
+      `--workflow-name ${workflowProblem}; it is the workflow's display name (its \`name:\`); got ${JSON.stringify(workflowFlag)}`,
     )
   }
 

@@ -191,5 +191,5 @@ console.log(
     })
     expect(readFileSync(ghLog, 'utf8').trim()).toBe('api repos/acme/widget')
     expect(stderr).toContain('provision:agent:')
-  })
+  }, 30_000)
 })

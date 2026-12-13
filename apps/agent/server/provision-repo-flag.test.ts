@@ -11,8 +11,11 @@ import {
   main,
   parseProvisionArguments,
   parseRepositorySlug,
+  performProvisioning,
   readRepositoryConfigFromEnv,
   resolveRepositoryWithGh,
+  type IAMClientLike,
+  type S3ClientLike,
 } from './provision'
 
 const GH_BODY = JSON.stringify({id: 987_654, name: 'Widget', owner: {id: 4242, login: 'Acme'}})
@@ -259,5 +262,115 @@ describe('main with --repo', () => {
 
   it('accepts --repo during teardown argument checking and fails on the missing manifest, not the flag', async () => {
     await expect(main(['--teardown', '--repo', 'bad repo'], {})).rejects.toThrow(/--repo/)
+  })
+})
+
+function recordingClients() {
+  const calls: string[] = []
+  const send = async (command: object): Promise<never> => {
+    calls.push(command.constructor.name)
+    throw new Error(`unexpected AWS request: ${command.constructor.name}`)
+  }
+  return {
+    calls,
+    client: {send} as unknown as IAMClientLike,
+    s3Client: {send} as unknown as S3ClientLike,
+  }
+}
+
+describe('a wildcard in the workflow name fails before any AWS request', () => {
+  const BAD_NAMES = ['Fro Bot?', 'Fro Bot*', '*', '?', 'Fro*Bot', 'Fr?o Bot']
+  const IDENTITY = {
+    [AGENT_REPOSITORY_OWNER]: 'acme',
+    [AGENT_REPOSITORY_NAME]: 'widget',
+    [AGENT_REPOSITORY_ID]: '987654',
+    [AGENT_REPOSITORY_OWNER_ID]: '4242',
+  }
+  const BUCKET_ENV = {
+    AGENT_S3_BUCKET: 'bucket',
+    AGENT_S3_EXPECTED_BUCKET_OWNER: '123456789012',
+    AGENT_S3_PREFIX: 'fro-bot-state/',
+  }
+
+  it.each(BAD_NAMES)('rejects %j from --workflow-name while parsing the flag', async name => {
+    const gh = recordingGh()
+    await expect(applyRepositoryFlags(['--workflow-name', name], {}, gh)).rejects.toThrow(/--workflow-name.*wildcard/i)
+    expect(gh.calls).toEqual([])
+  })
+
+  it.each(BAD_NAMES)('rejects %j from AGENT_WORKFLOW_NAME before the OIDC provisioner sends a request', async name => {
+    const aws = recordingClients()
+    await expect(
+      performProvisioning({
+        env: {...IDENTITY, ...BUCKET_ENV, [AGENT_WORKFLOW_NAME]: name},
+        client: aws.client,
+        s3Client: aws.s3Client,
+        printLine: () => {},
+      }),
+    ).rejects.toThrow(/workflow name.*wildcard/i)
+    expect(aws.calls).toEqual([])
+  })
+
+  it.each(BAD_NAMES)('rejects %j from a pre-built repository config before any request', async name => {
+    const aws = recordingClients()
+    await expect(
+      performProvisioning({
+        env: BUCKET_ENV,
+        repository: {owner: 'acme', repo: 'widget', repositoryId: '1', repositoryOwnerId: '2', workflow: name},
+        client: aws.client,
+        s3Client: aws.s3Client,
+        printLine: () => {},
+      }),
+    ).rejects.toThrow(/workflow name.*wildcard/i)
+    expect(aws.calls).toEqual([])
+  })
+
+  it.each(BAD_NAMES)('rejects %j from the store input in main, before any client exists', async name => {
+    // No bucket configuration: if the name slipped through, the run would stop at the bucket check, not on the name.
+    await expect(
+      main(['--profile', 'fro-bot-storage', '--plan'], {...IDENTITY, [AGENT_WORKFLOW_NAME]: name}),
+    ).rejects.toThrow(/workflow name.*wildcard/i)
+  })
+
+  it.each(BAD_NAMES)('rejects %j from --workflow-name in main, before any client exists', async name => {
+    await expect(
+      main(['--profile', 'fro-bot-storage', '--repo', 'acme/widget', '--workflow-name', name], {}, () => {}, {
+        runGh: async () => GH_BODY,
+        log: () => {},
+      }),
+    ).rejects.toThrow(/--workflow-name.*wildcard/i)
+  })
+
+  it('gives the flag and the store input the same rules', async () => {
+    for (const name of ['', ' x', 'x ', '-x', 'a\nb', 'a'.repeat(101)]) {
+      const aws = recordingClients()
+      await expect(applyRepositoryFlags(['--workflow-name', name], {}, recordingGh())).rejects.toThrow(
+        /--workflow-name/,
+      )
+      await expect(
+        performProvisioning({
+          env: {...BUCKET_ENV},
+          repository: {owner: 'acme', repo: 'widget', repositoryId: '1', repositoryOwnerId: '2', workflow: name},
+          client: aws.client,
+          s3Client: aws.s3Client,
+          printLine: () => {},
+        }),
+      ).rejects.toThrow(/workflow name/i)
+      expect(aws.calls).toEqual([])
+    }
+  })
+
+  it('still accepts a plain display name from the store input', async () => {
+    const aws = recordingClients()
+    // It gets past validation and fails at the first AWS request, which the fake refuses.
+    await expect(
+      performProvisioning({
+        env: {...IDENTITY, ...BUCKET_ENV, [AGENT_WORKFLOW_NAME]: 'Fro Bot'},
+        client: aws.client,
+        s3Client: aws.s3Client,
+        printLine: () => {},
+      }),
+    ).rejects.toThrow(/unexpected AWS request/)
+    expect(aws.calls.length).toBeGreaterThan(0)
   })
 })

@@ -120,20 +120,43 @@ function code(path: string): string {
     .join('\n')
 }
 
-/** A path literal for a repo-root or working-directory `.env`, a loader, or a flag that loads one. */
-const DOTENV_READ =
-  /['"]\.env(?:\.[a-z]+)?['"]|\bloadEnvFile\b|\bdotenv\b|--env-file=(?!\/dev\/null)|['"]--env-file['"]\s*,\s*['"](?!\/dev\/null)/
+/** A loader, or a flag that loads an env file other than the empty one. */
+const DOTENV_LOADER =
+  /\bloadEnvFile\b|\bdotenv\b|--env-file=(?!\/dev\/null)|['"`]--env-file['"`]\s*,\s*['"`](?!\/dev\/null)/
+
+/** Every string, template or backtick literal in the code, with what is between its quotes. Leftmost wins, so prose in one literal that quotes `.env` in another kind of quote is consumed whole. */
+const LITERAL = /'((?:[^'\\\n]|\\.)*)'|"((?:[^"\\\n]|\\.)*)"|`((?:[^`\\]|\\.)*)`/g
+
+/**
+ * A literal that IS a path to a `.env`: `'.env'`, `'./.env'`, `'../.env'`, `'/abs/.env.bak'`, `` `${root}/.env` ``. It has no
+ * whitespace and ends in `.env` or `.env.<word>` after the start or a slash, so a sentence that mentions `.env` is not one.
+ */
+const DOTENV_PATH = /^(?:\S*\/)?\.env(?:\.[a-z]+)?$/
+
+/** Whether source text (comments already removed) loads or opens a `.env`. */
+export function readsDotenv(text: string): boolean {
+  if (DOTENV_LOADER.test(text)) return true
+  for (const match of text.matchAll(LITERAL)) {
+    // A `${...}` placeholder can hold spaces and quotes: it is a path segment, whatever it computes.
+    const body = (match[1] ?? match[2] ?? match[3] ?? '').replaceAll(/\$\{[^}]*\}/g, 'X')
+    if (DOTENV_PATH.test(body)) return true
+  }
+  return false
+}
 
 /**
  * Where a `.env` path literal is allowed, and why.
  * - `vault inputs import`: reads the repo `.env` once, by name, to move it into the store. The deletion retires it.
- * - `recover-sources.ts`, `apps/traces/src/deploy.ts`: the `.env` the DEPLOY writes on a remote host (a path under the app
- *   root, read or written over SSH), not a file in this checkout.
+ * - `recover-sources.ts` and the deploy scripts (`apps/{traces,umami,gateway}/src/deploy.ts`, `apps/vault/src/stack.ts`): the
+ *   `.env` a DEPLOY writes on a remote host (`/opt/<app>/.env`, read or written over SSH), not a file in this checkout.
  */
 const ALLOWED_READERS = new Set([
   'packages/cli/src/commands/vault/inputs.ts',
   'packages/cli/src/commands/vault/recover-sources.ts',
   'apps/traces/src/deploy.ts',
+  'apps/umami/src/deploy.ts',
+  'apps/gateway/src/deploy.ts',
+  'apps/vault/src/stack.ts',
 ])
 
 /** Test support that writes a `.env` on purpose, to prove nothing reads it. */
@@ -147,10 +170,62 @@ describe('no source reads a repo .env', () => {
         const rel = relative(REPO_ROOT, file)
         if (ALLOWED_READERS.has(rel) || isFixture(rel)) continue
         // A shell script's own `.env` (the umami retention runner, the keeweb deploy) is host-side, not this repo's.
-        if (DOTENV_READ.test(code(file))) offenders.push(rel)
+        if (readsDotenv(code(file))) offenders.push(rel)
       }
     }
     expect(offenders, 'a source file reads or loads a .env').toEqual([])
+  })
+
+  it('flags every way of naming a .env path, and not a sentence about one (negative controls)', () => {
+    const flagged = [
+      "readFileSync('.env')",
+      'readFileSync("./.env")',
+      "readFileSync('../.env')",
+      "readFileSync('../../.env.bak')",
+      'readFileSync(`@{root}/.env`)',
+      'readFileSync(`.env`)',
+      "readFileSync(join(root, '.env.local'))",
+      "Bun.file('/abs/checkout/.env')",
+      "existsSync(`@{join(dir, 'sub')}/.env.bak`)",
+      "import {config} from 'dotenv'",
+      "process.loadEnvFile('x')",
+      "spawn(['bun', '--env-file', '.env'])",
+      "run('bun --env-file=.env x')",
+    ]
+    for (const text of flagged.map(entry => entry.replaceAll('@{', '${'))) expect(readsDotenv(text), text).toBe(true)
+    const clean = [
+      'const help = "Put it in `.env`, then run again."',
+      "const note = 'reads the .env at the repo root'",
+      'const text = `the .env is retired`',
+      "readFileSync('.environment')",
+      "readFileSync('.envrc')",
+      "spawn(['bun', '--env-file=/dev/null', 'x'])",
+      "spawn(['bun', '--env-file', '/dev/null'])",
+      "const path = 'deploy/.environment/x'",
+    ]
+    for (const text of clean) expect(readsDotenv(text), text).toBe(false)
+  })
+
+  it('the scanner reads real files: a temp source file that opens ./.env or a template path is an offender', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'env-scan-'))
+    try {
+      const offenders: Record<string, string> = {
+        'a.ts': "import {readFileSync} from 'node:fs'\nreadFileSync('./.env', 'utf8')\n",
+        'b.ts': "import {readFileSync} from 'node:fs'\nreadFileSync(`@{process.cwd()}/../.env`, 'utf8')\n".replaceAll(
+          '@{',
+          '${',
+        ),
+        'c.ts': "Bun.file(join(import.meta.dir, '..', '.env.bak'))\n",
+      }
+      for (const [name, text] of Object.entries(offenders)) {
+        writeFileSync(join(dir, name), text)
+        expect(readsDotenv(code(join(dir, name))), name).toBe(true)
+      }
+      writeFileSync(join(dir, 'ok.ts'), "// reads .env\nconst help = 'see the `.env` file'\n")
+      expect(readsDotenv(code(join(dir, 'ok.ts')))).toBe(false)
+    } finally {
+      rmSync(dir, {recursive: true, force: true})
+    }
   })
 
   it('the one allowed reader reads it only through the `readEnvFile` seam, once, at the repo root', () => {

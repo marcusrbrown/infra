@@ -13,7 +13,7 @@ import {resolveVpnLogsHost, streamVpnLogs} from './logs'
 
 type SpawnFn = (
   cmd: string[],
-  opts: {env: Record<string, string>; stdout: 'inherit'; stderr: 'inherit'},
+  opts: {env: Record<string, string>; stdout: 'inherit'; stderr: 'pipe'},
 ) => {
   exited: Promise<number>
 }
@@ -554,5 +554,66 @@ describe('resolveVpnLogsHost', () => {
     const t = stored({VPN_TEST_HOST: '203.0.113.50'})
     expect(await resolveVpnLogsHost('VPN_TEST_HOST', {...t.deps, flags: certHostsOn('vpn')})).toBe('203.0.113.50')
     expect(t.kv.reads).toEqual([])
+  })
+})
+
+// ─── stderr never carries the address ─────────────────────────────────────────
+
+describe('streamVpnLogs — ssh stderr is redacted', () => {
+  const ADDRESS = '203.0.113.7'
+  const stream = (text: string): ReadableStream<Uint8Array> =>
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(text))
+        controller.close()
+      },
+    })
+
+  it('captures stderr, keeps stdout inherited, and writes the diagnostic with the address replaced', async () => {
+    delete process.env.CI
+    const seen: {stdout?: unknown; stderr?: unknown} = {}
+    const spawn = ((_cmd: string[], opts: {stdout: unknown; stderr: unknown}) => {
+      seen.stdout = opts.stdout
+      seen.stderr = opts.stderr
+      return {
+        exited: Promise.resolve(255),
+        stderr: stream(
+          `ssh: connect to host ${ADDRESS} port 22: Connection refused\nWarning: Permanently added '${ADDRESS}' (ED25519)\n`,
+        ),
+      }
+    }) as unknown as SpawnFn
+    const errors: string[] = []
+
+    const result = await streamVpnLogs({host: ADDRESS, tail: 100, allowCi: false}, spawn, undefined, msg =>
+      errors.push(msg),
+    )
+
+    expect(result).toEqual({refused: false, exitCode: 255})
+    expect(seen.stdout).toBe('inherit')
+    expect(seen.stderr).toBe('pipe')
+    const written = errors.join('\n')
+    expect(written).not.toContain(ADDRESS)
+    expect(written).toContain('Connection refused')
+    expect(written).toContain('<host>')
+  })
+
+  it('redacts an address that a chunk boundary splits', async () => {
+    delete process.env.CI
+    const spawn = ((_cmd: string[], _opts: unknown) => ({
+      exited: Promise.resolve(255),
+      stderr: new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('ssh: connect to host 203.0.1'))
+          controller.enqueue(new TextEncoder().encode('13.7 port 22: Connection refused\n'))
+          controller.close()
+        },
+      }),
+    })) as unknown as SpawnFn
+    const errors: string[] = []
+
+    await streamVpnLogs({host: ADDRESS, tail: 100, allowCi: false}, spawn, undefined, msg => errors.push(msg))
+
+    expect(errors.join('\n')).not.toContain(ADDRESS)
+    expect(errors.join('\n')).not.toContain('203.0.1')
   })
 })

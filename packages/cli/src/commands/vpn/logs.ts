@@ -4,6 +4,7 @@ import {z} from 'zod'
 
 import {CERT_HOSTS, certHostEnabled, type CertHostFlags} from '../../lib/cert-hosts'
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
+import {redactHost} from '../../lib/redact'
 import {openSshAccess, type SshAccessDeps} from '../../lib/ssh-identity'
 import {dailyInput, type DailyInputDeps} from '../../lib/vault/daily-input'
 import {validateVpnHost} from './host'
@@ -37,11 +38,16 @@ export async function resolveVpnLogsHost(
 
 // ─── Injectable spawn type ────────────────────────────────────────────────────
 
+/**
+ * The journal streams to the terminal as it arrives (`stdout: 'inherit'`). ssh's stderr is captured instead: it can quote
+ * the address (a refused connection, a host key notice), so it is written only after the address is replaced.
+ */
 export type LogsSpawnFn = (
   cmd: string[],
-  opts: {env: Record<string, string>; stdout: 'inherit'; stderr: 'inherit'},
+  opts: {env: Record<string, string>; stdout: 'inherit'; stderr: 'pipe'},
 ) => {
   exited: Promise<number>
+  stderr?: ReadableStream<Uint8Array> | undefined
 }
 
 export interface StreamVpnLogsOpts {
@@ -57,10 +63,12 @@ export interface StreamVpnLogsResult {
 
 function defaultLogsSpawn(
   cmd: string[],
-  opts: {env: Record<string, string>; stdout: 'inherit'; stderr: 'inherit'},
-): {exited: Promise<number>} {
+  opts: {env: Record<string, string>; stdout: 'inherit'; stderr: 'pipe'},
+): ReturnType<LogsSpawnFn> {
   return Bun.spawn(cmd, opts)
 }
+
+const CI_REFUSAL = 'Refusing to stream logs in CI without --allow-ci. Logs may contain sensitive VPN data.'
 
 export async function streamVpnLogs(
   opts: StreamVpnLogsOpts,
@@ -72,7 +80,7 @@ export async function streamVpnLogs(
   const isCI = process.env.CI === 'true'
 
   if (isCI && !opts.allowCi) {
-    const msg = 'Refusing to stream logs in CI without --allow-ci. Logs may contain sensitive VPN data.'
+    const msg = CI_REFUSAL
     if (printOut) {
       printOut(msg)
     } else {
@@ -121,11 +129,33 @@ export async function streamVpnLogs(
   ]
 
   let exitCode: number
+  let diagnostic = ''
   try {
-    const child = spawn(sshCmd, {env: ssh.env, stdout: 'inherit', stderr: 'inherit'})
-    exitCode = await child.exited
+    const child = spawn(sshCmd, {env: ssh.env, stdout: 'inherit', stderr: 'pipe'})
+    // Read to the end before writing: an address split across two chunks must still be replaced whole.
+    const [, code] = await Promise.all([
+      child.stderr === undefined
+        ? undefined
+        : new Response(child.stderr).text().then(
+            text => {
+              diagnostic = text
+            },
+            () => undefined,
+          ),
+      child.exited,
+    ])
+    exitCode = code
   } finally {
     ssh.cleanup()
+  }
+
+  const safe = redactHost(diagnostic, opts.host)
+  if (safe !== '') {
+    if (printErr) {
+      printErr(safe)
+    } else {
+      console.error(safe)
+    }
   }
 
   return {refused: false, exitCode}

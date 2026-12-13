@@ -64,7 +64,7 @@ async function configured(): Promise<Harness> {
 describe('loadConfiguration', () => {
   it('reads the policies, roles and host names from apps/vault/config', () => {
     const loaded = config()
-    expect(Object.keys(loaded.policies).toSorted()).toEqual(['operator', 'snapshot', 'status'])
+    expect(Object.keys(loaded.policies).toSorted()).toEqual(['mcp-discord', 'operator', 'snapshot', 'status'])
     expect(loaded.policies.status).toContain('ssh/sign/status')
     expect(loaded.oidcRole.user_claim).toBe('/federated_claims/user_id')
     expect(loaded.hosts.VAULT_HOST).toBe('vault.fro.bot')
@@ -184,7 +184,7 @@ describe('applyConfiguration: the first run, with the init root token', () => {
     expect(h.fake.authMounts.get('oidc/')?.type).toBe('oidc')
     expect(h.fake.mounts.get('ssh/')?.type).toBe('ssh')
     expect(h.fake.mounts.get('kv/')).toMatchObject({type: 'kv', options: {version: '2'}})
-    expect([...h.fake.policies.keys()].toSorted()).toEqual(['operator', 'snapshot', 'status'])
+    expect([...h.fake.policies.keys()].toSorted()).toEqual(['mcp-discord', 'operator', 'snapshot', 'status'])
     expect(h.fake.oidcConfig).toMatchObject({
       oidc_discovery_url: 'https://vault.example.test/dex',
       oidc_client_id: 'openbao',
@@ -194,7 +194,7 @@ describe('applyConfiguration: the first run, with the init root token', () => {
     expect(h.fake.oidcRole).toMatchObject({user_claim: '/federated_claims/user_id', user_claim_json_pointer: true})
     expect(h.fake.caPublicKey).toStartWith('ssh-ed25519 ')
     expect([...h.fake.sshRoles.keys()].toSorted()).toEqual(['operator', 'status'])
-    expect([...h.fake.tokenRoles.keys()].toSorted()).toEqual(['snapshot', 'status'])
+    expect([...h.fake.tokenRoles.keys()].toSorted()).toEqual(['mcp-discord', 'snapshot', 'status'])
     expect(h.fake.hosts).toMatchObject({VAULT_HOST: 'vault.fro.bot'})
     expect(result.enrolled).toBe(true)
     // Revoking it is a separate step (`--revoke-root`), taken once a login with the TOTP code works.
@@ -1234,6 +1234,7 @@ describe('applyConfiguration: every writable field of a role is compared', () =>
       ['ssh status', declared.sshRoles.status],
       ['token status', declared.tokenRoles.status],
       ['token snapshot', declared.tokenRoles.snapshot],
+      ['token mcp-discord', declared.tokenRoles['mcp-discord']],
       ['oidc role', declared.oidcRole],
     ] as const) {
       expect(Object.keys(role).length, label).toBeGreaterThan(8)

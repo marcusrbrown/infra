@@ -328,3 +328,60 @@ describe('checkManifestAgainstPolicies', () => {
     expect(problems.join('\n')).toContain('app/stray')
   })
 })
+
+describe('checkManifestAgainstPolicies: a service reader', () => {
+  const withService = () =>
+    parse(raw => {
+      Object.assign(raw.records, {'svc/cred': {readers: ['operator', 'service:svc']}})
+      Object.assign(raw.inputs, {
+        SVC_TOKEN: {record: 'svc/cred', requirement: 'required', recovery: 're-entry', uses: ['daily:svc']},
+      })
+    })
+  const operator = `${OPERATOR}\npath "kv/data/svc/cred" {\n  capabilities = ["create", "read", "update"]\n}\n`
+  const SERVICE = 'path "kv/data/svc/cred" {\n  capabilities = ["read"]\n}\n'
+
+  it('is quiet when the service policy reads exactly that record', () => {
+    expect(checkManifestAgainstPolicies(withService(), {operator, status: STATUS, services: {svc: SERVICE}})).toEqual(
+      [],
+    )
+  })
+
+  it('names a service reader that has no policy at all', () => {
+    const problems = checkManifestAgainstPolicies(withService(), {operator, status: STATUS})
+    expect(problems.join('\n')).toContain('service svc')
+    expect(problems.join('\n')).toContain('svc/cred')
+  })
+
+  it('needs read and nothing more on the record', () => {
+    const problems = checkManifestAgainstPolicies(withService(), {
+      operator,
+      status: STATUS,
+      services: {svc: SERVICE.replace('["read"]', '["read", "update"]')},
+    })
+    expect(problems.join('\n')).toContain('svc/cred')
+  })
+
+  it('refuses a service policy that reads any other kv path, or reaches outside kv', () => {
+    const stray = checkManifestAgainstPolicies(withService(), {
+      operator,
+      status: STATUS,
+      services: {svc: `${SERVICE}\npath "kv/data/app/deploy" {\n  capabilities = ["read"]\n}\n`},
+    })
+    expect(stray.join('\n')).toContain('app/deploy')
+    const outside = checkManifestAgainstPolicies(withService(), {
+      operator,
+      status: STATUS,
+      services: {svc: `${SERVICE}\npath "ssh/sign/operator" {\n  capabilities = ["update"]\n}\n`},
+    })
+    expect(outside.join('\n')).toContain('ssh/sign/operator')
+  })
+
+  it('refuses a policy for a service no record names', () => {
+    const problems = checkManifestAgainstPolicies(parseInputManifest(base()), {
+      operator: OPERATOR,
+      status: STATUS,
+      services: {ghost: SERVICE},
+    })
+    expect(problems.join('\n')).toContain('ghost')
+  })
+})

@@ -70,7 +70,7 @@ describe('the apply, replayed against a recorded OpenBao 2.7.3', () => {
     const {recorded, result, shown, consumed} = await run('first-root-run')
     expect(consumed).toBe(recorded.exchanges.length)
     expect(result.writes).toEqual(recorded.writes)
-    expect(result.writes).toHaveLength(18)
+    expect(result.writes).toHaveLength(20)
     expect(result.enrolled).toBe(true)
     expect(shown).toEqual([RECORDED_SEED])
     // A root run does not revoke: no revoke-self in the recording, and none in the replay.
@@ -158,6 +158,12 @@ describe('the role files declare every field a real OpenBao reads back', () => {
       label: 'token snapshot',
       path: 'auth/token/roles/snapshot',
       declared: () => config.tokenRoles.snapshot,
+      ignored: ROLE_IGNORED_FIELDS.token,
+    },
+    {
+      label: 'token mcp-discord',
+      path: 'auth/token/roles/mcp-discord',
+      declared: () => config.tokenRoles['mcp-discord'],
       ignored: ROLE_IGNORED_FIELDS.token,
     },
     {label: 'oidc role', path: 'auth/oidc/role/operator', declared: () => config.oidcRole, ignored: []},

@@ -127,7 +127,7 @@ export interface Configuration {
   oidcRole: Rec
   mfaMethod: Rec
   sshRoles: {operator: Rec; status: Rec}
-  tokenRoles: {status: Rec; snapshot: Rec}
+  tokenRoles: {status: Rec; snapshot: Rec; 'mcp-discord': Rec}
   /** Host names, by the variable that names them today. Never an address, never `VPN_HOST`. */
   hosts: Record<string, string>
   /** The numeric GitHub user ID the OIDC role binds, which is also the operator entity alias. */
@@ -141,7 +141,8 @@ const CONNECTOR_POINTER = '/federated_claims/connector_id'
 
 const DEFAULT_CONFIG_DIR = join(import.meta.dir, '..', 'config')
 
-const POLICY_NAMES = ['operator', 'status', 'snapshot'] as const
+const POLICY_NAMES = ['operator', 'status', 'snapshot', 'mcp-discord'] as const
+const TOKEN_ROLE_NAMES = ['status', 'snapshot', 'mcp-discord'] as const
 
 function readJson(dir: string, name: string): Rec {
   const parsed: unknown = JSON.parse(readFileSync(join(dir, name), 'utf8'))
@@ -168,6 +169,7 @@ export function loadConfiguration(configDir: string = DEFAULT_CONFIG_DIR): Confi
     tokenRoles: {
       status: readJson(configDir, 'roles/token-status.json'),
       snapshot: readJson(configDir, 'roles/token-snapshot.json'),
+      'mcp-discord': readJson(configDir, 'roles/token-mcp-discord.json'),
     },
     hosts,
     githubUserId: String(bound[USER_ID_POINTER] ?? ''),
@@ -240,6 +242,7 @@ export function validateConfiguration(config: Configuration): void {
   const problems = checkManifestAgainstPolicies(config.inputs, {
     operator: config.policies.operator ?? '',
     status: config.policies.status ?? '',
+    services: {'mcp-discord': config.policies['mcp-discord'] ?? ''},
   })
   if (problems.length > 0) {
     throw new Error(
@@ -688,9 +691,9 @@ export async function applyConfiguration(
     }
   }
 
-  // Token roles for status and snapshot tokens.
+  // Token roles for status, snapshot and Discord launcher tokens.
   step('token roles')
-  for (const name of ['status', 'snapshot'] as const) {
+  for (const name of TOKEN_ROLE_NAMES) {
     const desired = config.tokenRoles[name]
     if (!reconcile(`token role ${name}`, desired, await read(`auth/token/roles/${name}`), ROLE_IGNORED_FIELDS.token)) {
       await write(`token role ${name}`, 'POST', `auth/token/roles/${name}`, desired)

@@ -115,6 +115,28 @@ describe('policies/snapshot.hcl', () => {
   })
 })
 
+describe('policies/mcp-discord.hcl', () => {
+  it('reads the one Discord record and nothing else: no other record, no certificate, no token', async () => {
+    const paths = policyPaths(await read('policies/mcp-discord.hcl'))
+    expect(paths).toEqual([{path: 'kv/data/mcp/discord', capabilities: ['read'], denied: {}}])
+  })
+
+  it('names the same record as the manifest’s service reader, and the manifest holds a dedicated credential there', async () => {
+    const manifest = parseInputManifest(await readJson('inputs.json'))
+    expect(manifest.records['mcp/discord']?.readers).toEqual(['operator', 'service:mcp-discord'])
+    expect(inputsInRecord(manifest, 'mcp/discord').map(input => input.name)).toEqual([
+      'MCP_DISCORD_GUILD_ID',
+      'MCP_DISCORD_TOKEN',
+    ])
+    // Not the gateway bot's credential: those names live in gateway/deploy, and nothing here shares a name with them.
+    for (const input of inputsInRecord(manifest, 'mcp/discord')) {
+      expect(input.name).not.toBe('DISCORD_TOKEN')
+      expect(input.record).not.toBe('gateway/deploy')
+      expect(input.uses).toEqual(['daily:mcp-discord'])
+    }
+  })
+})
+
 describe('policies/operator.hcl', () => {
   it('signs only operator certificates', async () => {
     const paths = policyPaths(await read('policies/operator.hcl'))
@@ -166,10 +188,23 @@ describe('policies/operator.hcl', () => {
     }
   })
 
-  it('manages status and snapshot tokens through their roles only', async () => {
+  it('manages status, snapshot and Discord launcher tokens through their roles only', async () => {
     const paths = policyPaths(await read('policies/operator.hcl'))
     expect(find(paths, 'auth/token/create/status')?.capabilities).toEqual(['update'])
     expect(find(paths, 'auth/token/create/snapshot')?.capabilities).toEqual(['update'])
+    expect(find(paths, 'auth/token/create/mcp-discord')?.capabilities).toEqual(['update'])
+    for (const name of ['status', 'snapshot', 'mcp-discord']) {
+      expect(find(paths, `auth/token/roles/${name}`)?.capabilities.toSorted(), name).toEqual([
+        'create',
+        'read',
+        'update',
+      ])
+      expect(find(paths, `sys/policies/acl/${name}`)?.capabilities.toSorted(), name).toEqual([
+        'create',
+        'read',
+        'update',
+      ])
+    }
     expect(find(paths, 'auth/token/create')).toBeUndefined()
     expect(find(paths, 'auth/token/create/*')).toBeUndefined()
   })
@@ -305,11 +340,12 @@ describe('roles/ssh-status.json', () => {
   })
 })
 
-describe('roles/token-status.json and roles/token-snapshot.json', () => {
+describe('roles/token-status.json, roles/token-snapshot.json and roles/token-mcp-discord.json', () => {
   it('issue orphan, non-renewable tokens with no default policy, so revoking an operator token leaves them alone', async () => {
     for (const [file, policy] of [
       ['roles/token-status.json', 'status'],
       ['roles/token-snapshot.json', 'snapshot'],
+      ['roles/token-mcp-discord.json', 'mcp-discord'],
     ] as const) {
       const role = await readJson(file)
       expect(role.allowed_policies, file).toEqual([policy])
@@ -323,6 +359,8 @@ describe('roles/token-status.json and roles/token-snapshot.json', () => {
   it('sets the explicit max TTL as a ceiling: 90 days for status, below max_lease_ttl for both (finding 9)', async () => {
     expect((await readJson('roles/token-status.json')).token_explicit_max_ttl).toBe('2160h')
     expect((await readJson('roles/token-snapshot.json')).token_explicit_max_ttl).toBe('8760h')
+    // The Discord launcher's token expires like a status token, and is replaced the same way.
+    expect((await readJson('roles/token-mcp-discord.json')).token_explicit_max_ttl).toBe('2160h')
   })
 })
 
@@ -351,8 +389,17 @@ describe('inputs.json', () => {
     const problems = checkManifestAgainstPolicies(await manifest(), {
       operator: await read('policies/operator.hcl'),
       status: await read('policies/status.hcl'),
+      services: {'mcp-discord': await read('policies/mcp-discord.hcl')},
     })
     expect(problems).toEqual([])
+  })
+
+  it('names the Discord service policy as missing when configure is not given it', async () => {
+    const problems = checkManifestAgainstPolicies(await manifest(), {
+      operator: await read('policies/operator.hcl'),
+      status: await read('policies/status.hcl'),
+    })
+    expect(problems).toEqual([expect.stringContaining('service mcp-discord')])
   })
 
   it('covers every record with a policy: dropping a grant is named as a problem', async () => {
@@ -360,6 +407,7 @@ describe('inputs.json', () => {
     const problems = checkManifestAgainstPolicies(await manifest(), {
       operator,
       status: await read('policies/status.hcl'),
+      services: {'mcp-discord': await read('policies/mcp-discord.hcl')},
     })
     expect(problems).toEqual([expect.stringContaining('gateway/deploy')])
   })

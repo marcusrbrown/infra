@@ -404,6 +404,24 @@ if (reason === undefined) {
       expect((await status('GET', 'auth/token/lookup-self')).status).toBe(403)
     })
 
+    it('lets a Discord launcher token read mcp/discord and no other record, sign nothing and issue no token', async () => {
+      await parent('POST', 'kv/data/mcp/discord', {
+        data: {MCP_DISCORD_TOKEN: 'not-a-secret', MCP_DISCORD_GUILD_ID: '1'},
+      })
+      await parent('POST', 'kv/data/gateway/deploy', {data: {DISCORD_TOKEN: 'not-the-gateway-bot'}})
+      const discord = withToken(await issue('auth/token/create/mcp-discord', {ttl: '1h', explicit_max_ttl: '1h'}))
+      expect((await discord('GET', 'kv/data/mcp/discord')).status).toBe(200)
+      // Not the gateway bot's token, not the hosts, not a write to its own record.
+      expect((await discord('GET', 'kv/data/gateway/deploy')).status).toBe(403)
+      expect((await discord('GET', 'kv/data/config/hosts')).status).toBe(403)
+      expect((await discord('POST', 'kv/data/mcp/discord', {data: {MCP_DISCORD_TOKEN: 'x'}})).status).toBe(403)
+      expect((await discord('POST', 'ssh/sign/operator', {public_key: await publicKey()})).status).toBe(403)
+      expect((await discord('POST', 'ssh/sign/status', {public_key: await publicKey()})).status).toBe(403)
+      expect((await discord('POST', 'auth/token/create/status', {})).status).toBe(403)
+      expect((await discord('POST', 'auth/token/create/mcp-discord', {})).status).toBe(403)
+      expect((await discord('GET', 'auth/token/lookup-self')).status).toBe(403)
+    })
+
     it('lets a snapshot token read the Raft snapshot and nothing else', async () => {
       const snapshot = withToken(await issue('auth/token/create/snapshot', {ttl: '1h', explicit_max_ttl: '1h'}))
       expect((await snapshot('GET', 'sys/storage/raft/snapshot')).status).toBe(200)

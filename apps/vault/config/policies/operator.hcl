@@ -93,6 +93,12 @@ path "kv/data/gateway/provision" {
   capabilities = ["create", "read", "update"]
 }
 
+# The dedicated Discord MCP credential, read by the launcher's own service token (policy `mcp-discord`). Not the gateway
+# bot's token.
+path "kv/data/mcp/discord" {
+  capabilities = ["create", "read", "update"]
+}
+
 path "kv/data/shared/cliproxy-management" {
   capabilities = ["create", "read", "update"]
 }
@@ -160,9 +166,13 @@ path "sys/audit" {
   capabilities = ["read", "sudo"]
 }
 
-# ─── Status and snapshot tokens: issued through their roles only ───
+# ─── Status, snapshot and Discord launcher tokens: issued through their roles only ───
 
 path "auth/token/create/status" {
+  capabilities = ["update"]
+}
+
+path "auth/token/create/mcp-discord" {
   capabilities = ["update"]
 }
 
@@ -211,6 +221,10 @@ path "sys/policies/acl/status" {
 }
 
 path "sys/policies/acl/snapshot" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "sys/policies/acl/mcp-discord" {
   capabilities = ["create", "read", "update"]
 }
 
@@ -268,5 +282,9 @@ path "auth/token/roles/status" {
 }
 
 path "auth/token/roles/snapshot" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "auth/token/roles/mcp-discord" {
   capabilities = ["create", "read", "update"]
 }

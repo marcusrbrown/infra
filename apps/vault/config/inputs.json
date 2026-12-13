@@ -32,6 +32,9 @@
     "gateway/provision": {
       "readers": ["operator"]
     },
+    "mcp/discord": {
+      "readers": ["operator", "service:mcp-discord"]
+    },
     "shared/cliproxy-management": {
       "readers": ["operator", "ci:broker", "ci:cliproxy"]
     },
@@ -502,6 +505,18 @@
       "requirement": "required",
       "recovery": "host-file",
       "uses": ["deploy:gateway"]
+    },
+    "MCP_DISCORD_GUILD_ID": {
+      "record": "mcp/discord",
+      "requirement": "required",
+      "recovery": "re-entry",
+      "uses": ["daily:mcp-discord"]
+    },
+    "MCP_DISCORD_TOKEN": {
+      "record": "mcp/discord",
+      "requirement": "required",
+      "recovery": "re-entry",
+      "uses": ["daily:mcp-discord"]
     },
     "OBJECT_STORE_HOSTS": {
       "record": "gateway/deploy",

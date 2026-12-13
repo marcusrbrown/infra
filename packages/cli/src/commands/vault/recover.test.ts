@@ -60,7 +60,7 @@ interface Options {
   /** Per-host certificate flags; default all on. */
   flags?: Partial<CertHostFlags>
   /** A write to this record fails: `lost` (the answer never comes), `status` (the store answers 500). */
-  failPut?: {record: string; mode: 'lost' | 'status'}
+  failPut?: {record: string; mode: 'lost' | 'status' | 'commit-then-502' | 'rejected'}
   /** What the fake remote returns instead of the host's answer, per host. */
   remoteOverride?: Partial<Record<string, {exitCode: number; stdout: string; overflow?: boolean}>>
 }
@@ -92,7 +92,15 @@ function harness(options: Options = {}) {
     }
     if (options.failPut !== undefined && init?.method === 'PUT' && path === `/v1/kv/data/${options.failPut.record}`) {
       if (options.failPut.mode === 'lost') throw new Error('connection reset')
-      return new Response(JSON.stringify({errors: ['internal error']}), {status: 500})
+      if (options.failPut.mode === 'commit-then-502') {
+        // The write lands, and a proxy in front of the store answers 502.
+        await kv.fetch(url, init)
+        return new Response(JSON.stringify({errors: ['bad gateway']}), {status: 502})
+      }
+      // `rejected`: a 4xx that is not a check-and-set mismatch. `status`: a 500 that did not commit.
+      return options.failPut.mode === 'rejected'
+        ? new Response(JSON.stringify({errors: ['no']}), {status: 400})
+        : new Response(JSON.stringify({errors: ['internal error']}), {status: 500})
     }
     return kv.fetch(url, init)
   }
@@ -323,7 +331,7 @@ describe('inputs recover: create-only writes', () => {
   describe('a failure part-way through the writes', () => {
     // Records are written in order: dashboard/deploy, gateway/deploy, shared/gateway-vpc, traces/deploy.
     it('keeps the records already written, reports the failing record as not written, and does not try the later ones', async () => {
-      const h = harness({failPut: {record: 'shared/gateway-vpc', mode: 'status'}})
+      const h = harness({failPut: {record: 'shared/gateway-vpc', mode: 'rejected'}})
       const result = await runInputsRecover({}, h.deps)
       expect(result.ok).toBe(false)
       const output = text(result)
@@ -378,6 +386,25 @@ describe('inputs recover: create-only writes', () => {
       expect(result.ok).toBe(false)
       const output = text(result)
       expect(sharedPuts).toBe(1)
+      expect(output).toMatch(/GATEWAY_VPC_IP\s.*outcome unknown/)
+      expect(output).not.toMatch(/GATEWAY_VPC_IP\s.*not written/)
+      expect(output).toMatch(/TRACES_SALT\s.*not attempted/)
+    })
+
+    it('a write that commits and then answers 502 is confirmed by the read-back: created, and the run goes on', async () => {
+      const h = harness({failPut: {record: 'shared/gateway-vpc', mode: 'commit-then-502'}})
+      const result = await runInputsRecover({}, h.deps)
+      expect(result.ok, text(result)).toBe(true)
+      expect(text(result)).toMatch(/GATEWAY_VPC_IP\s.*created/)
+      expect(h.kv.writes.filter(write => write.path === 'shared/gateway-vpc')).toHaveLength(1)
+      expect(h.kv.get('traces/deploy')?.data.TRACES_SALT).toBe(h.traces.inputs.TRACES_SALT)
+    })
+
+    it('a 500 that did not commit is `outcome unknown`, never `not written`, and the later records are not attempted', async () => {
+      const h = harness({failPut: {record: 'shared/gateway-vpc', mode: 'status'}})
+      const result = await runInputsRecover({}, h.deps)
+      expect(result.ok).toBe(false)
+      const output = text(result)
       expect(output).toMatch(/GATEWAY_VPC_IP\s.*outcome unknown/)
       expect(output).not.toMatch(/GATEWAY_VPC_IP\s.*not written/)
       expect(output).toMatch(/TRACES_SALT\s.*not attempted/)

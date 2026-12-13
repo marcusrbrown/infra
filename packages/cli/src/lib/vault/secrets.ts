@@ -119,6 +119,10 @@ async function put(api: RecordApi, path: string, fields: Record<string, unknown>
     return {kind: 'ok', version: typeof version === 'number' ? version : undefined}
   }
   if (reply.status === 403) return {kind: 'denied'}
+  // A 5xx (a proxy's 502, a store that fell over after it applied the write) does not say the write failed: it may have
+  // committed. It is treated as a lost answer, so the caller reads back and either confirms it or says the outcome is
+  // unknown. A 4xx other than 403 and the check-and-set mismatch is a confirmed rejection.
+  if (reply.status >= 500) return {kind: 'lost'}
   // OpenBao 2.7.3 answers a check-and-set mismatch (a `cas: 0` on an existing record, a stale or future version, any
   // non-zero `cas` on a missing record) with HTTP 400 and exactly this error. A malformed `cas` is a different 400
   // (`error parsing check-and-set parameter`), so only the full sentence says the record moved.

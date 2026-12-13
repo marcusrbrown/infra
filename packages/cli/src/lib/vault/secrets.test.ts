@@ -120,9 +120,12 @@ describe('createSecret: create-only (cas 0)', () => {
       reason: 'denied',
     })
     expect(await createSecret(apiFor(unreachableFetch), 'a/b', {X: '1'})).toEqual({ok: false, reason: 'unreachable'})
+    // A 5xx may have committed, so it is as undecided as a lost connection (and not "unexpected", which says it was refused).
     const broken = fakeKv()
     broken.state.failWith = 500
-    expect(await createSecret(apiFor(broken.fetch), 'a/b', {X: '1'})).toEqual({ok: false, reason: 'unexpected'})
+    expect(await createSecret(apiFor(broken.fetch), 'a/b', {X: '1'})).toEqual({ok: false, reason: 'unreachable'})
+    const rejected = fakeStore({'PUT kv/data/a/b': {status: 422, body: {errors: ['unprocessable']}}})
+    expect(await createSecret(apiFor(rejected.fetch), 'a/b', {X: '1'})).toEqual({ok: false, reason: 'unexpected'})
   })
 
   it('treats a 400 that is not a check-and-set mismatch as unexpected, not as an existing record', async () => {
@@ -418,7 +421,7 @@ describe('ensureFields', () => {
       const kv = fakeKv()
       const refusing: Fetch = async (url, init) => (init?.method === 'PUT' ? status(403) : kv.fetch(url, init))
       expect(await ensureFields(apiFor(refusing), 'umami/deploy', {A: '1'})).toEqual({ok: false, reason: 'denied'})
-      const erroring: Fetch = async (url, init) => (init?.method === 'PUT' ? status(500) : kv.fetch(url, init))
+      const erroring: Fetch = async (url, init) => (init?.method === 'PUT' ? status(422) : kv.fetch(url, init))
       expect(await ensureFields(apiFor(erroring), 'umami/deploy', {A: '1'})).toEqual({ok: false, reason: 'unexpected'})
     })
   })
@@ -430,6 +433,101 @@ describe('ensureFields', () => {
     expect(await ensureFields(apiFor(unreachableFetch), 'umami/deploy', {A: '1'})).toEqual({
       ok: false,
       reason: 'unreachable',
+    })
+  })
+})
+
+describe('an ambiguous write: any 5xx may have committed', () => {
+  type KvFetch = ReturnType<typeof fakeKv>['fetch']
+  const reply = (code: number, errors: string[] = ['bad gateway']) =>
+    new Response(JSON.stringify({errors}), {status: code})
+
+  /** Applies the write, then answers `code` (a proxy that commits and then fails). */
+  function commitThen(kv: ReturnType<typeof fakeKv>, code: number): KvFetch {
+    return async (url, init) => {
+      const answer = await kv.fetch(url, init)
+      return init?.method === 'PUT' ? reply(code) : answer
+    }
+  }
+  /** Answers `code` without applying the write. */
+  function failWith(kv: ReturnType<typeof fakeKv>, code: number, errors?: string[]): KvFetch {
+    return async (url, init) => (init?.method === 'PUT' ? reply(code, errors) : kv.fetch(url, init))
+  }
+
+  for (const code of [500, 502, 503, 504]) {
+    it(`ensureFields: a write that commits and then answers ${code} is confirmed by the read-back, not written twice`, async () => {
+      const kv = fakeKv()
+      const result = await ensureFields(apiFor(commitThen(kv, code)), 'umami/deploy', {A: '1'})
+      expect(result).toEqual({ok: true, outcomes: {A: 'created'}})
+      expect(kv.writes).toHaveLength(1)
+    })
+  }
+
+  it('ensureFields: a 502 that did not commit is tried again, and a store that keeps failing is unknown-outcome', async () => {
+    const kv = fakeKv()
+    expect(await ensureFields(apiFor(failWith(kv, 502)), 'umami/deploy', {A: '1'})).toEqual({
+      ok: false,
+      reason: 'unknown-outcome',
+    })
+    expect(kv.get('umami/deploy')).toBeUndefined()
+  })
+
+  it('ensureFields: 403 stays denied, and a 4xx that is not a check-and-set mismatch stays a confirmed rejection', async () => {
+    const kv = fakeKv()
+    expect(await ensureFields(apiFor(failWith(kv, 403)), 'umami/deploy', {A: '1'})).toEqual({
+      ok: false,
+      reason: 'denied',
+    })
+    expect(
+      await ensureFields(apiFor(failWith(kv, 400, ['error parsing check-and-set parameter'])), 'umami/deploy', {
+        A: '1',
+      }),
+    ).toEqual({
+      ok: false,
+      reason: 'unexpected',
+    })
+    expect(await ensureFields(apiFor(failWith(kv, 404, [])), 'umami/deploy', {A: '1'})).toEqual({
+      ok: false,
+      reason: 'unexpected',
+    })
+    expect(kv.writes).toEqual([])
+  })
+
+  it('setSecretField: a write that commits and then answers 502 is confirmed by the read-back, never "not written"', async () => {
+    const kv = fakeKv({records: {'cliproxy/deploy': {A: '1'}}})
+    const result = await setSecretField(apiFor(commitThen(kv, 502)), 'cliproxy/deploy', 'A', '2')
+    expect(result).toEqual({ok: true, created: false, confirmedByReadBack: true})
+    expect(kv.writes).toHaveLength(1)
+  })
+
+  it('setSecretField: a 502 that did not commit is sent once more with the original version, then unknown-outcome', async () => {
+    const kv = fakeKv({records: {'cliproxy/deploy': {A: '1'}}})
+    const result = await setSecretField(apiFor(failWith(kv, 502)), 'cliproxy/deploy', 'A', '2')
+    expect(result).toEqual({ok: false, reason: 'unknown-outcome'})
+    expect(kv.get('cliproxy/deploy')?.data).toEqual({A: '1'})
+  })
+
+  it('setSecretField: a non-CAS 4xx stays a confirmed rejection', async () => {
+    const kv = fakeKv({records: {'cliproxy/deploy': {A: '1'}}})
+    expect(await setSecretField(apiFor(failWith(kv, 400, ['no'])), 'cliproxy/deploy', 'A', '2')).toEqual({
+      ok: false,
+      reason: 'unexpected',
+    })
+  })
+
+  it('unsetSecretFields: a write that commits and then answers 502 is confirmed by the read-back', async () => {
+    const kv = fakeKv({records: {'cliproxy/deploy': {A: '1', KEEP: 'k'}}})
+    const result = await unsetSecretFields(apiFor(commitThen(kv, 502)), 'cliproxy/deploy', ['A'])
+    expect(result).toMatchObject({ok: true, confirmedByReadBack: true})
+    expect(kv.get('cliproxy/deploy')?.data).toEqual({KEEP: 'k'})
+    expect(kv.writes).toHaveLength(1)
+  })
+
+  it('unsetSecretFields: a 502 that did not commit is unknown-outcome, never "not written"', async () => {
+    const kv = fakeKv({records: {'cliproxy/deploy': {A: '1', KEEP: 'k'}}})
+    expect(await unsetSecretFields(apiFor(failWith(kv, 502)), 'cliproxy/deploy', ['A'])).toEqual({
+      ok: false,
+      reason: 'unknown-outcome',
     })
   })
 })

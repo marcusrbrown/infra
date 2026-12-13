@@ -1,3 +1,6 @@
+import {mkdtempSync, rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
 import {describe, expect, it} from 'bun:test'
 
 import {createCapturedCtx, MockProcessExit} from '../../lib/mcp-ctx-fixture'
@@ -10,11 +13,14 @@ import {
   type FakeReply,
   type RecordedCall,
 } from '../../lib/vault/__fixtures__/fakes'
+import {serviceTokenPath, writeStatusToken} from '../../lib/vault/status-token-file'
+import {launchMcp} from '../mcp-launch'
 import {revokeAllAction, runRevokeAll} from './revoke-all'
 
 const STATUS_TOKEN = 'hvs.status-token-for-tests-00000001'
 const SELF_ACCESSOR = 'acc-self'
 const LATE_TOKEN = 'hvs.late-status-token-0000000001'
+const DISCORD_LAUNCHER_TOKEN = 'hvs.discord-launcher-token-0000001'
 
 /**
  * A store that remembers which tokens are alive. Each token has an accessor; revoking an accessor kills its token, and
@@ -32,6 +38,8 @@ function statefulStore(
     sweepReply?: {accessor: string; reply: {status: number; body?: unknown}}
     /** What a direct revoke-self answers, instead of revoking. */
     directRevoke?: 500 | 'unreachable'
+    /** A Discord launcher token is alive too: orphan, so no OIDC prefix revoke reaches it. */
+    discordToken?: boolean
   } = {},
 ) {
   const tokens = new Map<string, {accessor: string; oidc: boolean; alive: boolean}>([
@@ -40,6 +48,9 @@ function statefulStore(
     ['hvs.other-operator-token-0000001', {accessor: 'acc-other', oidc: true, alive: true}],
     ['hvs.snapshot-token-for-tests-001', {accessor: 'acc-snapshot', oidc: false, alive: true}],
   ])
+  if (options.discordToken === true) {
+    tokens.set(DISCORD_LAUNCHER_TOKEN, {accessor: 'acc-discord', oidc: false, alive: true})
+  }
   const order: string[] = []
   let prefixed = false
   const live = (call: RecordedCall) => (call.token === undefined ? undefined : tokens.get(call.token))
@@ -84,6 +95,18 @@ function statefulStore(
       return {status: 204}
     },
     'GET kv/data/config/hosts': call => (alive(call) ? {status: 200, body: {data: {data: {}}}} : denied),
+    'GET kv/data/mcp/discord': call =>
+      alive(call)
+        ? {
+            status: 200,
+            body: {
+              data: {
+                data: {MCP_DISCORD_TOKEN: 'discord-mcp-credential', MCP_DISCORD_GUILD_ID: '1'},
+                metadata: {version: 1},
+              },
+            },
+          }
+        : denied,
     'GET kv/data/gateway/discord': call => (alive(call) ? {status: 200, body: {data: {data: {}}}} : denied),
   })
   return {store, order, tokens}
@@ -98,6 +121,56 @@ function harness(options: Parameters<typeof statefulStore>[0] = {}) {
     deps: {env: {VAULT_HOST: 'vault.example.test'}, fetch: state.store.fetch, session: session.store},
   }
 }
+
+describe('runRevokeAll: the Discord launcher token', () => {
+  it('ends it with every other token, and the next launch fails with the reissue step', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'revoke-all-discord-'))
+    try {
+      writeStatusToken(
+        serviceTokenPath(home, 'mcp-discord'),
+        {
+          version: 1,
+          consumer: 'mcp-discord',
+          origin: 'https://vault.example.test',
+          accessor: 'acc-discord',
+          token: DISCORD_LAUNCHER_TOKEN,
+          issuedAt: '2026-12-01T00:00:00.000Z',
+          expiresAt: '2027-02-01T00:00:00.000Z',
+        },
+        {replace: false},
+      )
+      const h = harness({discordToken: true})
+      const launches: string[][] = []
+      const launch = () =>
+        launchMcp('discord', {
+          env: {VAULT_HOST: 'vault.example.test'},
+          fetch: h.store.fetch,
+          home,
+          now: () => new Date('2026-12-05T12:00:00Z'),
+          spawn: argv => {
+            launches.push(argv)
+            return {exited: Promise.resolve(0), kill: () => {}}
+          },
+        })
+      // Before: the launcher token reads its record and starts the container.
+      expect((await launch()).ok).toBe(true)
+      expect(launches).toHaveLength(1)
+
+      const result = await runRevokeAll(h.deps)
+      expect(result.ok).toBe(true)
+      expect(h.order).toContain('accessor:acc-discord')
+      expect(h.tokens.get(DISCORD_LAUNCHER_TOKEN)?.alive).toBe(false)
+
+      // After: the next launch is refused, and nothing starts.
+      const after = await launch()
+      expect(after.ok).toBe(false)
+      expect(after.ok ? '' : after.message).toContain('infra auth status-token issue --role mcp-discord --replace')
+      expect(launches).toHaveLength(1)
+    } finally {
+      rmSync(home, {recursive: true, force: true})
+    }
+  })
+})
 
 describe('runRevokeAll', () => {
   it('revokes the other accessors first, then the OIDC prefix, and the caller last', async () => {

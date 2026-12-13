@@ -10,19 +10,14 @@
     },
     "discord": {
       "type": "local",
-      // opencode's {env:VAR} interpolation reads opencode's own process env, which
-      // does NOT carry repo-root .env (Bun only auto-loads .env for the `infra`
-      // bun-run server, not this docker server). Docker's --env-file also rejects
-      // .env because the multi-line VPN_SSH_KEY PEM has whitespace it can't parse.
-      // So source .env in a shell wrapper (shell handles the PEM fine) and forward
-      // ONLY the two Discord vars into the container via -e. No secrets in this file.
-      "command": [
-        "sh",
-        "-c",
-        "set -a; . ./.env; set +a; exec docker run --rm -i -e DISCORD_TOKEN -e DISCORD_GUILD_ID saseq/discord-mcp:1.0.0",
-      ],
-      // Disabled by default — requires Docker + .env-local DISCORD_TOKEN/DISCORD_GUILD_ID.
-      // Flip to true to enable, then restart opencode (config is not hot-reloaded).
+      // The launcher reads the dedicated Discord MCP credential from the store with its own expiring, revocable token
+      // (~/.config/infra/service-token-mcp-discord.json; `infra auth status-token issue --role mcp-discord`), then starts
+      // the container with only DISCORD_TOKEN and DISCORD_GUILD_ID. `--no-env-file` keeps the repo-root .env out of it,
+      // and nothing here sources a .env. Failures go to stderr with the next step; stdout stays the MCP stream. No
+      // secrets in this file. The record holds a Discord credential made for this server, never the gateway bot's token.
+      "command": ["bun", "--no-env-file", "run", "packages/cli/src/cli.ts", "mcp-launch", "discord"],
+      // Disabled by default: needs Docker, the store record (`infra vault inputs set MCP_DISCORD_TOKEN`) and the launcher
+      // token. Flip to true to enable, then restart opencode (config is not hot-reloaded).
       "enabled": false,
       // The saseq/discord-mcp image is a Spring Boot (JVM) server whose cold
       // start — JVM boot + Discord gateway connect — measures ~30s before it
@@ -92,6 +87,8 @@
     "infra_vault_inputs_status": "deny",
     // Run: starts a provision script with the inputs the store holds for it. CLI-only (defense-in-depth backstop).
     "infra_run": "deny",
+    // Mcp-launch: starts a container holding the Discord MCP bot credential. CLI-only, run by OpenCode as the discord server's command.
+    "infra_mcp-launch": "deny",
     "infra_cliproxy_monitor": "deny",
     "infra_cliproxy_reset-quota": "deny",
     // Auth: sign-in, session and token lifecycle — CLI-only (defense-in-depth backstop). An agent never starts a login,

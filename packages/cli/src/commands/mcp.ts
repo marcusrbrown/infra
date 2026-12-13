@@ -61,6 +61,7 @@ import {createMcpAction} from '@goke/mcp'
  * - `vault inputs set`      — secret-bearing: takes one input at a hidden prompt and writes it to the store, version-checked; CLI-only
  * - `vault inputs unset`    — mutating: removes the named inputs' fields from the store, version-checked; CLI-only
  * - `vault inputs status`   — sensitive: reads every manifest record through the operator session to report coverage by name; CLI-only
+ * - `mcp-launch`            — secret-bearing: reads the Discord MCP credential with its own service token and starts the container; run by OpenCode as the discord server's command, never an MCP tool; CLI-only
  * - `run`                    — secret-bearing and mutating: starts an app's provision script with the inputs the store holds for it (the vault's from the offline kit); CLI-only
  * - `login`                  — secret-bearing: Touch ID, GitHub sign-in and the phone TOTP code, then stores the operator session; an agent must never start it; CLI-only
  * - `logout`                 — mutating: revokes the operator session token and clears the Keychain item; CLI-only

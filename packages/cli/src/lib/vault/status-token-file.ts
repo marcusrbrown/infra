@@ -55,6 +55,14 @@ export function statusTokenPath(home: string, consumer: string): string {
   return join(home, '.config', 'infra', `status-token-${consumer}.json`)
 }
 
+/**
+ * A service token's file: the same record, written by the same flow, for a token that reads one declared record for one
+ * job (the Discord MCP launcher's). It is a different file from a status token, so a status command can never pick it up.
+ */
+export function serviceTokenPath(home: string, service: string): string {
+  return join(home, '.config', 'infra', `service-token-${service}.json`)
+}
+
 export type ReadStatusToken =
   | {ok: true; record: StatusTokenRecord}
   | {ok: false; reason: 'missing' | 'unreadable' | 'invalid' | 'insecure-mode' | 'no-origin' | 'expired'}

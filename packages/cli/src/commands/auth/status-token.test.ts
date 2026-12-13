@@ -723,6 +723,7 @@ describe('status-token list', () => {
     expect(parsed.tokens).toEqual([
       {
         accessor: 'acc-1',
+        role: 'status',
         consumer: 'mcp',
         issuedAt: new Date(created * 1000).toISOString(),
         expiresAt: new Date(NOW.getTime() + 88 * DAY).toISOString(),

@@ -10,6 +10,7 @@ import {registerDashboardCommands} from './commands/dashboard'
 import {registerGatewayCommands} from './commands/gateway'
 import {registerKeewebCommands} from './commands/keeweb'
 import {registerMcp} from './commands/mcp'
+import {registerMcpLaunch} from './commands/mcp-launch'
 import {registerRun} from './commands/run'
 import {registerStatus} from './commands/status'
 import {registerTracesCommands} from './commands/traces'
@@ -40,6 +41,7 @@ registerVaultCommands(cli)
 registerRun(cli)
 registerStatus(cli)
 registerMcp(cli)
+registerMcpLaunch(cli)
 
 cli.help()
 cli.version(pkg.version)

@@ -10,7 +10,8 @@ import {describeReply, openSession} from '../../lib/vault/client'
  * `infra auth revoke-all`: end every token the store has issued, with the operator's own last.
  *
  * 1. Look up the caller's accessor, so the sweep can skip it.
- * 2. Revoke every other accessor the caller can list: each status token, the host snapshot token and any other token.
+ * 2. Revoke every other accessor the caller can list: each status token, the Discord launcher token, the host snapshot
+ *    token and any other token.
  *    One failure stops here, with the session still alive, so the run can be repeated.
  * 3. Revoke the `auth/oidc` prefix. That revokes the caller's own token too, so it is the last step.
  * 4. Confirm the caller's token is dead, and revoke it directly if the prefix did not cover it.
@@ -104,7 +105,7 @@ export async function runRevokeAll(deps: RevokeAllDeps = {}): Promise<RevokeAllR
   const cleared = outcome.state === 'unconfirmed' ? undefined : await store.clear()
   const total = revoked.total + late.total
   const lines = [
-    `Revoked ${revoked.total} other ${revoked.total === 1 ? 'token' : 'tokens'} (every status token and the host snapshot token included), then the ${OIDC_PREFIX.replace('sys/leases/revoke-prefix/', '')} prefix.`,
+    `Revoked ${revoked.total} other ${revoked.total === 1 ? 'token' : 'tokens'} (every status token, the Discord launcher token and the host snapshot token included), then the ${OIDC_PREFIX.replace('sys/leases/revoke-prefix/', '')} prefix.`,
     ...(late.total > 0
       ? [
           `${late.total} more ${late.total === 1 ? 'token' : 'tokens'} appeared during the sweep and ${late.total === 1 ? 'was' : 'were'} revoked (${total} in all).`,
@@ -120,7 +121,7 @@ export async function runRevokeAll(deps: RevokeAllDeps = {}): Promise<RevokeAllR
     lines.push(`${cleared.failure.message} The Keychain item was not cleared.`)
   }
   lines.push(
-    'The host snapshot token is revoked too: reissue it before the next scheduled snapshot (see the vault runbook).',
+    'The host snapshot token is revoked too: reissue it before the next scheduled snapshot (see the vault runbook). The Discord launcher token is revoked too: a running Discord MCP container keeps running, so stop it and revoke the Discord credential itself; the next launch needs `infra auth status-token issue --role mcp-discord`.',
     'A root token is not covered by this: a recovered root token revokes itself.',
   )
   return {ok: cleared?.ok === true, message: lines.join('\n')}
@@ -188,7 +189,7 @@ export function registerRevokeAll(cli: ReturnType<typeof goke>): void {
   cli
     .command(
       'auth revoke-all',
-      'End every token in the store: all other accessors (status tokens, the host snapshot token, any other token), then the auth/oidc prefix, which ends this session last. Takes a Touch ID prompt. Stops with the session intact if any other token cannot be revoked. It covers the tokens that exist while it runs: do not issue a status token (or sign in) while it runs, because a token issued after its last check can survive it. Use after a suspected compromise or a restore.',
+      'End every token in the store: all other accessors (status tokens, the Discord launcher token, the host snapshot token, any other token), then the auth/oidc prefix, which ends this session last. Takes a Touch ID prompt. Stops with the session intact if any other token cannot be revoked. It covers the tokens that exist while it runs: do not issue a status token (or sign in) while it runs, because a token issued after its last check can survive it. Use after a suspected compromise or a restore.',
     )
     .example('infra auth revoke-all')
     .action((_options, ctx) => revokeAllAction({}, ctx))

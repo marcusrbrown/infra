@@ -108,6 +108,8 @@ const SENSITIVE_MCP_COMMANDS: readonly string[] = [
   'vault inputs status',
   // Run: starts a provision script with the store's inputs for it (the vault's from the offline kit) — CLI-only.
   'run',
+  // Mcp-launch: starts the Discord MCP container with the credential read from the store — CLI-only, run by OpenCode.
+  'mcp-launch',
   'cliproxy monitor',
   'cliproxy reset-quota',
   // Auth: secret-bearing / mutating / sensitive — CLI-only. No auth command is in MCP_ALLOWLIST.
@@ -908,6 +910,33 @@ describe('repo conventions', () => {
     // package cache and exits before the MCP handshake, causing connection closed.
     expect(cmd.join(' ')).not.toContain('bunx')
     expect(cmd.join(' ')).not.toContain('@marcusrbrown/infra')
+  })
+
+  it('opencode.jsonc mcp.discord runs the launcher and sources no .env', async () => {
+    const jsoncText = await Bun.file(resolve(REPO_ROOT, 'opencode.jsonc')).text()
+    const stripped = jsoncText
+      .split('\n')
+      .map(line => (/^\s*\/\//.test(line) ? '' : line))
+      .join('\n')
+      .replaceAll(/,(\s*[}\]])/g, '$1')
+    const opencode = JSON.parse(stripped) as {
+      mcp?: {discord?: {type?: unknown; command?: unknown; environment?: unknown}}
+    }
+    const discord = opencode.mcp?.discord
+    expect(discord?.type).toBe('local')
+    // The launcher reads the store with its own token. Nothing sources a shell, a `.env` or an env file, and no value
+    // or secret name is configured here: `environment` would be the other way to hand the container a credential.
+    expect(discord?.command).toEqual([
+      'bun',
+      '--no-env-file',
+      'run',
+      'packages/cli/src/cli.ts',
+      'mcp-launch',
+      'discord',
+    ])
+    expect(discord?.environment).toBeUndefined()
+    const text = JSON.stringify(discord)
+    expect(text).not.toMatch(/\.env|\bsh\b|source|docker|DISCORD_TOKEN|\{env:/)
   })
 
   it('gates every sensitive infra MCP tool in opencode.jsonc', async () => {

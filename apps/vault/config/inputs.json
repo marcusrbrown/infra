@@ -434,7 +434,7 @@
     "GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION": {
       "record": "gateway/deploy",
       "requirement": "optional",
-      "recovery": "github-variable",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY": {
@@ -446,13 +446,13 @@
     "GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY": {
       "record": "gateway/deploy",
       "requirement": "optional",
-      "recovery": "github-variable",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT": {
       "record": "gateway/deploy",
       "requirement": "optional",
-      "recovery": "github-variable",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "GATEWAY_PRESENCE_CHANNEL_ID": {

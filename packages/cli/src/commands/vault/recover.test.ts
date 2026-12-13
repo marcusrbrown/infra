@@ -16,7 +16,7 @@ import {fakeTouchIdHelper} from '../../lib/vault/__fixtures__/fakes'
 import {fakeKv, type FakeKvOptions} from '../../lib/vault/__fixtures__/kv'
 import {loadInputManifest} from '../../lib/vault/input-manifest'
 import {dashboardFixture, fakeGh, fakeRemote, gatewayFixture, tracesFixture} from './__fixtures__/recover-host'
-import {runInputsRecover, vaultInputsRecoverAction} from './recover'
+import {runInputsRecover, spawnCaptured, vaultInputsRecoverAction} from './recover'
 
 const PUBLIC_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl infra-test'
 const CERTIFICATE = 'ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29t'
@@ -57,14 +57,17 @@ interface Options {
   variables?: Record<string, Record<string, string> | 'fail'>
   hosts?: Record<string, string>
   pins?: () => string[]
+  /** Per-host certificate flags; default all on. */
+  flags?: Partial<CertHostFlags>
+  /** A write to this record fails: `lost` (the answer never comes), `status` (the store answers 500). */
+  failPut?: {record: string; mode: 'lost' | 'status'}
+  /** What the fake remote returns instead of the host's answer, per host. */
+  remoteOverride?: Partial<Record<string, {exitCode: number; stdout: string; overflow?: boolean}>>
 }
 
 const DEFAULT_VARIABLES = (gateway: HostFixture, dashboard: HostFixture) => ({
   gateway: {
     GATEWAY_BINDER_ALLOWLIST: gateway.inputs.GATEWAY_BINDER_ALLOWLIST ?? '',
-    GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY: gateway.inputs.GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY ?? '',
-    GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT: gateway.inputs.GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT ?? '',
-    GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION: gateway.inputs.GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION ?? '',
   },
   dashboard: {DASHBOARD_OPERATOR_PUSH_ENABLED: dashboard.inputs.DASHBOARD_OPERATOR_PUSH_ENABLED ?? 'true'},
   repository: {TRACES_INGEST_OPEN: 'true'},
@@ -87,6 +90,10 @@ function harness(options: Options = {}) {
       signed.push(path)
       return new Response(JSON.stringify({data: {signed_key: CERTIFICATE}}), {status: 200})
     }
+    if (options.failPut !== undefined && init?.method === 'PUT' && path === `/v1/kv/data/${options.failPut.record}`) {
+      if (options.failPut.mode === 'lost') throw new Error('connection reset')
+      return new Response(JSON.stringify({errors: ['internal error']}), {status: 500})
+    }
     return kv.fetch(url, init)
   }
   const remote = fakeRemote({
@@ -94,14 +101,25 @@ function harness(options: Options = {}) {
     'dashboard.decoy.test': {files: dashboard.files, ...options.behaviour?.dashboard},
     'traces.decoy.test': {files: traces.files, ...options.behaviour?.traces},
   })
+  const baseRun = remote.run
+  const run: typeof remote.run = async (argv, env) => {
+    const host = (argv.find(arg => /^[a-z]+@/.test(arg)) ?? '').split('@')[1] ?? ''
+    const override = options.remoteOverride?.[host]
+    if (override !== undefined) {
+      remote.log.calls.push(argv)
+      remote.log.hosts.push(host)
+      return override
+    }
+    return baseRun(argv, env)
+  }
   const gh = fakeGh(options.variables ?? DEFAULT_VARIABLES(gateway, dashboard))
   const deps: RecoverDeps = {
     env: {VAULT_HOST: 'vault.example.test', PATH: '/usr/bin:/bin', HOME: '/home/op'},
     fetch,
     session,
     manifest,
-    ssh: {flags: ALL_ON, keygen, root: scratch},
-    runRemote: remote.run,
+    ssh: {flags: {...ALL_ON, ...options.flags}, keygen, root: scratch},
+    runRemote: run,
     runGh: gh.run,
     pins: options.pins ?? (() => ['-o', 'UserKnownHostsFile=/pins/known_hosts']),
   }
@@ -302,12 +320,46 @@ describe('inputs recover: create-only writes', () => {
     expect(text(result)).toContain('traces/deploy')
   })
 
-  it('names the record and writes nothing further when the store fails mid-run, with no value in the message', async () => {
-    const h = harness()
-    h.kv.state.failWith = 500
-    const result = await runInputsRecover({}, h.deps)
-    expect(result.ok).toBe(false)
-    expectNoValue(text(result), h.gateway, h.dashboard, h.traces)
+  describe('a failure part-way through the writes', () => {
+    // Records are written in order: dashboard/deploy, gateway/deploy, shared/gateway-vpc, traces/deploy.
+    it('keeps the records already written, reports the failing record as not written, and does not try the later ones', async () => {
+      const h = harness({failPut: {record: 'shared/gateway-vpc', mode: 'status'}})
+      const result = await runInputsRecover({}, h.deps)
+      expect(result.ok).toBe(false)
+      const output = text(result)
+      expect(h.kv.get('dashboard/deploy')?.data.DASHBOARD_COOKIE_KEY).toBe('decoy-cookie-key-0009')
+      expect(h.kv.get('gateway/deploy')?.data.DISCORD_TOKEN).toBe(h.gateway.inputs.DISCORD_TOKEN)
+      expect(h.kv.get('shared/gateway-vpc')).toBeUndefined()
+      expect(output).toMatch(/GATEWAY_VPC_IP\s.*not written/)
+      expect(output).not.toMatch(/GATEWAY_VPC_IP\s.*outcome unknown/)
+      expect(output).toMatch(/TRACES_SALT\s.*not attempted/)
+      expect(output).toMatch(/DASHBOARD_COOKIE_KEY\s.*created/)
+      expect(h.kv.writes.some(write => write.path === 'traces/deploy')).toBe(false)
+      expect(h.kv.get('traces/deploy')).toBeUndefined()
+      expectNoValue(output, h.gateway, h.dashboard, h.traces)
+    })
+
+    it('labels the fields of a record whose answer was lost `outcome unknown`, and only the later records not attempted', async () => {
+      const h = harness({failPut: {record: 'shared/gateway-vpc', mode: 'lost'}})
+      const result = await runInputsRecover({}, h.deps)
+      expect(result.ok).toBe(false)
+      const output = text(result)
+      expect(output).toMatch(/GATEWAY_VPC_IP\s.*outcome unknown/)
+      expect(output).not.toMatch(/GATEWAY_VPC_IP\s.*not attempted/)
+      expect(output).toMatch(/TRACES_SALT\s.*not attempted/)
+      expect(output).toMatch(/DASHBOARD_COOKIE_KEY\s.*created/)
+      expect(output).toMatch(/summary: .*outcome unknown \d+/)
+      expect(h.kv.writes.some(write => write.path === 'traces/deploy')).toBe(false)
+      expectNoValue(output, h.gateway, h.dashboard, h.traces)
+    })
+
+    it('a store that answers 500 to everything stops the run with no value in the message', async () => {
+      const h = harness()
+      h.kv.state.failWith = 500
+      const result = await runInputsRecover({}, h.deps)
+      expect(result.ok).toBe(false)
+      expectNoValue(text(result), h.gateway, h.dashboard, h.traces)
+    })
   })
 })
 
@@ -435,23 +487,40 @@ describe('inputs recover: what each source gives back', () => {
     expect(h.kv.get('shared/gateway-vpc')?.data.GATEWAY_VPC_IP).toBe('10.116.0.3')
   })
 
-  it('takes the binder allowlist and the VAPID public values from GitHub as entered, and from the host when GitHub cannot be read', async () => {
-    const withGithub = harness()
-    await runInputsRecover({app: 'gateway'}, withGithub.deps)
-    expect(withGithub.kv.get('gateway/deploy')?.data.GATEWAY_BINDER_ALLOWLIST).toBe(
-      '444444444444444444\n555555555555555555',
-    )
+  it('takes the binder allowlist from GitHub as entered', async () => {
+    const h = harness()
+    await runInputsRecover({app: 'gateway'}, h.deps)
+    expect(h.kv.get('gateway/deploy')?.data.GATEWAY_BINDER_ALLOWLIST).toBe('444444444444444444\n555555555555555555')
+  })
 
-    const without = harness({variables: {gateway: 'fail'}})
-    const result = await runInputsRecover({app: 'gateway'}, without.deps)
-    // Normalised by the deploy: one id per line with a trailing newline, a fixed point of the same function.
-    expect(without.kv.get('gateway/deploy')?.data.GATEWAY_BINDER_ALLOWLIST).toBe(
-      '444444444444444444\n555555555555555555\n',
-    )
-    expect(without.kv.get('gateway/deploy')?.data.GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT).toBe(
-      withGithub.gateway.inputs.GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT,
-    )
+  it('reports an allowlist removed in GitHub as unset in GitHub, and never stores the host copy the last deploy left', async () => {
+    const cases: Record<string, Record<string, string>>[] = [
+      {gateway: {}},
+      {gateway: {GATEWAY_BINDER_ALLOWLIST: ''}},
+      {gateway: {GATEWAY_BINDER_ALLOWLIST: '  \n'}},
+    ]
+    for (const variables of cases) {
+      const h = harness({variables})
+      // The host still holds the old, normalised allowlist.
+      expect(h.gateway.files.get('/opt/gateway/deploy/secrets/gateway-binder-allowlist')).toContain(
+        '444444444444444444',
+      )
+      const result = await runInputsRecover({app: 'gateway'}, h.deps)
+      expect(result.ok, text(result)).toBe(true)
+      expect('GATEWAY_BINDER_ALLOWLIST' in (h.kv.get('gateway/deploy')?.data ?? {})).toBe(false)
+      expect(text(result)).toMatch(/GATEWAY_BINDER_ALLOWLIST\s.*unset in GitHub/)
+    }
+  })
+
+  it('falls back to the host copy of the allowlist only when its GitHub scope could not be read, and then the run fails', async () => {
+    const h = harness({variables: {gateway: 'fail'}})
+    const result = await runInputsRecover({app: 'gateway'}, h.deps)
+    expect(result.ok).toBe(false)
+    // Normalised by the deploy: one id per line with a trailing newline.
+    expect(h.kv.get('gateway/deploy')?.data.GATEWAY_BINDER_ALLOWLIST).toBe('444444444444444444\n555555555555555555\n')
     expect(text(result)).toContain('gh var (gateway): not read')
+    expect(text(result)).toMatch(/GATEWAY_BINDER_ALLOWLIST\s.*GitHub could not be read/)
+    expect(result.ok ? '' : result.message).toContain('GATEWAY_BINDER_ALLOWLIST')
   })
 
   it('stores a push flag only from the GitHub variable: the dashboard host line is not the original', async () => {
@@ -526,9 +595,7 @@ describe('inputs recover: absent, unreadable and failed are different answers', 
     expect(output).not.toMatch(/DISCORD_TOKEN\s.*unset on host/)
     // Nothing the gateway host holds was stored; what GitHub gave still was.
     expect(h.kv.get('gateway/deploy')?.data.DISCORD_TOKEN).toBeUndefined()
-    expect(h.kv.get('gateway/deploy')?.data.GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT).toBe(
-      h.gateway.inputs.GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT,
-    )
+    expect(h.kv.get('gateway/deploy')?.data.GATEWAY_BINDER_ALLOWLIST).toBe(h.gateway.inputs.GATEWAY_BINDER_ALLOWLIST)
     expect(h.kv.get('dashboard/deploy')?.data.DASHBOARD_COOKIE_KEY).toBe('decoy-cookie-key-0009')
     expect(h.kv.get('traces/deploy')?.data.TRACES_SALT).toBe(h.traces.inputs.TRACES_SALT)
   })
@@ -687,6 +754,334 @@ describe('inputs recover: what is sent', () => {
     await runInputsRecover({}, h.deps)
     const {readdirSync} = await import('node:fs')
     expect(readdirSync(scratch)).toEqual([])
+  })
+})
+
+describe('inputs recover: a GitHub scope that cannot be read fails the run', () => {
+  it('names the inputs that depended on it, exits 1, and still recovers everything else', async () => {
+    const h = harness({
+      variables: {
+        gateway: {GATEWAY_BINDER_ALLOWLIST: 'x'},
+        dashboard: {DASHBOARD_OPERATOR_PUSH_ENABLED: 'true'},
+        repository: 'fail',
+      },
+    })
+    const result = await runInputsRecover({}, h.deps)
+    expect(result.ok).toBe(false)
+    const message = result.ok ? '' : result.message
+    expect(message).toContain('TRACES_INGEST_OPEN')
+    expect(message).toContain('repository')
+    expect(message).not.toContain('DASHBOARD_OPERATOR_PUSH_ENABLED')
+    expect('TRACES_INGEST_OPEN' in (h.kv.get('traces/deploy')?.data ?? {})).toBe(false)
+    expect(h.kv.get('traces/deploy')?.data.TRACES_SALT).toBe(h.traces.inputs.TRACES_SALT)
+    expectNoValue(text(result), h.gateway, h.dashboard, h.traces)
+  })
+
+  it('also fails for an optional input, a dry run, and output gh gives that is not a variable list', async () => {
+    const h = harness({variables: {gateway: {}, dashboard: {}, repository: 'fail'}})
+    expect((await runInputsRecover({dryRun: true}, h.deps)).ok).toBe(false)
+    const odd = harness()
+    odd.deps.runGh = async () => ({exitCode: 0, stdout: '{"not":"a list"}'})
+    const result = await runInputsRecover({}, odd.deps)
+    expect(result.ok).toBe(false)
+    expect(result.ok ? '' : result.message).toMatch(/DASHBOARD_OPERATOR_PUSH_ENABLED/)
+  })
+
+  it('does not fail a run that only reads the apps whose scopes it could read', async () => {
+    const h = harness({variables: {dashboard: {DASHBOARD_OPERATOR_PUSH_ENABLED: 'true'}, repository: 'fail'}})
+    expect((await runInputsRecover({app: 'dashboard'}, h.deps)).ok).toBe(true)
+  })
+})
+
+describe('inputs recover: the four VAPID inputs are one group, from the gateway host files only', () => {
+  const VAPID = [
+    'GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY',
+    'GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY',
+    'GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT',
+    'GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION',
+  ]
+  const vapidFile = (name: string) => `/opt/gateway/deploy/secrets/gateway-operator-push-vapid-${name}`
+
+  it('writes all four in the one record write', async () => {
+    const h = harness()
+    await runInputsRecover({app: 'gateway'}, h.deps)
+    const data = h.kv.get('gateway/deploy')?.data ?? {}
+    for (const name of VAPID) expect(data[name], name).toBe(h.gateway.inputs[name])
+    const writes = h.kv.writes.filter(write => write.path === 'gateway/deploy')
+    expect(writes).toHaveLength(1)
+    for (const name of VAPID) expect(writes[0]?.fields).toContain(name)
+  })
+
+  it('does not read them from GitHub: a GitHub variable of the same name changes nothing', async () => {
+    const h = harness({
+      variables: {
+        gateway: {GATEWAY_BINDER_ALLOWLIST: 'x', GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT: 'https://github.decoy.test'},
+      },
+    })
+    await runInputsRecover({app: 'gateway'}, h.deps)
+    expect(h.kv.get('gateway/deploy')?.data.GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT).toBe(
+      h.gateway.inputs.GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT,
+    )
+  })
+
+  it('reports all four unset on host when push is off, and stores none', async () => {
+    const h = harness({
+      gateway: gatewayFixture({
+        GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY: undefined,
+        GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY: undefined,
+        GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT: undefined,
+        GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION: undefined,
+      }),
+    })
+    const result = await runInputsRecover({app: 'gateway'}, h.deps)
+    expect(result.ok, text(result)).toBe(true)
+    for (const name of VAPID) {
+      expect(text(result)).toMatch(new RegExp(String.raw`${name}\s.*unset on host`))
+      expect(name in (h.kv.get('gateway/deploy')?.data ?? {})).toBe(false)
+    }
+  })
+
+  it('reports a partial host set as unreadable for all four, names them, and stores none', async () => {
+    const h = harness()
+    h.gateway.files.delete(vapidFile('private-key'))
+    const result = await runInputsRecover({app: 'gateway'}, h.deps)
+    const output = text(result)
+    for (const name of VAPID) {
+      expect(output).toMatch(new RegExp(String.raw`${name}\s.*unreadable`))
+      expect(name in (h.kv.get('gateway/deploy')?.data ?? {})).toBe(false)
+    }
+    expect(output).toContain('all together or not at all')
+    expect(h.kv.get('gateway/deploy')?.data.DISCORD_TOKEN).toBe(h.gateway.inputs.DISCORD_TOKEN)
+    expectNoValue(output, h.gateway, h.dashboard, h.traces)
+  })
+
+  it('reports all four unreadable when one cannot be read', async () => {
+    const h = harness({behaviour: {gateway: {unreadable: [vapidFile('subject')]}}})
+    const output = text(await runInputsRecover({app: 'gateway'}, h.deps))
+    for (const name of VAPID) {
+      expect(output).toMatch(new RegExp(String.raw`${name}\s.*unreadable`))
+      expect(name in (h.kv.get('gateway/deploy')?.data ?? {})).toBe(false)
+    }
+  })
+
+  it('a different value already stored for one of them is a conflict for all four, and none is written', async () => {
+    const h = harness({
+      kv: {records: {'gateway/deploy': {GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT: 'https://rotated.decoy.test'}}},
+    })
+    const result = await runInputsRecover({app: 'gateway'}, h.deps)
+    expect(result.ok).toBe(false)
+    const output = text(result)
+    for (const name of VAPID) expect(output).toMatch(new RegExp(String.raw`${name}\s.*conflict`))
+    const data = h.kv.get('gateway/deploy')?.data ?? {}
+    expect(data.GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT).toBe('https://rotated.decoy.test')
+    for (const name of VAPID.filter(name => name !== 'GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT'))
+      expect(name in data).toBe(false)
+    // The record's other inputs were still recovered.
+    expect(data.DISCORD_TOKEN).toBe(h.gateway.inputs.DISCORD_TOKEN)
+    expect(output).not.toContain('rotated.decoy.test')
+  })
+
+  it('a dry run reports the same group conflict and writes nothing', async () => {
+    const h = harness({kv: {records: {'gateway/deploy': {GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION: '99'}}}})
+    const output = text(await runInputsRecover({app: 'gateway', dryRun: true}, h.deps))
+    for (const name of VAPID) expect(output).toMatch(new RegExp(String.raw`${name}\s.*conflict`))
+    expect(h.kv.writes).toHaveLength(0)
+  })
+
+  it('all four already stored with the host values are already present', async () => {
+    const h = harness()
+    await runInputsRecover({app: 'gateway'}, h.deps)
+    const second = text(await runInputsRecover({app: 'gateway'}, h.deps))
+    for (const name of VAPID) expect(second).toMatch(new RegExp(String.raw`${name}\s.*already present`))
+  })
+})
+
+describe('inputs recover: the Langfuse key pair is both or neither', () => {
+  const PAIR = ['TRACES_LANGFUSE_PUBLIC_KEY', 'TRACES_LANGFUSE_SECRET_KEY']
+
+  it('writes both in one record write when neither is stored', async () => {
+    const h = harness()
+    await runInputsRecover({app: 'traces'}, h.deps)
+    const data = h.kv.get('traces/deploy')?.data ?? {}
+    expect(data.TRACES_LANGFUSE_PUBLIC_KEY).toBe('pk-lf-decoy-public-key')
+    expect(data.TRACES_LANGFUSE_SECRET_KEY).toBe('sk-lf-decoy-secret-key')
+  })
+
+  it('a different value stored for either half is a conflict for the pair, and neither is written; the rest still recovers', async () => {
+    for (const stored of ['TRACES_LANGFUSE_PUBLIC_KEY', 'TRACES_LANGFUSE_SECRET_KEY']) {
+      const h = harness({kv: {records: {'traces/deploy': {[stored]: 'rotated-in-the-store'}}}})
+      const result = await runInputsRecover({app: 'traces'}, h.deps)
+      expect(result.ok).toBe(false)
+      const output = text(result)
+      for (const name of PAIR) expect(output).toMatch(new RegExp(String.raw`${name}\s.*conflict`))
+      const data = h.kv.get('traces/deploy')?.data ?? {}
+      const other = PAIR.find(name => name !== stored) ?? ''
+      expect(other in data).toBe(false)
+      expect(data[stored]).toBe('rotated-in-the-store')
+      expect(data.TRACES_SALT).toBe(h.traces.inputs.TRACES_SALT)
+      expect(output).not.toContain('rotated-in-the-store')
+    }
+  })
+
+  it('only one half stored, even with the host value, is a conflict for the pair and nothing is added', async () => {
+    const h = harness({kv: {records: {'traces/deploy': {TRACES_LANGFUSE_PUBLIC_KEY: 'pk-lf-decoy-public-key'}}}})
+    const result = await runInputsRecover({app: 'traces'}, h.deps)
+    expect(result.ok).toBe(false)
+    expect('TRACES_LANGFUSE_SECRET_KEY' in (h.kv.get('traces/deploy')?.data ?? {})).toBe(false)
+    for (const name of PAIR) expect(text(result)).toMatch(new RegExp(String.raw`${name}\s.*conflict`))
+  })
+
+  it('both stored with the host values are already present', async () => {
+    const h = harness({
+      kv: {
+        records: {
+          'traces/deploy': {
+            TRACES_LANGFUSE_PUBLIC_KEY: 'pk-lf-decoy-public-key',
+            TRACES_LANGFUSE_SECRET_KEY: 'sk-lf-decoy-secret-key',
+          },
+        },
+      },
+    })
+    const result = await runInputsRecover({app: 'traces'}, h.deps)
+    expect(result.ok, text(result)).toBe(true)
+    for (const name of PAIR) expect(text(result)).toMatch(new RegExp(String.raw`${name}\s.*already present`))
+  })
+})
+
+describe('inputs recover: operator values the host writes only while the listener is on', () => {
+  const AUTH = [
+    'GATEWAY_OPERATOR_GITHUB_CLIENT_ID',
+    'GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET',
+    'GATEWAY_OPERATOR_CSRF_SECRET',
+    'GATEWAY_OPERATOR_ALLOWLIST',
+  ]
+  const TUNING = [
+    'GATEWAY_OPERATOR_OAUTH_ALLOWED_RETURN_PATHS',
+    'GATEWAY_OPERATOR_OAUTH_STATE_TTL_MS',
+    'GATEWAY_OPERATOR_OAUTH_MAX_OUTSTANDING_ATTEMPTS',
+  ]
+  const listenerOff = {
+    GATEWAY_OPERATOR_BIND_HOST: undefined,
+    GATEWAY_OPERATOR_BIND_PORT: undefined,
+    GATEWAY_OPERATOR_PUBLIC_ORIGIN: undefined,
+    GATEWAY_VPC_IP: undefined,
+    DASHBOARD_VPC_IP: undefined,
+  }
+
+  it('listener off: the operator auth files and tuning are not recoverable, with the reason, and not unset', async () => {
+    const h = harness({gateway: gatewayFixture(listenerOff)})
+    const output = text(await runInputsRecover({app: 'gateway'}, h.deps))
+    for (const name of [...AUTH, ...TUNING]) {
+      expect(output, name).toMatch(new RegExp(String.raw`${name}\s.*not recoverable`))
+      expect(output, name).not.toMatch(new RegExp(String.raw`${name}\s.*unset on host`))
+    }
+    expect(output).toContain('operator listener is off')
+    // The three listener lines themselves are proof: off means unset.
+    expect(output).toMatch(/GATEWAY_OPERATOR_BIND_HOST\s.*unset on host/)
+    expect(h.kv.get('gateway/deploy')?.data.GATEWAY_OPERATOR_CSRF_SECRET).toBeUndefined()
+  })
+
+  it('listener on, auth off: the four auth files are unset on host, and the tuning is not recoverable', async () => {
+    const h = harness({
+      gateway: gatewayFixture({
+        GATEWAY_OPERATOR_GITHUB_CLIENT_ID: undefined,
+        GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET: undefined,
+        GATEWAY_OPERATOR_CSRF_SECRET: undefined,
+        GATEWAY_OPERATOR_ALLOWLIST: undefined,
+        GATEWAY_OPERATOR_OAUTH_ALLOWED_RETURN_PATHS: undefined,
+        GATEWAY_OPERATOR_OAUTH_STATE_TTL_MS: undefined,
+        GATEWAY_OPERATOR_OAUTH_MAX_OUTSTANDING_ATTEMPTS: undefined,
+      }),
+    })
+    const output = text(await runInputsRecover({app: 'gateway'}, h.deps))
+    for (const name of AUTH) expect(output, name).toMatch(new RegExp(String.raw`${name}\s.*unset on host`))
+    for (const name of TUNING) expect(output, name).toMatch(new RegExp(String.raw`${name}\s.*not recoverable`))
+  })
+
+  it('listener on, auth on: a tuning line the override does not have is unset on host', async () => {
+    const h = harness({gateway: gatewayFixture({GATEWAY_OPERATOR_OAUTH_STATE_TTL_MS: undefined})})
+    const output = text(await runInputsRecover({app: 'gateway'}, h.deps))
+    expect(output).toMatch(/GATEWAY_OPERATOR_OAUTH_STATE_TTL_MS\s.*unset on host/)
+    expect(h.kv.get('gateway/deploy')?.data.GATEWAY_OPERATOR_OAUTH_ALLOWED_RETURN_PATHS).toBe('/,/runs')
+  })
+
+  it('a value the host does hold is stored whatever the listener says', async () => {
+    const h = harness()
+    await runInputsRecover({app: 'gateway'}, h.deps)
+    for (const name of AUTH) expect(h.kv.get('gateway/deploy')?.data[name], name).toBe(h.gateway.inputs[name])
+  })
+
+  it('an override that cannot be read makes the missing ones unreadable, not unset and not unrecoverable', async () => {
+    const h = harness({
+      gateway: gatewayFixture(listenerOff),
+      behaviour: {gateway: {unreadable: ['/opt/gateway/deploy/compose.override.yaml']}},
+    })
+    const output = text(await runInputsRecover({app: 'gateway'}, h.deps))
+    for (const name of AUTH) {
+      expect(output, name).toMatch(new RegExp(String.raw`${name}\s.*unreadable`))
+      expect(output, name).not.toMatch(new RegExp(String.raw`${name}\s.*(unset on host|not recoverable)`))
+    }
+  })
+})
+
+describe('inputs recover: only certificate access is used', () => {
+  it('reports a host unreadable, and runs nothing, when its flag is off and the access would be static', async () => {
+    const h = harness({flags: {gateway: false}})
+    const result = await runInputsRecover({}, h.deps)
+    expect(result.ok).toBe(false)
+    const output = text(result)
+    expect(output).toContain('gateway: not read')
+    expect(output).toMatch(/DISCORD_TOKEN\s.*unreadable/)
+    expect(h.remote.log.hosts).not.toContain('gateway.decoy.test')
+    expect(h.remote.log.hosts).toContain('dashboard.decoy.test')
+    // Nothing from the gateway host was stored (only the GitHub variable was).
+    expect(h.kv.get('gateway/deploy')?.data.DISCORD_TOKEN).toBeUndefined()
+    // Only the two certificate hosts signed.
+    expect(h.signed).toHaveLength(2)
+  })
+})
+
+describe('inputs recover: output past the cap', () => {
+  it('a host that answers with more than the cap is unreadable for that host only', async () => {
+    const h = harness({remoteOverride: {'gateway.decoy.test': {exitCode: 0, stdout: '', overflow: true}}})
+    const result = await runInputsRecover({}, h.deps)
+    expect(result.ok).toBe(false)
+    expect(text(result)).toContain('gateway: not read')
+    expect(text(result)).toMatch(/DISCORD_TOKEN\s.*unreadable/)
+    expect(h.kv.get('dashboard/deploy')?.data.DASHBOARD_COOKIE_KEY).toBe('decoy-cookie-key-0009')
+  })
+
+  it('gh output past the cap makes its scope unreadable and fails the run', async () => {
+    const h = harness()
+    h.deps.runGh = async argv =>
+      argv.includes('dashboard') ? {exitCode: 0, stdout: '', overflow: true} : {exitCode: 0, stdout: '[]'}
+    const result = await runInputsRecover({app: 'dashboard'}, h.deps)
+    expect(result.ok).toBe(false)
+    expect(result.ok ? '' : result.message).toContain('DASHBOARD_OPERATOR_PUSH_ENABLED')
+  })
+
+  it('the real reader stops at the cap, kills the child and says so', async () => {
+    const started = Date.now()
+    const result = await spawnCaptured(
+      ['/bin/sh', '-c', 'while :; do printf aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; done'],
+      {PATH: process.env.PATH ?? '/usr/bin:/bin'},
+      10_000,
+      4096,
+    )
+    expect(result.overflow).toBe(true)
+    expect(result.stdout).toBe('')
+    expect(result.exitCode).not.toBe(0)
+    expect(Date.now() - started).toBeLessThan(5000)
+  })
+
+  it('the real reader returns what a small answer holds', async () => {
+    const result = await spawnCaptured(
+      ['/bin/sh', '-c', 'printf hello'],
+      {PATH: process.env.PATH ?? '/usr/bin:/bin'},
+      10_000,
+      4096,
+    )
+    expect(result).toEqual({exitCode: 0, stdout: 'hello', overflow: false})
   })
 })
 

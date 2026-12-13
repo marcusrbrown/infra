@@ -1,5 +1,5 @@
 import {Buffer} from 'node:buffer'
-import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
+import {chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 import {describe, expect, it} from 'bun:test'
@@ -172,6 +172,92 @@ describe('the read script', () => {
     } finally {
       rmSync(dir, {recursive: true, force: true})
     }
+  })
+})
+
+describe('the read script: what it cannot see is not absent', () => {
+  async function run(local: {id: string; dir: string; path: string}[]) {
+    const child = Bun.spawn(['/bin/sh', '-c', buildReadScript(local)], {
+      env: {PATH: process.env.PATH ?? '/usr/bin:/bin'},
+      stdout: 'pipe',
+      stderr: 'ignore',
+    })
+    const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited])
+    expect(code).toBe(0)
+    return parseReadOutput(
+      output,
+      local.map(read => read.id),
+    )
+  }
+
+  it('a dangling symlink is unreadable, not missing', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'recover-link-'))
+    try {
+      symlinkSync(join(dir, 'gone'), join(dir, 'dangling'))
+      writeFileSync(join(dir, 'real'), 'ok')
+      symlinkSync(join(dir, 'real'), join(dir, 'link-to-real'))
+      const parsed = await run([
+        {id: 'f0', dir, path: join(dir, 'dangling')},
+        {id: 'f1', dir, path: join(dir, 'nothing')},
+        {id: 'f2', dir, path: join(dir, 'link-to-real')},
+      ])
+      expect(parsed.get('f0')).toEqual({kind: 'unreadable'})
+      expect(parsed.get('f1')).toEqual({kind: 'missing'})
+      expect(parsed.get('f2')).toEqual({kind: 'content', text: 'ok'})
+    } finally {
+      rmSync(dir, {recursive: true, force: true})
+    }
+  })
+
+  // As root every directory is searchable, so the case cannot be made.
+  it.skipIf(process.getuid?.() === 0)(
+    'an unsearchable directory is unreadable for every file in it, whether or not the file is there',
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'recover-perm-'))
+      const locked = join(dir, 'locked')
+      try {
+        mkdirSync(locked)
+        writeFileSync(join(locked, 'present'), 'secret')
+        chmodSync(locked, 0o000)
+        const parsed = await run([
+          {id: 'f0', dir: locked, path: join(locked, 'present')},
+          {id: 'f1', dir: locked, path: join(locked, 'absent')},
+        ])
+        expect(parsed.get('f0')).toEqual({kind: 'unreadable'})
+        expect(parsed.get('f1')).toEqual({kind: 'unreadable'})
+      } finally {
+        chmodSync(locked, 0o755)
+        rmSync(dir, {recursive: true, force: true})
+      }
+    },
+  )
+
+  it('has no `&`, `|`, redirect or substitution in the new tests either', () => {
+    const script = buildReadScript([{id: 'f0', dir: '/opt/a', path: '/opt/a/b'}])
+    expect(script).not.toMatch(/[<>|&`]/)
+    expect(script).not.toContain('$(')
+  })
+})
+
+describe('parseRawEnv: records are split on LF only', () => {
+  it('keeps U+2028, U+2029 and a carriage return inside a value', () => {
+    const env = parseRawEnv('A=one\u2028two\nB=x\u2029y\nC=z\r\nD=tail')
+    expect(env.get('A')).toBe('one\u2028two')
+    expect(env.get('B')).toBe('x\u2029y')
+    expect(env.get('C')).toBe('z\r')
+    expect(env.get('D')).toBe('tail')
+  })
+
+  it('takes the key up to the first `=` and refuses a key that is not a name', () => {
+    const env = parseRawEnv('GOOD=a=b\n=nokey\nlower=x\n9BAD=y\n NAME=z\nPLAIN')
+    expect([...env.keys()]).toEqual(['GOOD'])
+    expect(env.get('GOOD')).toBe('a=b')
+  })
+
+  it('reads an override line with U+2028 in its value whole', () => {
+    expect(
+      parseOverride('      GATEWAY_OPERATOR_PUBLIC_ORIGIN: a\u2028b').env.get('GATEWAY_OPERATOR_PUBLIC_ORIGIN'),
+    ).toBe('a\u2028b')
   })
 })
 

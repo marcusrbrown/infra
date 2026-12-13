@@ -7,6 +7,7 @@ import type {SecretReadFailure} from '../../lib/vault/secrets'
 import type {InputsDeps, InputsResult, Refusal} from './inputs'
 import type {
   AppRead,
+  BundleName,
   FileOutcome,
   FindingResult,
   InputRecovery,
@@ -29,6 +30,7 @@ import {validateTracesHost} from '../traces/host'
 import {describeRefusal, fail, operatorSession, report} from './inputs'
 import {
   buildReadScript,
+  BUNDLES,
   filesForApp,
   HOST_INPUT,
   INPUT_RECOVERIES,
@@ -38,6 +40,7 @@ import {
   readsForApp,
   RECOVER_APPS,
   scopesForApps,
+  sourceApp,
 } from './recover-sources'
 
 /**
@@ -64,7 +67,14 @@ export interface RecoverOptions {
   dryRun?: boolean | undefined
 }
 
-export type RunProcess = (argv: string[], env: Record<string, string>) => Promise<{exitCode: number; stdout: string}>
+export interface ProcessResult {
+  exitCode: number
+  stdout: string
+  /** The child wrote more than the cap and was stopped: `stdout` is then empty, because a cut-off answer is no answer. */
+  overflow?: boolean
+}
+
+export type RunProcess = (argv: string[], env: Record<string, string>) => Promise<ProcessResult>
 
 export interface RecoverDeps extends InputsDeps {
   /** The SSH access seam: certificate flags, key generator, directory. The client and session come from `InputsDeps`. */
@@ -91,11 +101,16 @@ const HOST_VALIDATORS: Readonly<Record<RecoverApp, (host: string) => string>> = 
 
 // ─── Running processes ────────────────────────────────────────────────────────
 
-async function spawnCaptured(
+/**
+ * Runs a child and reads its output as it comes, up to `maxBytes`. Past the cap the child is killed and the answer is
+ * dropped (`overflow`): the whole output is never held, so a host or `gh` that will not stop cannot fill memory.
+ */
+export async function spawnCaptured(
   argv: string[],
   env: Record<string, string>,
   deadlineMs: number,
-): Promise<{exitCode: number; stdout: string}> {
+  maxBytes: number = MAX_OUTPUT_BYTES,
+): Promise<ProcessResult & {overflow: boolean}> {
   const child = Bun.spawn(argv, {
     env,
     stdin: 'ignore',
@@ -103,8 +118,29 @@ async function spawnCaptured(
     stderr: 'ignore',
     signal: AbortSignal.timeout(deadlineMs),
   })
-  const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited])
-  return {exitCode, stdout}
+  const decoder = new TextDecoder()
+  const reader = child.stdout.getReader()
+  let received = 0
+  let text = ''
+  let overflow = false
+  try {
+    for (;;) {
+      const {done, value} = await reader.read()
+      if (done) break
+      received += value.byteLength
+      if (received > maxBytes) {
+        overflow = true
+        child.kill()
+        await reader.cancel().catch(() => undefined)
+        break
+      }
+      text += decoder.decode(value, {stream: true})
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const exitCode = await child.exited
+  return {exitCode, stdout: overflow ? '' : text + decoder.decode(), overflow}
 }
 
 const defaultRemote: RunProcess = (argv, env) => spawnCaptured(argv, env, REMOTE_DEADLINE_MS)
@@ -167,6 +203,13 @@ async function readApp(app: RecoverApp, host: string | undefined, deps: RecoverD
   )
   if (!opened.ok) return unread(`no SSH access was opened (${opened.reason})`)
   const ssh = opened.access
+  // This command never connects on a static key or the agent: only the operator certificate it just signed.
+  if (ssh.mode !== 'certificate') {
+    ssh.cleanup()
+    return unread(
+      'no operator certificate was issued for this host (its certificate flag is off), so nothing was run: this command never uses a static key or the agent',
+    )
+  }
 
   try {
     const argv = [
@@ -182,15 +225,16 @@ async function readApp(app: RecoverApp, host: string | undefined, deps: RecoverD
       `${ssh.user}@${host}`,
       script,
     ]
-    let result: {exitCode: number; stdout: string}
+    let result: ProcessResult
     try {
       result = await (deps.runRemote ?? defaultRemote)(argv, ssh.env)
     } catch {
       return unread('the SSH connection could not be run')
     }
     if (result.exitCode !== 0) return unread(`the SSH connection failed (exit ${result.exitCode})`)
-    if (result.stdout.length > MAX_OUTPUT_BYTES)
-      return unread('the host answered with more than a deploy can have written')
+    if (result.overflow === true || result.stdout.length > MAX_OUTPUT_BYTES) {
+      return unread('the host answered with more than a deploy can have written, so the connection was stopped')
+    }
 
     const parsed = parseReadOutput(
       result.stdout,
@@ -218,13 +262,13 @@ async function readVariables(scope: VariableScope, deps: RecoverDeps): Promise<V
     '--json',
     'name,value',
   ]
-  let result: {exitCode: number; stdout: string}
+  let result: ProcessResult
   try {
     result = await (deps.runGh ?? defaultGh)(argv, ghEnv(deps.env ?? process.env))
   } catch {
     return {ok: false}
   }
-  if (result.exitCode !== 0 || result.stdout.length > MAX_OUTPUT_BYTES) return {ok: false}
+  if (result.exitCode !== 0 || result.overflow === true || result.stdout.length > MAX_OUTPUT_BYTES) return {ok: false}
   let parsed: unknown
   try {
     parsed = JSON.parse(result.stdout)
@@ -239,6 +283,8 @@ async function readVariables(scope: VariableScope, deps: RecoverDeps): Promise<V
 // ─── The run ──────────────────────────────────────────────────────────────────
 
 type Written = 'created' | 'present' | 'conflict' | 'would-create'
+/** A record the store did not take: `not written` is proven, `outcome unknown` is a write whose answer was lost. */
+type Failed = 'not written' | 'outcome unknown'
 
 const RESULT_WORDS: Readonly<Record<Exclude<FindingResult, 'value' | 'disagree'>, string>> = {
   unset: 'unset on host',
@@ -323,9 +369,13 @@ export async function runInputsRecover(options: RecoverOptions, deps: RecoverDep
     reads.apps[app] = result.read
     if (result.problem !== undefined) problems.push(`${app}: not read — ${result.problem}`)
   }
+  const unreadableScopes: VariableScope[] = []
   for (const scope of scopesForApps(apps, inputs)) {
     reads.variables[scope] = await readVariables(scope, shared)
-    if (!reads.variables[scope]?.ok) problems.push(`gh var (${scope}): not read — \`gh\` could not list the variables`)
+    if (!reads.variables[scope]?.ok) {
+      unreadableScopes.push(scope)
+      problems.push(`gh var (${scope}): not read — \`gh\` could not list the variables`)
+    }
   }
 
   const findings = planRecovery(apps, reads, inputs, notRecoverable)
@@ -340,6 +390,7 @@ export async function runInputsRecover(options: RecoverOptions, deps: RecoverDep
 
   const written = new Map<string, Written>()
   const notAttempted = new Set<string>()
+  const failed = new Map<string, Failed>()
   let abort: string | undefined
 
   // Every record is read before the first write, so a record the session may not read stops the run with nothing written.
@@ -354,6 +405,25 @@ export async function runInputsRecover(options: RecoverOptions, deps: RecoverDep
     }
     held.set(record, read.ok ? read.fields : {})
   }
+
+  // A group is written whole or not at all. If the store holds any member with a different value, or only some of them,
+  // none is written and the whole group is a conflict (checked here, against the records just read).
+  const groupConflict = new Set<string>()
+  for (const bundle of Object.keys(BUNDLES) as BundleName[]) {
+    const members = findings.filter(finding => finding.bundle === bundle && finding.result === 'value')
+    const states = members.map(member => {
+      const current = held.get(recordOf(member.name) ?? '') ?? {}
+      if (!(member.name in current)) return 'absent'
+      return current[member.name] === member.value ? 'same' : 'differs'
+    })
+    if (states.every(state => state === 'absent') || states.every(state => state === 'same')) continue
+    for (const member of members) {
+      groupConflict.add(member.name)
+      const fields = byRecord.get(recordOf(member.name) ?? '')
+      if (fields !== undefined) delete fields[member.name]
+    }
+  }
+  for (const [record, fields] of byRecord) if (Object.keys(fields).length === 0) byRecord.delete(record)
 
   if (dryRun) {
     for (const [record, fields] of byRecord) {
@@ -373,7 +443,11 @@ export async function runInputsRecover(options: RecoverOptions, deps: RecoverDep
         }
         continue
       }
-      for (const rest of records.slice(position))
+      // A lost answer says nothing about this record; every other failure is the store refusing it, so it is not written.
+      for (const name of Object.keys(fields)) {
+        failed.set(name, result.reason === 'unknown-outcome' ? 'outcome unknown' : 'not written')
+      }
+      for (const rest of records.slice(position + 1))
         for (const name of Object.keys(byRecord.get(rest) ?? {})) notAttempted.add(name)
       abort =
         result.reason === 'refused'
@@ -391,7 +465,16 @@ export async function runInputsRecover(options: RecoverOptions, deps: RecoverDep
     const record = recordOf(finding.name) ?? '—'
     const base = {name: finding.name, group: finding.group, record, source: finding.source, note: finding.note}
     if (finding.result === 'disagree') return {...base, outcome: 'conflict'}
+    if (groupConflict.has(finding.name)) {
+      return {
+        ...base,
+        outcome: 'conflict',
+        note: 'it is written together with the others of its group, and the store holds a different or partial set, so none was written',
+      }
+    }
     if (finding.result !== 'value') return {...base, outcome: RESULT_WORDS[finding.result]}
+    const failure = failed.get(finding.name)
+    if (failure !== undefined) return {...base, outcome: failure}
     if (notAttempted.has(finding.name)) return {...base, outcome: 'not attempted'}
     const outcome = written.get(finding.name)
     return {...base, outcome: outcome === undefined ? 'not attempted' : WRITTEN_WORDS[outcome]}
@@ -425,6 +508,8 @@ export async function runInputsRecover(options: RecoverOptions, deps: RecoverDep
       `unset in GitHub ${count('unset in GitHub')}`,
       `unreadable ${count('unreadable')}`,
       `not recoverable ${count('not recoverable')}`,
+      ...(count('not written') === 0 ? [] : [`not written ${count('not written')}`]),
+      ...(count('outcome unknown') === 0 ? [] : [`outcome unknown ${count('outcome unknown')}`]),
       ...(count('not attempted') === 0 ? [] : [`not attempted ${count('not attempted')}`]),
     ].join(', ')}`,
     ...(requiredMissing.length === 0
@@ -435,18 +520,30 @@ export async function runInputsRecover(options: RecoverOptions, deps: RecoverDep
   ]
 
   if (abort !== undefined) return fail(abort, lines)
+  const failures: string[] = []
   if (conflicts.length > 0) {
-    return fail(
+    failures.push(
       `${conflicts.length} input(s) conflict, so nothing was written for them: ${conflicts.join(', ')}. Where the store holds a different value it was left unchanged: compare, then replace it with \`infra vault inputs set <NAME>\`. Where two sources disagreed, find which is current. No value is shown.`,
-      lines,
+    )
+  }
+  for (const scope of unreadableScopes) {
+    const dependants = inputs
+      .filter(input =>
+        input.sources.some(
+          source => source.kind === 'variable' && source.scope === scope && apps.includes(sourceApp(source)),
+        ),
+      )
+      .map(input => input.name)
+    failures.push(
+      `The GitHub variables for ${scope === 'repository' ? 'the repository' : `the ${scope} Environment`} could not be read, so these were neither stored nor ruled out (a host copy, where it was used, may differ from the original): ${dependants.join(', ')}. Check \`gh auth status\` and run this again.`,
     )
   }
   if (requiredUnreadable.length > 0) {
-    return fail(
+    failures.push(
       `${requiredUnreadable.length} required input(s) could not be read, so they were neither stored nor ruled out: ${requiredUnreadable.join(', ')}. Run this again, or enter each with \`infra vault inputs set <NAME>\`. No value is shown.`,
-      lines,
     )
   }
+  if (failures.length > 0) return fail(failures.join(' '), lines)
   return {ok: true, lines}
 }
 

@@ -54,6 +54,16 @@ export type Source =
   /** One half of the collector's `base64(public:secret)` credential file. */
   | {kind: 'langfuse-basic'; part: 'public' | 'secret'}
 
+export type BundleName = 'vapid' | 'langfuse-key'
+/** `operator`: the listener is on. `operator-auth`: the listener is on and its four auth values were all set. */
+export type Gate = 'operator' | 'operator-auth'
+
+/** What each bundle is called in a report, and what it needs of the host. */
+export const BUNDLES: Readonly<Record<BundleName, string>> = {
+  vapid: 'the four GATEWAY_OPERATOR_PUSH_VAPID_* inputs',
+  'langfuse-key': 'the Langfuse public and secret key',
+}
+
 export interface InputRecovery {
   name: string
   /** The app the report groups the input under. */
@@ -64,6 +74,16 @@ export interface InputRecovery {
    */
   merge: 'first' | 'agree'
   sources: readonly Source[]
+  /**
+   * Inputs that are written all together or not at all. The host and the store are both held to it: the group is
+   * recovered whole (all values, or all unset) or not at all, and it is never half-written into the store.
+   */
+  bundle?: BundleName
+  /**
+   * The deploy writes this input only while a feature is on, and the host's override shows whether it is. When the feature
+   * is off, a missing value says nothing about the GitHub secret, which the deploy ignored.
+   */
+  gate?: Gate
   /** Why a value is refused, or `undefined` when it is acceptable. The reason never quotes the value. */
   validate?: (value: string) => string | undefined
 }
@@ -83,7 +103,6 @@ const GATEWAY_SECRET_FILES = {
   GATEWAY_OPERATOR_CSRF_SECRET: 'gateway-operator-csrf-secret',
   GATEWAY_OPERATOR_GITHUB_CLIENT_ID: 'gateway-operator-github-client-id',
   GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET: 'gateway-operator-github-client-secret',
-  GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY: 'gateway-operator-push-vapid-private-key',
   GATEWAY_PRESENCE_CHANNEL_ID: 'gateway-presence-channel-id',
   GATEWAY_TRIGGER_ROLE_ID: 'gateway-trigger-role-id',
   GATEWAY_WEBHOOK_SECRET: 'gateway-webhook-secret',
@@ -105,18 +124,40 @@ const GATEWAY_SECRET_FILES = {
  */
 const GATEWAY_VARIABLE_FILES = {
   GATEWAY_BINDER_ALLOWLIST: 'gateway-binder-allowlist',
+} as const
+
+/**
+ * The operator push quartet. The deploy takes all four or none (`getPushState`), and writes all four files or none, so the
+ * host's files are the whole truth: all four present is the quartet, all four absent is push off. They are recovered as
+ * one group from the files only (a GitHub variable would be a second source that can disagree with the host, and a
+ * partial set is something a deploy refuses).
+ */
+const GATEWAY_VAPID_FILES = {
   GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION: 'gateway-operator-push-vapid-key-version',
+  GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY: 'gateway-operator-push-vapid-private-key',
   GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY: 'gateway-operator-push-vapid-public-key',
   GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT: 'gateway-operator-push-vapid-subject',
 } as const
+
+/** Written by the deploy only when the listener is on and its auth values are all set (`buildSecretFileList`). */
+const OPERATOR_AUTH_INPUTS: readonly string[] = [
+  'GATEWAY_OPERATOR_ALLOWLIST',
+  'GATEWAY_OPERATOR_CSRF_SECRET',
+  'GATEWAY_OPERATOR_GITHUB_CLIENT_ID',
+  'GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET',
+]
+/** Emitted into the override only when the auth values are on (`buildComposeOverride`). */
+const OPERATOR_TUNING_KEYS: readonly string[] = [
+  'GATEWAY_OPERATOR_OAUTH_ALLOWED_RETURN_PATHS',
+  'GATEWAY_OPERATOR_OAUTH_STATE_TTL_MS',
+  'GATEWAY_OPERATOR_OAUTH_MAX_OUTSTANDING_ATTEMPTS',
+]
 
 const GATEWAY_OVERRIDE_KEYS = [
   'GATEWAY_OPERATOR_BIND_HOST',
   'GATEWAY_OPERATOR_BIND_PORT',
   'GATEWAY_OPERATOR_PUBLIC_ORIGIN',
-  'GATEWAY_OPERATOR_OAUTH_ALLOWED_RETURN_PATHS',
-  'GATEWAY_OPERATOR_OAUTH_STATE_TTL_MS',
-  'GATEWAY_OPERATOR_OAUTH_MAX_OUTSTANDING_ATTEMPTS',
+  ...OPERATOR_TUNING_KEYS,
 ] as const
 
 const GATEWAY_ENV_KEYS = ['WORKSPACE_OPENCODE_MODEL', 'WORKSPACE_OPENCODE_READY_TIMEOUT_MS'] as const
@@ -162,7 +203,15 @@ function buildTable(): InputRecovery[] {
   }
 
   for (const [name, file] of Object.entries(GATEWAY_SECRET_FILES)) {
-    add({name, group: 'gateway', sources: [gatewayFile(file)]})
+    add({
+      name,
+      group: 'gateway',
+      sources: [gatewayFile(file)],
+      ...(OPERATOR_AUTH_INPUTS.includes(name) ? {gate: 'operator' as const} : {}),
+    })
+  }
+  for (const [name, file] of Object.entries(GATEWAY_VAPID_FILES)) {
+    add({name, group: 'gateway', bundle: 'vapid', sources: [gatewayFile(file)]})
   }
   for (const [name, file] of Object.entries(GATEWAY_VARIABLE_FILES)) {
     add({name, group: 'gateway', sources: [{kind: 'variable', scope: 'gateway', name}, gatewayFile(file)]})
@@ -175,7 +224,14 @@ function buildTable(): InputRecovery[] {
     group: 'gateway',
     sources: [{kind: 'env-line', app: 'gateway', key: 'WORKSPACE_OPENCODE_CONFIG', unescape: 'compose-dollar'}],
   })
-  for (const key of GATEWAY_OVERRIDE_KEYS) add({name: key, group: 'gateway', sources: [{kind: 'override-env', key}]})
+  for (const key of GATEWAY_OVERRIDE_KEYS) {
+    add({
+      name: key,
+      group: 'gateway',
+      sources: [{kind: 'override-env', key}],
+      ...(OPERATOR_TUNING_KEYS.includes(key) ? {gate: 'operator-auth' as const} : {}),
+    })
+  }
   add({
     name: 'DASHBOARD_VPC_IP',
     group: 'gateway',
@@ -222,8 +278,18 @@ function buildTable(): InputRecovery[] {
   for (const [name, path] of Object.entries(TRACES_GRAFANA_FILES)) {
     add({name, group: 'traces', sources: [{kind: 'file', app: 'traces', path}]})
   }
-  add({name: 'TRACES_LANGFUSE_PUBLIC_KEY', group: 'traces', sources: [{kind: 'langfuse-basic', part: 'public'}]})
-  add({name: 'TRACES_LANGFUSE_SECRET_KEY', group: 'traces', sources: [{kind: 'langfuse-basic', part: 'secret'}]})
+  add({
+    name: 'TRACES_LANGFUSE_PUBLIC_KEY',
+    group: 'traces',
+    bundle: 'langfuse-key',
+    sources: [{kind: 'langfuse-basic', part: 'public'}],
+  })
+  add({
+    name: 'TRACES_LANGFUSE_SECRET_KEY',
+    group: 'traces',
+    bundle: 'langfuse-key',
+    sources: [{kind: 'langfuse-basic', part: 'secret'}],
+  })
   add({
     name: 'TRACES_INGEST_OPEN',
     group: 'traces',
@@ -233,6 +299,11 @@ function buildTable(): InputRecovery[] {
 }
 
 export const INPUT_RECOVERIES: readonly InputRecovery[] = buildTable().toSorted((a, b) => a.name.localeCompare(b.name))
+
+/** The inputs of one bundle, by name. */
+export function bundleMembers(bundle: BundleName, inputs: readonly InputRecovery[] = INPUT_RECOVERIES): string[] {
+  return inputs.filter(input => input.bundle === bundle).map(input => input.name)
+}
 
 /** Inputs this command knows it cannot recover, and the reason, so the report names them rather than staying silent. */
 export const NOT_RECOVERABLE: Readonly<Record<string, {group: RecoverApp; why: string}>> = {
@@ -344,7 +415,10 @@ const SAFE_PATH = /^\/[\w./-]+$/
  *
  * - `NODIR`: the file's directory is not there, so nothing can be said about the file (the host is not deployed, or the
  *   layout moved). Never read as "absent".
- * - `MISSING`: the directory is there and the file is not: the deploy did not write it.
+ * - `MISSING`: the directory is there and can be searched, and the entry is neither a file nor a symlink: the deploy did
+ *   not write it.
+ * - `DENIED`: the directory cannot be searched, or the entry is a symlink that leads nowhere. Nothing can be said about
+ *   the file, so it is unreadable, never absent.
  * - `FILE` … `END`: the file, as hex.
  * - `FAIL`: something is there and it is not a file that could be read.
  *
@@ -360,12 +434,14 @@ export function buildReadScript(reads: readonly ScriptRead[]): string {
   return [
     'rd() {',
     '  if [ ! -d "$2" ]; then echo "NODIR $1"',
-    '  elif [ ! -e "$3" ]; then echo "MISSING $1"',
-    '  else',
+    '  elif [ ! -x "$2" ]; then echo "DENIED $1"',
+    '  elif [ -e "$3" ]; then',
     '    echo "FILE $1"',
     '    if [ -f "$3" ]; then',
     '      if od -An -v -tx1 "$3"; then echo "END $1"; else echo "FAIL $1"; fi',
     '    else echo "FAIL $1"; fi',
+    '  elif [ -L "$3" ]; then echo "DENIED $1"',
+    '  else echo "MISSING $1"',
     '  fi',
     '}',
     ...reads.map(read => `rd ${read.id} ${read.dir} ${read.path}`),
@@ -409,7 +485,7 @@ export function parseReadOutput(output: string, ids: readonly string[]): Map<str
   }
 
   for (const line of output.split('\n')) {
-    const marker = /^(NODIR|MISSING|FILE|END|FAIL) (f\d+)$/.exec(line)
+    const marker = /^(NODIR|MISSING|DENIED|FILE|END|FAIL) (f\d+)$/.exec(line)
     if (marker === null) {
       if (open !== undefined) {
         if (HEX_LINE.test(line)) open.lines.push(line)
@@ -429,9 +505,12 @@ export function parseReadOutput(output: string, ids: readonly string[]): Map<str
     } else if (kind === 'FAIL' && open?.id === id) {
       record(id, {kind: 'unreadable'})
       open = undefined
-    } else if (kind === 'NODIR' || kind === 'MISSING') {
+    } else if (kind === 'NODIR' || kind === 'MISSING' || kind === 'DENIED') {
       closeOpen()
-      record(id, kind === 'NODIR' ? {kind: 'no-directory'} : {kind: 'missing'})
+      record(
+        id,
+        kind === 'NODIR' ? {kind: 'no-directory'} : kind === 'DENIED' ? {kind: 'unreadable'} : {kind: 'missing'},
+      )
     } else {
       closeOpen()
     }
@@ -489,19 +568,23 @@ export function sourceLabel(source: Source): string {
   }
 }
 
+const ENV_KEY = /^[A-Z][A-Z\d_]*$/
+
 /** The raw `KEY=value` lines of an `.env`. A key that appears twice maps to `null`: ambiguous, never guessed. */
 export function parseRawEnv(text: string): Map<string, string | null> {
   const lines = new Map<string, string | null>()
+  // Records end at LF and nowhere else: a value may hold U+2028, U+2029 or a carriage return, which a regex `.` would stop at.
   for (const line of text.split('\n')) {
-    const match = /^([A-Z][A-Z\d_]*)=(.*)$/.exec(line)
-    if (match === null) continue
-    const [, key, value] = match as unknown as [string, string, string]
-    lines.set(key, lines.has(key) ? null : value)
+    const at = line.indexOf('=')
+    if (at < 1) continue
+    const key = line.slice(0, at)
+    if (!ENV_KEY.test(key)) continue
+    lines.set(key, lines.has(key) ? null : line.slice(at + 1))
   }
   return lines
 }
 
-const OVERRIDE_ENV_LINE = /^ +([A-Z][A-Z\d_]*): (.*)$/
+const OVERRIDE_ENV_LINE = /^ +([A-Z][A-Z\d_]*): ([\s\S]*)$/
 const OVERRIDE_PORT_LINE = /^ +- '(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):(\d+):(\d+)'$/
 
 export interface ParsedOverride {
@@ -643,14 +726,42 @@ export interface Finding {
   source: string
   /** A fixed sentence. Never a value. */
   note?: string
+  /** Set when the input is written together with others and never alone. */
+  bundle?: BundleName
 }
 
 function joinLabels(observations: readonly Observation[]): string {
   return observations.map(observation => observation.label).join(' → ')
 }
 
-function settle(input: InputRecovery, observations: readonly Observation[], sources: readonly Source[]): Finding {
-  const base = {name: input.name, group: input.group}
+type GateState = 'on' | 'off-listener' | 'off-auth' | 'unknown'
+
+/** Whether the gateway's operator listener (and its auth values) were on at the last deploy, as its override shows it. */
+function gateState(reads: ReadResults, gate: Gate): GateState {
+  const file = fileOf(reads, 'gateway', OVERRIDE_FILE)
+  if (file?.kind !== 'content') return 'unknown'
+  const env = parseOverride(file.text).env
+  if (!env.has('GATEWAY_OPERATOR_BIND_HOST')) return 'off-listener'
+  if (gate === 'operator') return 'on'
+  return env.has('GATEWAY_OPERATOR_GITHUB_CLIENT_ID_FILE') ? 'on' : 'off-auth'
+}
+
+const GATE_OFF_REASON: Readonly<Record<'off-listener' | 'off-auth', string>> = {
+  'off-listener': 'the operator listener is off, so the deploy ignores this input and its absence says nothing',
+  'off-auth': 'the operator auth values are off, so the deploy ignores this input and its absence says nothing',
+}
+
+function settle(
+  input: InputRecovery,
+  observations: readonly Observation[],
+  sources: readonly Source[],
+  reads: ReadResults,
+): Finding {
+  const base = {
+    name: input.name,
+    group: input.group,
+    ...(input.bundle === undefined ? {} : {bundle: input.bundle}),
+  }
   const values = observations.filter(observation => observation.kind === 'value')
   const unreadable = observations.find(observation => observation.kind === 'unreadable')
 
@@ -662,17 +773,35 @@ function settle(input: InputRecovery, observations: readonly Observation[], sour
   }
 
   if (input.merge === 'first') {
-    const winner = values[0]
-    if (winner !== undefined) {
-      return (
-        refuse(winner.value, winner.label) ?? {
+    // The sources are in order of authority. A GitHub variable that was read is the original: a value wins, and an
+    // absent or blank one says "unset" and the host's copy (what the last deploy left) is never consulted. Only a
+    // variable that could not be read lets the next source speak, and then the note says so.
+    let githubUnreadable = false
+    for (const [index, observation] of observations.entries()) {
+      const source = sources[index]
+      if (observation.kind === 'value') {
+        const refused = refuse(observation.value, observation.label)
+        if (refused !== undefined) return refused
+        const notes = [
+          ...(githubUnreadable
+            ? [
+                'GitHub could not be read, so this is the host copy, which the deploy normalised and may differ from the original',
+              ]
+            : []),
+          ...(observation.transformed === undefined ? [] : [`transformed: ${observation.transformed}`]),
+        ]
+        return {
           ...base,
           result: 'value',
-          value: winner.value,
-          source: winner.label,
-          ...(winner.transformed === undefined ? {} : {note: `transformed: ${winner.transformed}`}),
+          value: observation.value,
+          source: observation.label,
+          ...(notes.length === 0 ? {} : {note: notes.join('; ')}),
         }
-      )
+      }
+      if (observation.kind === 'unset' && source?.kind === 'variable') {
+        return {...base, result: 'unset-in-github', source: observation.label}
+      }
+      if (observation.kind === 'unreadable' && source?.kind === 'variable') githubUnreadable = true
     }
   } else if (unreadable === undefined && values.length > 0) {
     const distinct = new Set(values.map(observation => observation.value))
@@ -701,6 +830,18 @@ function settle(input: InputRecovery, observations: readonly Observation[], sour
     }
   }
   if (observations.some(observation => observation.kind === 'unset')) {
+    if (input.gate !== undefined) {
+      const state = gateState(reads, input.gate)
+      if (state === 'unknown') {
+        return {
+          ...base,
+          result: 'unreadable',
+          source: labels,
+          note: 'the compose override could not be read, so it is not known whether the deploy would have written this',
+        }
+      }
+      if (state !== 'on') return {...base, result: 'not-recoverable', source: labels, note: GATE_OFF_REASON[state]}
+    }
     return {
       ...base,
       result: sources.every(source => source.kind === 'variable') ? 'unset-in-github' : 'unset',
@@ -713,6 +854,36 @@ function settle(input: InputRecovery, observations: readonly Observation[], sour
     source: labels,
     note: 'the host writes it only while the operator listener is on, so its absence says nothing',
   }
+}
+
+/**
+ * A bundle is recovered whole or not at all: every member a value, or every member unset. Any other mix (a member
+ * unreadable, absent while another is there, not recoverable) drops every value in it and names the group, so a half is
+ * never offered to the store.
+ */
+function settleBundles(findings: Finding[]): Finding[] {
+  const bundles = new Set(findings.flatMap(finding => (finding.bundle === undefined ? [] : [finding.bundle])))
+  let result = findings
+  for (const bundle of bundles) {
+    const members = result.filter(finding => finding.bundle === bundle)
+    if (members.every(member => member.result === 'value') || members.every(member => member.result === 'unset'))
+      continue
+    const missing = members.filter(member => member.result !== 'value').map(member => member.name)
+    const note = `${BUNDLES[bundle]} are written all together or not at all, and these are not all present and readable on the host: ${missing.join(', ')}; none was stored`
+    result = result.map(finding =>
+      finding.bundle === bundle
+        ? {
+            name: finding.name,
+            group: finding.group,
+            bundle,
+            result: 'unreadable' as const,
+            source: finding.source,
+            note,
+          }
+        : finding,
+    )
+  }
+  return result
 }
 
 /**
@@ -735,11 +906,12 @@ export function planRecovery(
         input,
         sources.map(source => observe(source, reads)),
         sources,
+        reads,
       ),
     )
   }
   for (const [name, {group, why}] of Object.entries(notRecoverable)) {
     if (inScope.has(group)) findings.push({name, group, result: 'not-recoverable', source: '—', note: why})
   }
-  return findings.toSorted((a, b) => a.group.localeCompare(b.group) || a.name.localeCompare(b.name))
+  return settleBundles(findings).toSorted((a, b) => a.group.localeCompare(b.group) || a.name.localeCompare(b.name))
 }

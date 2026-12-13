@@ -7,7 +7,7 @@ import {homedir} from 'node:os'
 import {createTransport} from '../lib/vault/client'
 import {checkOrigin} from '../lib/vault/origin'
 import {KV_MOUNT} from '../lib/vault/secrets'
-import {expiryWarning, readStatusToken, serviceTokenPath} from '../lib/vault/status-token-file'
+import {expiryWarning, readStatusToken, serviceTokenPath, unusableFileGuidance} from '../lib/vault/status-token-file'
 import {resolveVaultOrigin} from './vault/host'
 
 declare const process: {
@@ -59,6 +59,8 @@ const DOCKER_CLIENT_NAMES = ['DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_CONFIG', '
 
 const REISSUE = 'infra auth status-token issue --role mcp-discord --replace'
 const ISSUE = 'infra auth status-token issue --role mcp-discord'
+const DOCKER_UNAVAILABLE =
+  'Docker could not be started. Put `docker` on the PATH OpenCode gives this server (start OpenCode from a shell where `docker version` works, or install Docker), then start the server again. Nothing was started.'
 
 export interface SpawnedContainer {
   exited: Promise<number>
@@ -140,12 +142,11 @@ export async function launchMcp(server: string, deps: McpLaunchDeps = {}): Promi
     return fail(`${error instanceof Error ? error.message : String(error)} Nothing was started.`)
   }
 
-  const file = readStatusToken(serviceTokenPath(deps.home ?? homedir(), ROLE), now)
+  const tokenPath = serviceTokenPath(deps.home ?? homedir(), ROLE)
+  const file = readStatusToken(tokenPath, now)
   if (!file.ok) {
     const known = TOKEN_FILE_FAILURES[file.reason as keyof typeof TOKEN_FILE_FAILURES]
-    return fail(
-      `${known ?? `The Discord launcher token file is not usable (${file.reason}). Delete it, run \`infra login\`, then \`${ISSUE}\`.`} Nothing was started.`,
-    )
+    return fail(`${known ?? unusableFileGuidance(file.reason, tokenPath, ISSUE)} Nothing was started.`)
   }
   const bound = checkOrigin(file.record.origin, origin, {kind: 'service-token', role: ROLE})
   if (!bound.ok) return fail(`${bound.message} Nothing was started.`)
@@ -196,12 +197,20 @@ export async function launchMcp(server: string, deps: McpLaunchDeps = {}): Promi
   }
 
   const argv = ['docker', 'run', '--rm', '-i', ...DISCORD_CONTAINER_ENV.flatMap(name => ['-e', name]), DISCORD_IMAGE]
-  const child = (deps.spawn ?? defaultSpawn)(argv, {env: dockerEnv(env, discord)})
+  let child: SpawnedContainer
+  try {
+    child = (deps.spawn ?? defaultSpawn)(argv, {env: dockerEnv(env, discord)})
+  } catch {
+    // The cause is dropped on purpose: a spawn error can quote the environment it was given.
+    return fail(DOCKER_UNAVAILABLE)
+  }
   // OpenCode stops an MCP server with a signal. Pass it on, so the container goes down with the launcher.
   const onSignal = deps.onSignal ?? defaultOnSignal
   const removers = (['SIGINT', 'SIGTERM', 'SIGHUP'] as const).map(signal => onSignal(signal, () => child.kill(signal)))
   try {
     return {ok: true, exitCode: await child.exited}
+  } catch {
+    return fail(DOCKER_UNAVAILABLE)
   } finally {
     for (const remove of removers) remove()
   }

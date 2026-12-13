@@ -13,6 +13,7 @@ import {
   peekRecord,
   readStatusToken,
   statusTokenPath,
+  unusableFileGuidance,
 } from './status-token-file'
 
 /**
@@ -340,7 +341,7 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
         return {
           ok: false,
           reason: 'status-token-unusable',
-          message: `The ${consumer} status token file is not usable (${file.reason}). Delete it and issue a new one. ${STATUS_TOKEN_GUIDANCE}`,
+          message: `${unusableFileGuidance(file.reason, statusTokenPath(home, consumer), `infra auth status-token issue${consumer === DEFAULT_CONSUMER ? '' : ` --consumer ${consumer}`}`)} ${STATUS_TOKEN_GUIDANCE}`,
         }
     }
   }

@@ -26,6 +26,7 @@ import {
   peekRecord,
   readStatusToken,
   statusTokenPath,
+  unusableFileGuidance,
   writeStatusToken,
   type StatusTokenRecord,
 } from './status-token-file'
@@ -122,6 +123,29 @@ describe('readStatusToken', () => {
     expect(read).toEqual({ok: false, reason: 'invalid'})
     writeFileSync(path, 'not json', {mode: 0o600})
     expect(readStatusToken(path, NOW)).toEqual({ok: false, reason: 'invalid'})
+  })
+})
+
+describe('unusableFileGuidance', () => {
+  const path = '/home/op/.config/infra/service-token-mcp-discord.json'
+  const issue = 'infra auth status-token issue --role mcp-discord'
+
+  it('an insecure mode is fixed in place: chmod 600, then replace. The file is not deleted', () => {
+    const text = unusableFileGuidance('insecure-mode', path, issue)
+    expect(text).toContain(`chmod 600 ${path}`)
+    expect(text).toContain(`\`${issue} --replace\``)
+    expect(text).not.toMatch(/delete/i)
+  })
+
+  it('a corrupt or unreadable file is revoked by accessor before it is deleted, then issued afresh', () => {
+    for (const reason of ['invalid', 'unreadable'] as const) {
+      const text = unusableFileGuidance(reason, path, issue)
+      expect(text).toContain('infra auth status-token revoke <accessor>')
+      expect(text.indexOf('revoke')).toBeLessThan(text.indexOf('delete'))
+      expect(text).toContain(`\`${issue}\``)
+      expect(text).not.toContain('--replace')
+      expect(text).not.toContain('chmod')
+    }
   })
 })
 

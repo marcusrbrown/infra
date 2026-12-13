@@ -215,6 +215,23 @@ export function expiryWarning(record: StatusTokenRecord, now: Date): string | un
  * the operator ends the token on the vault that issued it and removes the file by hand. One sentence, shared by every
  * message that refuses such a file.
  */
+/**
+ * What to do about a token file `readStatusToken` refused for a reason that is not a missing file, an expiry or a missing
+ * vault. `issue` is the command that makes a new token without `--replace`.
+ *
+ * - `insecure-mode`: other users can read it. The file is fixed in place (`chmod 600`) and the token it holds is replaced:
+ *   it was readable by others, and `--replace` revokes the old one by the accessor still in the file. Deleting it would
+ *   leave that token live with nothing to name it.
+ * - Anything else (`invalid`, `unreadable`): the accessor cannot be read from it, so the operator revokes it first if they
+ *   know it, and only then deletes the file and issues a new token.
+ */
+export function unusableFileGuidance(reason: string, path: string, issue: string): string {
+  if (reason === 'insecure-mode') {
+    return `The token file ${path} can be read by other users. Run \`chmod 600 ${path}\`, then \`${issue} --replace\` to replace the token in it, which others could have read.`
+  }
+  return `The token file ${path} is not usable (${reason}). If you know its accessor, revoke it first with \`infra auth status-token revoke <accessor>\`; then delete the file and run \`${issue}\`.`
+}
+
 export function legacyFileGuidance(accessor: string, path: string): string {
   return `This token file has no recorded vault: revoke its accessor ${accessor} from the vault that issued it with \`infra auth status-token revoke ${accessor}\`, then delete ${path}.`
 }

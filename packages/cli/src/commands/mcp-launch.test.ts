@@ -240,10 +240,47 @@ describe('launchMcp discord: failures stop before the container, with the next s
     const path = serviceTokenPath(home, 'mcp-discord')
     chmodSync(path, 0o644)
     const insecure = await failure(harness())
-    expect(insecure).toContain('not usable')
+    // Fixed in place, not deleted: the token in it may be good, and a delete would leave it live and unnamed.
+    expect(insecure).toContain(`chmod 600 ${path}`)
+    expect(insecure).toContain('infra auth status-token issue --role mcp-discord --replace')
+    expect(insecure).not.toMatch(/delete/i)
     expect(insecure).not.toContain(SERVICE_TOKEN)
-    writeFileSync(path, '{"nope":true}', {mode: 0o600})
-    expect(await failure(harness())).toContain('not usable')
+    writeFileSync(path, '{"nope":true}')
+    chmodSync(path, 0o600)
+    const corrupt = await failure(harness())
+    expect(corrupt).toContain('infra auth status-token revoke <accessor>')
+    expect(corrupt.indexOf('revoke')).toBeLessThan(corrupt.indexOf('delete'))
+    expect(corrupt).not.toContain('chmod')
+  })
+
+  it('docker missing: a sanitized stderr message that says to put docker on PATH, no throw, nothing started', async () => {
+    seedToken()
+    const h = harness()
+    const result = await launchMcp('discord', {
+      ...h.deps,
+      spawn: () => {
+        throw new Error(`Executable not found in $PATH: "docker" ${DISCORD_SECRET} ${SERVICE_TOKEN}`)
+      },
+    })
+    expect(result.ok).toBe(false)
+    const message = result.ok ? '' : result.message
+    expect(message).toContain('docker')
+    expect(message).toContain('PATH')
+    expect(message).not.toContain(DISCORD_SECRET)
+    expect(message).not.toContain(SERVICE_TOKEN)
+    expect(message).not.toContain('Executable not found')
+  })
+
+  it('docker that exits at once with a rejected wait is the same failure, not an unhandled rejection', async () => {
+    seedToken()
+    const h = harness()
+    const result = await launchMcp('discord', {
+      ...h.deps,
+      spawn: () => ({exited: Promise.reject(new Error(`spawn docker ENOENT ${DISCORD_SECRET}`)), kill: () => {}}),
+    })
+    expect(result.ok).toBe(false)
+    expect(result.ok ? '' : result.message).not.toContain(DISCORD_SECRET)
+    expect(h.signals.size).toBe(0)
   })
 
   it('a revoked or not-allowed token (403)', async () => {

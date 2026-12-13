@@ -194,4 +194,29 @@ describe('infra mcp-launch discord, started as opencode.jsonc starts it', () => 
     expect(stderr).toContain('infra auth status-token issue --role mcp-discord')
     expect(launched()).toHaveLength(before)
   })
+
+  test('with docker missing from PATH: stderr says to put it on PATH, stdout is empty, the exit is nonzero', async () => {
+    const child = Bun.spawn(
+      [process.execPath, '--no-env-file', 'run', '--preload', PRELOAD, CLI, 'mcp-launch', 'discord'],
+      {
+        cwd,
+        // No shim directory, and no docker on the rest of PATH in the sandbox: only the directory holding bun.
+        env: {...launcherEnv, PATH: dirname(process.execPath)},
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+      },
+    )
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ])
+    expect(code).toBe(1)
+    expect(stdout).toBe('')
+    expect(stderr).toContain('docker')
+    expect(stderr).toContain('PATH')
+    expect(stderr).not.toContain('discord-mcp-credential-from-the-record')
+    expect(stderr).not.toContain(SERVICE_TOKEN)
+  })
 })

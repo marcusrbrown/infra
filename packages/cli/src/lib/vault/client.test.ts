@@ -1,5 +1,5 @@
 import type {SessionStore} from '../auth/session-store'
-import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
+import {chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
@@ -220,6 +220,31 @@ describe('openSession: a credential is bound to the vault that issued it', () =>
       // `issue --replace` refuses a file from another vault, so it is not the advice.
       expect(!outcome.ok && outcome.message).not.toContain('--replace')
       expect([...store.calls, ...store.renewals]).toEqual([])
+    })
+
+    it('an insecure-mode status file is fixed with chmod 600 and a replace, not deleted', async () => {
+      const path = statusTokenPath(home, 'laptop')
+      mkdirSync(join(home, '.config', 'infra'), {recursive: true, mode: 0o700})
+      writeFileSync(
+        path,
+        JSON.stringify({
+          version: 1,
+          consumer: 'laptop',
+          origin: FAKE_ORIGIN,
+          accessor: 'accessor-0001',
+          token: 'hvs.status-token-for-tests-00000001',
+          issuedAt: new Date(NOW.getTime() - DAY).toISOString(),
+          expiresAt: new Date(NOW.getTime() + 60 * DAY).toISOString(),
+        }),
+      )
+      chmodSync(path, 0o644)
+      const outcome = await open('status', fakeStore({}), fakeSessionStore(), {consumer: 'laptop'})
+      expect(outcome).toMatchObject({ok: false, reason: 'status-token-unusable'})
+      const message = outcome.ok ? '' : outcome.message
+      expect(message).toContain(`chmod 600 ${path}`)
+      expect(message).toContain('infra auth status-token issue --consumer laptop --replace')
+      expect(message).not.toMatch(/delete/i)
+      expect(message).not.toContain('hvs.')
     })
 
     describe('a file with no recorded vault', () => {

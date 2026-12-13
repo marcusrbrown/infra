@@ -773,35 +773,29 @@ function settle(
   }
 
   if (input.merge === 'first') {
-    // The sources are in order of authority. A GitHub variable that was read is the original: a value wins, and an
-    // absent or blank one says "unset" and the host's copy (what the last deploy left) is never consulted. Only a
-    // variable that could not be read lets the next source speak, and then the note says so.
-    let githubUnreadable = false
+    // The sources are in order of authority. A GitHub variable that was read is the original: a value wins, and an absent
+    // or blank one says "unset" and the host's copy (what the last deploy left, normalised) is never consulted. A variable
+    // whose scope could not be read is unreadable too: the host copy is not a stand-in, because storing it would
+    // make the original, once readable, a conflict.
     for (const [index, observation] of observations.entries()) {
       const source = sources[index]
       if (observation.kind === 'value') {
         const refused = refuse(observation.value, observation.label)
         if (refused !== undefined) return refused
-        const notes = [
-          ...(githubUnreadable
-            ? [
-                'GitHub could not be read, so this is the host copy, which the deploy normalised and may differ from the original',
-              ]
-            : []),
-          ...(observation.transformed === undefined ? [] : [`transformed: ${observation.transformed}`]),
-        ]
         return {
           ...base,
           result: 'value',
           value: observation.value,
           source: observation.label,
-          ...(notes.length === 0 ? {} : {note: notes.join('; ')}),
+          ...(observation.transformed === undefined ? {} : {note: `transformed: ${observation.transformed}`}),
         }
       }
       if (observation.kind === 'unset' && source?.kind === 'variable') {
         return {...base, result: 'unset-in-github', source: observation.label}
       }
-      if (observation.kind === 'unreadable' && source?.kind === 'variable') githubUnreadable = true
+      if (observation.kind === 'unreadable' && source?.kind === 'variable') {
+        return {...base, result: 'unreadable', source: observation.label, note: 'GitHub scope unreadable'}
+      }
     }
   } else if (unreadable === undefined && values.length > 0) {
     const distinct = new Set(values.map(observation => observation.value))

@@ -512,15 +512,18 @@ describe('inputs recover: what each source gives back', () => {
     }
   })
 
-  it('falls back to the host copy of the allowlist only when its GitHub scope could not be read, and then the run fails', async () => {
+  it('never stores the host copy of the allowlist when its GitHub scope could not be read: it is unreadable, and the run fails', async () => {
     const h = harness({variables: {gateway: 'fail'}})
     const result = await runInputsRecover({app: 'gateway'}, h.deps)
     expect(result.ok).toBe(false)
-    // Normalised by the deploy: one id per line with a trailing newline.
-    expect(h.kv.get('gateway/deploy')?.data.GATEWAY_BINDER_ALLOWLIST).toBe('444444444444444444\n555555555555555555\n')
-    expect(text(result)).toContain('gh var (gateway): not read')
-    expect(text(result)).toMatch(/GATEWAY_BINDER_ALLOWLIST\s.*GitHub could not be read/)
+    expect('GATEWAY_BINDER_ALLOWLIST' in (h.kv.get('gateway/deploy')?.data ?? {})).toBe(false)
+    const output = text(result)
+    expect(output).toContain('gh var (gateway): not read')
+    expect(output).toMatch(/GATEWAY_BINDER_ALLOWLIST\s.*unreadable\s.*GitHub scope unreadable/)
     expect(result.ok ? '' : result.message).toContain('GATEWAY_BINDER_ALLOWLIST')
+    // The host's own inputs were still recovered.
+    expect(h.kv.get('gateway/deploy')?.data.DISCORD_TOKEN).toBe(h.gateway.inputs.DISCORD_TOKEN)
+    expectNoValue(output, h.gateway, h.dashboard, h.traces)
   })
 
   it('stores a push flag only from the GitHub variable: the dashboard host line is not the original', async () => {

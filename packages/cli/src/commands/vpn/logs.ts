@@ -2,8 +2,10 @@ import type {goke} from 'goke'
 
 import {z} from 'zod'
 
+import {CERT_HOSTS, certHostEnabled, type CertHostFlags} from '../../lib/cert-hosts'
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {openSshAccess, type SshAccessDeps} from '../../lib/ssh-identity'
+import {dailyInput, type DailyInputDeps} from '../../lib/vault/daily-input'
 import {validateVpnHost} from './host'
 
 declare const process: {
@@ -14,6 +16,24 @@ declare const process: {
 
 const SENSITIVE_WARNING =
   'Warning: Logs may contain peer IP addresses, handshake data, or other sensitive VPN information. Treat output as sensitive; do not capture in shared logs or chat.'
+
+// ─── Host resolution ──────────────────────────────────────────────────────────
+
+/**
+ * The VPN address for `vpn logs`, an operator-tier command. Locally it comes from the store's `vpn/address` through the
+ * operator session (the one Touch ID the command's SSH certificate shares), never from the shell's `VPN_HOST` or a
+ * `.env`. Under GitHub Actions, or while the vpn flag is off, the environment is the source, as before. `--key` names an
+ * env variable to use instead: the caller's explicit choice.
+ */
+export async function resolveVpnLogsHost(
+  keyOption: string | undefined,
+  deps: DailyInputDeps & {flags?: CertHostFlags | undefined} = {},
+): Promise<string | undefined> {
+  const env = deps.env ?? process.env
+  if (keyOption !== undefined) return env[keyOption]
+  if (!certHostEnabled('vpn', deps.flags ?? CERT_HOSTS)) return env.VPN_HOST
+  return dailyInput({name: 'VPN_HOST', inputs: 'daily:vpn', command: 'vpn logs'}, deps)
+}
 
 // ─── Injectable spawn type ────────────────────────────────────────────────────
 
@@ -126,14 +146,28 @@ export function registerVpnLogs(cli: ReturnType<typeof goke>): void {
     )
     .option(
       '--key [key]',
-      z.string().describe('Environment variable name holding the SSH host. Falls back to VPN_HOST when omitted.'),
+      z
+        .string()
+        .describe(
+          'Environment variable name holding the SSH host, used instead of the store. When omitted the address comes from the store (vpn/address); under GitHub Actions VPN_HOST.',
+        ),
     )
     .action(async options => {
-      const hostEnvKey = options.key ?? 'VPN_HOST'
-      const host = process.env[hostEnvKey]
+      let host: string | undefined
+      try {
+        host = await resolveVpnLogsHost(options.key, {mcp: cli.matchedCommandName === 'mcp'})
+      } catch (error) {
+        console.error(error instanceof Error ? error.message : String(error))
+        process.exitCode = 1
+        return
+      }
 
       if (!host) {
-        console.error(`VPN host not set. Export ${hostEnvKey} or pass --key <env-name> pointing to a set variable.`)
+        console.error(
+          options.key === undefined
+            ? 'VPN address not found in the store (vpn/address). Store it with `infra vault inputs set VPN_HOST`, or pass --key <env-name> pointing to a set variable.'
+            : `VPN host not set. Export ${options.key} or pass --key <env-name> pointing to a set variable.`,
+        )
         process.exitCode = 1
         return
       }

@@ -51,7 +51,7 @@ export function readHosts(api: ReadApi): Promise<SecretRead> {
 
 /** The VPN box's address lives in this record and nowhere else. */
 export const VPN_ADDRESS_PATH = 'vpn/address'
-const VPN_ADDRESS_FIELD = 'VPN_HOST'
+export const VPN_ADDRESS_FIELD = 'VPN_HOST'
 
 type RecordApi = (method: 'GET' | 'PUT', path: string, body?: unknown) => Promise<VaultReply>
 

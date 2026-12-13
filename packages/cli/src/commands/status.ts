@@ -12,7 +12,7 @@ import type {ProbeOptions, PublicProbeResult} from '../status/public-probes'
 
 import {homedir} from 'node:os'
 import {z} from 'zod'
-import {HOSTS_LOOKUP_DEADLINE_MS, needsHostLookup, resolveStatusHosts} from '../lib/status-ssh'
+import {HOSTS_LOOKUP_DEADLINE_MS, needsHostLookup, resolveStatusHosts, vpnEnvValue} from '../lib/status-ssh'
 import {DEFAULT_CONSUMER, expiryWarning, readStatusToken, statusTokenPath} from '../lib/vault/status-token-file'
 import {assembleAppStatus, toProbeOutcome, worstResult} from '../status/declared'
 import {NEWER_AT_GATE_REASON, readDeployStates} from '../status/deploy-state'
@@ -298,20 +298,23 @@ export async function unifiedStatusAction(
   // The status tier holds no CLIProxyAPI management key: those checks report `unknown`, and run in full only through
   // `infra cliproxy status` in the operator tier.
   const cliproxyKey = ''
-  const vpnHost = process.env.VPN_HOST ?? ''
 
   // The hosts of the apps on certificates whose env value is unset come from the store's config/hosts: ONE read for all of
   // them, started now and awaited only by those apps' collectors, so it runs beside the public probes and every other
   // collector, and a store that does not answer costs one lookup bound, not one per host. The VPN address is a secret
-  // and is not in config/hosts, so that one stays env only.
-  const hostRequests = (
-    [
-      ['gateway', 'GATEWAY_HOST'],
-      ['umami', 'UMAMI_DOMAIN'],
-      ['dashboard', 'DASHBOARD_DOMAIN'],
-      ['traces', 'TRACES_HOST'],
-    ] as const
-  ).map(([app, envKey]) => ({app, envKey, envValue: process.env[envKey]}))
+  // and is not in config/hosts: it comes from its own record, `vpn/address`, in the same session. Locally the shell's
+  // VPN_HOST is never an address source (only the injected env under GitHub Actions is).
+  const hostRequests = [
+    ...(
+      [
+        ['gateway', 'GATEWAY_HOST'],
+        ['umami', 'UMAMI_DOMAIN'],
+        ['dashboard', 'DASHBOARD_DOMAIN'],
+        ['traces', 'TRACES_HOST'],
+      ] as const
+    ).map(([app, envKey]) => ({app, envKey, envValue: process.env[envKey]})),
+    {app: 'vpn' as const, envKey: 'VPN_HOST', envValue: vpnEnvValue(process.env, dependencies.hostAccess)},
+  ]
   const lookups = new Map(hostRequests.map(request => [request.app, request] as const))
   const lookup = hostRequests.some(request => needsHostLookup(request, dependencies.hostAccess))
     ? resolveStatusHosts(
@@ -321,7 +324,7 @@ export async function unifiedStatusAction(
       )
     : undefined
   const hostApp = (
-    app: 'gateway' | 'umami' | 'dashboard' | 'traces',
+    app: 'gateway' | 'umami' | 'dashboard' | 'traces' | 'vpn',
     run: (host: string, signal: AbortSignal) => Promise<AppCollection>,
   ): Collector => {
     const request = lookups.get(app)
@@ -352,7 +355,7 @@ export async function unifiedStatusAction(
     gateway: hostApp('gateway', (host, signal) => dependencies.getGatewayStatusSummary(host, signal)),
     umami: hostApp('umami', (host, signal) => dependencies.getUmamiStatusSummary(host, signal)),
     dashboard: hostApp('dashboard', (host, signal) => dependencies.getDashboardStatusSummary(host, signal)),
-    vpn: hostCollector(vpnHost, dependencies.getVpnStatusSummary),
+    vpn: hostApp('vpn', (host, signal) => dependencies.getVpnStatusSummary(host, signal)),
     broker: {kind: 'none'},
     traces: hostApp('traces', (host, signal) => dependencies.getTracesStatusSummary(host, signal)),
     // Everything the store shows is public: no SSH collector, no token.
@@ -365,8 +368,20 @@ export async function unifiedStatusAction(
     cliproxy: cliproxyBaseUrl,
     broker: brokerBaseUrl(process.env.BROKER_DOMAIN),
   }
-  // The vpn box has no URL: its probe is a TCP connect to the address in VPN_PROBE_HOST, or VPN_HOST on a workstation.
-  const vpnProbeAddress = vpnProbeHost(process.env, {fallbackToVpnHost: true})
+  // The vpn box has no URL: its probe is a TCP connect to the address in VPN_PROBE_HOST, or else the same address the SSH
+  // check uses (the store's vpn/address on a workstation, the injected VPN_HOST under Actions). The address goes to the
+  // probe and nowhere else.
+  const vpnLookup = lookups.get('vpn')
+  const vpnProbeAddress = async (): Promise<string | undefined> => {
+    const direct = vpnProbeHost(
+      {VPN_PROBE_HOST: process.env.VPN_PROBE_HOST, VPN_HOST: vpnLookup?.envValue},
+      {fallbackToVpnHost: true},
+    )
+    if (direct !== undefined || vpnLookup === undefined || lookup === undefined) return direct
+    if (!needsHostLookup(vpnLookup, dependencies.hostAccess)) return direct
+    const resolved = (await lookup).vpn?.host?.trim()
+    return resolved === undefined || resolved === '' ? undefined : resolved
+  }
   const json = options.json === true
 
   // Without a token the readers make no request and report `not_measured` (missing-config).
@@ -380,9 +395,14 @@ export async function unifiedStatusAction(
     APP_IDS.map(app => {
       const probe = dependencies.publicProbes[app]
       const baseUrl = probeBaseUrls[app]
-      let probeOptions: ProbeOptions | undefined = baseUrl === undefined ? undefined : {baseUrl}
-      if (app === 'vpn') probeOptions = vpnProbeAddress === undefined ? {} : {host: vpnProbeAddress}
-      return collectApp(app, probe && (() => probe(probeOptions)), collectors[app], {
+      const probeOptions: ProbeOptions | undefined = baseUrl === undefined ? undefined : {baseUrl}
+      const runProbe = async (): Promise<PublicProbeResult> => {
+        if (probe === undefined) throw new Error('no probe')
+        if (app !== 'vpn') return probe(probeOptions)
+        const host = await vpnProbeAddress()
+        return probe(host === undefined ? {} : {host})
+      }
+      return collectApp(app, probe && runProbe, collectors[app], {
         ctx,
         now: dependencies.now,
         deadlineMs: dependencies.collectorDeadlineMs,

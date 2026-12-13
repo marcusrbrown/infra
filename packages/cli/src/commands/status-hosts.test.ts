@@ -1,10 +1,11 @@
 import type {SshAccessDeps} from '../lib/ssh-identity'
 import type {AppStatus} from '../status/observation'
+import type {ProbeOptions} from '../status/public-probes'
 import {mkdirSync, mkdtempSync, rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
+import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 import {CERT_HOSTS} from '../lib/cert-hosts'
 import {createCapturedCtx} from '../lib/mcp-ctx-fixture'
 import {FAKE_ORIGIN, fakeSessionStore, fakeStore} from '../lib/vault/__fixtures__/fakes'
@@ -14,7 +15,9 @@ import {
   healthyGateway,
   healthyTraces,
   healthyUmami,
+  healthyVpn,
   makeStatusDependencies,
+  vpnProbeObservation,
   withStatusEnv,
 } from './__fixtures__/status-dependencies'
 import {unifiedStatusAction} from './status'
@@ -226,5 +229,154 @@ describe('unified status: certificate-mode hosts from one config/hosts read', ()
       },
     })
     expect(order.indexOf('probe')).toBeLessThan(order.indexOf('hosts-end'))
+  })
+})
+
+// TEST-NET-3 (RFC 5737): never a real address.
+const VPN_ADDRESS = '203.0.113.7'
+const ENV_DECOY = '203.0.113.99'
+const VPN_ROUTE = 'GET kv/data/vpn/address'
+
+function vpnAccess(options: {fetch?: typeof globalThis.fetch; env?: Record<string, string>; hosts?: boolean} = {}) {
+  const store = fakeStore({
+    'GET kv/data/config/hosts': {status: 200, body: {data: {data: HOSTS}}},
+    [VPN_ROUTE]: {status: 200, body: {data: {data: {VPN_HOST: VPN_ADDRESS}}}},
+  })
+  const session = fakeSessionStore()
+  const env = {...ENV, ...options.env}
+  const access: SshAccessDeps = {
+    flags: {...CERT_HOSTS, vpn: true, ...(options.hosts === true ? ALL_CERT : {})},
+    env,
+    client: {env, fetch: options.fetch ?? store.fetch, session: session.store, home, now: () => NOW},
+  }
+  return {access, store, session}
+}
+
+/** Runs unified status with the vpn on a certificate; every other host keeps its env value. VPN_HOST in the env is a decoy. */
+async function runVpn(overrides: Parameters<typeof makeStatusDependencies>[0], env: Record<string, string> = {}) {
+  const probed: (ProbeOptions | undefined)[] = []
+  const hosts: string[] = []
+  const {ctx, captured} = createCapturedCtx()
+  await withStatusEnv(() => {
+    process.env.VPN_HOST = ENV_DECOY
+    for (const [key, value] of Object.entries(env)) process.env[key] = value
+    return unifiedStatusAction(
+      {json: true},
+      ctx,
+      makeStatusDependencies({
+        getVpnStatusSummary: async host => {
+          hosts.push(host)
+          return healthyVpn
+        },
+        ...overrides,
+        publicProbes: {
+          ...makeStatusDependencies().publicProbes,
+          vpn: async options => {
+            probed.push(options)
+            return vpnProbeObservation()
+          },
+        },
+      }),
+    )
+  })
+  const envelope = JSON.parse(captured.stdout[0] ?? '{}') as {apps: AppStatus[]}
+  return {apps: envelope.apps, hosts, probed, stdout: captured.stdout.join('\n'), stderr: captured.stderr}
+}
+
+const wireguard = (apps: AppStatus[]) =>
+  appOf(apps, 'vpn').observations.find(entry => entry.id === 'wireguard-interface')
+
+describe('unified status: the VPN address from vpn/address', () => {
+  it('reads the record with the status token, measures the rows, and ignores VPN_HOST in the environment', async () => {
+    writeToken()
+    const t = vpnAccess()
+    const {apps, hosts, probed, stdout} = await runVpn({hostAccess: t.access})
+    expect(hosts).toEqual([VPN_ADDRESS])
+    expect(probed).toEqual([{host: VPN_ADDRESS}])
+    expect(wireguard(apps)?.result).toBe('pass')
+    expect(t.store.calls.filter(call => call.path === 'kv/data/vpn/address')).toHaveLength(1)
+    // The vpn flag alone: config/hosts is not read for the apps that have an env value.
+    expect(t.store.calls.filter(call => call.path === 'kv/data/config/hosts')).toHaveLength(0)
+    expect(t.session.calls).toEqual([])
+    expect(stdout).not.toContain(VPN_ADDRESS)
+    expect(stdout).not.toContain(ENV_DECOY)
+  })
+
+  it('reads vpn/address and config/hosts in one session and one read each', async () => {
+    writeToken()
+    const t = vpnAccess({hosts: true})
+    const {apps, hosts} = await runVpn({hostAccess: t.access}, {GATEWAY_HOST: ''})
+    expect(hosts).toEqual([VPN_ADDRESS])
+    expect(wireguard(apps)?.result).toBe('pass')
+    expect(t.store.calls.filter(call => call.path === 'kv/data/vpn/address')).toHaveLength(1)
+    expect(t.store.calls.filter(call => call.path === 'kv/data/config/hosts')).toHaveLength(1)
+  })
+
+  it('an absent record is not measured / missing-config, the probe gets no address, and the env decoy is not used', async () => {
+    writeToken()
+    const t = vpnAccess()
+    t.store.set(VPN_ROUTE, {status: 404})
+    const {apps, hosts, probed} = await runVpn({hostAccess: t.access})
+    expect(hosts).toEqual([])
+    expect(probed).toEqual([{}])
+    expect(wireguard(apps)).toMatchObject({result: 'not_measured', detail: {reason: 'missing-config'}})
+  })
+
+  it('a record without the VPN_HOST field is not measured / missing-config', async () => {
+    writeToken()
+    const t = vpnAccess()
+    t.store.set(VPN_ROUTE, {status: 200, body: {data: {data: {OTHER: 'x'}}}})
+    const {apps, hosts} = await runVpn({hostAccess: t.access})
+    expect(hosts).toEqual([])
+    expect(wireguard(apps)).toMatchObject({result: 'not_measured', detail: {reason: 'missing-config'}})
+  })
+
+  it('a refused read keeps its reason in the observation and does not touch the other rows', async () => {
+    writeToken()
+    const t = vpnAccess()
+    t.store.set(VPN_ROUTE, {status: 403})
+    const {apps, hosts, probed} = await runVpn({hostAccess: t.access})
+    expect(hosts).toEqual([])
+    expect(probed).toEqual([{}])
+    expect(wireguard(apps)).toMatchObject({result: 'unknown', detail: {reason: 'vpn-address-denied'}})
+    expect(appOf(apps, 'vpn').observations.find(entry => entry.id === 'deploy-state')?.result).toBe('pass')
+  })
+
+  it('no status token: the vpn collector is unknown with the token reason, and nothing is requested', async () => {
+    const t = vpnAccess()
+    const {apps, hosts} = await runVpn({hostAccess: t.access})
+    expect(hosts).toEqual([])
+    expect(wireguard(apps)).toMatchObject({result: 'unknown', detail: {reason: 'no-status-token'}})
+    expect(t.store.calls).toEqual([])
+  })
+
+  it('a store that never answers costs the run no more than the lookup bound, with hosts-timeout', async () => {
+    writeToken()
+    const stalled = (() => new Promise<Response>(() => undefined)) as unknown as typeof globalThis.fetch
+    const t = vpnAccess({fetch: stalled})
+    const started = Date.now()
+    const {apps, hosts} = await runVpn({hostAccess: t.access, hostLookupDeadlineMs: 150, collectorDeadlineMs: 5000})
+    expect(Date.now() - started).toBeLessThan(2000)
+    expect(hosts).toEqual([])
+    expect(wireguard(apps)).toMatchObject({result: 'unknown', detail: {reason: 'hosts-timeout'}})
+    expect(appOf(apps, 'vpn').observations.find(entry => entry.id === 'public-reachability')?.result).toBe('pass')
+  })
+
+  it('under GitHub Actions the injected VPN_HOST is used and the store is never read', async () => {
+    writeToken()
+    const t = vpnAccess({env: {GITHUB_ACTIONS: 'true'}})
+    const {apps, hosts, probed} = await runVpn({hostAccess: t.access})
+    expect(hosts).toEqual([ENV_DECOY])
+    expect(probed).toEqual([{host: ENV_DECOY}])
+    expect(wireguard(apps)?.result).toBe('pass')
+    expect(t.store.calls).toEqual([])
+  })
+
+  it('VPN_PROBE_HOST still wins for the probe address, and the SSH check still comes from the store', async () => {
+    writeToken()
+    const t = vpnAccess()
+    const {hosts, probed} = await runVpn({hostAccess: t.access}, {VPN_PROBE_HOST: '203.0.113.50'})
+    expect(hosts).toEqual([VPN_ADDRESS])
+    expect(probed).toEqual([{host: '203.0.113.50'}])
   })
 })

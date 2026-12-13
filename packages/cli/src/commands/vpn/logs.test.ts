@@ -6,7 +6,8 @@ import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
 import {certHostsOn, NO_CERT_HOSTS} from '../../lib/cert-hosts-fixture'
 import {fakeSessionStore, fakeStore, refusal} from '../../lib/vault/__fixtures__/fakes'
-import {streamVpnLogs} from './logs'
+import {fakeKv} from '../../lib/vault/__fixtures__/kv'
+import {resolveVpnLogsHost, streamVpnLogs} from './logs'
 
 // ─── SpawnFn type ─────────────────────────────────────────────────────────────
 
@@ -501,5 +502,57 @@ describe('streamVpnLogs — certificate access', () => {
       expect(t.session.calls).toEqual([])
       expect(t.store.calls).toEqual([])
     })
+  })
+})
+
+// ─── resolveVpnLogsHost ───────────────────────────────────────────────────────
+
+describe('resolveVpnLogsHost', () => {
+  // TEST-NET-3 (RFC 5737): never a real address.
+  const STORE_ADDRESS = '203.0.113.7'
+  const DECOY = '203.0.113.99'
+  const stored = (env: Record<string, string | undefined> = {}) => {
+    const kv = fakeKv({records: {'vpn/address': {VPN_HOST: STORE_ADDRESS}}})
+    const session = fakeSessionStore()
+    return {
+      kv,
+      session,
+      deps: {env: {VAULT_HOST: 'vault.example.test', VPN_HOST: DECOY, ...env}, fetch: kv.fetch, session: session.store},
+    }
+  }
+
+  it('reads the address from vpn/address in the operator session and ignores VPN_HOST in the environment', async () => {
+    const t = stored()
+    expect(await resolveVpnLogsHost(undefined, {...t.deps, flags: certHostsOn('vpn')})).toBe(STORE_ADDRESS)
+    expect(t.kv.reads).toEqual(['vpn/address'])
+  })
+
+  it('stops with an error naming the input when the store has no record, never the environment value', async () => {
+    const kv = fakeKv({records: {}})
+    const deps = {
+      env: {VAULT_HOST: 'vault.example.test', VPN_HOST: DECOY},
+      fetch: kv.fetch,
+      session: fakeSessionStore().store,
+      flags: certHostsOn('vpn'),
+    }
+    await expect(resolveVpnLogsHost(undefined, deps)).rejects.toThrow('VPN_HOST')
+  })
+
+  it('uses the injected VPN_HOST under GitHub Actions and never touches the store', async () => {
+    const t = stored({GITHUB_ACTIONS: 'true'})
+    expect(await resolveVpnLogsHost(undefined, {...t.deps, flags: certHostsOn('vpn')})).toBe(DECOY)
+    expect(t.kv.reads).toEqual([])
+  })
+
+  it('keeps the environment value while the vpn flag is off', async () => {
+    const t = stored()
+    expect(await resolveVpnLogsHost(undefined, {...t.deps, flags: NO_CERT_HOSTS})).toBe(DECOY)
+    expect(t.kv.reads).toEqual([])
+  })
+
+  it('--key names an env variable to use instead of the store', async () => {
+    const t = stored({VPN_TEST_HOST: '203.0.113.50'})
+    expect(await resolveVpnLogsHost('VPN_TEST_HOST', {...t.deps, flags: certHostsOn('vpn')})).toBe('203.0.113.50')
+    expect(t.kv.reads).toEqual([])
   })
 })

@@ -57,6 +57,7 @@ import {createMcpAction} from '@goke/mcp'
  * - `vault configure`        — secret-bearing: takes the init root token at a hidden prompt, shows the operator's TOTP seed once, writes the store's auth and policies, and (with `--revoke-root`) revokes the root token; CLI-only
  * - `vault snapshot-token`   — secret-bearing: issues the host's snapshot token, installs it on the vault host over SSH stdin, revokes the one it replaces and runs one snapshot; CLI-only
  * - `vault inputs import`   — secret-bearing: reads the repo .env by name and writes the manifest's inputs to the store, create-only; CLI-only
+ * - `vault inputs recover`  — secret-bearing: reads the deploy hosts over a read-only operator-certificate SSH session and the GitHub variables, and writes the inputs it finds to the store, create-only; CLI-only
  * - `vault inputs set`      — secret-bearing: takes one input at a hidden prompt and writes it to the store, version-checked; CLI-only
  * - `vault inputs unset`    — mutating: removes the named inputs' fields from the store, version-checked; CLI-only
  * - `vault inputs status`   — sensitive: reads every manifest record through the operator session to report coverage by name; CLI-only

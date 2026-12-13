@@ -72,7 +72,7 @@ The `AGENT_AWS_*` identity is the IAM user `infra-agent-provisioner`. The policy
 
 ## PROVISIONER INPUTS
 
-Run the provisioner from the repository root so Bun loads the root `.env`. The following values are operator-local and must never be copied into a GitHub Environment or committed:
+Run the provisioner through the root wrapper, `bun run provision:agent -- …`, which is `infra run provision:agent --`: it reads the inputs `apps/vault/config/inputs.json` declares for the command from the secret store (one Touch ID) and starts the script under `--env-file=/dev/null`, so neither the repo-root `.env` nor the shell is read. Put these values in the store with `bunx @marcusrbrown/infra vault inputs import` (from an existing `.env`, once) or `vault inputs set <NAME>`; `vault inputs status` shows what is missing. They are operator-local and must never be copied into a GitHub Environment or committed:
 
 | Variable                             | Required | Description                                          |
 | ------------------------------------ | -------- | ---------------------------------------------------- |
@@ -91,21 +91,21 @@ Run the provisioner from the repository root so Bun loads the root `.env`. The f
 | `AGENT_REPOSITORY_OWNER_ID`          | —\*      | Live GitHub owner ID                                 |
 | `AGENT_WORKFLOW_NAME`                | —\*      | Workflow display name (`name:`) pinned in the IAM trust policy |
 
-\* The repository identity is per invocation, not a secret, so it is not kept in the store. Pass `--repo OWNER/REPO`: the provisioner reads the numeric repository and owner IDs from `gh api repos/OWNER/REPO` (so `gh` must be signed in; `infra run` gives the child PATH and HOME) and uses them instead of the five values. If the environment also carries `AGENT_REPOSITORY_*` and they disagree, the flag wins and the override is reported by name. `--workflow-name "NAME"` replaces `AGENT_WORKFLOW_NAME` (`fro-bot-storage` only); both are the workflow's display name, exactly its `name:` (for example `Fro Bot`), which the trust policy matches as the OIDC `workflow` claim, not a file name. Without `--repo` the five values are required, as before. `--repo` and `--workflow-name` also work with `--teardown`.
+\* The repository identity is per invocation, not a secret, so it is not kept in the store. Pass `--repo OWNER/REPO` on every run: the provisioner reads the numeric repository and owner IDs from `gh api repos/OWNER/REPO` (so `gh` must be signed in; `infra run` gives the child PATH and HOME) and uses them instead of the five values. If the environment also carries `AGENT_REPOSITORY_*` and they disagree, the flag wins and the override is reported by name. `--workflow-name "NAME"` replaces `AGENT_WORKFLOW_NAME` (`fro-bot-storage` only); both are the workflow's display name, exactly its `name:` (for example `Fro Bot`), which the trust policy matches as the OIDC `workflow` claim, not a file name. Without `--repo` the five values are required, as before, and must come from the store or the environment. `--repo` and `--workflow-name` also work with `--teardown`.
 
 The `AGENT_S3_SESSION_PREFIX` and `AGENT_S3_METADATA_ARTIFACTS_PREFIX` values are optional inputs. The provisioner otherwise derives the layout from `AGENT_S3_PREFIX`. The layout is the Action's S3 key contract and does not depend on the Action version, so an Action bump needs no code change or re-provision; if upstream changes the contract, the daily storage run fails with AccessDenied, which is the signal to update `src/key-layout.ts`, bump the label, and re-provision. The policy is never widened to wildcards.
 
 ## PROVISIONING FLOW
 
 1. Install the AWS CLI and GitHub CLI locally. The AWS CLI is also required by `agent storage` for provision-first resource readback; storage passes dedicated `AGENT_AWS_*` credentials through a restricted child environment and ignores ambient `AWS_*` values.
-2. Create the dedicated AWS credentials and seed the root `.env` with the `AGENT_*` values above.
+2. Create the dedicated AWS credentials and put the `AGENT_AWS_*` and `AGENT_S3_*` values above in the secret store (`vault inputs set` or `import`). The repository is not an input: the next step passes it with `--repo`.
 3. Run the root wrapper:
 
    ```bash
    bun run provision:agent -- --profile single-workflow --repo OWNER/REPO [--plan]
    ```
 
-   The wrapper invokes `apps/agent/server/provision.ts` with the default `single-workflow` profile. It verifies or creates the bucket and applies the managed S3 controls, then creates or verifies the repository IAM user (tagged `managed-by=fro-bot-agent-storage` plus the repository identity) and attaches the canonical inline policy. It mints one access key only when the user has none, writing it to a new 0600 file (`~/.config/infra/agent-storage/<user>.key.json`, or `--key-file PATH`; exclusive create, never overwritten) and printing only the path on stderr. A user with an unexpected extra inline policy, managed policy, group or foreign tag is foreign drift and halts even with `--force`.
+   The wrapper writes its own notices to stderr, so `> handoff.json` holds only the manifest. It invokes `apps/agent/server/provision.ts` with the default `single-workflow` profile. It verifies or creates the bucket and applies the managed S3 controls, then creates or verifies the repository IAM user (tagged `managed-by=fro-bot-agent-storage` plus the repository identity) and attaches the canonical inline policy. It mints one access key only when the user has none, writing it to a new 0600 file (`~/.config/infra/agent-storage/<user>.key.json`, or `--key-file PATH`; exclusive create, never overwritten) and printing only the path on stderr. A user with an unexpected extra inline policy, managed policy, group or foreign tag is foreign drift and halts even with `--force`.
 
    Add `--profile fro-bot-storage` for the OIDC profile: it discovers or creates the account-level `token.actions.githubusercontent.com` OIDC provider (appending the `sts.amazonaws.com` audience without recreating or changing existing thumbprints or audiences), creates or verifies the repository role, trust policy and policy, and readback-verifies the result.
 

@@ -225,7 +225,7 @@ See [`apps/broker/README.md`](apps/broker/README.md) and [`apps/broker/AGENTS.md
 
 `TRACES_DOMAIN` and `TRACES_INGEST_OPEN` are repository variables, listed below. Sender tokens are not stored in this repository's GitHub settings. See [`apps/traces/README.md`](apps/traces/README.md) and [`apps/traces/AGENTS.md`](apps/traces/AGENTS.md).
 
-**`apps/agent` has no GitHub Environment or deploy secrets.** It is a local-only provisioner; its `AGENT_AWS_*`, `AGENT_S3_*` and `AGENT_REPOSITORY_*` inputs live in the operator's root `.env` only and are never written to GitHub. See [`apps/agent/AGENTS.md`](apps/agent/AGENTS.md).
+**`apps/agent` has no GitHub Environment or deploy secrets.** It is a local-only provisioner; its `AGENT_AWS_*` and `AGENT_S3_*` inputs live in the secret store only (read by `infra run`) and are never written to GitHub; the repository comes from `--repo OWNER/REPO`. See [`apps/agent/AGENTS.md`](apps/agent/AGENTS.md).
 
 **Repository secrets:**
 

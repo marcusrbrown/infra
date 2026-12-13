@@ -329,7 +329,7 @@ export function createIamClientFromEnv(env: Partial<Record<string, string | unde
   if (missing.length > 0) {
     throw new Error(
       `Missing dedicated operator AWS credentials: ${missing.join(', ')}. ` +
-        `Set ${AGENT_AWS_ACCESS_KEY_ID} and ${AGENT_AWS_SECRET_ACCESS_KEY} in the operator-local root .env; ` +
+        `Set ${AGENT_AWS_ACCESS_KEY_ID} and ${AGENT_AWS_SECRET_ACCESS_KEY} in the secret store (infra vault inputs set) and run through bun run provision:agent; ` +
         'ambient AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY are intentionally ignored.',
     )
   }
@@ -360,7 +360,7 @@ export function createS3ClientFromEnv(
   if (missing.length > 0) {
     throw new Error(
       `Missing dedicated operator AWS credentials: ${missing.join(', ')}. ` +
-        `Set ${AGENT_AWS_ACCESS_KEY_ID} and ${AGENT_AWS_SECRET_ACCESS_KEY} in the operator-local root .env; ` +
+        `Set ${AGENT_AWS_ACCESS_KEY_ID} and ${AGENT_AWS_SECRET_ACCESS_KEY} in the secret store (infra vault inputs set) and run through bun run provision:agent; ` +
         'ambient AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY are intentionally ignored.',
     )
   }

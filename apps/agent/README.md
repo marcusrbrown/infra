@@ -6,7 +6,7 @@ It provisions a dedicated S3 bucket and one least-privilege identity per consume
 
 ## Provisioning
 
-The only entry point is the provisioner script, run from the repository root so Bun loads the root `.env`:
+The only entry point is the provisioner script, run from the repository root through the root wrapper. `bun run provision:agent -- …` is `infra run provision:agent --`: it reads the inputs the manifest declares for the command from the secret store and starts the script with `--env-file=/dev/null`, so the root `.env` and the shell are not read. The repository comes from `--repo`, not from the store. Notices from the wrapper go to stderr, so `> handoff.json` holds only the manifest:
 
 ```bash
 bun run provision:agent -- --profile single-workflow --repo OWNER/REPO [--plan]
@@ -30,7 +30,7 @@ bun run provision:agent -- --repo OWNER/REPO --teardown --manifest handoff.json 
 
 ## Configuration
 
-No GitHub Environment. Provisioning inputs are operator-local values in the repo-root `.env` only — never a GitHub Environment, never committed:
+No GitHub Environment. Provisioning inputs are operator-local values in the secret store (`bunx @marcusrbrown/infra vault inputs import|set`), read by `infra run` — never a GitHub Environment, never committed, never a `.env`:
 
 | Variable                             | Required | Description                                          |
 | ------------------------------------ | -------- | ---------------------------------------------------- |

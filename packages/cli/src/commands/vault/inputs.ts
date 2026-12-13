@@ -98,7 +98,7 @@ function describeRefusal(reason: Refusal, record: string, suffix: string): strin
       return `${record} changed while this was being written (another write moved its version), so this command changed nothing. Run it again to set the value against the current record. ${suffix}`
     }
     case 'unknown-outcome': {
-      return `The write to ${record} was sent and its answer was lost, and the store could not be read back, so it is not known whether it landed. Check \`infra vault status\`, then run this again: it reads the record first and will not write twice. ${suffix}`
+      return `The write to ${record} was sent and its answer was lost, and the store could not be read back, so it is not known whether it landed. Check \`infra vault status\`, then run this again: it reads the record first, and a repeat is safe because the write is checked against the version it read, so it cannot overwrite a newer value. ${suffix}`
     }
     case 'invalid-path': {
       return `${record} is not a path this command may use. ${suffix}`
@@ -303,7 +303,7 @@ export async function runInputsImport(options: ImportOptions, deps: InputsDeps =
       // The store itself is in trouble: the rest are not tried, and a rerun is safe.
       for (const rest of records.slice(position + 1)) notAttempted.push(...Object.keys(plan.byRecord.get(rest) ?? {}))
       return fail(
-        `${describeRefusal(result.reason, record, 'Run `infra vault inputs import` again: it reads each record first and never writes a value twice.')}`,
+        `${describeRefusal(result.reason, record, 'Run `infra vault inputs import` again: it reads each record first and every write is create-only, so a repeat cannot overwrite a stored value.')}`,
         report(),
       )
     }
@@ -430,7 +430,7 @@ export async function runInputsSet(options: SetOptions, deps: InputsDeps = {}): 
     if (result.reason === 'unknown-outcome' || result.reason === 'unexpected') {
       // The write may have been sent: no claim that nothing changed, the record and the name only.
       return fail(
-        `The write of ${name} to ${record} was sent and ${result.reason === 'unknown-outcome' ? 'its answer was lost, and the store could not be read back' : 'the store answered in a way that cannot be read'}, so it is not known whether the value was stored: it may or may not have been. Check with \`infra vault inputs status\`, or repeat \`infra vault inputs set ${name}\`: it reads the record first and will not write twice. The value was not shown.`,
+        `The write of ${name} to ${record} was sent and ${result.reason === 'unknown-outcome' ? 'its answer was lost, and the store could not be read back' : 'the store answered in a way that cannot be read'}, so it is not known whether the value was stored: it may or may not have been. Check with \`infra vault inputs status\`, or repeat \`infra vault inputs set ${name}\`: the write is version-checked against the record it reads first, so repeating it is safe (if the first write did land, the repeat adds another version of the same value). The value was not shown.`,
       )
     }
     return fail(describeRefusal(result.reason, record, 'The value was not shown.'))

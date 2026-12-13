@@ -152,10 +152,12 @@ interface ImportPlan {
   byRecord: Map<string, Record<string, string>>
   absent: {name: string; requirement: string}[]
   skipped: {name: string; why: string}[]
+  /** Names the file holds that the manifest neither lists nor skips: nothing imports them, and nothing classifies them. */
+  unlisted: string[]
 }
 
 function planImport(manifest: InputManifest, source: Record<string, string | undefined>): ImportPlan {
-  const plan: ImportPlan = {byRecord: new Map(), absent: [], skipped: []}
+  const plan: ImportPlan = {byRecord: new Map(), absent: [], skipped: [], unlisted: []}
   for (const input of Object.values(manifest.inputs).toSorted((a, b) => a.name.localeCompare(b.name))) {
     if (input.record === null || input.recovery !== 'env-import') {
       plan.skipped.push({name: input.name, why: whyNotImported(input)})
@@ -173,6 +175,9 @@ function planImport(manifest: InputManifest, source: Record<string, string | und
   for (const entry of Object.values(manifest.skipped).toSorted((a, b) => a.name.localeCompare(b.name))) {
     plan.skipped.push({name: entry.name, why: SKIP_WORDS[entry.reason]})
   }
+  plan.unlisted = Object.keys(source)
+    .filter(name => !(name in manifest.inputs) && !(name in manifest.skipped))
+    .toSorted()
   return plan
 }
 
@@ -211,6 +216,13 @@ export async function runInputsImport(options: ImportOptions, deps: InputsDeps =
       : [
           `absent at source (${plan.absent.length}): ${plan.absent.map(entry => `${entry.name} (${entry.requirement})`).join(', ')}`,
         ]
+  // The deletion gate: a name in the file that the manifest does not account for would be lost with the file.
+  const unlistedLines =
+    plan.unlisted.length === 0
+      ? []
+      : [
+          `not in the manifest (${plan.unlisted.length}): ${plan.unlisted.join(', ')} — nothing imports these. Before the .env is deleted, add each to apps/vault/config/inputs.json (or skipped), or confirm it is not needed.`,
+        ]
   const requiredAbsent = plan.absent.filter(entry => entry.requirement === 'required').map(entry => entry.name)
   const absentAdvice =
     requiredAbsent.length === 0
@@ -235,6 +247,7 @@ export async function runInputsImport(options: ImportOptions, deps: InputsDeps =
         ...absentLines,
         ...absentAdvice,
         ...skippedLines(plan.skipped),
+        ...unlistedLines,
       ],
     }
   }
@@ -262,6 +275,7 @@ export async function runInputsImport(options: ImportOptions, deps: InputsDeps =
     ...absentLines,
     ...absentAdvice,
     ...skippedLines(plan.skipped),
+    ...unlistedLines,
   ]
 
   if (plan.byRecord.size === 0) {

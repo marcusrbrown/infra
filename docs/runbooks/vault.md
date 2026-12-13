@@ -154,12 +154,12 @@ The inputs an operator's own commands need (the keys, tokens and addresses that 
 
 An input that a deploy reads lives in the deploy record even when the provision script reads it too, so a CI deploy role never needs a provisioning record. The vault's own inputs (`VAULT_SSH_KEY`, the two Dex values and `VAULT_OIDC_CLIENT_SECRET`) and the DigitalOcean token for provisioning the vault are never resolved from the store: they come from [the offline kit](#the-offline-kit).
 
-The operator policy gets create, read and update on each declared record by its exact path, and never delete. Apply it before the first import: `bun packages/cli/src/cli.ts vault configure` (an operator session, Touch ID). The exact-path blocks repeat `read` because an exact path replaces the app glob's capabilities in OpenBao.
+The operator policy gets create, read and update on each declared record by its exact path, and never delete. Apply it before the first import: `bun --env-file=/dev/null packages/cli/src/cli.ts vault configure` (an operator session, Touch ID). The exact-path blocks repeat `read` because an exact path replaces the app glob's capabilities in OpenBao.
 
 ### Getting the inputs in
 
 ```bash
-bun packages/cli/src/cli.ts vault configure                  # applies the policies that grant the records (checkout only)
+bun --env-file=/dev/null packages/cli/src/cli.ts vault configure   # applies the policies that grant the records (checkout only)
 bunx @marcusrbrown/infra vault inputs import --dry-run       # which names would go to which record; contacts nothing
 bunx @marcusrbrown/infra vault inputs import                 # Touch ID once; names and counts only
 bunx @marcusrbrown/infra vault inputs recover --dry-run      # what the hosts and GitHub hold; Touch ID once, writes nothing
@@ -246,7 +246,7 @@ Every operator command that needs an input takes it from the store: one Touch ID
 
 A key held in the store is sent only to `https://cliproxy.fro.bot`. With `--url` or `CLIPROXY_URL` pointing anywhere else, `cliproxy keys|config|reset-quota|models|status` and `agent setup` refuse to read the store, and say to pass `--key` (or `--api-key`). `--gateway-image-digest`, `--workspace-image-digest`, `--collector-image`, `--kit-file` and `--kit-prompt` apply to a local deploy only; without `--local` the command stops naming the flag, before it dispatches anything.
 
-If the store cannot answer, the command stops before any remote action and says what to do: a sealed store says `infra vault unseal`, an unreachable one `infra vault status`, a refused session `infra login`. A missing required input is named with its recovery (`infra vault inputs import`, `infra vault inputs recover` or `infra vault inputs set <NAME>`), never its value. Under GitHub Actions the injected environment is used as before and the store is never contacted. Inside `infra mcp` the tools read the environment their host configured, until the service-token unit moves them.
+If the store cannot answer, the command stops before any remote action and says what to do: a sealed store says `infra vault unseal`, an unreachable one `infra vault status`, a refused session `infra login`. A missing required input is named with its recovery (`infra vault inputs import`, `infra vault inputs recover` or `infra vault inputs set <NAME>`), never its value. Under GitHub Actions the injected environment is used as before and the store is never contacted. Inside `infra mcp` the tools read the environment OpenCode gives the server, which is no `.env` (`--no-env-file`) and no key: `cliproxy models` and `cliproxy status` report "No API key" there for their key-bearing parts, by design, and the public checks still run. The Discord MCP server has its own launcher and token ([below](#the-discord-mcp-server)).
 
 The vault's own inputs never come from the store. `provision:vault` and the recovery form of the deploy take them from the offline kit: `bun run provision:vault -- --kit-file <path>` or `bun run deploy:vault -- --kit-file <path>` (a regular file you own, mode 0600, one `NAME=value` per line), or `--kit-prompt` to type each value at a hidden prompt. With neither the command refuses and nothing runs; it does not fall back to the store, `.env` or the shell.
 
@@ -275,7 +275,45 @@ When each consumer picks a change up:
 | Inputs a local `deploy`, `provision` or daily command reads | the next run of that command: it reads the store, never `.env` or the shell, so a change made here is what the next run uses |
 | Inputs a host keeps its own copy of (gateway and dashboard secret files, the traces host `.env`, the umami and broker `.env`) | the next deploy of that app: a store change does not reach a running host |
 | Credentials another system holds (`DISCORD_TOKEN`, AWS keys, GitHub App keys, `CLIPROXY_MANAGEMENT_KEY` on the proxy, `UMAMI_DB_PASSWORD`) | rotate upstream first, then `inputs set`, then deploy. `UMAMI_DB_PASSWORD` is volume-coupled: follow the `ALTER USER` runbook in `apps/umami/AGENTS.md` |
-| Values a long-running process reads at start (an MCP server) | a restart of that process |
+| Values a long-running process reads at start (the Discord MCP server) | a restart of that process: `MCP_DISCORD_TOKEN` and `MCP_DISCORD_GUILD_ID` are read at launch, so a changed value reaches a running container only after OpenCode restarts the server |
+
+### The Discord MCP server
+
+OpenCode starts the Discord MCP server with `bun --no-env-file run packages/cli/src/cli.ts mcp-launch discord`. The launcher reads one record, `mcp/discord`, with its own service token, then starts `saseq/discord-mcp` with only `DISCORD_TOKEN` and `DISCORD_GUILD_ID` (by name on the command line, by value in the child's environment). It sources no `.env`, opens no operator session and asks for no Touch ID. The store token never enters the container.
+
+- **The record holds a dedicated Discord credential**: a bot made for this server, with only the permissions the MCP tools need, never the gateway bot's token (`DISCORD_TOKEN` in `gateway/deploy`). Its fields are `MCP_DISCORD_TOKEN` and `MCP_DISCORD_GUILD_ID`.
+- **The token** is the `mcp-discord` token role (policy `mcp-discord`: `read` on `kv/data/mcp/discord`, nothing else; orphan, not renewable, 90 days). It cannot read any other record, sign a certificate, or issue or look up a token. The file is `~/.config/infra/service-token-mcp-discord.json` (0600), a different file from a status token, so no status command picks it up.
+- **A failed launch** says why on stderr and starts nothing, with stdout untouched (it is the MCP stream): no token file, an expired or revoked token (HTTP 403), another vault's token, a sealed or unreachable store, an empty record.
+
+First setup, once the policy and role are applied (see [Retiring the repo `.env`](#retiring-the-repo-env) for the order):
+
+```bash
+bunx @marcusrbrown/infra login
+bunx @marcusrbrown/infra vault inputs set MCP_DISCORD_TOKEN       # hidden prompt: the dedicated bot token
+bunx @marcusrbrown/infra vault inputs set MCP_DISCORD_GUILD_ID
+bunx @marcusrbrown/infra auth status-token issue --role mcp-discord
+```
+
+`issue --role mcp-discord` proves the new token by reading `mcp/discord` before it writes the file, so the record has to be filled in first; a missing record revokes the new token again and says so. Replace the token with `--replace` (prove, write, then revoke the old one), at most every 90 days; the launcher warns on stderr when 14 days or fewer are left. `auth status-token list` shows it with `role=mcp-discord`, and `auth status-token revoke --role mcp-discord` ends it and removes its file. Restart the Discord server in OpenCode after any change.
+
+**Containment.** Revoking the token (by hand or with [revoke-all](#revoke-all)) blocks the next launch, not a bot that is already running. To contain a running bot: stop the container (`docker ps --filter ancestor=saseq/discord-mcp:1.0.0`, then `docker stop`), then revoke the Discord credential itself in the Discord developer portal and enter the replacement with `inputs set`. A restored snapshot brings back revoked tokens: revoke-all, then issue a new one.
+
+### Retiring the repo `.env`
+
+The repo-root `.env` held every operator input and the Discord MCP credential. After Unit 10b nothing reads it: every manifest name is in the store, on the offline kit, recoverable from a host or GitHub, or deliberately dropped. `packages/cli/src/env-retirement.test.ts` is the gate. It classifies every name once, scans the source for any read of a `.env` (only `vault inputs import` reads one, and it is what the deletion retires), and runs the CLI entrypoints, `mcp-launch discord` and `infra mcp` with a decoy `.env` and `.env.bak` in the working directory: no ssh, docker or keychain tool starts, no request carries a decoy, and no output shows one.
+
+Do these in order. Do not delete anything first.
+
+1. **Apply the new policy and token role.** From a checkout of this change: `bun --env-file=/dev/null packages/cli/src/cli.ts vault configure`. It writes the `mcp-discord` policy and token role, and widens the operator policy to the `mcp/discord` record. Run it again: it must make no writes.
+2. **Make sure every `.env` name is accounted for.** `bunx @marcusrbrown/infra vault inputs import --dry-run` lists what would be written, what is absent, what is skipped, and any name the `.env` holds that the manifest does not list (`not in the manifest`). A name there is lost when the file goes: add it to `apps/vault/config/inputs.json` (or `skipped`) in a change first, or decide it is not needed. Then `inputs import`, `inputs recover`, and `inputs status`, which must show no required input missing.
+3. **Create the dedicated Discord bot** in the Discord developer portal (not the gateway bot), invite it with only the permissions the MCP tools need, then `infra login` and `inputs set MCP_DISCORD_TOKEN` and `inputs set MCP_DISCORD_GUILD_ID`.
+4. **Issue the launcher token**: `infra auth status-token issue --role mcp-discord`. Check `auth status-token list` shows it.
+5. **Start both MCP servers with no `.env` present to them.** Set `"enabled": true` for `discord` in `opencode.jsonc` if it is off, restart OpenCode, and call one Discord tool and one `infra` tool. Both start from `--no-env-file`.
+6. **Run the gate** from the checkout: `bun --env-file=/dev/null test packages/cli/src/env-retirement.test.ts`.
+7. **Delete the copies**: `.env`, `.env.bak` and any other plaintext copy of the file (editor backups, a pasted copy in a notes app or a shell history). `rm -P` does not make a copy on an APFS snapshot or a Time Machine backup unrecoverable: treat anything the file held that is not in the store as lost, and rotate what a backup could expose when you retire it.
+8. **Afterwards**, `git status` shows no `.env`, the daily commands still pass (`infra status`, `infra vault status`), and the next local `deploy:<app>` runs from the store.
+
+Rolling back before step 7 is deleting the launcher token (`auth status-token revoke --role mcp-discord`) and restoring the previous `discord` entry in `opencode.jsonc`; the `.env` is untouched until then.
 
 ---
 
@@ -1005,13 +1043,15 @@ After a suspected compromise, a restore, or a TOTP seed rotation:
 bunx @marcusrbrown/infra auth revoke-all
 ```
 
-It takes a Touch ID prompt. It revokes every other accessor the session can list (every status token and the host snapshot token included), then the `auth/oidc` prefix, which ends the session last. It stops with the session intact if any other token cannot be revoked. Do not issue a status token or sign in while it runs: a token issued after its last check can survive it.
+It takes a Touch ID prompt. It revokes every other accessor the session can list (every status token, the Discord launcher token and the host snapshot token included), then the `auth/oidc` prefix, which ends the session last. It stops with the session intact if any other token cannot be revoked. Do not issue a status token or sign in while it runs: a token issued after its last check can survive it.
 
 Afterwards, in order:
 
 1. `bunx @marcusrbrown/infra login` (a fresh login with the authenticator code).
 2. [Reissue the snapshot token](#snapshot-token-reissue). Until then the timer fails, and the marker goes stale after 36 hours.
 3. Reissue status tokens where they were in use: `infra auth status-token issue --replace` (the old file is still there, holding a revoked token, so a plain `issue` refuses; `--replace` also works when the old token is already gone). Add `--consumer <name>` for a consumer other than the default.
+
+4. Reissue the Discord launcher token if the Discord MCP server is in use: `infra auth status-token issue --role mcp-discord --replace`. A bot that was already running keeps running; stop it and rotate the Discord credential as in [containment](#the-discord-mcp-server).
 
 Revoke-all does not revoke a root token. A root token is retired with `vault configure --revoke-root`.
 

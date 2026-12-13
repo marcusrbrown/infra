@@ -22,7 +22,7 @@ import {sharedSessionStore} from '../../lib/auth/session-store'
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {openSshAccess} from '../../lib/ssh-identity'
 import {loadInputManifest} from '../../lib/vault/input-manifest'
-import {ensureFields, HOSTS_PATH, readSecret, readSecretRecord} from '../../lib/vault/secrets'
+import {ensureFields, evaluateFields, HOSTS_PATH, readSecret, readSecretRecord} from '../../lib/vault/secrets'
 import {storeReady} from '../../lib/vault/store-ready'
 import {validateDashboardHost} from '../dashboard/host'
 import {validateGatewayHost} from '../gateway/host'
@@ -406,37 +406,31 @@ export async function runInputsRecover(options: RecoverOptions, deps: RecoverDep
     held.set(record, read.ok ? read.fields : {})
   }
 
-  // A group is written whole or not at all. If the store holds any member with a different value, or only some of them,
-  // none is written and the whole group is a conflict (checked here, against the records just read).
-  const groupConflict = new Set<string>()
+  // Groups are written whole or not at all. `ensureFields` judges them against every read it works from (this read is the
+  // dry run's only one), so a member that changes after this point is still caught.
+  const groups: string[][] = []
   for (const bundle of Object.keys(BUNDLES) as BundleName[]) {
-    const members = findings.filter(finding => finding.bundle === bundle && finding.result === 'value')
-    const states = members.map(member => {
-      const current = held.get(recordOf(member.name) ?? '') ?? {}
-      if (!(member.name in current)) return 'absent'
-      return current[member.name] === member.value ? 'same' : 'differs'
-    })
-    if (states.every(state => state === 'absent') || states.every(state => state === 'same')) continue
-    for (const member of members) {
-      groupConflict.add(member.name)
-      const fields = byRecord.get(recordOf(member.name) ?? '')
-      if (fields !== undefined) delete fields[member.name]
-    }
+    const members = findings
+      .filter(finding => finding.bundle === bundle && finding.result === 'value')
+      .map(finding => finding.name)
+    if (members.length > 0) groups.push(members)
   }
-  for (const [record, fields] of byRecord) if (Object.keys(fields).length === 0) byRecord.delete(record)
+  const inBundle = new Set(groups.flat())
+  const groupsOf = (record: string): string[][] =>
+    groups.map(group => group.filter(name => recordOf(name) === record)).filter(group => group.length > 0)
 
   if (dryRun) {
     for (const [record, fields] of byRecord) {
-      const current = held.get(record) ?? {}
-      for (const [name, value] of Object.entries(fields)) {
-        written.set(name, name in current ? (current[name] === value ? 'present' : 'conflict') : 'would-create')
-      }
+      const {outcomes, missing} = evaluateFields(held.get(record) ?? {}, fields, groupsOf(record))
+      for (const name of Object.keys(missing)) written.set(name, 'would-create')
+      for (const [name, outcome] of Object.entries(outcomes))
+        written.set(name, outcome === 'created' ? 'present' : outcome)
     }
   } else {
     const records = [...byRecord.keys()].toSorted()
     for (const [position, record] of records.entries()) {
       const fields = byRecord.get(record) ?? {}
-      const result = await ensureFields(api, record, fields)
+      const result = await ensureFields(api, record, fields, groupsOf(record))
       if (result.ok) {
         for (const [name, outcome] of Object.entries(result.outcomes)) {
           written.set(name, outcome === 'created' ? 'created' : outcome)
@@ -465,7 +459,7 @@ export async function runInputsRecover(options: RecoverOptions, deps: RecoverDep
     const record = recordOf(finding.name) ?? '—'
     const base = {name: finding.name, group: finding.group, record, source: finding.source, note: finding.note}
     if (finding.result === 'disagree') return {...base, outcome: 'conflict'}
-    if (groupConflict.has(finding.name)) {
+    if (inBundle.has(finding.name) && written.get(finding.name) === 'conflict') {
       return {
         ...base,
         outcome: 'conflict',

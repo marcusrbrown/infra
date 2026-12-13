@@ -178,11 +178,55 @@ export type EnsureResult =
 const ENSURE_ATTEMPTS = 3
 
 /**
+ * What a record held says about each desired field. Per field (not in a group): absent → `missing`; the desired value →
+ * `present` (`created` when this call is the one that added it); a different value → `conflict`.
+ *
+ * A group is judged as one, against this very read: every member absent → all `missing` together; every member holding
+ * the desired value → all `present`/`created`; anything else (a partial set, or any member that differs) → every member
+ * `conflict`, and none is written. Members of a group that are not in `desired` are ignored.
+ */
+export function evaluateFields(
+  held: Readonly<Record<string, unknown>>,
+  desired: Readonly<Record<string, string>>,
+  groups: readonly (readonly string[])[] = [],
+  attempted: ReadonlySet<string> = new Set(),
+): {outcomes: Record<string, FieldOutcome>; missing: Record<string, string>} {
+  const outcomes: Record<string, FieldOutcome> = {}
+  const missing: Record<string, string> = {}
+  const grouped = new Set<string>()
+
+  for (const group of groups) {
+    const members = group.filter(name => name in desired)
+    for (const name of members) grouped.add(name)
+    const states = members.map(name => (name in held ? (held[name] === desired[name] ? 'same' : 'differs') : 'absent'))
+    if (states.every(state => state === 'absent')) {
+      for (const name of members) missing[name] = desired[name] ?? ''
+    } else if (states.every(state => state === 'same')) {
+      for (const name of members) outcomes[name] = attempted.has(name) ? 'created' : 'present'
+    } else {
+      for (const name of members) outcomes[name] = 'conflict'
+    }
+  }
+
+  for (const [name, value] of Object.entries(desired)) {
+    if (grouped.has(name)) continue
+    if (!(name in held)) missing[name] = value
+    else if (held[name] === value) outcomes[name] = attempted.has(name) ? 'created' : 'present'
+    else outcomes[name] = 'conflict'
+  }
+  return {outcomes, missing}
+}
+
+/**
  * Makes each of `desired` present in the record without ever replacing a value. Per field:
  * - `created`: the field was absent and is now there (the record is created with `cas: 0`, or the field is added with
  *   the version just read, keeping every other field);
  * - `present`: the field holds this value already;
  * - `conflict`: the field holds a different value, and is left alone (`infra vault inputs set` rotates it).
+ *
+ * `groups` name fields that are written whole or not at all (see `evaluateFields`). They are judged again against every
+ * read, after a moved record and after a lost answer too, so a member that changes between two reads can never be
+ * written alongside the others.
  *
  * A write the store refuses because the record moved is read again and worked out again, up to three times. A write
  * whose answer was lost is read back before anything is sent: a field that now holds the value this call tried to add
@@ -192,6 +236,7 @@ export async function ensureFields(
   api: RecordApi,
   path: string,
   desired: Record<string, string>,
+  groups: readonly (readonly string[])[] = [],
 ): Promise<EnsureResult> {
   if (!validPath(path)) return {ok: false, reason: 'invalid-path'}
   if (refuses(path, desired)) return {ok: false, reason: 'refused'}
@@ -208,13 +253,7 @@ export async function ensureFields(
     }
     const held = current.ok ? current.fields : {}
 
-    const outcomes: Record<string, FieldOutcome> = {}
-    const missing: Record<string, string> = {}
-    for (const [name, value] of Object.entries(desired)) {
-      if (!(name in held)) missing[name] = value
-      else if (held[name] === value) outcomes[name] = attempted.has(name) ? 'created' : 'present'
-      else outcomes[name] = 'conflict'
-    }
+    const {outcomes, missing} = evaluateFields(held, desired, groups, attempted)
     if (Object.keys(missing).length === 0) return {ok: true, outcomes}
 
     for (const name of Object.keys(missing)) attempted.add(name)

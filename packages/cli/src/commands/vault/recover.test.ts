@@ -1118,6 +1118,60 @@ describe('inputs recover: output past the cap', () => {
   })
 })
 
+describe('inputs recover: a group is judged against every read, not only the preflight', () => {
+  const VAPID = [
+    'GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY',
+    'GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY',
+    'GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT',
+    'GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION',
+  ]
+
+  it('a Langfuse key changed after the preflight and before the first read: neither half is written, the rest is', async () => {
+    const h = harness()
+    const base = h.deps.fetch
+    if (base === undefined) throw new Error('the harness has a fetch')
+    let reads = 0
+    h.deps.fetch = async (url, init) => {
+      const path = new URL(String(url)).pathname
+      if (path === '/v1/kv/data/traces/deploy' && (init?.method ?? 'GET') === 'GET') {
+        reads += 1
+        // Read 1 is the preflight; the change lands before read 2, the one ensureFields works from.
+        if (reads === 2) h.kv.put('traces/deploy', {TRACES_LANGFUSE_PUBLIC_KEY: 'rotated-after-preflight'})
+      }
+      return base(url, init)
+    }
+    const result = await runInputsRecover({app: 'traces'}, h.deps)
+    expect(result.ok).toBe(false)
+    const output = text(result)
+    const data = h.kv.get('traces/deploy')?.data ?? {}
+    expect(data.TRACES_LANGFUSE_PUBLIC_KEY).toBe('rotated-after-preflight')
+    expect('TRACES_LANGFUSE_SECRET_KEY' in data).toBe(false)
+    expect(data.TRACES_SALT).toBe(h.traces.inputs.TRACES_SALT)
+    for (const name of ['TRACES_LANGFUSE_PUBLIC_KEY', 'TRACES_LANGFUSE_SECRET_KEY']) {
+      expect(output).toMatch(new RegExp(String.raw`${name}\s.*conflict`))
+    }
+    expect(output).not.toContain('rotated-after-preflight')
+  })
+
+  it('a VAPID member changed between a CAS-mismatch retry’s reads: no member is written', async () => {
+    const h = harness()
+    h.kv.state.beforeWrite = path => {
+      h.kv.state.beforeWrite = undefined
+      if (path === 'gateway/deploy') h.kv.put(path, {GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT: 'https://rotated.decoy.test'})
+    }
+    const result = await runInputsRecover({app: 'gateway'}, h.deps)
+    expect(result.ok).toBe(false)
+    const data = h.kv.get('gateway/deploy')?.data ?? {}
+    expect(data.GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT).toBe('https://rotated.decoy.test')
+    for (const name of VAPID.filter(name => name !== 'GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT')) {
+      expect(name in data, name).toBe(false)
+    }
+    for (const name of VAPID) expect(text(result)).toMatch(new RegExp(String.raw`${name}\s.*conflict`))
+    expect(data.DISCORD_TOKEN).toBe(h.gateway.inputs.DISCORD_TOKEN)
+    expect(text(result)).not.toContain('rotated.decoy.test')
+  })
+})
+
 describe('inputs recover: the manifest agrees with the source table', () => {
   it('lists, for every recoverable input, a store record and a recovery of host-file or github-variable', async () => {
     const {INPUT_RECOVERIES, NOT_RECOVERABLE} = await import('./recover-sources')

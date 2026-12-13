@@ -271,6 +271,80 @@ describe('ensureFields', () => {
     expect(result).toEqual({ok: false, reason: 'unknown-outcome'})
   })
 
+  describe('groups: written whole or not at all, judged against every read', () => {
+    const GROUP = [['G1', 'G2']]
+    const record = 'umami/deploy'
+
+    it('all absent: the group is written together with the other fields in one write', async () => {
+      const kv = fakeKv()
+      const result = await ensureFields(apiFor(kv.fetch), record, {G1: 'a', G2: 'b', X: 'x'}, GROUP)
+      expect(result).toEqual({ok: true, outcomes: {G1: 'created', G2: 'created', X: 'created'}})
+      expect(kv.writes).toHaveLength(1)
+    })
+
+    it('all present with the desired values: present, nothing written', async () => {
+      const kv = fakeKv({records: {[record]: {G1: 'a', G2: 'b'}}})
+      const result = await ensureFields(apiFor(kv.fetch), record, {G1: 'a', G2: 'b'}, GROUP)
+      expect(result).toEqual({ok: true, outcomes: {G1: 'present', G2: 'present'}})
+      expect(kv.writes).toEqual([])
+    })
+
+    it('a partial set is a conflict for every member, nothing in the group is written, and other fields still are', async () => {
+      const kv = fakeKv({records: {[record]: {G1: 'a'}}})
+      const result = await ensureFields(apiFor(kv.fetch), record, {G1: 'a', G2: 'b', X: 'x'}, GROUP)
+      expect(result).toEqual({ok: true, outcomes: {G1: 'conflict', G2: 'conflict', X: 'created'}})
+      expect(kv.get(record)?.data).toEqual({G1: 'a', X: 'x'})
+    })
+
+    it('one member that differs is a conflict for every member', async () => {
+      const kv = fakeKv({records: {[record]: {G1: 'a', G2: 'other'}}})
+      const result = await ensureFields(apiFor(kv.fetch), record, {G1: 'a', G2: 'b'}, GROUP)
+      expect(result).toEqual({ok: true, outcomes: {G1: 'conflict', G2: 'conflict'}})
+      expect(kv.writes).toEqual([])
+    })
+
+    it('a member that changes between a CAS-mismatch retry’s reads: no member is written, other fields are', async () => {
+      const kv = fakeKv({records: {[record]: {OTHER: 'o'}}})
+      kv.state.beforeWrite = path => {
+        kv.state.beforeWrite = undefined
+        kv.put(path, {G1: 'theirs'})
+      }
+      const result = await ensureFields(apiFor(kv.fetch), record, {G1: 'a', G2: 'b', X: 'x'}, GROUP)
+      expect(result).toEqual({ok: true, outcomes: {G1: 'conflict', G2: 'conflict', X: 'created'}})
+      expect(kv.get(record)?.data).toEqual({OTHER: 'o', G1: 'theirs', X: 'x'})
+    })
+
+    it('after a lost answer that landed, the group is confirmed as created, not written twice', async () => {
+      const kv = fakeKv()
+      kv.state.loseResponses = 1
+      const result = await ensureFields(apiFor(kv.fetch), record, {G1: 'a', G2: 'b'}, GROUP)
+      expect(result).toEqual({ok: true, outcomes: {G1: 'created', G2: 'created'}})
+      expect(kv.writes).toHaveLength(1)
+    })
+
+    it('after a lost answer and a half-changed group on read-back, nothing more is written', async () => {
+      const kv = fakeKv()
+      kv.state.loseRequests = 1
+      let reads = 0
+      const wrapped: typeof kv.fetch = async (url, init) => {
+        if ((init?.method ?? 'GET') === 'GET' && new URL(String(url)).pathname.includes('/kv/data/')) {
+          reads += 1
+          if (reads === 2) kv.put(record, {G2: 'theirs'})
+        }
+        return kv.fetch(url, init)
+      }
+      const result = await ensureFields(apiFor(wrapped), record, {G1: 'a', G2: 'b'}, GROUP)
+      expect(result).toEqual({ok: true, outcomes: {G1: 'conflict', G2: 'conflict'}})
+      expect(kv.get(record)?.data).toEqual({G2: 'theirs'})
+    })
+
+    it('without groups, every field keeps the per-field rule', async () => {
+      const kv = fakeKv({records: {[record]: {G1: 'a'}}})
+      const result = await ensureFields(apiFor(kv.fetch), record, {G1: 'a', G2: 'b'})
+      expect(result).toEqual({ok: true, outcomes: {G1: 'present', G2: 'created'}})
+    })
+  })
+
   describe('after a lost answer, any later failure is an unknown outcome (the lost write may have committed)', () => {
     type Fetch = typeof fakeKv extends (...args: never[]) => infer K ? (K extends {fetch: infer F} ? F : never) : never
     /** Call 1 reads, call 2 is a write whose answer is lost; `after` answers every call from the third on. */

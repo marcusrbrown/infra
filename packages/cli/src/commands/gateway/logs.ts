@@ -4,6 +4,7 @@ import {z} from 'zod'
 
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {openSshAccess, type SshAccessDeps} from '../../lib/ssh-identity'
+import {hostForCommand} from '../../lib/status-ssh'
 import {validateGatewayHost} from './host'
 
 declare const process: {
@@ -155,13 +156,13 @@ export function registerGatewayLogs(cli: ReturnType<typeof goke>): void {
       }
 
       const hostEnvKey = options.key ?? 'GATEWAY_HOST'
-      const host = process.env[hostEnvKey]
-
-      if (!host) {
-        console.error(`Gateway host not set. Export ${hostEnvKey} or pass --key <env-name> pointing to a set variable.`)
+      const resolved = await hostForCommand('gateway', 'Gateway', hostEnvKey, process.env[hostEnvKey])
+      if (!resolved.ok) {
+        console.error(resolved.message)
         process.exitCode = 1
         return
       }
+      const {host} = resolved
 
       const tail = typeof options.tail === 'number' ? options.tail : 100
       const allowCi = options.allowCi === true

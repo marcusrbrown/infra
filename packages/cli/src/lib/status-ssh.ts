@@ -399,3 +399,22 @@ export async function resolveStatusHost(
   const result = (await resolveStatusHosts([{app, envKey, envValue}], access))[app] ?? {host: undefined}
   return result.message === undefined ? {host: result.host} : {host: result.host, message: result.message}
 }
+
+/**
+ * The SSH host for a command that only needs an address (`logs`, `backup`, `restore` for the apps whose name is public):
+ * the env value when there is one, otherwise `config/hosts` through the status token. There is no second source and no
+ * prompt. Without either, one sentence says what is missing and why. Not for the VPN box: its address is a secret in its
+ * own record, which `vpn status` and `vpn logs` read through their own paths.
+ */
+export async function hostForCommand(
+  app: Exclude<CertApp, 'vpn'>,
+  label: string,
+  envKey: string,
+  envValue: string | undefined,
+  access?: SshAccessDeps,
+): Promise<{ok: true; host: string} | {ok: false; message: string}> {
+  const resolved = await resolveStatusHost(app, envKey, envValue, access)
+  if (resolved.host !== undefined) return {ok: true, host: resolved.host}
+  const base = `${label} host not set. Export ${envKey} or pass --key <env-name> pointing to a set variable.`
+  return {ok: false, message: resolved.message === undefined ? base : `${base} ${resolved.message}`}
+}

@@ -9,7 +9,7 @@ import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test'
 
 import {CERT_HOSTS} from './cert-hosts'
 import * as knownHosts from './known-hosts'
-import {fetchStatusSections, resolveStatusHost, resolveStatusHosts} from './status-ssh'
+import {fetchStatusSections, hostForCommand, resolveStatusHost, resolveStatusHosts} from './status-ssh'
 import {FAKE_ORIGIN, fakeSessionStore, fakeStore} from './vault/__fixtures__/fakes'
 import {statusTokenPath, writeStatusToken} from './vault/status-token-file'
 
@@ -660,5 +660,39 @@ describe('resolveStatusHosts', () => {
     expect(result.gateway).toMatchObject({host: undefined, reason: 'hosts-timeout'})
     expect(result.umami).toMatchObject({host: undefined, reason: 'hosts-timeout'})
     expect(result.umami?.message).toContain('UMAMI_DOMAIN')
+  })
+})
+
+describe('hostForCommand', () => {
+  const hostsRoute = {status: 200, body: {data: {data: {GATEWAY_HOST: 'gateway.hosts.example.test'}}}}
+
+  it('uses the env value when there is one, with no store request', async () => {
+    writeToken()
+    const t = deps()
+    expect(await hostForCommand('gateway', 'Gateway', 'GATEWAY_HOST', 'env.example.test', t.deps.access)).toEqual({
+      ok: true,
+      host: 'env.example.test',
+    })
+    expect(t.store.calls).toEqual([])
+  })
+
+  it('takes the host from the store through the status token when the env has none', async () => {
+    writeToken()
+    const t = deps()
+    t.store.set('GET kv/data/config/hosts', hostsRoute)
+    expect(await hostForCommand('gateway', 'Gateway', 'GATEWAY_HOST', undefined, t.deps.access)).toEqual({
+      ok: true,
+      host: 'gateway.hosts.example.test',
+    })
+  })
+
+  it('says what is missing and why, in one message, when neither has it', async () => {
+    const t = deps()
+    const result = await hostForCommand('gateway', 'Gateway', 'GATEWAY_HOST', undefined, t.deps.access)
+    expect(result.ok).toBe(false)
+    const message = result.ok ? '' : result.message
+    expect(message).toContain('Gateway host not set')
+    expect(message).toContain('GATEWAY_HOST')
+    expect(message).toContain('status token')
   })
 })

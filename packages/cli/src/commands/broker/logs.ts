@@ -4,6 +4,7 @@ import {z} from 'zod'
 
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {openSshAccess, type SshAccessDeps} from '../../lib/ssh-identity'
+import {hostForCommand} from '../../lib/status-ssh'
 import {validateBrokerHost} from './host'
 
 declare const process: {
@@ -140,13 +141,18 @@ export function registerBrokerLogs(cli: ReturnType<typeof goke>): void {
     )
     .action(async options => {
       const hostEnvKey = options.key ?? 'BROKER_HOST'
-      const host = process.env[hostEnvKey] ?? process.env.BROKER_DOMAIN
-
-      if (!host) {
-        console.error(`Broker host not set. Export ${hostEnvKey} or pass --key <env-name> pointing to a set variable.`)
+      const resolved = await hostForCommand(
+        'broker',
+        'Broker',
+        hostEnvKey,
+        process.env[hostEnvKey] ?? process.env.BROKER_DOMAIN,
+      )
+      if (!resolved.ok) {
+        console.error(resolved.message)
         process.exitCode = 1
         return
       }
+      const {host} = resolved
 
       const tail = typeof options.tail === 'number' ? options.tail : 100
       const service = typeof options.service === 'string' ? options.service : 'broker'

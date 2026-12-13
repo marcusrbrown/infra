@@ -7,6 +7,7 @@ import {z} from 'zod'
 
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {openSshAccess, type SshAccessDeps} from '../../lib/ssh-identity'
+import {hostForCommand} from '../../lib/status-ssh'
 import {validateGatewayHost} from './host'
 import {checkVolumeProbeResult, MITMPROXY_CERTS_VOLUME, volumeProbeCommand} from './volume'
 
@@ -425,14 +426,13 @@ export function registerGatewayRestore(cli: ReturnType<typeof goke>): void {
     .example('# Restore CA from a custom path')
     .example('infra gateway restore --input /secure/backup/mitmproxy-ca.tar --include-ca')
     .action(async options => {
-      const hostEnvKey = 'GATEWAY_HOST'
-      const host = process.env[hostEnvKey]
-
-      if (!host) {
-        console.error(`Gateway host not set. Export ${hostEnvKey} before running restore.`)
+      const resolved = await hostForCommand('gateway', 'Gateway', 'GATEWAY_HOST', process.env.GATEWAY_HOST)
+      if (!resolved.ok) {
+        console.error(resolved.message)
         process.exitCode = 1
         return
       }
+      const {host} = resolved
 
       const input = options.input
       const includeCa = options.includeCa !== false

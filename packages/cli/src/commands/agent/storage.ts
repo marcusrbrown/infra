@@ -8,6 +8,8 @@ import {log} from '@clack/prompts'
 import {buildAgentStoragePolicy, storagePolicyMatches} from '@marcusrbrown/infra-shared/agent/storage-policy'
 import {z} from 'zod'
 
+import {loadInputManifest} from '../../lib/vault/input-manifest'
+import {resolveOperatorInputs, type OperatorInputsDeps} from '../../lib/vault/operator-inputs'
 import {isKnownKeyLayoutVersion, KEY_LAYOUT_VERSION} from './key-layout'
 import {applyGhValue, runCommand, runGh, type CommandResult} from './setup-core/gh'
 import {createFileFetcher, type FileFetcher} from './setup-core/workflow-analyzer'
@@ -156,7 +158,68 @@ export interface StorageSetupDeps {
   verifyWorkflow?: (repo: string, manifest: StorageManifest) => Promise<void>
   /** Injected provisioner boundary used by teardown tests and operator wrappers. */
   runProvisioner?: (manifest: string, options: ProvisionerTeardownOptions) => Promise<void>
+  /** The child spawner `runProvisionerCommand` uses when no `runProvisioner` is injected. */
+  spawn?: typeof Bun.spawn
+  /**
+   * The environment the AWS readback and the provisioner child read their `AGENT_*` inputs from. Given, it is used as it
+   * is. Otherwise a run that reaches the default AWS or provisioner path resolves it: from the store (one Touch ID) on a
+   * workstation, from the injected environment under GitHub Actions. Never from the shell or a `.env` locally.
+   */
+  sourceEnv?: Record<string, string | undefined>
+  /** How the store is reached for that resolution: the environment, fetch, session store and home (tests inject them). */
+  inputs?: OperatorInputsDeps
   log?: (message: string) => void
+}
+
+const RUNTIME_BASICS = new Set(['PATH', 'HOME', 'TMPDIR', 'LANG', 'LANGUAGE'])
+
+/** The credentials the AWS readback reads: the only declared inputs `agent storage` (wiring) needs. */
+const WIRING_INPUT_NAMES = [
+  'AGENT_AWS_ACCESS_KEY_ID',
+  'AGENT_AWS_SECRET_ACCESS_KEY',
+  'AGENT_AWS_SESSION_TOKEN',
+  'AGENT_AWS_REGION',
+] as const
+
+/**
+ * The environment the default AWS or provisioner path reads its `AGENT_*` inputs from, resolved through the same store
+ * resolver `infra run provision:agent` uses and the manifest's `provision:agent` declared set. It runs before the first
+ * GitHub or AWS change, so a missing input, a sealed store or a refused session stops the command with nothing changed.
+ *
+ * - `wiring` reads the AWS credentials only. The readback needs nothing else.
+ * - `teardown` reads the provisioner's declared set except the repository identity, which the verified manifest supplies.
+ */
+async function resolveStorageSourceEnv(
+  purpose: 'wiring' | 'teardown',
+  deps: StorageSetupDeps,
+): Promise<Record<string, string | undefined>> {
+  const inputsDeps = deps.inputs ?? {}
+  const manifest = inputsDeps.manifest ?? loadInputManifest()
+  const only =
+    purpose === 'wiring'
+      ? [...WIRING_INPUT_NAMES]
+      : Object.values(manifest.inputs)
+          .filter(input => input.uses.includes('provision:agent') && !input.name.startsWith('AGENT_REPOSITORY_'))
+          .map(input => input.name)
+  const resolved = await resolveOperatorInputs(
+    {
+      inputs: 'provision:agent',
+      command: purpose === 'wiring' ? 'agent storage' : 'agent storage teardown',
+      only,
+    },
+    {...inputsDeps, manifest},
+  )
+  if (!resolved.ok) throw new Error(resolved.message)
+  if (resolved.source === 'actions') return resolved.env
+  // The store holds the declared names only. The `aws` and provisioner children also need the process basics to run at
+  // all (PATH, HOME, locale); those come from the shell, and no `AGENT_*` or `AWS_*` name does.
+  const shell = inputsDeps.env ?? process.env
+  const basics: Record<string, string> = {}
+  for (const [name, value] of Object.entries(shell)) {
+    if (value === undefined || value === '') continue
+    if (RUNTIME_BASICS.has(name) || name.startsWith('LC_')) basics[name] = value
+  }
+  return {...basics, ...resolved.values}
 }
 
 export interface ProvisionerTeardownOptions {
@@ -165,6 +228,8 @@ export interface ProvisionerTeardownOptions {
   plan?: boolean
   /** Verified manifest; lets the hermetic spawn derive the repository identity. */
   manifest?: AnyStorageManifest
+  /** The `AGENT_*` inputs the child reads, resolved from the store before any change. Defaults to `process.env`. */
+  sourceEnv?: Record<string, string | undefined>
 }
 
 interface PreparedBase {
@@ -542,7 +607,7 @@ export async function runProvisionerCommand(
     stdin: new Blob([manifest]).stream(),
     stdout: 'pipe',
     stderr: 'pipe',
-    env: buildProvisionerChildEnv(process.env, options.manifest),
+    env: buildProvisionerChildEnv(options.sourceEnv ?? process.env, options.manifest),
   })
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(child.stdout).text(),
@@ -586,9 +651,10 @@ function createAwsExecutor(
   manifest: Pick<AnyStorageManifest, 'bucket_region'>,
   runAws: AwsExecutor | undefined,
   awsCommand: AwsCommandRunner,
+  sourceEnv?: Record<string, string | undefined>,
 ): AwsExecutor {
   if (runAws) return runAws
-  const awsEnv = buildAwsChildEnv(manifest)
+  const awsEnv = buildAwsChildEnv(manifest, sourceEnv)
   const redactValues = [awsEnv.AWS_ACCESS_KEY_ID, awsEnv.AWS_SECRET_ACCESS_KEY, awsEnv.AWS_SESSION_TOKEN].filter(
     (value): value is string => value !== undefined && value.length > 0,
   )
@@ -648,8 +714,9 @@ export async function verifyProvisionedResources(
   manifest: StorageManifest,
   runAws?: (args: string[]) => Promise<CommandResult>,
   awsCommand: AwsCommandRunner = runAwsCommand,
+  sourceEnv?: Record<string, string | undefined>,
 ): Promise<void> {
-  const executeAws = createAwsExecutor(manifest, runAws, awsCommand)
+  const executeAws = createAwsExecutor(manifest, runAws, awsCommand, sourceEnv)
   const roleResult = await executeAws([
     'iam',
     'get-role',
@@ -725,8 +792,9 @@ export async function verifySingleWorkflowResources(
   manifest: SingleWorkflowStorageManifest,
   runAws?: (args: string[]) => Promise<CommandResult>,
   awsCommand: AwsCommandRunner = runAwsCommand,
+  sourceEnv?: Record<string, string | undefined>,
 ): Promise<{activeAccessKeyIds: readonly string[]}> {
-  const executeAws = createAwsExecutor(manifest, runAws, awsCommand)
+  const executeAws = createAwsExecutor(manifest, runAws, awsCommand, sourceEnv)
   const notProvisioned = (error: unknown): Error =>
     new Error(
       `AWS resources are not provisioned for ${manifest.owner}/${manifest.repo}; run the provisioner first. ${extractErrorMessage(error)}`,
@@ -1023,6 +1091,7 @@ async function prepareSingleWorkflowSetup(
   manifest: SingleWorkflowStorageManifest,
   options: StorageOptions,
   deps: StorageSetupDeps,
+  sourceEnv: Record<string, string | undefined> | undefined,
 ): Promise<PreparedSingleWorkflowStorageSetup> {
   if (!options.keyFile) {
     throw new Error(
@@ -1031,7 +1100,8 @@ async function prepareSingleWorkflowSetup(
   }
   const verifyUser =
     deps.verifyUserResources ??
-    ((value: SingleWorkflowStorageManifest) => verifySingleWorkflowResources(value, deps.runAws, deps.runAwsCommand))
+    ((value: SingleWorkflowStorageManifest) =>
+      verifySingleWorkflowResources(value, deps.runAws, deps.runAwsCommand, sourceEnv))
   const {activeAccessKeyIds} = await verifyUser(manifest)
 
   const key = await readKeyFile(options.keyFile, manifest)
@@ -1093,13 +1163,21 @@ export async function prepareStorageSetup(
   const rawManifest = await loadManifest(options.manifest ?? '-')
   const manifest = parseManifest(rawManifest)
   assertProfile(options.profile, manifest)
+
+  // The AWS readback's credentials come from the store, resolved before any GitHub or AWS call. A run whose verifier is
+  // injected (or whose `aws` runner is) never reads them, so it needs no store.
+  const verifierInjected =
+    deps.runAws !== undefined ||
+    (manifest.profile === 'single-workflow' ? deps.verifyUserResources : deps.verifyResources) !== undefined
+  const sourceEnv = deps.sourceEnv ?? (verifierInjected ? undefined : await resolveStorageSourceEnv('wiring', deps))
   await verifyRepoIdentity(repo, manifest, deps.runGh ?? runGh)
 
-  if (manifest.profile === 'single-workflow') return prepareSingleWorkflowSetup(repo, manifest, options, deps)
+  if (manifest.profile === 'single-workflow')
+    return prepareSingleWorkflowSetup(repo, manifest, options, deps, sourceEnv)
 
   const verifyResources =
     deps.verifyResources ??
-    ((value: StorageManifest) => verifyProvisionedResources(value, deps.runAws, deps.runAwsCommand))
+    ((value: StorageManifest) => verifyProvisionedResources(value, deps.runAws, deps.runAwsCommand, sourceEnv))
   await verifyResources(manifest)
   await verifyOidcSubject(repo, deps.runGh ?? runGh)
   const verifyWorkflowSetup =
@@ -1363,10 +1441,19 @@ export async function runStorageTeardown(
   const rawManifest = await loadManifest(options.manifest ?? '-')
   const manifest = parseManifest(rawManifest)
   assertProfile(options.profile, manifest)
+  // The provisioner child's inputs come from the store, resolved before the first GitHub change: a missing input would
+  // otherwise surface only after the variables are gone.
+  const sourceEnv =
+    deps.runProvisioner === undefined
+      ? (deps.sourceEnv ?? (await resolveStorageSourceEnv('teardown', deps)))
+      : undefined
   const gh = deps.runGh ?? runGh
   await verifyRepoIdentity(repo, manifest, gh)
 
-  const runProvisioner = deps.runProvisioner ?? runProvisionerCommand
+  const runProvisioner =
+    deps.runProvisioner ??
+    ((raw: string, runOptions: ProvisionerTeardownOptions) =>
+      runProvisionerCommand(raw, {...runOptions, sourceEnv}, deps.spawn))
   const report = deps.log ?? (message => log.info(message))
   const profile: StorageProfile = manifest.profile === 'single-workflow' ? 'single-workflow' : 'fro-bot-storage'
   const identityOnly = options.identityOnly ?? false
@@ -1380,7 +1467,12 @@ export async function runStorageTeardown(
       ...(options.plan ? {log: report, plan: true} : {}),
       ...(names ? {names} : {}),
     })
-    await runProvisioner(rawManifest, {purgeState: options.purgeState, identityOnly, plan: options.plan ?? false})
+    await runProvisioner(rawManifest, {
+      purgeState: options.purgeState,
+      identityOnly,
+      plan: options.plan ?? false,
+      manifest,
+    })
     return
   }
 

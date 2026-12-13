@@ -309,11 +309,14 @@ describe('agent S3 durable storage wiring', () => {
     const accessKey = 'agent-access-redaction-fixture'
     const secretKey = 'agent-secret-redaction-fixture'
     const sessionToken = 'agent-session-redaction-fixture'
-    setStorageEnv({
+    // The credentials arrive as the resolved source (the store, or the injected environment under Actions).
+    const sourceEnv = {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
       AGENT_AWS_ACCESS_KEY_ID: accessKey,
       AGENT_AWS_SECRET_ACCESS_KEY: secretKey,
       AGENT_AWS_SESSION_TOKEN: sessionToken,
-    })
+    }
 
     let captured: {stdout: string; stderr: string} | undefined
     const awsCalls: string[][] = []
@@ -331,7 +334,7 @@ describe('agent S3 durable storage wiring', () => {
     const failure = runStorageSetup(
       'owner/repo',
       {manifest: '-'},
-      makeDeps([], {verifyResources: undefined, runAwsCommand}),
+      makeDeps([], {verifyResources: undefined, runAwsCommand, sourceEnv}),
     )
     await expect(failure).rejects.toThrow('AWS IAM role preflight failed')
 

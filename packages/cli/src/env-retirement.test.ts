@@ -271,6 +271,7 @@ let home: string
 let runLog: string
 let fetchLog: string
 let preload: string
+let storageManifest: string
 
 /** `.env` with a decoy for every name in the manifest and `skipped`, and the same in `.env.bak`. */
 function decoyDotenv(): string {
@@ -286,6 +287,28 @@ beforeAll(() => {
   runLog = join(sandbox, 'runs.log')
   fetchLog = join(sandbox, 'fetch.log')
   preload = join(sandbox, 'preload.ts')
+  // A well-formed `agent storage` manifest, so the commands get as far as asking where their AWS inputs come from.
+  storageManifest = join(sandbox, 'storage-manifest.json')
+  writeFileSync(
+    storageManifest,
+    JSON.stringify({
+      owner: 'owner',
+      repo: 'repo',
+      repository_id: '12345',
+      repository_owner_id: '67890',
+      bucket: 'fro-bot-agent-state',
+      bucket_region: 'us-east-1',
+      expected_bucket_owner: '111122223333',
+      s3_prefix: 'fro-bot-state',
+      session_prefix: 'fro-bot-state/github/owner-repo/storage/',
+      lock_key: 'fro-bot-state/github/owner-repo/coordination/lock',
+      role_name: 'fro-bot-agent-storage-owner-repo',
+      role_arn: 'arn:aws:iam::111122223333:role/fro-bot-agent-storage-owner-repo',
+      policy_name: 'fro-bot-agent-storage-owner-repo',
+      action_ref_verified: true,
+      key_layout_version: 'fro-bot-agent-s3-layout/1',
+    }),
+  )
   for (const name of ['.env', '.env.bak']) writeFileSync(join(cwd, name), decoyDotenv(), {mode: 0o600})
   for (const tool of SHIMMED) {
     writeFileSync(
@@ -353,7 +376,16 @@ async function infra(args: string[]): Promise<Run> {
  * Entrypoints that used to read the shell or the `.env` for a host, a key or a token. Each stops at a missing host,
  * session, token or flag: what matters is what it never does on the way.
  */
-const SWEEP: string[][] = [
+const STORAGE_ARGS = (): string[] => [
+  '--repo',
+  'owner/repo',
+  '--profile',
+  'fro-bot-storage',
+  '--manifest',
+  storageManifest,
+]
+
+const SWEEP: (string[] | (() => string[]))[] = [
   ['status', '--json'],
   ['cliproxy', 'status'],
   ['cliproxy', 'models'],
@@ -379,6 +411,10 @@ const SWEEP: string[][] = [
   ['run', 'provision:umami'],
   ['run', 'provision:agent'],
   ['mcp-launch', 'discord'],
+  // The AWS credentials and the provisioner's inputs come from the store: with no store reachable, both stop at that, before
+  // a gh call, an aws call or a provisioner child, whatever the decoy `.env` holds.
+  () => ['agent', 'storage', ...STORAGE_ARGS()],
+  () => ['agent', 'storage', 'teardown', ...STORAGE_ARGS()],
 ]
 
 describe('real entrypoints, with a decoy .env and .env.bak holding a value for every name', () => {
@@ -390,7 +426,7 @@ describe('real entrypoints, with a decoy .env and .env.bak holding a value for e
 
   it('never starts a remote or credential tool, sends a decoy, or prints one', async () => {
     const runs: Run[] = []
-    for (const args of SWEEP) runs.push(await infra(args))
+    for (const entry of SWEEP) runs.push(await infra(typeof entry === 'function' ? entry() : entry))
 
     const shown = runs.filter(run => run.output.includes(DECOY)).map(run => run.args.join(' '))
     expect(shown, 'a command printed a decoy value').toEqual([])
@@ -412,6 +448,23 @@ describe('real entrypoints, with a decoy .env and .env.bak holding a value for e
       expect(run.output.trim(), run.args.join(' ')).not.toBe('')
     }
   }, 120_000)
+
+  it('agent storage and its teardown stop at the store, with nothing started and no decoy used', async () => {
+    for (const args of [
+      ['agent', 'storage', ...STORAGE_ARGS()],
+      ['agent', 'storage', 'teardown', ...STORAGE_ARGS()],
+    ]) {
+      const run = await infra(args)
+      expect(run.code, args.join(' ')).not.toBe(0)
+      expect(run.output, args.join(' ')).toMatch(/store|Touch ID|infra login/i)
+      expect(run.output).not.toContain(DECOY)
+      expect(run.output).not.toContain('Dedicated AWS credentials are required')
+    }
+    const started = (existsSync(runLog) ? readFileSync(runLog, 'utf8') : '')
+      .split('\n')
+      .filter(line => /^(?:aws|gh) /.test(line) && !/environment=keeweb/.test(line))
+    expect(started).toEqual([])
+  })
 
   it('proves the sweep would notice: the same sweep WITHOUT --env-file=/dev/null sees the decoys in its environment', async () => {
     // Control. Bun loads a cwd `.env` unless told not to, so this is the exposure the wrappers and `opencode.jsonc` close.

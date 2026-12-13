@@ -142,7 +142,11 @@ export function registerGatewayLogs(cli: ReturnType<typeof goke>): void {
     )
     .option(
       '--key [key]',
-      z.string().describe('Environment variable name holding the SSH host. Falls back to GATEWAY_HOST when omitted.'),
+      z
+        .string()
+        .describe(
+          "Environment variable name holding the SSH host. Reads the environment only; without --key the host is GATEWAY_HOST, or the store's when that is unset.",
+        ),
     )
     .action(async (service, options) => {
       const targetService = (service as string | undefined) ?? 'gateway'
@@ -155,8 +159,14 @@ export function registerGatewayLogs(cli: ReturnType<typeof goke>): void {
         return
       }
 
-      const hostEnvKey = options.key ?? 'GATEWAY_HOST'
-      const resolved = await hostForCommand('gateway', 'Gateway', hostEnvKey, process.env[hostEnvKey])
+      const resolved = await hostForCommand({
+        app: 'gateway',
+        label: 'Gateway',
+        storeKey: 'GATEWAY_HOST',
+        envKeys: ['GATEWAY_HOST'],
+        key: options.key,
+        env: process.env,
+      })
       if (!resolved.ok) {
         console.error(resolved.message)
         process.exitCode = 1

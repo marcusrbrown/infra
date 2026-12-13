@@ -188,7 +188,13 @@ export async function gatewayBackupAction(
   ctx: ActionCtx,
   spawn?: BackupSpawnFn,
 ): Promise<void> {
-  const resolved = await hostForCommand('gateway', 'Gateway', 'GATEWAY_HOST', process.env.GATEWAY_HOST)
+  const resolved = await hostForCommand({
+    app: 'gateway',
+    label: 'Gateway',
+    storeKey: 'GATEWAY_HOST',
+    envKeys: ['GATEWAY_HOST'],
+    env: process.env,
+  })
   if (!resolved.ok) {
     ctx.console.error(resolved.message)
     ctx.process.exit(1)

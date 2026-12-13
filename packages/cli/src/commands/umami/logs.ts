@@ -145,7 +145,11 @@ export function registerUmamiLogs(cli: ReturnType<typeof goke>): void {
     )
     .option(
       '--key [key]',
-      z.string().describe('Environment variable name holding the SSH host. Falls back to UMAMI_DOMAIN when omitted.'),
+      z
+        .string()
+        .describe(
+          "Environment variable name holding the SSH host. Reads the environment only; without --key the host is UMAMI_DOMAIN, or the store's when that is unset.",
+        ),
     )
     .action(async (service, options) => {
       const targetService = (service as string | undefined) ?? 'umami'
@@ -158,8 +162,14 @@ export function registerUmamiLogs(cli: ReturnType<typeof goke>): void {
         return
       }
 
-      const hostEnvKey = options.key ?? 'UMAMI_DOMAIN'
-      const resolved = await hostForCommand('umami', 'Umami', hostEnvKey, process.env[hostEnvKey])
+      const resolved = await hostForCommand({
+        app: 'umami',
+        label: 'Umami',
+        storeKey: 'UMAMI_DOMAIN',
+        envKeys: ['UMAMI_DOMAIN'],
+        key: options.key,
+        env: process.env,
+      })
       if (!resolved.ok) {
         console.error(resolved.message)
         process.exitCode = 1

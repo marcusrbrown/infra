@@ -426,7 +426,13 @@ export function registerGatewayRestore(cli: ReturnType<typeof goke>): void {
     .example('# Restore CA from a custom path')
     .example('infra gateway restore --input /secure/backup/mitmproxy-ca.tar --include-ca')
     .action(async options => {
-      const resolved = await hostForCommand('gateway', 'Gateway', 'GATEWAY_HOST', process.env.GATEWAY_HOST)
+      const resolved = await hostForCommand({
+        app: 'gateway',
+        label: 'Gateway',
+        storeKey: 'GATEWAY_HOST',
+        envKeys: ['GATEWAY_HOST'],
+        env: process.env,
+      })
       if (!resolved.ok) {
         console.error(resolved.message)
         process.exitCode = 1

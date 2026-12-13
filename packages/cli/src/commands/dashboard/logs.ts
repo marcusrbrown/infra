@@ -157,7 +157,9 @@ export function registerDashboardLogs(cli: ReturnType<typeof goke>): void {
       '--key [key]',
       z
         .string()
-        .describe('Environment variable name holding the SSH host. Falls back to DASHBOARD_DOMAIN when omitted.'),
+        .describe(
+          "Environment variable name holding the SSH host. Reads the environment only; without --key the host is DASHBOARD_DOMAIN, or the store's when that is unset.",
+        ),
     )
     .action(async (service, options) => {
       const targetService = (service as string | undefined) ?? 'dashboard'
@@ -170,8 +172,14 @@ export function registerDashboardLogs(cli: ReturnType<typeof goke>): void {
         return
       }
 
-      const hostEnvKey = options.key ?? 'DASHBOARD_DOMAIN'
-      const resolved = await hostForCommand('dashboard', 'Dashboard', hostEnvKey, process.env[hostEnvKey])
+      const resolved = await hostForCommand({
+        app: 'dashboard',
+        label: 'Dashboard',
+        storeKey: 'DASHBOARD_DOMAIN',
+        envKeys: ['DASHBOARD_DOMAIN'],
+        key: options.key,
+        env: process.env,
+      })
       if (!resolved.ok) {
         console.error(resolved.message)
         process.exitCode = 1

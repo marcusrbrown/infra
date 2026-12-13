@@ -21,7 +21,7 @@ import {
   statusTokenPath,
   writeStatusToken,
 } from '../../lib/vault/status-token-file'
-import {withTokenFileLocks} from '../../lib/vault/token-file-lock'
+import {withTokenFileLocks, type LockDeps} from '../../lib/vault/token-file-lock'
 
 /**
  * `infra auth status-token issue | list | revoke`: the read-only tier's long-lived token.
@@ -59,7 +59,10 @@ const MIN_LIFETIME_SECONDS = (STATUS_TOKEN_DAYS - 1) * 86_400
 const DAY_MS = 86_400_000
 const FILE_NAME = /^(?:status|service)-token-[a-z][a-z\d-]{0,30}\.json$/
 
-export type StatusTokenDeps = ClientDeps
+export interface StatusTokenDeps extends ClientDeps {
+  /** How the per-file lock behaves: tests inject a pid check, a hook in the window before the lock, and the file calls. */
+  lock?: LockDeps | undefined
+}
 
 export interface Failure {
   ok: false
@@ -165,8 +168,10 @@ export async function runStatusTokenIssue(options: IssueOptions, deps: StatusTok
     roleName === 'status' ? statusTokenPath(homeOf(deps), consumer) : serviceTokenPath(homeOf(deps), roleName)
   // One command at a time per token file, taken before the existence check and the old accessor are read: two overlapping
   // `--replace` runs would otherwise both read the same old accessor and leave a token live with no file.
-  const locked = await withTokenFileLocks([path], () =>
-    issueUnderLock({roleName, role, consumer, path, replace: options.replace === true}, deps),
+  const locked = await withTokenFileLocks(
+    [path],
+    () => issueUnderLock({roleName, role, consumer, path, replace: options.replace === true}, deps),
+    deps.lock,
   )
   return locked.ok ? locked.value : {ok: false, message: locked.message}
 }
@@ -465,7 +470,11 @@ export async function runStatusTokenRevoke(options: RevokeOptions, deps: StatusT
     return {ok: false, message: 'Give one of an accessor, --consumer or --role, not several and not none.'}
   }
   const home = homeOf(deps)
-  let accessor = options.accessor
+
+  // By role or consumer the file is named, so its lock is taken FIRST and the accessor is read from the file only while the
+  // lock is held, through the whole revocation: an `issue --replace` that finished a moment earlier is the token this
+  // revoke ends, and one that starts later is refused until it is done. Reading before locking would revoke the old
+  // accessor and leave the replacement live.
   if (options.role !== undefined) {
     if (!isRole(options.role) || options.role === 'status') {
       return {
@@ -473,39 +482,62 @@ export async function runStatusTokenRevoke(options: RevokeOptions, deps: StatusT
         message: 'The only role with a file of its own is mcp-discord. Use --consumer for a status token.',
       }
     }
-    const file = serviceTokenPath(home, options.role)
-    const record = peekRecord(file)
-    if (record === undefined) {
-      return {
-        ok: false,
-        message: `No ${ROLES[options.role].label} file on this machine. Pass the accessor from \`infra auth status-token list\`.`,
-      }
-    }
-    const refused = refuseFile(record, file, deps)
-    if (refused !== undefined) return refused
-    accessor = record.accessor
-  } else if (options.consumer !== undefined) {
+    const role = options.role
+    const file = serviceTokenPath(home, role)
+    const missing = `No ${ROLES[role].label} file on this machine. Pass the accessor from \`infra auth status-token list\`.`
+    return revokeNamedFile(file, missing, home, deps)
+  }
+  if (options.consumer !== undefined) {
     if (!isConsumerName(options.consumer)) return {ok: false, message: 'That is not a consumer name.'}
     const file = statusTokenPath(home, options.consumer)
-    const record = peekRecord(file)
-    if (record === undefined) {
-      return {
-        ok: false,
-        message: `No status token file for ${options.consumer} on this machine. Pass the accessor from \`infra auth status-token list\`.`,
-      }
-    }
-    const refused = refuseFile(record, file, deps)
-    if (refused !== undefined) return refused
-    accessor = record.accessor
+    const missing = `No status token file for ${options.consumer} on this machine. Pass the accessor from \`infra auth status-token list\`.`
+    return revokeNamedFile(file, missing, home, deps)
   }
+
+  const accessor = options.accessor
   if (accessor === undefined || !/^[\w-]{1,128}$/.test(accessor)) {
     return {ok: false, message: 'That is not an accessor.'}
   }
+  // By accessor, the files that record it are found, locked, and read again under the lock: one that was replaced in the
+  // meantime no longer records it, and keeps its new token.
+  const candidates = filesRecording(home, accessor)
+  const locked = await withTokenFileLocks(
+    candidates,
+    async () => {
+      const stale = candidates.filter(file => peekRecord(file)?.accessor !== accessor)
+      const result = await revokeUnderLock(accessor, home, deps)
+      if (!result.ok || stale.length === 0) return result
+      return {
+        ...result,
+        lines: [
+          ...result.lines,
+          ...stale.map(file => `Left ${file}: it no longer records this accessor (it was replaced).`),
+        ],
+      }
+    },
+    deps.lock,
+  )
+  return locked.ok ? locked.value : {ok: false, message: locked.message}
+}
 
-  // The local files that record this accessor are held while it is revoked, so an overlapping `issue --replace` on one
-  // of them cannot swap the file under a revoke (or the reverse).
-  const files = filesRecording(home, accessor)
-  const locked = await withTokenFileLocks(files, () => revokeUnderLock(accessor, home, deps))
+async function revokeNamedFile(
+  file: string,
+  missing: string,
+  home: string,
+  deps: StatusTokenDeps,
+): Promise<RevokeResult> {
+  const locked = await withTokenFileLocks(
+    [file],
+    async (): Promise<RevokeResult> => {
+      const record = peekRecord(file)
+      if (record === undefined) return {ok: false, message: missing}
+      const refused = refuseFile(record, file, deps)
+      if (refused !== undefined) return refused
+      if (!/^[\w-]{1,128}$/.test(record.accessor)) return {ok: false, message: 'That is not an accessor.'}
+      return revokeUnderLock(record.accessor, home, deps)
+    },
+    deps.lock,
+  )
   return locked.ok ? locked.value : {ok: false, message: locked.message}
 }
 

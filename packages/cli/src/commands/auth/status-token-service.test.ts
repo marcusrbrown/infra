@@ -370,3 +370,121 @@ describe('overlapping status-token commands on one token file', () => {
     expect((await a).ok).toBe(true)
   })
 })
+
+/** What a `--replace` that finishes inside the window does: a new token in the file, the old one revoked. */
+function completeReplacement(live: Set<string>): void {
+  writeStatusToken(
+    serviceTokenPath(home, 'mcp-discord'),
+    {
+      version: 1,
+      consumer: 'mcp-discord',
+      origin: 'https://vault.example.test',
+      accessor: 'acc-new',
+      token: NEW_TOKEN,
+      issuedAt: NOW.toISOString(),
+      expiresAt: new Date(NOW.getTime() + 90 * DAY).toISOString(),
+    },
+    {replace: true},
+  )
+  live.delete('acc-old')
+  live.add('acc-new')
+}
+
+describe('revoke reads the token file only while it holds the lock', () => {
+  it('--role: a replacement that completes before the lock is taken is revoked, not left live', async () => {
+    seedService('acc-old', 60)
+    const r = racingStore()
+    const run = depsFor(r.store)
+    const result = await runStatusTokenRevoke(
+      {role: 'mcp-discord'},
+      {...run.deps, lock: {beforeAcquire: () => completeReplacement(r.live)}},
+    )
+    expect(result.ok, result.ok ? '' : result.message).toBe(true)
+    // The token the operator meant (whatever the file held when the lock was taken) is dead, and so is its file.
+    expect([...r.live]).toEqual([])
+    expect(existsSync(serviceTokenPath(home, 'mcp-discord'))).toBe(false)
+    expect(
+      r.store.calls
+        .filter(call => call.path === 'auth/token/revoke-accessor')
+        .map(call => (call.body as {accessor: string}).accessor),
+    ).toEqual(['acc-new'])
+  })
+
+  it('--consumer: the same, for a status token', async () => {
+    const path = statusTokenPath(home, 'workstation')
+    writeStatusToken(
+      path,
+      {
+        version: 1,
+        consumer: 'workstation',
+        origin: 'https://vault.example.test',
+        accessor: 'acc-old',
+        token: OLD_TOKEN,
+        issuedAt: NOW.toISOString(),
+        expiresAt: new Date(NOW.getTime() + 60 * DAY).toISOString(),
+      },
+      {replace: false},
+    )
+    const r = racingStore()
+    r.store.set('POST auth/token/lookup-accessor', {status: 200, body: {data: {policies: ['status']}}})
+    const run = depsFor(r.store)
+    const result = await runStatusTokenRevoke(
+      {consumer: 'workstation'},
+      {
+        ...run.deps,
+        lock: {
+          beforeAcquire: () => {
+            writeStatusToken(
+              path,
+              {
+                version: 1,
+                consumer: 'workstation',
+                origin: 'https://vault.example.test',
+                accessor: 'acc-new',
+                token: NEW_TOKEN,
+                issuedAt: NOW.toISOString(),
+                expiresAt: new Date(NOW.getTime() + 90 * DAY).toISOString(),
+              },
+              {replace: true},
+            )
+            r.live.delete('acc-old')
+            r.live.add('acc-new')
+          },
+        },
+      },
+    )
+    expect(result.ok, result.ok ? '' : result.message).toBe(true)
+    expect([...r.live]).toEqual([])
+    expect(existsSync(path)).toBe(false)
+    expect(
+      r.store.calls
+        .filter(call => call.path === 'auth/token/revoke-accessor')
+        .map(call => (call.body as {accessor: string}).accessor),
+    ).toEqual(['acc-new'])
+  })
+
+  it('by accessor: a file replaced before the lock is taken keeps its new token, and the old accessor is still ended', async () => {
+    seedService('acc-old', 60)
+    const r = racingStore()
+    const run = depsFor(r.store)
+    const result = await runStatusTokenRevoke(
+      {accessor: 'acc-old'},
+      {...run.deps, lock: {beforeAcquire: () => completeReplacement(r.live)}},
+    )
+    expect(result.ok, result.ok ? '' : result.message).toBe(true)
+    // The operator named acc-old: it is dead. The file now records acc-new, which they did not name, so it stays.
+    expect([...r.live]).toEqual(['acc-new'])
+    expect(JSON.parse(readFileSync(serviceTokenPath(home, 'mcp-discord'), 'utf8')).accessor).toBe('acc-new')
+    const text = result.ok ? result.lines.join('\n') : ''
+    expect(text).toContain('no longer records')
+  })
+
+  it('--role with the file gone is still refused with the usual message, and leaves no lock behind', async () => {
+    const r = racingStore()
+    const result = await runStatusTokenRevoke({role: 'mcp-discord'}, depsFor(r.store).deps)
+    expect(result.ok).toBe(false)
+    expect(result.ok ? '' : result.message).toContain('No Discord launcher token file')
+    expect(existsSync(`${serviceTokenPath(home, 'mcp-discord')}.lock`)).toBe(false)
+    expect(r.store.calls).toEqual([])
+  })
+})

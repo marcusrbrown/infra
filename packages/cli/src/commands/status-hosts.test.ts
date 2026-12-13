@@ -237,17 +237,32 @@ const VPN_ADDRESS = '203.0.113.7'
 const ENV_DECOY = '203.0.113.99'
 const VPN_ROUTE = 'GET kv/data/vpn/address'
 
-function vpnAccess(options: {fetch?: typeof globalThis.fetch; env?: Record<string, string>; hosts?: boolean} = {}) {
+function vpnAccess(
+  options: {
+    fetch?: typeof globalThis.fetch
+    env?: Record<string, string>
+    hosts?: boolean
+    /** The record whose read never answers; the session and the other record answer at once. */
+    stall?: 'hosts' | 'vpn'
+  } = {},
+) {
   const store = fakeStore({
     'GET kv/data/config/hosts': {status: 200, body: {data: {data: HOSTS}}},
     [VPN_ROUTE]: {status: 200, body: {data: {data: {VPN_HOST: VPN_ADDRESS}}}},
   })
   const session = fakeSessionStore()
   const env = {...ENV, ...options.env}
+  const stalledPath = options.stall === undefined ? undefined : options.stall === 'vpn' ? 'vpn/address' : 'config/hosts'
+  const fetch = (
+    stalledPath === undefined
+      ? store.fetch
+      : (input: Parameters<typeof globalThis.fetch>[0], init?: Parameters<typeof globalThis.fetch>[1]) =>
+          String(input).includes(stalledPath) ? new Promise<Response>(() => undefined) : store.fetch(input, init)
+  ) as typeof globalThis.fetch
   const access: SshAccessDeps = {
     flags: {...CERT_HOSTS, vpn: true, ...(options.hosts === true ? ALL_CERT : {})},
     env,
-    client: {env, fetch: options.fetch ?? store.fetch, session: session.store, home, now: () => NOW},
+    client: {env, fetch: options.fetch ?? fetch, session: session.store, home, now: () => NOW},
   }
   return {access, store, session}
 }
@@ -350,7 +365,7 @@ describe('unified status: the VPN address from vpn/address', () => {
     expect(t.store.calls).toEqual([])
   })
 
-  it('a store that never answers costs the run no more than the lookup bound, with hosts-timeout', async () => {
+  it('a store that never answers costs the run no more than the lookup bound, with vpn-address-timeout', async () => {
     writeToken()
     const stalled = (() => new Promise<Response>(() => undefined)) as unknown as typeof globalThis.fetch
     const t = vpnAccess({fetch: stalled})
@@ -358,7 +373,7 @@ describe('unified status: the VPN address from vpn/address', () => {
     const {apps, hosts} = await runVpn({hostAccess: t.access, hostLookupDeadlineMs: 150, collectorDeadlineMs: 5000})
     expect(Date.now() - started).toBeLessThan(2000)
     expect(hosts).toEqual([])
-    expect(wireguard(apps)).toMatchObject({result: 'unknown', detail: {reason: 'hosts-timeout'}})
+    expect(wireguard(apps)).toMatchObject({result: 'unknown', detail: {reason: 'vpn-address-timeout'}})
     expect(appOf(apps, 'vpn').observations.find(entry => entry.id === 'public-reachability')?.result).toBe('pass')
   })
 
@@ -378,5 +393,71 @@ describe('unified status: the VPN address from vpn/address', () => {
     const {hosts, probed} = await runVpn({hostAccess: t.access}, {VPN_PROBE_HOST: '203.0.113.50'})
     expect(hosts).toEqual([VPN_ADDRESS])
     expect(probed).toEqual([{host: '203.0.113.50'}])
+  })
+
+  it('a stalled vpn/address read does not discard a config/hosts read that already answered', async () => {
+    writeToken()
+    const t = vpnAccess({hosts: true, stall: 'vpn'})
+    const seen: Record<string, string> = {}
+    const started = Date.now()
+    const {apps, hosts} = await runVpn(
+      {
+        hostAccess: t.access,
+        hostLookupDeadlineMs: 150,
+        collectorDeadlineMs: 5000,
+        getGatewayStatusSummary: async host => {
+          seen.gateway = host
+          return healthyGateway
+        },
+        getUmamiStatusSummary: async host => {
+          seen.umami = host
+          return healthyUmami
+        },
+        getDashboardStatusSummary: async host => {
+          seen.dashboard = host
+          return healthyDashboard
+        },
+        getTracesStatusSummary: async host => {
+          seen.traces = host
+          return healthyTraces
+        },
+      },
+      {GATEWAY_HOST: '', UMAMI_DOMAIN: '', DASHBOARD_DOMAIN: '', TRACES_HOST: ''},
+    )
+    expect(Date.now() - started).toBeLessThan(2000)
+    expect(seen).toEqual({
+      gateway: HOSTS.GATEWAY_HOST,
+      umami: HOSTS.UMAMI_DOMAIN,
+      dashboard: HOSTS.DASHBOARD_DOMAIN,
+      traces: HOSTS.TRACES_HOST,
+    })
+    expect(hosts).toEqual([])
+    expect(wireguard(apps)).toMatchObject({result: 'unknown', detail: {reason: 'vpn-address-timeout'}})
+    for (const name of ['gateway', 'umami', 'dashboard', 'traces']) {
+      const reasons = appOf(apps, name).observations.map(entry => entry.detail?.reason)
+      expect(reasons, name).not.toContain('hosts-timeout')
+    }
+  })
+
+  it('a stalled config/hosts read does not discard a vpn/address read that already answered', async () => {
+    writeToken()
+    const t = vpnAccess({hosts: true, stall: 'hosts'})
+    const {apps, hosts, probed} = await runVpn(
+      {hostAccess: t.access, hostLookupDeadlineMs: 150, collectorDeadlineMs: 5000},
+      {GATEWAY_HOST: '', UMAMI_DOMAIN: '', DASHBOARD_DOMAIN: '', TRACES_HOST: ''},
+    )
+    expect(hosts).toEqual([VPN_ADDRESS])
+    expect(probed).toEqual([{host: VPN_ADDRESS}])
+    expect(wireguard(apps)?.result).toBe('pass')
+    for (const name of ['gateway', 'umami', 'dashboard']) {
+      const reasons = appOf(apps, name)
+        .observations.filter(entry => entry.result === 'unknown')
+        .map(entry => entry.detail?.reason)
+      expect(reasons.length, name).toBeGreaterThan(0)
+      expect(
+        reasons.every(reason => reason === 'hosts-timeout'),
+        `${name}: ${String(reasons)}`,
+      ).toBe(true)
+    }
   })
 })

@@ -204,6 +204,15 @@ bunx @marcusrbrown/infra vault inputs set DASHBOARD_GITHUB_APP_KEY --stdin < app
 
 Rotation is one version-checked write: the record is read, the one field changed, and the whole written with `cas: <the version read>`, so the record's other fields are kept and a record that changed in between is a `conflict` (nothing is overwritten; run it again). A record that is not there is created. A refused or sealed store stops before the prompt or the write and names the next step: `infra vault unseal`, `infra login`, or `vault configure` for a record the policy does not cover yet. The command prints the name, the record and the commands that read it, never the value.
 
+### Removing an input
+
+```bash
+bunx @marcusrbrown/infra vault inputs unset GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY \
+  GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION
+```
+
+`unset` is the way an input leaves the store (a deploy cannot tell "never stored" from "removed", so it never guesses). Per record it reads once, drops only the named fields and writes the rest back with `cas: <the version read>`; every other field, a multiline PEM or a non-string value included, is written back exactly as it was. Names are checked against the manifest first, with nothing sent if one is not declared, is the vault's own, exists only in GitHub, or is a host name `vault configure` owns. The four gateway VAPID inputs go all four or none: naming some of them stops the command and names the rest. A field that is already absent is reported as `already absent`, and a repeat is safe. A lost reply is read back, and a retry uses only the original version, so a record that moved on in between is a `conflict` naming the record and fields and nothing is overwritten. A record left with no field is kept with an empty data map, not deleted: the operator policy has no delete, and the next `set` is still a version-checked update. The output names inputs and outcomes, never a value. The store-backed rollback of operator push is this command, then `infra gateway deploy --local --disable-push` (`docs/runbooks/operator-push-enablement.md`).
+
 When each consumer picks a change up:
 
 | Input group | Picked up |

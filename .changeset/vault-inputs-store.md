@@ -10,3 +10,5 @@ Review follow-ups: the recovery `vault deploy --local --kit-file|--kit-prompt` c
 
 Round-1 follow-ups: a request that carries a stored key never follows a redirect (a 3xx is an error naming the status). `vault inputs set <NAME> --stdin` stores a piped value byte for byte (a PEM keeps its newlines) and refuses an empty value or a terminal. `gateway deploy --local --disable-push` is the deliberate local rollback of operator push; the push-files stop applies to store-backed local deploys only, so the Actions rollback is unchanged. `DASHBOARD_OPERATOR_PUSH_ENABLED` is a required input for `deploy:dashboard` and must be exactly `true` or `false`. An offline kit with no key offers only the agent's keys.
 
+Round-2 follow-up: `vault inputs unset <NAME>…` removes inputs from the store, version-checked, keeping every other field byte for byte (a record left empty is kept; the four gateway VAPID inputs go all four or none). It completes the store-backed rollback of operator push: `vault inputs unset` the four, then `gateway deploy --local --disable-push`.
+

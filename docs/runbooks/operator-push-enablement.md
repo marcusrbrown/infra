@@ -209,9 +209,17 @@ Requirements: HTTPS (satisfied), a registered service worker (already shipped â€
 
 **Gateway:** unset all four `GATEWAY_OPERATOR_PUSH_VAPID_*` values (three variables, one secret) from the `gateway` GitHub Environment and redeploy. `getPushState` returns `disabled`, and the deploy removes the stale host secret files. The workflow is never stopped by the files it is about to remove.
 
-**Gateway, from the operator's machine (store-backed):** a local deploy takes its inputs from the store, so the four push values must be gone from the store too (leave them out of `gateway/deploy`; `vault inputs status` shows which are set). Then run `infra gateway deploy --local --disable-push`. Without `--disable-push`, a local deploy whose four push inputs are empty stops, before it changes anything, if the host still has the push files: an input that was simply never stored must not switch push off by accident. `--disable-push` is the deliberate rollback: it skips that stop and the cleanup removes the four files. It is refused without `--local`, and refused (naming the flag, before the script starts) if the store still holds any of the four values.
+**Gateway, from the operator's machine (store-backed):** a local deploy takes its inputs from the store, so the four push values must be gone from the store too. Remove them, all four together:
 
-**Dashboard:** set `DASHBOARD_OPERATOR_PUSH_ENABLED` to anything other than the exact string `true` (or remove it) and redeploy the dashboard.
+```bash
+bunx @marcusrbrown/infra vault inputs unset GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY \
+  GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION
+bunx @marcusrbrown/infra gateway deploy --local --disable-push
+```
+
+`unset` removes only those four fields and leaves the rest of `gateway/deploy` exactly as it was; naming fewer than four is refused. Then the deploy: Without `--disable-push`, a local deploy whose four push inputs are empty stops, before it changes anything, if the host still has the push files: an input that was simply never stored must not switch push off by accident. `--disable-push` is the deliberate rollback: it skips that stop and the cleanup removes the four files. It is refused without `--local`, and refused (naming the flag, before the script starts) if the store still holds any of the four values.
+
+**Dashboard:** set `DASHBOARD_OPERATOR_PUSH_ENABLED` to the exact string `false` and redeploy the dashboard. From the operator's machine that is `infra vault inputs set DASHBOARD_OPERATOR_PUSH_ENABLED` (type `false`; it is required for a local deploy, so removing it would stop the next deploy rather than disable push), then `infra dashboard deploy --local`. Under Actions you may also remove the repository variable: an unset or empty value still means disabled there. Any other value is refused by the deploy.
 
 **Durable subscription records are not removed by disabling either side.** They persist in the object store until explicitly deleted. Disabling push stops delivery; it does not clean up storage.
 

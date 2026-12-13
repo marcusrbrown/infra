@@ -1040,3 +1040,95 @@ describe('inputs unset', () => {
     expect(h.session.calls).toEqual([])
   })
 })
+
+describe('an unconfirmed write never claims that nothing changed', () => {
+  const VAPID = [
+    'GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY',
+    'GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY',
+    'GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT',
+    'GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION',
+  ]
+  const record = () => ({
+    DISCORD_TOKEN: 'decoy-discord-token-1111',
+    ...Object.fromEntries(VAPID.map(name => [name, `decoy-${name.toLowerCase()}-2222`])),
+  })
+
+  /** The write's answer is lost, and every read of the record after it fails too. */
+  function lostAnswerAndReadBack() {
+    const h = harness({kv: {records: {'gateway/deploy': record()}}, prompt: 'decoy-new-value-3333'})
+    h.kv.state.loseResponses = 1
+    let written = false
+    const inner = h.deps.fetch
+    if (inner === undefined) throw new Error('harness gives a fetch')
+    const failing: typeof inner = async (url, init) => {
+      if (init?.method === 'PUT' && String(url).includes('/kv/data/')) written = true
+      else if (written && String(url).includes('/kv/data/')) throw new Error('connection refused')
+      return inner(url, init)
+    }
+    return {...h, deps: {...h.deps, fetch: failing}}
+  }
+
+  /** Both attempts to write are lost before they reach the store. */
+  function bothWritesLost() {
+    const h = harness({kv: {records: {'gateway/deploy': record()}}, prompt: 'decoy-new-value-3333'})
+    h.kv.state.loseRequests = 2
+    return h
+  }
+
+  it.each([
+    ['the answer and the read-back are both lost', lostAnswerAndReadBack],
+    ['both attempts are lost', bothWritesLost],
+  ])(
+    'unset, when %s: unknown outcome, the record and field names, how to check, and no "Nothing was removed"',
+    async (_name, make) => {
+      const h = make()
+      const result = await runInputsUnset({names: VAPID}, h.deps)
+      expect(result.ok).toBe(false)
+      const message = result.ok ? '' : result.message
+      expect(message).not.toContain('Nothing was removed')
+      expect(message).not.toMatch(/nothing was (removed|changed|written)/i)
+      expect(message).toMatch(/not known whether/)
+      expect(message).toMatch(/may or may not/)
+      expect(message).toContain('gateway/deploy')
+      for (const name of VAPID) expect(message).toContain(name)
+      expect(message).toContain('infra vault inputs status')
+      expect(message).toContain('infra vault inputs unset')
+      // Names only.
+      expect(text(result)).not.toContain('decoy-')
+    },
+  )
+
+  it('unset: where nothing was removed is proven, it still says so (a refusal, and a conflict the store refused)', async () => {
+    const denied = harness({kv: {records: {'gateway/deploy': record()}, denied: ['gateway/deploy']}})
+    const refused = await runInputsUnset({names: VAPID}, denied.deps)
+    expect(refused.ok ? '' : refused.message).toContain('Nothing was removed')
+
+    const moved = harness({kv: {records: {'gateway/deploy': record()}}})
+    moved.kv.state.beforeWrite = path => moved.kv.put(path, {...record(), THEIRS: 'decoy-theirs-4444'})
+    const conflict = await runInputsUnset({names: VAPID}, moved.deps)
+    expect(conflict.ok ? '' : conflict.message).toContain('nothing was removed from it')
+  })
+
+  it('set, when the answer and the read-back are both lost: unknown outcome, the record and name, no "Nothing was"', async () => {
+    const h = lostAnswerAndReadBack()
+    const result = await runInputsSet({name: 'DISCORD_TOKEN'}, h.deps)
+    expect(result.ok).toBe(false)
+    const message = result.ok ? '' : result.message
+    expect(message).not.toMatch(/nothing was/i)
+    expect(message).toMatch(/not known whether/)
+    expect(message).toContain('gateway/deploy')
+    expect(message).toContain('DISCORD_TOKEN')
+    expect(message).toContain('infra vault inputs status')
+    expect(text(result)).not.toContain('decoy-new-value-3333')
+  })
+
+  it('set, when both attempts are lost: the same, and still no value', async () => {
+    const h = bothWritesLost()
+    const result = await runInputsSet({name: 'DISCORD_TOKEN'}, h.deps)
+    expect(result.ok).toBe(false)
+    const message = result.ok ? '' : result.message
+    expect(message).not.toMatch(/nothing was/i)
+    expect(message).toMatch(/not known whether/)
+    expect(text(result)).not.toContain('decoy-new-value-3333')
+  })
+})

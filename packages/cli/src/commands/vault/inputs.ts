@@ -427,6 +427,12 @@ export async function runInputsSet(options: SetOptions, deps: InputsDeps = {}): 
         `${name} may not be stored in ${record}: an address is never a host name in config/hosts, and the VPN address lives in vpn/address only. Nothing was written. The value was not shown.`,
       )
     }
+    if (result.reason === 'unknown-outcome' || result.reason === 'unexpected') {
+      // The write may have been sent: no claim that nothing changed, the record and the name only.
+      return fail(
+        `The write of ${name} to ${record} was sent and ${result.reason === 'unknown-outcome' ? 'its answer was lost, and the store could not be read back' : 'the store answered in a way that cannot be read'}, so it is not known whether the value was stored: it may or may not have been. Check with \`infra vault inputs status\`, or repeat \`infra vault inputs set ${name}\`: it reads the record first and will not write twice. The value was not shown.`,
+      )
+    }
     return fail(describeRefusal(result.reason, record, 'The value was not shown.'))
   }
   return {
@@ -511,6 +517,15 @@ export async function runInputsUnset(options: UnsetOptions, deps: InputsDeps = {
           lines,
         )
       }
+      if (result.reason === 'unknown-outcome' || result.reason === 'unexpected') {
+        // The write may have been sent. The outcome is not known, so nothing is claimed either way, and only names are shown.
+        const them = fields.length === 1 ? 'it' : 'them'
+        return fail(
+          `The removal of ${fields.join(', ')} from ${record} was sent and ${result.reason === 'unknown-outcome' ? 'its answer was lost, and the store could not be read back' : 'the store answered in a way that cannot be read'}, so it is not known whether ${them === 'it' ? 'the field was' : 'the fields were'} removed: ${them === 'it' ? 'it' : 'they'} may or may not have been. Check with \`infra vault inputs status\`, or repeat \`infra vault inputs unset ${fields.join(' ')}\`: it reads the record first and removes only what is still there.`,
+          lines,
+        )
+      }
+      // Refused or unreachable before anything was written (an unreadable record, a 403, an invalid path): proven.
       return fail(
         describeRefusal(
           result.reason,

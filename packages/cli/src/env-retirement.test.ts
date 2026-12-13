@@ -144,36 +144,95 @@ export function readsDotenv(text: string): boolean {
   return false
 }
 
+/** The lines of comment-free source that load or open a `.env`, trimmed. One line is one occurrence. */
+export function dotenvOccurrences(text: string): string[] {
+  return text
+    .split('\n')
+    .map(line => line.trim())
+    .filter(line => line !== '' && readsDotenv(line))
+}
+
+/** The occurrences a file has that the allowlist does not name, with how many times each is allowed. */
+export function unallowedOccurrences(text: string, allowed: readonly string[] = []): string[] {
+  const budget = new Map<string, number>()
+  for (const line of allowed) budget.set(line, (budget.get(line) ?? 0) + 1)
+  return dotenvOccurrences(text).filter(line => {
+    const left = budget.get(line) ?? 0
+    if (left === 0) return true
+    budget.set(line, left - 1)
+    return false
+  })
+}
+
 /**
- * Where a `.env` path literal is allowed, and why.
- * - `vault inputs import`: reads the repo `.env` once, by name, to move it into the store. The deletion retires it.
- * - `recover-sources.ts` and the deploy scripts (`apps/{traces,umami,gateway}/src/deploy.ts`, `apps/vault/src/stack.ts`): the
- *   `.env` a DEPLOY writes on a remote host (`/opt/<app>/.env`, read or written over SSH), not a file in this checkout.
+ * The `.env` occurrences that are allowed, by file and by EXACT line, and why. Every other match in these files is still an
+ * offender: a file is never skipped, only the lines named here are.
+ * - `vault inputs import`: the one line that reads the repo `.env`, once, by name, to move it into the store. The deletion
+ *   retires it.
+ * - The deploy scripts and `recover-sources.ts`: the path expressions for the `.env` a DEPLOY writes on a remote host
+ *   (`/opt/<app>/.env`, or a bare name relative to the app directory over SSH, or a remote `mktemp` template), none of them a
+ *   file in this checkout.
  */
-const ALLOWED_READERS = new Set([
-  'packages/cli/src/commands/vault/inputs.ts',
-  'packages/cli/src/commands/vault/recover-sources.ts',
-  'apps/traces/src/deploy.ts',
-  'apps/umami/src/deploy.ts',
-  'apps/gateway/src/deploy.ts',
-  'apps/vault/src/stack.ts',
-])
+/** A `${name}` placeholder as source text: the lint rule against it in a plain string is about code, not about this. */
+const sub = (name: string): string => `\${${name}}`
+
+const ALLOWED_OCCURRENCES: Record<string, readonly string[]> = {
+  'packages/cli/src/commands/vault/inputs.ts': ["envPath = join((deps.repoRoot ?? findRepoRoot)(), '.env')"],
+  'packages/cli/src/commands/vault/recover-sources.ts': ["const ENV_FILE = '.env'"],
+  'apps/traces/src/deploy.ts': ["path: '.env',"],
+  'apps/umami/src/deploy.ts': [`const REMOTE_ENV_PATH = \`${sub('REMOTE_DIR')}/.env\``],
+  'apps/gateway/src/deploy.ts': [`const ENV_PATH = \`${sub('DEPLOY_DIR')}/.env\``],
+  'apps/vault/src/stack.ts': [
+    `{path: \`${sub('VAULT_APP_DIR')}/.env\`, mode: '0600', content: buildEnvFile(inputs), touches: 'compose'},`,
+  ],
+}
 
 /** Test support that writes a `.env` on purpose, to prove nothing reads it. */
 const isFixture = (path: string): boolean => /(?:^|[./-])fixture(?:\.|s\/)/.test(path)
 
 describe('no source reads a repo .env', () => {
-  it('has no .env path, loader or env-file flag outside `vault inputs import`', () => {
+  it('has no .env path, loader or env-file flag beyond the exact allowlisted lines', () => {
     const offenders: string[] = []
+    const seen = new Set<string>()
     for (const root of SOURCE_ROOTS) {
       for (const file of sourceFiles(join(REPO_ROOT, root))) {
         const rel = relative(REPO_ROOT, file)
-        if (ALLOWED_READERS.has(rel) || isFixture(rel)) continue
+        if (isFixture(rel)) continue
+        seen.add(rel)
         // A shell script's own `.env` (the umami retention runner, the keeweb deploy) is host-side, not this repo's.
-        if (readsDotenv(code(file))) offenders.push(rel)
+        for (const line of unallowedOccurrences(code(file), ALLOWED_OCCURRENCES[rel])) offenders.push(`${rel}: ${line}`)
       }
     }
     expect(offenders, 'a source file reads or loads a .env').toEqual([])
+    // An allowlist entry that matches nothing is stale: the line moved or went, and the entry must go with it.
+    for (const [rel, lines] of Object.entries(ALLOWED_OCCURRENCES)) {
+      expect(seen.has(rel), `${rel} is allowlisted but is not scanned`).toBe(true)
+      const occurrences = dotenvOccurrences(code(join(REPO_ROOT, rel)))
+      for (const line of lines) expect(occurrences, `${rel}: stale allowlist entry ${line}`).toContain(line)
+    }
+  })
+
+  it('an allowlisted file still has every other .env read flagged (negative control)', () => {
+    const real = readFileSync(join(REPO_ROOT, 'apps/umami/src/deploy.ts'), 'utf8')
+    const allowed = ALLOWED_OCCURRENCES['apps/umami/src/deploy.ts'] ?? []
+    // The file as it is: clean.
+    expect(unallowedOccurrences(code(join(REPO_ROOT, 'apps/umami/src/deploy.ts')), allowed)).toEqual([])
+    // The same file with one more local read added: only that line is flagged.
+    const dir = mkdtempSync(join(tmpdir(), 'env-allow-'))
+    try {
+      const extra = "const local = readFileSync('./.env', 'utf8')"
+      writeFileSync(join(dir, 'deploy.ts'), `${real}\n${extra}\n`)
+      expect(unallowedOccurrences(code(join(dir, 'deploy.ts')), allowed)).toEqual([extra])
+      // A second copy of an allowed line is also flagged: the allowlist names occurrences, not patterns.
+      const [first = ''] = allowed
+      writeFileSync(join(dir, 'twice.ts'), `${real}\n${first}\n`)
+      expect(unallowedOccurrences(code(join(dir, 'twice.ts')), allowed)).toEqual([first])
+      // An env-file loader in an allowlisted file is flagged too.
+      writeFileSync(join(dir, 'loader.ts'), `${real}\nBun.spawn(['bun', '--env-file=.env', 'x'])\n`)
+      expect(unallowedOccurrences(code(join(dir, 'loader.ts')), allowed)).toHaveLength(1)
+    } finally {
+      rmSync(dir, {recursive: true, force: true})
+    }
   })
 
   it('flags every way of naming a .env path, and not a sentence about one (negative controls)', () => {
@@ -228,9 +287,11 @@ describe('no source reads a repo .env', () => {
     }
   })
 
-  it('the one allowed reader reads it only through the `readEnvFile` seam, once, at the repo root', () => {
-    const text = code(join(REPO_ROOT, 'packages/cli/src/commands/vault/inputs.ts'))
-    expect([...text.matchAll(/join\(.*'\.env'\)/g)]).toHaveLength(1)
+  it('`vault inputs import` has exactly the one allowlisted occurrence: the repo-root .env, once', () => {
+    const rel = 'packages/cli/src/commands/vault/inputs.ts'
+    const occurrences = dotenvOccurrences(code(join(REPO_ROOT, rel)))
+    expect(occurrences).toEqual([...(ALLOWED_OCCURRENCES[rel] ?? [])])
+    expect(unallowedOccurrences(code(join(REPO_ROOT, rel)), ALLOWED_OCCURRENCES[rel])).toEqual([])
   })
 
   it('every package script that starts the CLI or a provision script keeps the .env out', () => {

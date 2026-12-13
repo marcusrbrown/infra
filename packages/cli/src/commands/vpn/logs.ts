@@ -183,37 +183,60 @@ export function registerVpnLogs(cli: ReturnType<typeof goke>): void {
         ),
     )
     .action(async options => {
-      let host: string | undefined
-      try {
-        host = await resolveVpnLogsHost(options.key, {mcp: cli.matchedCommandName === 'mcp'})
-      } catch (error) {
-        console.error(error instanceof Error ? error.message : String(error))
-        process.exitCode = 1
-        return
-      }
-
-      if (!host) {
-        console.error(
-          options.key === undefined
-            ? 'VPN address not found in the store (vpn/address). Store it with `infra vault inputs set VPN_HOST`, or pass --key <env-name> pointing to a set variable.'
-            : `VPN host not set. Export ${options.key} or pass --key <env-name> pointing to a set variable.`,
-        )
-        process.exitCode = 1
-        return
-      }
-
-      const tail = typeof options.tail === 'number' ? options.tail : 100
-      const allowCi = options.allowCi === true
-
-      const result = await streamVpnLogs({host, tail, allowCi})
-
-      if (result.refused) {
-        process.exitCode = 1
-        return
-      }
-
-      if (result.exitCode !== 0) {
-        process.exitCode = result.exitCode ?? 1
-      }
+      const code = await vpnLogsAction(
+        {key: options.key, tail: options.tail, allowCi: options.allowCi},
+        {resolve: {mcp: cli.matchedCommandName === 'mcp'}},
+      )
+      if (code !== 0) process.exitCode = code
     })
+}
+
+// ─── Action (exported for direct testing) ────────────────────────────────────
+
+export interface VpnLogsActionDeps {
+  /** What the host lookup reads: the environment, the store client and the vpn flag. */
+  resolve?: DailyInputDeps & {flags?: CertHostFlags | undefined}
+  spawn?: LogsSpawnFn | undefined
+  access?: SshAccessDeps | undefined
+  printOut?: ((msg: string) => void) | undefined
+  printErr?: ((msg: string) => void) | undefined
+}
+
+/** Resolves the host and streams the logs. Returns the exit code. */
+export async function vpnLogsAction(
+  options: {key?: string | undefined; tail?: number | undefined; allowCi?: boolean | undefined},
+  deps: VpnLogsActionDeps = {},
+): Promise<number> {
+  const out = deps.printOut ?? ((msg: string) => console.log(msg))
+  const err = deps.printErr ?? ((msg: string) => console.error(msg))
+  const allowCi = options.allowCi === true
+
+  // The CI guard comes first: a refused run must not open the operator session (Touch ID) or read the store.
+  if (process.env.CI === 'true' && !allowCi) {
+    out(CI_REFUSAL)
+    return 1
+  }
+
+  let host: string | undefined
+  try {
+    host = await resolveVpnLogsHost(options.key, deps.resolve)
+  } catch (error) {
+    err(error instanceof Error ? error.message : String(error))
+    return 1
+  }
+
+  if (!host) {
+    err(
+      options.key === undefined
+        ? 'VPN address not found in the store (vpn/address). Store it with `infra vault inputs set VPN_HOST`, or pass --key <env-name> pointing to a set variable.'
+        : `VPN host not set. Export ${options.key} or pass --key <env-name> pointing to a set variable.`,
+    )
+    return 1
+  }
+
+  const tail = typeof options.tail === 'number' ? options.tail : 100
+  const result = await streamVpnLogs({host, tail, allowCi}, deps.spawn, out, err, deps.access)
+
+  if (result.refused) return 1
+  return result.exitCode === 0 ? 0 : (result.exitCode ?? 1)
 }

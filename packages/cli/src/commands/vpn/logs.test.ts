@@ -7,7 +7,7 @@ import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 import {certHostsOn, NO_CERT_HOSTS} from '../../lib/cert-hosts-fixture'
 import {fakeSessionStore, fakeStore, refusal} from '../../lib/vault/__fixtures__/fakes'
 import {fakeKv} from '../../lib/vault/__fixtures__/kv'
-import {resolveVpnLogsHost, streamVpnLogs} from './logs'
+import {resolveVpnLogsHost, streamVpnLogs, vpnLogsAction} from './logs'
 
 // ─── SpawnFn type ─────────────────────────────────────────────────────────────
 
@@ -615,5 +615,92 @@ describe('streamVpnLogs — ssh stderr is redacted', () => {
 
     expect(errors.join('\n')).not.toContain(ADDRESS)
     expect(errors.join('\n')).not.toContain('203.0.1')
+  })
+})
+
+// ─── vpnLogsAction: the CI guard runs before the host is resolved ─────────────
+
+describe('vpnLogsAction', () => {
+  let originalCI: string | undefined
+  beforeEach(() => {
+    originalCI = process.env.CI
+  })
+  afterEach(() => {
+    if (originalCI === undefined) delete process.env.CI
+    else process.env.CI = originalCI
+  })
+
+  it('a refused CI run never touches the store or Touch ID', async () => {
+    process.env.CI = 'true'
+    const kv = fakeKv({records: {'vpn/address': {VPN_HOST: '203.0.113.7'}}})
+    const session = fakeSessionStore()
+    const messages: string[] = []
+
+    const code = await vpnLogsAction(
+      {allowCi: false},
+      {
+        resolve: {
+          env: {VAULT_HOST: 'vault.example.test'},
+          fetch: kv.fetch,
+          session: session.store,
+          flags: certHostsOn('vpn'),
+        },
+        spawn: makeNeverSpawn(),
+        printOut: msg => messages.push(msg),
+      },
+    )
+
+    expect(code).toBe(1)
+    expect(messages.join('\n')).toContain('--allow-ci')
+    expect(kv.reads).toEqual([])
+    expect(session.calls).toEqual([])
+  })
+
+  it('with --allow-ci it resolves the host from the store and streams', async () => {
+    process.env.CI = 'true'
+    const kv = fakeKv({records: {'vpn/address': {VPN_HOST: '203.0.113.7'}}})
+    let capturedCmd: string[] = []
+    const spawn: SpawnFn = cmd => {
+      capturedCmd = cmd
+      return {exited: Promise.resolve(0)}
+    }
+
+    const code = await vpnLogsAction(
+      {allowCi: true},
+      {
+        resolve: {
+          env: {VAULT_HOST: 'vault.example.test'},
+          fetch: kv.fetch,
+          session: fakeSessionStore().store,
+          flags: certHostsOn('vpn'),
+        },
+        spawn,
+        access: {flags: NO_CERT_HOSTS, env: {PATH: '/usr/bin:/bin', HOME: '/home/op'}},
+        printErr: () => {},
+      },
+    )
+
+    expect(code).toBe(0)
+    expect(kv.reads).toEqual(['vpn/address'])
+    expect(capturedCmd.at(-2)).toBe('ubuntu@203.0.113.7')
+  })
+
+  it('an unset --key variable stops naming the variable, with no store read', async () => {
+    delete process.env.CI
+    const kv = fakeKv({records: {'vpn/address': {VPN_HOST: '203.0.113.7'}}})
+    const errors: string[] = []
+
+    const code = await vpnLogsAction(
+      {key: 'VPN_TEST_HOST_UNSET'},
+      {
+        resolve: {env: {VAULT_HOST: 'vault.example.test'}, fetch: kv.fetch, flags: certHostsOn('vpn')},
+        spawn: makeNeverSpawn(),
+        printErr: msg => errors.push(msg),
+      },
+    )
+
+    expect(code).toBe(1)
+    expect(errors.join('\n')).toContain('VPN_TEST_HOST_UNSET')
+    expect(kv.reads).toEqual([])
   })
 })

@@ -46,7 +46,7 @@ Before provisioning:
    AGENT_S3_PREFIX=fro-bot-state/
    ```
 
-   The repository identity is per invocation, not a secret, and is not kept in the store: pass `--repo OWNER/REPO` on every provision or teardown. The provisioner reads the numeric repository and owner IDs with `gh api repos/OWNER/REPO` (the operator's `gh` must be signed in; `infra run` passes PATH and HOME to the child), so provisioning a second repository needs no store change. `--workflow-name NAME` supplies the workflow file name for `fro-bot-storage`. If `AGENT_REPOSITORY_*` or `AGENT_WORKFLOW_NAME` are also present, the flag wins and the run reports which names it overrode. Without `--repo` the provisioner still reads `AGENT_REPOSITORY_OWNER`, `AGENT_REPOSITORY_NAME`, `AGENT_REPOSITORY_ID`, `AGENT_REPOSITORY_OWNER_ID` (and `AGENT_WORKFLOW_NAME` for `fro-bot-storage`) from the environment.
+   The repository identity is per invocation, not a secret, and is not kept in the store: pass `--repo OWNER/REPO` on every provision or teardown. The provisioner reads the numeric repository and owner IDs with `gh api repos/OWNER/REPO` (the operator's `gh` must be signed in; `infra run` passes PATH and HOME to the child), so provisioning a second repository needs no store change. `--workflow-name "NAME"` supplies the workflow's display name for `fro-bot-storage`: exactly the `name:` of the workflow (for example `name: Fro Bot` gives `--workflow-name "Fro Bot"`), not its file name. It is the `workflow` OIDC claim, which the role's trust policy matches exactly; quote it when it has spaces. If `AGENT_REPOSITORY_*` or `AGENT_WORKFLOW_NAME` are also present, the flag wins and the run reports which names it overrode. Without `--repo` the provisioner still reads `AGENT_REPOSITORY_OWNER`, `AGENT_REPOSITORY_NAME`, `AGENT_REPOSITORY_ID`, `AGENT_REPOSITORY_OWNER_ID` (and `AGENT_WORKFLOW_NAME` for `fro-bot-storage`) from the environment.
 
    `AGENT_AWS_SESSION_TOKEN`, `AGENT_AWS_REGION`, `AGENT_S3_SESSION_PREFIX`, and `AGENT_S3_METADATA_ARTIFACTS_PREFIX` are optional. The provisioner defaults the region to `us-east-1` and derives the key layout from the root prefix unless explicit prefixes are supplied.
 
@@ -231,7 +231,7 @@ The order is significant. GitHub auto-creates an environment without protection 
 Run the root wrapper from the repository root. The default profile is `single-workflow`, so pass `--profile fro-bot-storage` explicitly:
 
 ```bash
-bun run provision:agent -- --profile fro-bot-storage --repo OWNER/REPO --workflow-name <workflow-file>
+bun run provision:agent -- --profile fro-bot-storage --repo OWNER/REPO --workflow-name "<workflow name:>"
 ```
 
 The provisioner converges, with readback verification, on:
@@ -244,13 +244,13 @@ The provisioner converges, with readback verification, on:
 Save the manifest to a local operator-controlled file, for example:
 
 ```bash
-bun run provision:agent -- --profile fro-bot-storage --repo OWNER/REPO --workflow-name <workflow-file> > handoff.json
+bun run provision:agent -- --profile fro-bot-storage --repo OWNER/REPO --workflow-name "<workflow name:>" > handoff.json
 ```
 
 If the bucket or role has managed drift, the default behavior is warn-and-halt. Review the diff and use `--force` only to reapply the canonical managed state:
 
 ```bash
-bun run provision:agent -- --profile fro-bot-storage --repo OWNER/REPO --workflow-name <workflow-file> --force
+bun run provision:agent -- --profile fro-bot-storage --repo OWNER/REPO --workflow-name "<workflow name:>" --force
 ```
 
 Foreign or shared-resource drift is never overridden by `--force`.
@@ -496,7 +496,7 @@ The operation is idempotent and order-tolerant. It preserves the shared S3 bucke
 | Command | Purpose |
 | --- | --- |
 | `bun run provision:agent -- --profile single-workflow --repo OWNER/REPO` | `single-workflow` (default): create or verify bucket, IAM user, policy and (once) a key file; print manifest |
-| `bun run provision:agent -- --profile fro-bot-storage --repo OWNER/REPO --workflow-name NAME` | Create or verify AWS OIDC, bucket, role, and policy; print manifest |
+| `bun run provision:agent -- --profile fro-bot-storage --repo OWNER/REPO --workflow-name "NAME"` | Create or verify AWS OIDC, bucket, role, and policy; print manifest |
 | `bun run provision:agent -- --repo OWNER/REPO --rotate-key` | `single-workflow`: mint a second key into a new key file |
 | `bun run provision:agent -- --repo OWNER/REPO --force` | Reapply managed drift after review |
 | `bunx @marcusrbrown/infra agent setup` | Configure model credentials; generalized replacement for `cliproxy setup` |

@@ -2365,7 +2365,7 @@ function readBucketConfigFromEnv(env: Partial<Record<string, string | undefined>
   }
 }
 
-function readRepositoryConfigFromEnv(
+export function readRepositoryConfigFromEnv(
   env: Partial<Record<string, string | undefined>>,
   options: {requireWorkflow?: boolean} = {},
 ): AgentRepositoryConfig {
@@ -2383,7 +2383,7 @@ function readRepositoryConfigFromEnv(
   if (missing.length > 0) {
     throw new Error(
       `Missing dedicated agent repository configuration: ${missing.join(', ')}. ` +
-        `Set ${AGENT_REPOSITORY_OWNER}, ${AGENT_REPOSITORY_NAME}, ${AGENT_REPOSITORY_ID}, ${AGENT_REPOSITORY_OWNER_ID}, and ${AGENT_WORKFLOW_NAME}, or pass --repo OWNER/REPO (and --workflow-name NAME).`,
+        `Set ${AGENT_REPOSITORY_OWNER}, ${AGENT_REPOSITORY_NAME}, ${AGENT_REPOSITORY_ID}, ${AGENT_REPOSITORY_OWNER_ID}, and ${AGENT_WORKFLOW_NAME}, or pass --repo OWNER/REPO (and --workflow-name "WORKFLOW NAME").`,
     )
   }
 
@@ -3533,7 +3533,9 @@ Repository:
   --repo OWNER/REPO       The consumer repository. Its numeric repository and owner IDs are read from the GitHub
                           API with \`gh api repos/OWNER/REPO\` and replace AGENT_REPOSITORY_* from the environment
                           (the flag wins; the override is reported by name, never by value).
-  --workflow-name NAME    Workflow file name for the fro-bot-storage trust policy; replaces AGENT_WORKFLOW_NAME.
+  --workflow-name NAME    The workflow's display name, exactly its \`name:\` (e.g. "Fro Bot"; quote it when it has spaces).
+                          The fro-bot-storage trust policy matches it as the OIDC \`workflow\` claim.
+                          Replaces AGENT_WORKFLOW_NAME.
 
 Required environment:
   AGENT_AWS_ACCESS_KEY_ID, AGENT_AWS_SECRET_ACCESS_KEY
@@ -3552,7 +3554,7 @@ Teardown reads the profile from the handoff manifest.
 
 Examples:
   Provision:       bun run apps/agent/server/provision.ts --repo OWNER/REPO
-  OIDC profile:    bun run apps/agent/server/provision.ts --profile fro-bot-storage
+  OIDC profile:    bun run apps/agent/server/provision.ts --profile fro-bot-storage --repo OWNER/REPO --workflow-name "Fro Bot"
   Force drift:     bun run apps/agent/server/provision.ts --force
   Provision plan:  bun run apps/agent/server/provision.ts --plan
   Rotate key:      bun run apps/agent/server/provision.ts --rotate-key
@@ -3570,7 +3572,7 @@ interface ProvisionArguments {
   keyFile?: string
 }
 
-function parseProvisionArguments(args: string[]): ProvisionArguments {
+export function parseProvisionArguments(args: string[]): ProvisionArguments {
   const flags = new Set(['--force', '--plan', '--dry-run', '--rotate-key'])
   const valued = new Set(['--profile', '--key-file', '--repo', '--workflow-name'])
   const unknown: string[] = []
@@ -3614,7 +3616,22 @@ export interface GitHubRepositoryIdentity extends RepositorySlug {
 const OWNER_PATTERN = /^[A-Z0-9][A-Z0-9-]{0,38}$/i
 // Repository names may start with a dot (`.github`) but never a hyphen, and `.` and `..` are path segments.
 const REPO_NAME_PATTERN = /^[\w.][\w.-]{0,99}$/
-const WORKFLOW_NAME_PATTERN = /^\w[\w.-]{0,99}$/
+const WORKFLOW_NAME_MAX_LENGTH = 100
+
+/**
+ * The `workflow` OIDC claim is the workflow's display name (`name:` in the file, e.g. `Fro Bot`), and the trust
+ * policy matches it exactly. Spaces are allowed; control, format, line-break and non-ASCII space characters, a
+ * leading `-`, and leading or trailing spaces are not.
+ */
+export function isValidWorkflowName(value: string): boolean {
+  return (
+    value.length > 0 &&
+    value.length <= WORKFLOW_NAME_MAX_LENGTH &&
+    !value.startsWith('-') &&
+    value === value.trim() &&
+    !/[\p{C}\p{Z}]/u.test(value.replaceAll(' ', ''))
+  )
+}
 
 export function parseRepositorySlug(value: string): RepositorySlug {
   const parts = value.split('/')
@@ -3707,9 +3724,9 @@ export async function applyRepositoryFlags(
   if (repoFlag === undefined && workflowFlag === undefined) return env
 
   const slug = repoFlag === undefined ? undefined : parseRepositorySlug(repoFlag)
-  if (workflowFlag !== undefined && !WORKFLOW_NAME_PATTERN.test(workflowFlag)) {
+  if (workflowFlag !== undefined && !isValidWorkflowName(workflowFlag)) {
     throw new Error(
-      `--workflow-name must be a workflow file name (letters, digits, '-', '_', '.'; no leading '-'); got ${JSON.stringify(workflowFlag)}`,
+      `--workflow-name must be the workflow's display name (its \`name:\`, up to ${WORKFLOW_NAME_MAX_LENGTH} printable characters; no leading '-', no control characters, no leading or trailing space); got ${JSON.stringify(workflowFlag)}`,
     )
   }
 

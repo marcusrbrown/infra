@@ -7,8 +7,11 @@ import {
   AGENT_REPOSITORY_OWNER_ID,
   AGENT_WORKFLOW_NAME,
   applyRepositoryFlags,
+  buildGitHubOidcTrustPolicy,
   main,
+  parseProvisionArguments,
   parseRepositorySlug,
+  readRepositoryConfigFromEnv,
   resolveRepositoryWithGh,
 } from './provision'
 
@@ -152,13 +155,13 @@ describe('applyRepositoryFlags', () => {
 
   it('applies --workflow-name over the environment, with or without --repo', async () => {
     const gh = recordingGh()
-    const alone = await applyRepositoryFlags(['--workflow-name', 'agent.yaml'], stale, {runGh: gh.runGh})
-    expect(alone[AGENT_WORKFLOW_NAME]).toBe('agent.yaml')
+    const alone = await applyRepositoryFlags(['--workflow-name', 'Fro Bot'], stale, {runGh: gh.runGh})
+    expect(alone[AGENT_WORKFLOW_NAME]).toBe('Fro Bot')
     expect(alone[AGENT_REPOSITORY_OWNER]).toBe('old-owner')
     expect(gh.calls).toEqual([])
 
-    const both = await applyRepositoryFlags(['--repo', 'acme/widget', '--workflow-name', 'agent.yaml'], {}, gh)
-    expect(both[AGENT_WORKFLOW_NAME]).toBe('agent.yaml')
+    const both = await applyRepositoryFlags(['--repo', 'acme/widget', '--workflow-name', 'Fro Bot'], {}, gh)
+    expect(both[AGENT_WORKFLOW_NAME]).toBe('Fro Bot')
   })
 
   it('rejects a malformed --repo before calling gh', async () => {
@@ -175,10 +178,54 @@ describe('applyRepositoryFlags', () => {
     )
   })
 
-  it('rejects a workflow name with odd characters or a leading dash', async () => {
+  it.each(['Fro Bot', 'CI', 'Deploy: prod (main)', 'Fro Bot 🤖', 'a.b-c_d'])(
+    'accepts the workflow display name %j',
+    async name => {
+      const gh = recordingGh()
+      const env = await applyRepositoryFlags(['--workflow-name', name], {}, gh)
+      expect(env[AGENT_WORKFLOW_NAME]).toBe(name)
+    },
+  )
+
+  it.each([
+    ['empty', ''],
+    ['leading dash', '-x'],
+    ['leading double dash', '--plan'],
+    ['newline', 'Fro\nBot'],
+    ['carriage return', 'Fro\rBot'],
+    ['tab', 'Fro\tBot'],
+    ['NUL', 'Fro\0Bot'],
+    ['escape', 'Fro\u001BBot'],
+    ['line separator', 'Fro\u2028Bot'],
+    ['non-breaking space', 'Fro\u00A0Bot'],
+    ['leading space', ' Fro Bot'],
+    ['trailing space', 'Fro Bot '],
+    ['101 characters', 'a'.repeat(101)],
+  ])('rejects a workflow name with %s', async (_label, name) => {
     const gh = recordingGh()
-    await expect(applyRepositoryFlags(['--workflow-name', 'a b'], {}, gh)).rejects.toThrow(/--workflow-name/)
-    await expect(applyRepositoryFlags(['--workflow-name', '-x'], {}, gh)).rejects.toThrow(/--workflow-name/)
+    await expect(applyRepositoryFlags(['--workflow-name', name], {}, gh)).rejects.toThrow(/--workflow-name/)
+  })
+
+  it('accepts a workflow name of exactly 100 characters', async () => {
+    const gh = recordingGh()
+    const env = await applyRepositoryFlags(['--workflow-name', 'a'.repeat(100)], {}, gh)
+    expect(env[AGENT_WORKFLOW_NAME]).toBe('a'.repeat(100))
+  })
+
+  it('carries a name with spaces through argument parsing into the trust policy unchanged', async () => {
+    const args = ['--profile', 'fro-bot-storage', '--repo', 'acme/widget', '--workflow-name', 'Fro Bot', '--plan']
+    expect(parseProvisionArguments(args)).toMatchObject({profile: 'fro-bot-storage', plan: true})
+
+    const env = await applyRepositoryFlags(args, {}, recordingGh())
+    const repository = readRepositoryConfigFromEnv(env)
+    expect(repository.workflow).toBe('Fro Bot')
+
+    const trust = buildGitHubOidcTrustPolicy(
+      repository,
+      'arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com',
+    )
+    const statement = (trust.Statement as {Condition: {StringEquals: Record<string, unknown>}}[])[0]
+    expect(statement?.Condition.StringEquals['token.actions.githubusercontent.com:workflow']).toBe('Fro Bot')
   })
 
   it('does not mutate the environment it was given', async () => {
@@ -190,6 +237,14 @@ describe('applyRepositoryFlags', () => {
 })
 
 describe('main with --repo', () => {
+  it('documents --workflow-name as the workflow display name, not a file name', async () => {
+    const output: string[] = []
+    await main(['--help'], {}, line => output.push(line))
+    const usage = output.join('\n')
+    expect(usage).toMatch(/name:/)
+    expect(usage).not.toMatch(/workflow file name/i)
+  })
+
   it('lists --repo and --workflow-name in --help', async () => {
     const output: string[] = []
     await main(['--help'], {}, line => output.push(line))

@@ -51,7 +51,7 @@ No GitHub Environment. Provisioning inputs are operator-local values in the repo
 
 \* Superseded by `--repo OWNER/REPO`, which reads the repository and owner IDs from `gh api repos/OWNER/REPO`; the flag wins over these values. Required only when `--repo` is not given.
 
-\*\* `fro-bot-storage` only; the `single-workflow` profile has no trust policy. `--workflow-name NAME` replaces it.
+\*\* `fro-bot-storage` only; the `single-workflow` profile has no trust policy. `--workflow-name "NAME"` replaces it. Both are the workflow's display name, exactly its `name:` (for example `Fro Bot`), not a file name.
 
 The provisioner deliberately ignores ambient `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` values — only the `AGENT_AWS_*` names are read. The provisioner writes nothing to GitHub.
 

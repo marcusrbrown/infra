@@ -140,7 +140,10 @@ describe('recoveryStep', () => {
   it('names the command that fills an input, by where it is recovered from', () => {
     expect(recoveryStep('env-import', 'X')).toContain('infra vault inputs import')
     expect(recoveryStep('configure', 'X')).toContain('vault configure')
+    expect(recoveryStep('host-file', 'X')).toContain('infra vault inputs recover')
     expect(recoveryStep('host-file', 'X')).toContain('infra vault inputs set X')
+    expect(recoveryStep('github-variable', 'X')).toContain('infra vault inputs recover')
+    expect(recoveryStep('github-variable', 'X')).toContain('infra vault inputs set X')
     expect(recoveryStep('re-entry', 'X')).toContain('infra vault inputs set X')
   })
 })

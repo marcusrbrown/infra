@@ -54,7 +54,7 @@ const processStdin: StdinSource = {
 
 export type InputsResult = {ok: true; lines: string[]} | {ok: false; message: string; lines?: string[]}
 
-const fail = (message: string, lines?: string[]): InputsResult => ({
+export const fail = (message: string, lines?: string[]): InputsResult => ({
   ok: false,
   message,
   ...(lines === undefined ? {} : {lines}),
@@ -64,7 +64,7 @@ const INPUT_NAME = /^[A-Z][A-Z\d_]*$/
 
 // ─── The store: state, session, access ────────────────────────────────────────
 
-async function operatorSession(
+export async function operatorSession(
   deps: InputsDeps,
   command: string,
   target?: string,
@@ -80,10 +80,10 @@ async function operatorSession(
   return {ok: true, session: opened.session}
 }
 
-type Refusal = Exclude<SecretReadFailure, 'not-found'> | Exclude<SecretWriteFailure, 'not-found' | 'exists'>
+export type Refusal = Exclude<SecretReadFailure, 'not-found'> | Exclude<SecretWriteFailure, 'not-found' | 'exists'>
 
 /** One sentence for a record the store would not give or take. Names the record and the next step, never a value. */
-function describeRefusal(reason: Refusal, record: string, suffix: string): string {
+export function describeRefusal(reason: Refusal, record: string, suffix: string): string {
   switch (reason) {
     case 'denied': {
       return `The store refused access to ${record} (HTTP 403): the session has expired or been revoked, or the operator policy does not cover this record yet. Run \`infra login\`; if it persists, apply the policies with \`bun packages/cli/src/cli.ts vault configure\`. ${suffix}`
@@ -122,7 +122,10 @@ function whyNotImported(input: ManifestInput): string {
       return 'written by `vault configure` from apps/vault/config/hosts.json'
     }
     case 'host-file': {
-      return 'recovered from the host that holds it, or entered with `infra vault inputs set`'
+      return 'recovered from the host that holds it with `infra vault inputs recover`, or entered with `infra vault inputs set`'
+    }
+    case 'github-variable': {
+      return 'recovered from its GitHub variable with `infra vault inputs recover`, or entered with `infra vault inputs set`'
     }
     case 're-entry': {
       return 'enter it with `infra vault inputs set`'
@@ -627,7 +630,7 @@ export async function runInputsStatus(options: StatusOptions, deps: InputsDeps =
 
 // ─── actions and registration ─────────────────────────────────────────────────
 
-function report(ctx: ActionCtx, result: InputsResult): void {
+export function report(ctx: ActionCtx, result: InputsResult): void {
   if (result.ok) {
     for (const line of result.lines) ctx.console.log(line)
     return

@@ -24,22 +24,30 @@ export async function vpnStatusAction(
 ): Promise<void> {
   // Locally the address is the store's `vpn/address`, read with the status token (no prompt). The shell's VPN_HOST is
   // used only under GitHub Actions, or while the host's certificate flag is off. `--key` names an env variable to use
-  // instead: the caller's explicit choice.
-  const hostEnvKey = options.key ?? 'VPN_HOST'
-  const envValue = options.key === undefined ? vpnEnvValue(process.env, access) : process.env[options.key]
-  const resolved = await resolveStatusHost('vpn', 'VPN_HOST', envValue, access)
-  const host = resolved.host
-
-  if (!host) {
-    const fromStore = needsHostLookup({app: 'vpn', envKey: 'VPN_HOST', envValue}, access)
-    ctx.console.error(
-      resolved.message ??
-        (fromStore
-          ? 'VPN address not found in the store (vpn/address). Store it with `infra vault inputs set VPN_HOST`, or pass --key <env-name> pointing to a set variable.'
-          : `VPN host not set. Export ${hostEnvKey} or pass --key <env-name> pointing to a set variable.`),
-    )
-    ctx.process.exit(1)
-    return
+  // instead, and only that variable: an unset or empty one stops here, with no store read and no SSH.
+  let host: string | undefined
+  if (options.key === undefined) {
+    const envValue = vpnEnvValue(process.env, access)
+    const resolved = await resolveStatusHost('vpn', 'VPN_HOST', envValue, access)
+    host = resolved.host
+    if (!host) {
+      const fromStore = needsHostLookup({app: 'vpn', envKey: 'VPN_HOST', envValue}, access)
+      ctx.console.error(
+        resolved.message ??
+          (fromStore
+            ? 'VPN address not found in the store (vpn/address). Store it with `infra vault inputs set VPN_HOST`, or pass --key <env-name> pointing to a set variable.'
+            : 'VPN host not set. Export VPN_HOST or pass --key <env-name> pointing to a set variable.'),
+      )
+      ctx.process.exit(1)
+      return
+    }
+  } else {
+    host = process.env[options.key]
+    if (!host) {
+      ctx.console.error(`VPN host not set. Export ${options.key} or pass --key <env-name> pointing to a set variable.`)
+      ctx.process.exit(1)
+      return
+    }
   }
 
   try {

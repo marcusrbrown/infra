@@ -248,4 +248,28 @@ describe('vpnStatusAction over a certificate (flag on)', () => {
       fixture.dispose()
     }
   })
+
+  it.each([
+    ['unset', undefined],
+    ['empty', ''],
+  ])('--key naming an %s variable stops naming the variable: no store read, no ssh', async (_label, value) => {
+    const fixture = certFixture('vpn')
+    if (value === undefined) delete process.env.VPN_TEST_HOST
+    else process.env.VPN_TEST_HOST = value
+    try {
+      const run = recordingSpawn(wg)
+      const {ctx, captured} = createCapturedCtx()
+      await expect(vpnStatusAction({key: 'VPN_TEST_HOST'}, ctx, run.spawn, fixture.access)).rejects.toBeInstanceOf(
+        MockProcessExit,
+      )
+      expect(run.calls).toHaveLength(0)
+      expect(fixture.store.calls).toEqual([])
+      expect(captured.stderr.join('')).toContain('VPN_TEST_HOST')
+      expect(captured.stderr.join('')).not.toContain(DECOY)
+      expect(captured.exit?.code).toBe(1)
+    } finally {
+      delete process.env.VPN_TEST_HOST
+      fixture.dispose()
+    }
+  })
 })

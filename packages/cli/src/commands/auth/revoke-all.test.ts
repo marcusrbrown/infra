@@ -158,6 +158,8 @@ describe('runRevokeAll: the Discord launcher token', () => {
 
       const result = await runRevokeAll(h.deps)
       expect(result.ok).toBe(true)
+      // The reissue hint is the one that works over the old file: a plain `issue` refuses while the file exists.
+      expect(result.message).toContain('infra auth status-token issue --role mcp-discord --replace')
       expect(h.order).toContain('accessor:acc-discord')
       expect(h.tokens.get(DISCORD_LAUNCHER_TOKEN)?.alive).toBe(false)
 

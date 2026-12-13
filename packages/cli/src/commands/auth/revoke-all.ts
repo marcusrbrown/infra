@@ -121,7 +121,7 @@ export async function runRevokeAll(deps: RevokeAllDeps = {}): Promise<RevokeAllR
     lines.push(`${cleared.failure.message} The Keychain item was not cleared.`)
   }
   lines.push(
-    'The host snapshot token is revoked too: reissue it before the next scheduled snapshot (see the vault runbook). The Discord launcher token is revoked too: a running Discord MCP container keeps running, so stop it and revoke the Discord credential itself; the next launch needs `infra auth status-token issue --role mcp-discord`.',
+    'The host snapshot token is revoked too: reissue it before the next scheduled snapshot (see the vault runbook). The Discord launcher token is revoked too: a running Discord MCP container keeps running, so stop it and revoke the Discord credential itself; the next launch needs `infra auth status-token issue --role mcp-discord --replace` (the old file is still there, so a plain `issue` refuses).',
     'A root token is not covered by this: a recovered root token revokes itself.',
   )
   return {ok: cleared?.ok === true, message: lines.join('\n')}

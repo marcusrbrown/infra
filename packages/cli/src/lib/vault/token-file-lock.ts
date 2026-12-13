@@ -17,9 +17,19 @@ declare const process: {pid: number; kill: (pid: number, signal: number) => void
  *   operator the one command that clears it.
  */
 
+export interface LockFs {
+  openSync: typeof openSync
+  writeSync: typeof writeSync
+  closeSync: typeof closeSync
+}
+
 export interface LockDeps {
   /** Whether a process exists. Default: signal 0. A process owned by another user still exists. */
   isAlive?: ((pid: number) => boolean) | undefined
+  /** Runs once before the first lock is taken. Tests use it to stand in for another command finishing in that window. */
+  beforeAcquire?: (() => void) | undefined
+  /** The file calls the lock makes, injectable so a failed write or close can be tested. */
+  fs?: LockFs | undefined
 }
 
 export type Locked<T> = {ok: true; value: T} | {ok: false; message: string}
@@ -56,21 +66,24 @@ export async function withTokenFileLocks<T>(
   run: () => Promise<T>,
   deps: LockDeps = {},
 ): Promise<Locked<T>> {
+  const io = deps.fs ?? {openSync, writeSync, closeSync}
   const held: string[] = []
   const release = (): void => {
     for (const lock of held.toReversed()) rmSync(lock, {force: true})
   }
+  deps.beforeAcquire?.()
   for (const tokenFile of [...new Set(tokenFiles)].toSorted()) {
     const lock = lockPathFor(tokenFile)
     try {
       mkdirSync(dirname(tokenFile), {recursive: true, mode: 0o700})
-      const fd = openSync(lock, 'wx', 0o600)
-      try {
-        writeSync(fd, `${process.pid}\n`)
-      } finally {
-        closeSync(fd)
-      }
+      const fd = io.openSync(lock, 'wx', 0o600)
+      // Owned from the moment `open` succeeds: a failed write or close must not leave a lock nobody holds.
       held.push(lock)
+      try {
+        io.writeSync(fd, `${process.pid}\n`)
+      } finally {
+        io.closeSync(fd)
+      }
     } catch (error) {
       release()
       const code = (error as {code?: string}).code

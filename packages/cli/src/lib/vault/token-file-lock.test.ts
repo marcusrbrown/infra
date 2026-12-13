@@ -1,4 +1,4 @@
-import {existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync, writeSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
@@ -84,5 +84,60 @@ describe('withTokenFileLocks', () => {
     const nested = join(dir, 'x', 'y', 'status-token-a.json')
     const result = await withTokenFileLocks([nested], async () => 1)
     expect(result).toEqual({ok: true, value: 1})
+  })
+})
+
+describe('a lock that cannot finish being written is never left behind', () => {
+  const real = {openSync, writeSync, closeSync}
+
+  it('a failed pid write removes the lock file it just made', async () => {
+    const result = await withTokenFileLocks([target], async () => 'never', {
+      fs: {
+        ...real,
+        writeSync: () => {
+          throw Object.assign(new Error('ENOSPC'), {code: 'ENOSPC'})
+        },
+      },
+    })
+    expect(result.ok).toBe(false)
+    expect(result.ok ? '' : result.message).toContain('Nothing was changed')
+    expect(existsSync(lockPathFor(target))).toBe(false)
+    // The next run is not blocked by it.
+    expect((await withTokenFileLocks([target], async () => 1)).ok).toBe(true)
+  })
+
+  it('a failed close removes it too, and the descriptor is still closed once', async () => {
+    let closes = 0
+    const result = await withTokenFileLocks([target], async () => 'never', {
+      fs: {
+        ...real,
+        closeSync: fd => {
+          closes += 1
+          real.closeSync(fd)
+          throw Object.assign(new Error('EIO'), {code: 'EIO'})
+        },
+      },
+    })
+    expect(result.ok).toBe(false)
+    expect(closes).toBe(1)
+    expect(existsSync(lockPathFor(target))).toBe(false)
+  })
+
+  it('a failure on the second of two locks releases the first as well', async () => {
+    const other = join(dir, 'status-token-workstation.json')
+    let writes = 0
+    const result = await withTokenFileLocks([target, other], async () => 'never', {
+      fs: {
+        ...real,
+        writeSync: ((fd: number, text: string) => {
+          writes += 1
+          if (writes === 2) throw new Error('EIO')
+          return real.writeSync(fd, text)
+        }) as typeof writeSync,
+      },
+    })
+    expect(result.ok).toBe(false)
+    expect(existsSync(lockPathFor(target))).toBe(false)
+    expect(existsSync(lockPathFor(other))).toBe(false)
   })
 })

@@ -2383,7 +2383,7 @@ function readRepositoryConfigFromEnv(
   if (missing.length > 0) {
     throw new Error(
       `Missing dedicated agent repository configuration: ${missing.join(', ')}. ` +
-        `Set ${AGENT_REPOSITORY_OWNER}, ${AGENT_REPOSITORY_NAME}, ${AGENT_REPOSITORY_ID}, ${AGENT_REPOSITORY_OWNER_ID}, and ${AGENT_WORKFLOW_NAME}.`,
+        `Set ${AGENT_REPOSITORY_OWNER}, ${AGENT_REPOSITORY_NAME}, ${AGENT_REPOSITORY_ID}, ${AGENT_REPOSITORY_OWNER_ID}, and ${AGENT_WORKFLOW_NAME}, or pass --repo OWNER/REPO (and --workflow-name NAME).`,
     )
   }
 
@@ -3519,20 +3519,27 @@ export function reportTeardownResult(result: {incomplete: readonly string[]}, ou
 }
 
 const AGENT_USAGE = `Usage:
-  bun run apps/agent/server/provision.ts [--profile single-workflow|fro-bot-storage] [--force] [--plan|--dry-run]
-      [--rotate-key] [--key-file <path>]
-  bun run apps/agent/server/provision.ts --teardown --manifest <path|-> [--purge-state | --identity-only] [--plan]
+  bun run apps/agent/server/provision.ts [--profile single-workflow|fro-bot-storage] [--repo OWNER/REPO]
+      [--workflow-name NAME] [--force] [--plan|--dry-run] [--rotate-key] [--key-file <path>]
+  bun run apps/agent/server/provision.ts --teardown --manifest <path|-> [--repo OWNER/REPO] [--workflow-name NAME]
+      [--purge-state | --identity-only] [--plan]
 
 Profiles (default single-workflow):
   single-workflow   One IAM user per repository with the storage policy and one static access key,
                     written ONLY to a new 0600 file (never printed). For fro-bot/agent with isolate-agent.
   fro-bot-storage   GitHub OIDC provider, per-repository role and trust policy (short-lived credentials).
 
+Repository:
+  --repo OWNER/REPO       The consumer repository. Its numeric repository and owner IDs are read from the GitHub
+                          API with \`gh api repos/OWNER/REPO\` and replace AGENT_REPOSITORY_* from the environment
+                          (the flag wins; the override is reported by name, never by value).
+  --workflow-name NAME    Workflow file name for the fro-bot-storage trust policy; replaces AGENT_WORKFLOW_NAME.
+
 Required environment:
   AGENT_AWS_ACCESS_KEY_ID, AGENT_AWS_SECRET_ACCESS_KEY
   AGENT_AWS_REGION, AGENT_S3_BUCKET, AGENT_S3_EXPECTED_BUCKET_OWNER, AGENT_S3_PREFIX
-  AGENT_REPOSITORY_OWNER, AGENT_REPOSITORY_NAME, AGENT_REPOSITORY_ID
-  AGENT_REPOSITORY_OWNER_ID, AGENT_WORKFLOW_NAME (fro-bot-storage only)
+  Without --repo: AGENT_REPOSITORY_OWNER, AGENT_REPOSITORY_NAME, AGENT_REPOSITORY_ID,
+  AGENT_REPOSITORY_OWNER_ID, and AGENT_WORKFLOW_NAME (fro-bot-storage only)
   Optional: AGENT_AWS_SESSION_TOKEN, AGENT_S3_SESSION_PREFIX,
   AGENT_S3_METADATA_ARTIFACTS_PREFIX
 
@@ -3544,7 +3551,7 @@ single-workflow options:
 Teardown reads the profile from the handoff manifest.
 
 Examples:
-  Provision:       bun run apps/agent/server/provision.ts
+  Provision:       bun run apps/agent/server/provision.ts --repo OWNER/REPO
   OIDC profile:    bun run apps/agent/server/provision.ts --profile fro-bot-storage
   Force drift:     bun run apps/agent/server/provision.ts --force
   Provision plan:  bun run apps/agent/server/provision.ts --plan
@@ -3565,7 +3572,7 @@ interface ProvisionArguments {
 
 function parseProvisionArguments(args: string[]): ProvisionArguments {
   const flags = new Set(['--force', '--plan', '--dry-run', '--rotate-key'])
-  const valued = new Set(['--profile', '--key-file'])
+  const valued = new Set(['--profile', '--key-file', '--repo', '--workflow-name'])
   const unknown: string[] = []
   for (const [index, argument] of args.entries()) {
     if (flags.has(argument) || valued.has(argument)) continue
@@ -3574,7 +3581,7 @@ function parseProvisionArguments(args: string[]): ProvisionArguments {
   }
   if (unknown.length > 0) {
     throw new Error(
-      `Unknown provision argument(s): ${unknown.join(', ')}. Supported: --profile --force --plan --dry-run --rotate-key --key-file`,
+      `Unknown provision argument(s): ${unknown.join(', ')}. Supported: --profile --repo --workflow-name --force --plan --dry-run --rotate-key --key-file`,
     )
   }
 
@@ -3593,10 +3600,156 @@ function parseProvisionArguments(args: string[]): ProvisionArguments {
   }
 }
 
+export interface RepositorySlug {
+  owner: string
+  repo: string
+}
+
+export interface GitHubRepositoryIdentity extends RepositorySlug {
+  repositoryId: string
+  repositoryOwnerId: string
+}
+
+// GitHub owners: alphanumerics and single hyphens, never a leading hyphen (ssh and gh treat that as an option).
+const OWNER_PATTERN = /^[A-Z0-9][A-Z0-9-]{0,38}$/i
+// Repository names may start with a dot (`.github`) but never a hyphen, and `.` and `..` are path segments.
+const REPO_NAME_PATTERN = /^[\w.][\w.-]{0,99}$/
+const WORKFLOW_NAME_PATTERN = /^\w[\w.-]{0,99}$/
+
+export function parseRepositorySlug(value: string): RepositorySlug {
+  const parts = value.split('/')
+  const [owner, repo] = parts
+  if (
+    parts.length !== 2 ||
+    owner === undefined ||
+    repo === undefined ||
+    !OWNER_PATTERN.test(owner) ||
+    !REPO_NAME_PATTERN.test(repo) ||
+    repo === '.' ||
+    repo === '..'
+  ) {
+    throw new Error(
+      `--repo must be OWNER/REPO (letters, digits, '-', '_', '.'; no leading '-'); got ${JSON.stringify(value)}`,
+    )
+  }
+  return {owner, repo}
+}
+
+function positiveIntegerString(value: unknown): string | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? String(value) : undefined
+}
+
+/** Runs `gh` with these arguments and returns stdout; rejects with gh's message on a nonzero exit. */
+export type GhRunner = (args: string[]) => Promise<string>
+
+async function runGhCommand(args: string[]): Promise<string> {
+  const proc = Bun.spawn(['gh', ...args], {stdin: 'ignore', stdout: 'pipe', stderr: 'pipe'})
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ])
+  if (exitCode !== 0) throw new Error(stderr.trim() || `gh exited with code ${exitCode}`)
+  return stdout
+}
+
+/** Reads the numeric repository and owner IDs (and canonical names) from `gh api repos/OWNER/REPO`. */
+export async function resolveRepositoryWithGh(
+  slug: RepositorySlug,
+  runGh: GhRunner = runGhCommand,
+): Promise<GitHubRepositoryIdentity> {
+  const label = `${slug.owner}/${slug.repo}`
+  let stdout: string
+  try {
+    stdout = await runGh(['api', `repos/${slug.owner}/${slug.repo}`])
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    throw new Error(`Could not read repository ${label} from GitHub with \`gh api\`: ${reason}`)
+  }
+  let body: unknown
+  try {
+    body = JSON.parse(stdout)
+  } catch {
+    throw new Error(`GitHub returned a response for ${label} that is not JSON`)
+  }
+  const record = typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : {}
+  const ownerRecord =
+    typeof record.owner === 'object' && record.owner !== null ? (record.owner as Record<string, unknown>) : {}
+  const repositoryId = positiveIntegerString(record.id)
+  const repositoryOwnerId = positiveIntegerString(ownerRecord.id)
+  const owner = typeof ownerRecord.login === 'string' && ownerRecord.login !== '' ? ownerRecord.login : undefined
+  const repo = typeof record.name === 'string' && record.name !== '' ? record.name : undefined
+  if (!repositoryId || !repositoryOwnerId || !owner || !repo) {
+    throw new Error(`GitHub's response for ${label} did not carry a repository ID, owner ID, owner login and name`)
+  }
+  return {owner, repo, repositoryId, repositoryOwnerId}
+}
+
+export interface RepositoryFlagDeps {
+  /** Replaces the `gh` subprocess in tests. */
+  runGh?: GhRunner
+  /** Where the resolution notices go (stderr by default; stdout carries the manifest). */
+  log?: (line: string) => void
+}
+
+/**
+ * Applies `--repo OWNER/REPO` and `--workflow-name NAME` over the environment: with `--repo` the repository
+ * identity comes from GitHub and replaces AGENT_REPOSITORY_*; the flag wins over disagreeing values, which
+ * are reported by name only. Returns a copy; without either flag it returns the environment as it was.
+ */
+export async function applyRepositoryFlags(
+  args: string[],
+  env: Partial<Record<string, string | undefined>>,
+  deps: RepositoryFlagDeps = {},
+): Promise<Partial<Record<string, string | undefined>>> {
+  const repoFlag = readArgumentValue(args, '--repo')
+  const workflowFlag = readArgumentValue(args, '--workflow-name')
+  if (repoFlag === undefined && workflowFlag === undefined) return env
+
+  const slug = repoFlag === undefined ? undefined : parseRepositorySlug(repoFlag)
+  if (workflowFlag !== undefined && !WORKFLOW_NAME_PATTERN.test(workflowFlag)) {
+    throw new Error(
+      `--workflow-name must be a workflow file name (letters, digits, '-', '_', '.'; no leading '-'); got ${JSON.stringify(workflowFlag)}`,
+    )
+  }
+
+  const log = deps.log ?? (line => console.error(line))
+  const next = {...env}
+  if (slug !== undefined) {
+    const identity = await resolveRepositoryWithGh(slug, deps.runGh)
+    const resolved: Record<string, string> = {
+      [AGENT_REPOSITORY_OWNER]: identity.owner,
+      [AGENT_REPOSITORY_NAME]: identity.repo,
+      [AGENT_REPOSITORY_ID]: identity.repositoryId,
+      [AGENT_REPOSITORY_OWNER_ID]: identity.repositoryOwnerId,
+    }
+    const overridden = Object.entries(resolved)
+      .filter(([name, value]) => {
+        const current = env[name]?.trim()
+        return current !== undefined && current !== '' && current !== value
+      })
+      .map(([name]) => name)
+    Object.assign(next, resolved)
+    log(`Repository ${identity.owner}/${identity.repo} resolved from GitHub (repository and owner IDs by \`gh api\`).`)
+    if (overridden.length > 0) {
+      log(`--repo ${repoFlag} overrides ${overridden.join(', ')} from the environment.`)
+    }
+  }
+  if (workflowFlag !== undefined) {
+    const current = env[AGENT_WORKFLOW_NAME]?.trim()
+    next[AGENT_WORKFLOW_NAME] = workflowFlag
+    if (current !== undefined && current !== '' && current !== workflowFlag) {
+      log(`--workflow-name overrides ${AGENT_WORKFLOW_NAME} from the environment.`)
+    }
+  }
+  return next
+}
+
 export async function main(
   args: string[] = Bun.argv.slice(2),
-  env: Partial<Record<string, string | undefined>> = process.env,
+  inputEnv: Partial<Record<string, string | undefined>> = process.env,
   output: (line: string) => void = line => console.log(line),
+  flagDeps: RepositoryFlagDeps = {},
 ): Promise<void> {
   if (args.includes('--help') || args.includes('-h')) {
     output(AGENT_USAGE)
@@ -3610,15 +3763,25 @@ export async function main(
     })
     const unknown = args.filter(
       (argument: string, index: number) =>
-        !['--teardown', '--purge-state', '--identity-only', '--plan', '--dry-run', '--manifest'].includes(argument) &&
-        (index === 0 || args[index - 1] !== '--manifest'),
+        ![
+          '--teardown',
+          '--purge-state',
+          '--identity-only',
+          '--plan',
+          '--dry-run',
+          '--manifest',
+          '--repo',
+          '--workflow-name',
+        ].includes(argument) &&
+        (index === 0 || !['--manifest', '--repo', '--workflow-name'].includes(args[index - 1] ?? '')),
     )
     if (unknown.length > 0) {
       throw new Error(
-        `Unknown teardown argument(s): ${unknown.join(', ')}. Supported: --teardown --manifest <path> [--purge-state | --identity-only] [--plan]`,
+        `Unknown teardown argument(s): ${unknown.join(', ')}. Supported: --teardown --manifest <path> [--repo OWNER/REPO] [--workflow-name NAME] [--purge-state | --identity-only] [--plan]`,
       )
     }
 
+    const env = await applyRepositoryFlags(args, inputEnv, flagDeps)
     const manifestSource = readArgumentValue(args, '--manifest')
     if (!manifestSource) throw new Error('Teardown requires --manifest <path> or --manifest - for stdin')
     const manifestSourceValue = await readTeardownManifest(manifestSource)
@@ -3663,6 +3826,7 @@ export async function main(
   }
 
   const parsed = parseProvisionArguments(args)
+  const env = await applyRepositoryFlags(args, inputEnv, flagDeps)
   if (parsed.profile === 'single-workflow') {
     await performSingleWorkflowProvisioning({
       force: parsed.force,

@@ -90,25 +90,25 @@
     },
     "AGENT_REPOSITORY_ID": {
       "record": "agent/provision",
-      "requirement": "required",
+      "requirement": "optional",
       "recovery": "env-import",
       "uses": ["provision:agent"]
     },
     "AGENT_REPOSITORY_NAME": {
       "record": "agent/provision",
-      "requirement": "required",
+      "requirement": "optional",
       "recovery": "env-import",
       "uses": ["provision:agent"]
     },
     "AGENT_REPOSITORY_OWNER": {
       "record": "agent/provision",
-      "requirement": "required",
+      "requirement": "optional",
       "recovery": "env-import",
       "uses": ["provision:agent"]
     },
     "AGENT_REPOSITORY_OWNER_ID": {
       "record": "agent/provision",
-      "requirement": "required",
+      "requirement": "optional",
       "recovery": "env-import",
       "uses": ["provision:agent"]
     },

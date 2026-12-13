@@ -85,11 +85,13 @@ Run the provisioner from the repository root so Bun loads the root `.env`. The f
 | `AGENT_S3_PREFIX`                    | ✓        | Canonical root prefix, without wildcard characters   |
 | `AGENT_S3_SESSION_PREFIX`            | —        | Optional explicit session prefix override            |
 | `AGENT_S3_METADATA_ARTIFACTS_PREFIX` | —        | Optional metadata/artifacts prefix override          |
-| `AGENT_REPOSITORY_OWNER`             | ✓        | GitHub repository owner                              |
-| `AGENT_REPOSITORY_NAME`              | ✓        | GitHub repository name                               |
-| `AGENT_REPOSITORY_ID`                | ✓        | Live GitHub repository ID                            |
-| `AGENT_REPOSITORY_OWNER_ID`          | ✓        | Live GitHub owner ID                                 |
-| `AGENT_WORKFLOW_NAME`                | ✓        | Workflow name pinned in the IAM trust policy         |
+| `AGENT_REPOSITORY_OWNER`             | —\*      | GitHub repository owner                              |
+| `AGENT_REPOSITORY_NAME`              | —\*      | GitHub repository name                               |
+| `AGENT_REPOSITORY_ID`                | —\*      | Live GitHub repository ID                            |
+| `AGENT_REPOSITORY_OWNER_ID`          | —\*      | Live GitHub owner ID                                 |
+| `AGENT_WORKFLOW_NAME`                | —\*      | Workflow name pinned in the IAM trust policy         |
+
+\* The repository identity is per invocation, not a secret, so it is not kept in the store. Pass `--repo OWNER/REPO`: the provisioner reads the numeric repository and owner IDs from `gh api repos/OWNER/REPO` (so `gh` must be signed in; `infra run` gives the child PATH and HOME) and uses them instead of the five values. If the environment also carries `AGENT_REPOSITORY_*` and they disagree, the flag wins and the override is reported by name. `--workflow-name NAME` replaces `AGENT_WORKFLOW_NAME` (`fro-bot-storage` only). Without `--repo` the five values are required, as before. `--repo` and `--workflow-name` also work with `--teardown`.
 
 The `AGENT_S3_SESSION_PREFIX` and `AGENT_S3_METADATA_ARTIFACTS_PREFIX` values are optional inputs. The provisioner otherwise derives the layout from `AGENT_S3_PREFIX`. The layout is the Action's S3 key contract and does not depend on the Action version, so an Action bump needs no code change or re-provision; if upstream changes the contract, the daily storage run fails with AccessDenied, which is the signal to update `src/key-layout.ts`, bump the label, and re-provision. The policy is never widened to wildcards.
 
@@ -100,21 +102,21 @@ The `AGENT_S3_SESSION_PREFIX` and `AGENT_S3_METADATA_ARTIFACTS_PREFIX` values ar
 3. Run the root wrapper:
 
    ```bash
-   bun run provision:agent
+   bun run provision:agent -- --profile single-workflow --repo OWNER/REPO [--plan]
    ```
 
    The wrapper invokes `apps/agent/server/provision.ts` with the default `single-workflow` profile. It verifies or creates the bucket and applies the managed S3 controls, then creates or verifies the repository IAM user (tagged `managed-by=fro-bot-agent-storage` plus the repository identity) and attaches the canonical inline policy. It mints one access key only when the user has none, writing it to a new 0600 file (`~/.config/infra/agent-storage/<user>.key.json`, or `--key-file PATH`; exclusive create, never overwritten) and printing only the path on stderr. A user with an unexpected extra inline policy, managed policy, group or foreign tag is foreign drift and halts even with `--force`.
 
    Add `--profile fro-bot-storage` for the OIDC profile: it discovers or creates the account-level `token.actions.githubusercontent.com` OIDC provider (appending the `sts.amazonaws.com` audience without recreating or changing existing thumbprints or audiences), creates or verifies the repository role, trust policy and policy, and readback-verifies the result.
 
-   Rotation (`single-workflow`): `bun run provision:agent -- --rotate-key` mints a second key (IAM allows two) into a new key file and leaves the old one active. Run `agent storage --key-file …` to replace the secrets, then delete the old key in IAM. A user already at two keys must lose one first.
+   Rotation (`single-workflow`): `bun run provision:agent -- --repo OWNER/REPO --rotate-key` mints a second key (IAM allows two) into a new key file and leaves the old one active. Run `agent storage --key-file …` to replace the secrets, then delete the old key in IAM. A user already at two keys must lose one first.
 
 4. Save the single compact JSON line printed by the provisioner (stdout) as the handoff manifest. Treat it as operator configuration: it contains identifiers and resource names, but never credential bytes.
 
 Managed drift is reported and halts by default. Re-run with `--force` only after reviewing the reported difference:
 
 ```bash
-bun run provision:agent -- --force
+bun run provision:agent -- --repo OWNER/REPO --force
 ```
 
 Foreign or shared-resource drift remains a hard stop even with `--force`.
@@ -226,9 +228,9 @@ S3 lifecycle expiry is based on object last-modified time. The documented “ina
 The provisioner teardown path is scoped to the repository in the manifest and dispatches on its `profile`. For `single-workflow` it deletes the user's access keys first, then removes both coordination locks, deletes the inline policy and the user, and preserves the shared bucket. For `fro-bot-storage` it deletes the inline policy and role, removes both coordination locks, and preserves the shared bucket and GitHub OIDC provider. Session objects are retained by default. Use `--purge-state` only when the repository's session history should also be removed. Use `--plan` for a readback-only preview:
 
 ```bash
-bun run provision:agent -- --teardown --manifest handoff.json --plan
-bun run provision:agent -- --teardown --manifest handoff.json
-bun run provision:agent -- --teardown --manifest handoff.json --purge-state
+bun run provision:agent -- --repo OWNER/REPO --teardown --manifest handoff.json --plan
+bun run provision:agent -- --repo OWNER/REPO --teardown --manifest handoff.json
+bun run provision:agent -- --repo OWNER/REPO --teardown --manifest handoff.json --purge-state
 ```
 
 Teardown validates the manifest identity and the role (or user) tags before mutating. A partial failure is safe to retry. If state deletion is impossible, the command reports `state purge impossible`, continues the scoped IAM cleanup, and leaves the shared resources intact.

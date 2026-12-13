@@ -9,13 +9,13 @@ It provisions a dedicated S3 bucket and one least-privilege identity per consume
 The only entry point is the provisioner script, run from the repository root so Bun loads the root `.env`:
 
 ```bash
-bun run provision:agent
+bun run provision:agent -- --profile single-workflow --repo OWNER/REPO [--plan]
 ```
 
 This invokes `apps/agent/server/provision.ts` with the default `single-workflow` profile: it verifies or creates the bucket and its managed S3 controls, creates or verifies the repository IAM user and inline policy, mints one access key into a new 0600 file (only when the user has none; `--rotate-key` mints a second, `--key-file PATH` chooses the path), and readback-verifies the result. `--profile fro-bot-storage` instead discovers or creates the account-level `token.actions.githubusercontent.com` OIDC provider and the repository IAM role and policy. Managed drift is reported and halts by default:
 
 ```bash
-bun run provision:agent -- --force
+bun run provision:agent -- --repo OWNER/REPO --force
 ```
 
 Foreign or shared-resource drift remains a hard stop even with `--force`.
@@ -23,9 +23,9 @@ Foreign or shared-resource drift remains a hard stop even with `--force`.
 Teardown is scoped to one repository and defaults to retaining session objects:
 
 ```bash
-bun run provision:agent -- --teardown --manifest handoff.json --plan
-bun run provision:agent -- --teardown --manifest handoff.json
-bun run provision:agent -- --teardown --manifest handoff.json --purge-state
+bun run provision:agent -- --repo OWNER/REPO --teardown --manifest handoff.json --plan
+bun run provision:agent -- --repo OWNER/REPO --teardown --manifest handoff.json
+bun run provision:agent -- --repo OWNER/REPO --teardown --manifest handoff.json --purge-state
 ```
 
 ## Configuration
@@ -43,13 +43,15 @@ No GitHub Environment. Provisioning inputs are operator-local values in the repo
 | `AGENT_S3_PREFIX`                    | ✓        | Canonical root prefix, without wildcard characters   |
 | `AGENT_S3_SESSION_PREFIX`            | —        | Optional explicit session prefix override            |
 | `AGENT_S3_METADATA_ARTIFACTS_PREFIX` | —        | Optional metadata/artifacts prefix override          |
-| `AGENT_REPOSITORY_OWNER`             | ✓        | GitHub repository owner                              |
-| `AGENT_REPOSITORY_NAME`              | ✓        | GitHub repository name                               |
-| `AGENT_REPOSITORY_ID`                | ✓        | Live GitHub repository ID                            |
-| `AGENT_REPOSITORY_OWNER_ID`          | ✓        | Live GitHub owner ID                                 |
-| `AGENT_WORKFLOW_NAME`                | ✓\*      | Workflow name pinned in the IAM trust policy         |
+| `AGENT_REPOSITORY_OWNER`             | —\*      | GitHub repository owner                              |
+| `AGENT_REPOSITORY_NAME`              | —\*      | GitHub repository name                               |
+| `AGENT_REPOSITORY_ID`                | —\*      | Live GitHub repository ID                            |
+| `AGENT_REPOSITORY_OWNER_ID`          | —\*      | Live GitHub owner ID                                 |
+| `AGENT_WORKFLOW_NAME`                | —\*\*    | Workflow name pinned in the IAM trust policy         |
 
-\* `fro-bot-storage` only; the `single-workflow` profile has no trust policy.
+\* Superseded by `--repo OWNER/REPO`, which reads the repository and owner IDs from `gh api repos/OWNER/REPO`; the flag wins over these values. Required only when `--repo` is not given.
+
+\*\* `fro-bot-storage` only; the `single-workflow` profile has no trust policy. `--workflow-name NAME` replaces it.
 
 The provisioner deliberately ignores ambient `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` values — only the `AGENT_AWS_*` names are read. The provisioner writes nothing to GitHub.
 

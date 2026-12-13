@@ -34,7 +34,7 @@ Before provisioning:
 
 1. Install and authenticate the AWS CLI and GitHub CLI on the operator machine. The provisioner and storage readback use dedicated `AGENT_AWS_*` variables; `agent storage` ignores ambient AWS identities and runs `aws` with a restricted child environment. `aws` must be available on `PATH`.
 2. Create dedicated AWS provisioning credentials with only the IAM and S3 permissions required by the provisioner. Do not use the gateway's S3 credentials and do not rely on ambient `AWS_*` credentials for provisioning.
-3. Seed the repository-root `.env` with the dedicated operator credentials and provisioner inputs:
+3. Put the dedicated operator credentials and provisioner inputs in the secret store (`bunx @marcusrbrown/infra vault inputs set|import`; `infra run provision:agent` reads them, there is no `.env` fallback). Names, shown here as `.env` lines:
 
    ```bash
    AGENT_AWS_ACCESS_KEY_ID=<dedicated-access-key>
@@ -44,12 +44,9 @@ Before provisioning:
    AGENT_S3_BUCKET=<dedicated-bucket-name>
    AGENT_S3_EXPECTED_BUCKET_OWNER=<twelve-digit-account-id>
    AGENT_S3_PREFIX=fro-bot-state/
-   AGENT_REPOSITORY_OWNER=marcusrbrown
-   AGENT_REPOSITORY_NAME=infra
-   AGENT_REPOSITORY_ID=<live-repository-id>
-   AGENT_REPOSITORY_OWNER_ID=<live-owner-id>
-   AGENT_WORKFLOW_NAME=<workflow-name>
    ```
+
+   The repository identity is per invocation, not a secret, and is not kept in the store: pass `--repo OWNER/REPO` on every provision or teardown. The provisioner reads the numeric repository and owner IDs with `gh api repos/OWNER/REPO` (the operator's `gh` must be signed in; `infra run` passes PATH and HOME to the child), so provisioning a second repository needs no store change. `--workflow-name NAME` supplies the workflow file name for `fro-bot-storage`. If `AGENT_REPOSITORY_*` or `AGENT_WORKFLOW_NAME` are also present, the flag wins and the run reports which names it overrode. Without `--repo` the provisioner still reads `AGENT_REPOSITORY_OWNER`, `AGENT_REPOSITORY_NAME`, `AGENT_REPOSITORY_ID`, `AGENT_REPOSITORY_OWNER_ID` (and `AGENT_WORKFLOW_NAME` for `fro-bot-storage`) from the environment.
 
    `AGENT_AWS_SESSION_TOKEN`, `AGENT_AWS_REGION`, `AGENT_S3_SESSION_PREFIX`, and `AGENT_S3_METADATA_ARTIFACTS_PREFIX` are optional. The provisioner defaults the region to `us-east-1` and derives the key layout from the root prefix unless explicit prefixes are supplied.
 
@@ -65,15 +62,16 @@ This profile exists so an `issue_comment` mention run can continue the PR review
 
 ### Provision
 
-From the repository root (the default profile; `--plan` previews, `--force` only after reviewing reported managed drift):
+From the repository root (`--plan` previews, `--force` only after reviewing reported managed drift):
 
 ```bash
-bun run provision:agent > handoff.json
+bun run provision:agent -- --profile single-workflow --repo OWNER/REPO --plan
+bun run provision:agent -- --profile single-workflow --repo OWNER/REPO > handoff.json
 ```
 
 The manifest (stdout) has `"profile": "single-workflow"`, `user_name`, `user_arn`, `policy_name` and a non-secret `access_key_fingerprint`; it never carries key material. Progress lines go to stderr. On first run the provisioner mints the user's only access key into a new 0600 file and prints its path (default `~/.config/infra/agent-storage/<user>.key.json`; `--key-file PATH` to choose). It never overwrites an existing file and never prints the key. A user with an unexpected extra grant or foreign tags is foreign drift and halts even with `--force`. Re-running mints nothing while a key exists.
 
-`AGENT_WORKFLOW_NAME` is not needed for this profile.
+`--workflow-name` and `AGENT_WORKFLOW_NAME` are not needed for this profile.
 
 ### Wire
 
@@ -178,7 +176,7 @@ gh run list --repo OWNER/REPO --workflow fro-bot.yaml --status queued
 
 ```bash
 # 1. New key file and a NEW manifest (the old manifest carries the old key's fingerprint)
-bun run provision:agent -- --rotate-key > handoff-rotated.json   # old key stays active until you delete it
+bun run provision:agent -- --profile single-workflow --repo OWNER/REPO --rotate-key > handoff-rotated.json   # old key stays active until you delete it
 # 2. Wire the new key with the new manifest
 bunx @marcusrbrown/infra agent storage --repo OWNER/REPO --manifest handoff-rotated.json --key-file <new key file>
 # 3. After the run that uses the new key succeeds, delete the older key
@@ -212,7 +210,7 @@ A full teardown refuses, before any write, while the **other** profile's own val
 Moving a repository from `fro-bot-storage` to `single-workflow` keeps its session state (same bucket and key layout):
 
 ```bash
-bun run provision:agent                      # single-workflow manifest + key file; the role is untouched
+bun run provision:agent -- --profile single-workflow --repo OWNER/REPO   # single-workflow manifest + key file; the role is untouched
 # land the single-workflow workflow shape on the default branch (see Wire), then wire:
 bunx @marcusrbrown/infra agent storage --repo OWNER/REPO --manifest handoff-sw.json --key-file <key file>
 # once a run has succeeded on the new profile, retire the OIDC identity:
@@ -233,7 +231,7 @@ The order is significant. GitHub auto-creates an environment without protection 
 Run the root wrapper from the repository root. The default profile is `single-workflow`, so pass `--profile fro-bot-storage` explicitly:
 
 ```bash
-bun run provision:agent -- --profile fro-bot-storage
+bun run provision:agent -- --profile fro-bot-storage --repo OWNER/REPO --workflow-name <workflow-file>
 ```
 
 The provisioner converges, with readback verification, on:
@@ -246,13 +244,13 @@ The provisioner converges, with readback verification, on:
 Save the manifest to a local operator-controlled file, for example:
 
 ```bash
-bun run provision:agent -- --profile fro-bot-storage > handoff.json
+bun run provision:agent -- --profile fro-bot-storage --repo OWNER/REPO --workflow-name <workflow-file> > handoff.json
 ```
 
 If the bucket or role has managed drift, the default behavior is warn-and-halt. Review the diff and use `--force` only to reapply the canonical managed state:
 
 ```bash
-bun run provision:agent -- --profile fro-bot-storage --force
+bun run provision:agent -- --profile fro-bot-storage --repo OWNER/REPO --workflow-name <workflow-file> --force
 ```
 
 Foreign or shared-resource drift is never overridden by `--force`.
@@ -497,10 +495,10 @@ The operation is idempotent and order-tolerant. It preserves the shared S3 bucke
 
 | Command | Purpose |
 | --- | --- |
-| `bun run provision:agent` | `single-workflow` (default): create or verify bucket, IAM user, policy and (once) a key file; print manifest |
-| `bun run provision:agent -- --profile fro-bot-storage` | Create or verify AWS OIDC, bucket, role, and policy; print manifest |
-| `bun run provision:agent -- --rotate-key` | `single-workflow`: mint a second key into a new key file |
-| `bun run provision:agent -- --force` | Reapply managed drift after review |
+| `bun run provision:agent -- --profile single-workflow --repo OWNER/REPO` | `single-workflow` (default): create or verify bucket, IAM user, policy and (once) a key file; print manifest |
+| `bun run provision:agent -- --profile fro-bot-storage --repo OWNER/REPO --workflow-name NAME` | Create or verify AWS OIDC, bucket, role, and policy; print manifest |
+| `bun run provision:agent -- --repo OWNER/REPO --rotate-key` | `single-workflow`: mint a second key into a new key file |
+| `bun run provision:agent -- --repo OWNER/REPO --force` | Reapply managed drift after review |
 | `bunx @marcusrbrown/infra agent setup` | Configure model credentials; generalized replacement for `cliproxy setup` |
 | `bunx @marcusrbrown/infra agent storage --repo OWNER/REPO --manifest handoff.json --key-file KEYFILE` | `single-workflow` (default): preflight, wire four variables and two secrets, verify or edit (`--write-workflow DIR`) the workflow |
 | `bunx @marcusrbrown/infra agent storage --repo OWNER/REPO --manifest handoff.json --profile fro-bot-storage` | OIDC profile: preflight, wire five non-secret variables, verify workflow/environment |

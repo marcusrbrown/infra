@@ -466,6 +466,24 @@ describe('real entrypoints, with a decoy .env and .env.bak holding a value for e
     expect(started).toEqual([])
   })
 
+  it('an unset --key reads the environment only: gateway logs --key DASHBOARD_HOST starts no ssh and asks no store', async () => {
+    const sshBefore = (existsSync(runLog) ? readFileSync(runLog, 'utf8') : '')
+      .split('\n')
+      .filter(line => line.startsWith('ssh '))
+    const fetchesBefore = existsSync(fetchLog) ? readFileSync(fetchLog, 'utf8').split('\n').filter(Boolean).length : 0
+    const run = await infra(['gateway', 'logs', '--key', 'DASHBOARD_HOST'])
+    expect(run.code).not.toBe(0)
+    expect(run.output).toContain('DASHBOARD_HOST')
+    expect(run.output).toContain('environment only')
+    expect(run.output).not.toContain(DECOY)
+    const sshAfter = (existsSync(runLog) ? readFileSync(runLog, 'utf8') : '')
+      .split('\n')
+      .filter(line => line.startsWith('ssh '))
+    expect(sshAfter).toEqual(sshBefore)
+    const fetchesAfter = existsSync(fetchLog) ? readFileSync(fetchLog, 'utf8').split('\n').filter(Boolean).length : 0
+    expect(fetchesAfter).toBe(fetchesBefore)
+  })
+
   it('proves the sweep would notice: the same sweep WITHOUT --env-file=/dev/null sees the decoys in its environment', async () => {
     // Control. Bun loads a cwd `.env` unless told not to, so this is the exposure the wrappers and `opencode.jsonc` close.
     const child = Bun.spawn([process.execPath, '-e', 'console.log(process.env.DIGITALOCEAN_ACCESS_TOKEN ?? "unset")'], {

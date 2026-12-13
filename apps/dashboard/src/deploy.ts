@@ -371,6 +371,14 @@ export function validateEnv(env: Record<string, string>): ValidatedEnv {
     throw new Error('DASHBOARD_DOMAIN is required for deploy')
   }
 
+  // The push setting is exactly `true` or `false` when it is given. Unset or empty keeps meaning "disabled" (a workflow
+  // whose repository variable is unset passes an empty string); a typo such as `TRUE` or `yes` is refused before anything
+  // is sent, instead of quietly turning push off. The value is never echoed.
+  const push = env.DASHBOARD_OPERATOR_PUSH_ENABLED
+  if (push !== undefined && push !== '' && push !== 'true' && push !== 'false') {
+    throw new Error('DASHBOARD_OPERATOR_PUSH_ENABLED must be exactly true or false')
+  }
+
   const githubAppId = env.DASHBOARD_GITHUB_APP_ID
   if (!githubAppId) {
     throw new Error('DASHBOARD_GITHUB_APP_ID is required for deploy')

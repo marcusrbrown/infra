@@ -218,6 +218,26 @@ describe('env validation', () => {
     expect(() => validateEnv(VALID_ENV)).not.toThrow()
   })
 
+  describe('DASHBOARD_OPERATOR_PUSH_ENABLED', () => {
+    // A workflow whose repository variable is unset passes an empty string, and that has always meant "disabled": that
+    // does not change. A value that is set must be exactly true or false, so a typo cannot silently switch push off.
+    it.each(['true', 'false', '', undefined])('accepts %p', value => {
+      const env: Record<string, string> = {...VALID_ENV}
+      if (value !== undefined) env.DASHBOARD_OPERATOR_PUSH_ENABLED = value
+      expect(() => validateEnv(env)).not.toThrow()
+    })
+
+    it.each(['TRUE', 'True', ' true', 'true ', 'yes', '1', 'on', 'enabled'])('refuses %p, naming the input', value => {
+      const env = {...VALID_ENV, DASHBOARD_OPERATOR_PUSH_ENABLED: value}
+      expect(() => validateEnv(env)).toThrow('DASHBOARD_OPERATOR_PUSH_ENABLED')
+    })
+
+    it('never echoes the value in the refusal', () => {
+      const env = {...VALID_ENV, DASHBOARD_OPERATOR_PUSH_ENABLED: 'secret-looking-typo'}
+      expect(() => validateEnv(env)).not.toThrow('secret-looking-typo')
+    })
+  })
+
   it('does NOT require DASHBOARD_IMAGE_DIGEST', () => {
     // VALID_ENV has no DASHBOARD_IMAGE_DIGEST — must not throw
     const env = {...VALID_ENV}

@@ -1,7 +1,10 @@
 import type {goke} from 'goke'
 import type {ActionCtx} from '../../lib/action-ctx'
-import {HTTP_TIMEOUT_MS, managementHeaders} from '@marcusrbrown/infra-shared/cliproxy/management'
+import type {OperatorInputsDeps} from '../../lib/vault/operator-inputs'
+import {fetchWithKey, HTTP_TIMEOUT_MS, managementHeaders} from '@marcusrbrown/infra-shared/cliproxy/management'
 import {z} from 'zod'
+
+import {resolveManagementKey} from '../agent/setup-core/management'
 
 const DEFAULT_CLIPROXY_URL = 'https://cliproxy.fro.bot'
 
@@ -37,16 +40,6 @@ function resolveBaseUrl(input?: string): string {
   return stripTrailingSlash(input ?? process.env.CLIPROXY_URL ?? DEFAULT_CLIPROXY_URL)
 }
 
-function resolveManagementKey(input?: string): string {
-  const key = input ?? process.env.CLIPROXY_MANAGEMENT_KEY
-
-  if (!key) {
-    throw new Error('Management API key is required. Pass --key or set CLIPROXY_MANAGEMENT_KEY.')
-  }
-
-  return key
-}
-
 export interface ResetQuotaOptions {
   url?: string
   key?: string
@@ -55,7 +48,7 @@ export interface ResetQuotaOptions {
 }
 
 async function requestParsedJson<T>(endpoint: string, init: RequestInit, schema: z.ZodType<T>): Promise<T> {
-  const response = await fetch(endpoint, {
+  const response = await fetchWithKey(endpoint, {
     ...init,
     signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
   })
@@ -88,10 +81,11 @@ export async function cliproxyResetQuotaAction(
   authIndex: string | undefined,
   options: ResetQuotaOptions,
   ctx: ActionCtx,
+  inputs: OperatorInputsDeps = {},
 ): Promise<ResetQuotaResponse | AuthFile[]> {
   try {
     const baseUrl = resolveBaseUrl(options.url)
-    const managementKey = resolveManagementKey(options.key)
+    const managementKey = await resolveManagementKey(options.key, 'cliproxy reset-quota', inputs, baseUrl)
 
     if (options.list) {
       const files = (

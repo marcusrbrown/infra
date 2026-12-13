@@ -2,6 +2,8 @@ import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 import {goke} from 'goke'
 
 import {createCapturedCtx, MockProcessExit} from '../../lib/mcp-ctx-fixture'
+import {fakeSessionStore} from '../../lib/vault/__fixtures__/fakes'
+import {fakeKv} from '../../lib/vault/__fixtures__/kv'
 import {cliproxyModelsAction, registerCliproxyModels} from './models'
 
 const originalFetch = globalThis.fetch
@@ -625,6 +627,43 @@ describe('cliproxyModelsAction — ambient key not forwarded to untrusted URL', 
       const allOutput = [...captured.stdout, ...captured.stderr].join('\n')
       expect(allOutput).not.toContain('ambient-secret-key')
     }
+  })
+})
+
+describe('cliproxyModelsAction — the key comes from the store', () => {
+  afterEach(() => {
+    globalThis.fetch = originalFetch
+  })
+
+  const storeWith = (fields: Record<string, unknown>) => ({
+    env: {VAULT_HOST: 'vault.example.test'},
+    fetch: fakeKv({records: {'cliproxy/deploy': fields}}).fetch,
+    session: fakeSessionStore().store,
+  })
+
+  it('sends the stored CLIPROXY_API_KEY to the trusted URL and ignores the shell environment', async () => {
+    const seen: (string | null)[] = []
+    globalThis.fetch = createFetchImplementation(async (_url, init) => {
+      seen.push(new Headers(init?.headers).get('authorization'))
+      return new Response(JSON.stringify({object: 'list', data: []}), {
+        status: 200,
+        headers: {'content-type': 'application/json'},
+      })
+    })
+    process.env.CLIPROXY_API_KEY = 'decoy-ambient-api-key'
+    try {
+      const {ctx} = createCapturedCtx()
+      await cliproxyModelsAction({}, ctx, storeWith({CLIPROXY_API_KEY: 'store-api-key'}))
+    } finally {
+      delete process.env.CLIPROXY_API_KEY
+    }
+    expect(seen).toEqual(['Bearer store-api-key'])
+  })
+
+  it('stops with the way to store the key when the store lacks it', async () => {
+    const {ctx, captured} = createCapturedCtx()
+    await expect(cliproxyModelsAction({}, ctx, storeWith({}))).rejects.toMatchObject({name: 'MockProcessExit'})
+    expect(captured.stderr.join('')).toContain('infra vault inputs set CLIPROXY_API_KEY')
   })
 })
 

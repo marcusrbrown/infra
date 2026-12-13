@@ -1,9 +1,11 @@
 import type {DeployDeps} from './deploy'
 
-import {describe, expect, it} from 'bun:test'
+import {afterEach, describe, expect, it, spyOn} from 'bun:test'
 
-import {NO_CERT_HOSTS} from '../../lib/cert-hosts-fixture'
+import {resetSharedSessionStore} from '../../lib/auth/session-store'
+import {certHostsOn, NO_CERT_HOSTS} from '../../lib/cert-hosts-fixture'
 import {RELEASE_INPUT_NAME, runStubDeploy, SENTINEL_NAME} from '../../lib/local-deploy-fixture'
+import {fakeTouchIdHelper} from '../../lib/vault/__fixtures__/fakes'
 import {
   getLocalDeployCommand,
   getLocalDeployEnv,
@@ -153,8 +155,20 @@ describe('vaultDeployAction: remote (default)', () => {
   })
 })
 
+const KIT = {
+  VAULT_SSH_KEY: 'placeholder-kit-key',
+  VAULT_DEX_GITHUB_CLIENT_ID: 'placeholder-dex-id',
+  VAULT_DEX_GITHUB_CLIENT_SECRET: 'placeholder-dex-secret',
+  VAULT_OIDC_CLIENT_SECRET: 'placeholder-oidc-secret',
+}
+const kitText = (entries: Record<string, string> = KIT): string =>
+  Object.entries(entries)
+    .map(([name, value]) => `${name}=${value}`)
+    .join('\n')
+const kit = (text = kitText()): NonNullable<DeployDeps['kit']> => ({readKitFile: () => ({ok: true, text})})
+
 describe('vaultDeployAction: --local', () => {
-  it('runs the deploy script under an empty env file with exactly the filtered environment', async () => {
+  it('runs the deploy script under an empty env file with exactly the kit names and the process basics', async () => {
     const {deps, spawned} = makeDeps({
       env: {
         PATH: '/usr/bin',
@@ -162,51 +176,158 @@ describe('vaultDeployAction: --local', () => {
         SSH_AUTH_SOCK: '/tmp/agent.sock',
         VAULT_HOST: 'vault.example.test',
         DIGITALOCEAN_ACCESS_TOKEN: 'placeholder-account',
+        DECOY_FROM_SHELL: 'placeholder-decoy',
       },
+      kit: kit(),
     })
-    await vaultDeployAction({local: true, dryRun: false}, deps)
+    await vaultDeployAction({local: true, dryRun: false, kitFile: '/kit.env'}, deps)
     expect(spawned).toEqual([
       {
-        command: [process.execPath, '--env-file=/dev/null', SCRIPT],
-        env: {PATH: '/usr/bin', HOME: '/home/op', SSH_AUTH_SOCK: '/tmp/agent.sock', VAULT_HOST: 'vault.example.test'},
+        command: [process.execPath, '--env-file=/dev/null', SCRIPT, '--offline-kit'],
+        env: {
+          PATH: '/usr/bin',
+          HOME: '/home/op',
+          SSH_AUTH_SOCK: '/tmp/agent.sock',
+          // The kit names no host: the fixed public name, never the shell's VAULT_HOST.
+          VAULT_HOST: 'vault.fro.bot',
+          ...KIT,
+        },
       },
     ])
   })
 
-  it('prints names but never values on a dry run, and spawns nothing', async () => {
-    const {deps, spawned, lines} = makeDeps({
-      env: {
-        PATH: '/usr/bin',
-        HOME: '/home/op',
-        SSH_AUTH_SOCK: '/tmp/agent.sock',
-        VAULT_OIDC_CLIENT_SECRET: 'placeholder-secret-value',
-      },
+  it('never contacts the store: no session, no request, with the kit as the only source', async () => {
+    const fetched = spyOn(globalThis, 'fetch')
+    try {
+      const {deps, spawned} = makeDeps({kit: kit()})
+      await vaultDeployAction({local: true, dryRun: false, kitFile: '/kit.env'}, deps)
+      expect(spawned).toHaveLength(1)
+      expect(fetched).not.toHaveBeenCalled()
+    } finally {
+      fetched.mockRestore()
+    }
+  })
+
+  it('takes the inputs at hidden prompts with --kit-prompt', async () => {
+    const answers: Record<string, string> = KIT
+    const {deps, spawned} = makeDeps({
+      kit: {prompt: async message => answers[/^(\w+) from/.exec(message)?.[1] ?? ''] ?? ''},
     })
-    await vaultDeployAction({local: true, dryRun: true}, deps)
+    await vaultDeployAction({local: true, dryRun: false, kitPrompt: true}, deps)
+    expect(spawned[0]?.env?.VAULT_OIDC_CLIENT_SECRET).toBe(KIT.VAULT_OIDC_CLIENT_SECRET)
+  })
+
+  it('has no fallback: with no kit option it stops, names both options and spawns nothing', async () => {
+    const {deps, spawned} = makeDeps({
+      env: {PATH: '/usr/bin', HOME: '/home/op', SSH_AUTH_SOCK: '/tmp/agent.sock', VAULT_OIDC_CLIENT_SECRET: 'from-env'},
+    })
+    const run = vaultDeployAction({local: true, dryRun: false}, deps)
+    await expect(run).rejects.toThrow('--kit-file')
+    await expect(run).rejects.toThrow('--kit-prompt')
+    expect(spawned).toEqual([])
+  })
+
+  it('prints names but never values on a dry run, and spawns nothing', async () => {
+    const {deps, spawned, lines} = makeDeps({kit: kit()})
+    await vaultDeployAction({local: true, dryRun: true, kitFile: '/kit.env'}, deps)
     const output = lines.join('\n')
     expect(spawned).toEqual([])
     expect(output).toContain('VAULT_OIDC_CLIENT_SECRET')
-    expect(output).not.toContain('placeholder-secret-value')
+    expect(output).toContain('offline kit')
+    expect(output).not.toContain(KIT.VAULT_OIDC_CLIENT_SECRET)
   })
 
   it('fails when the script is missing, when there is no ssh context, and when the script exits non-zero', async () => {
-    const missing = makeDeps({exists: () => false})
-    await expect(vaultDeployAction({local: true, dryRun: false}, missing.deps)).rejects.toThrow(
+    const missing = makeDeps({exists: () => false, kit: kit()})
+    await expect(vaultDeployAction({local: true, dryRun: false, kitFile: '/kit.env'}, missing.deps)).rejects.toThrow(
       'Local deploy script not found',
     )
     expect(missing.spawned).toEqual([])
 
-    const noSsh = makeDeps({env: {PATH: '/usr/bin', HOME: '/home/op'}})
-    await expect(vaultDeployAction({local: true, dryRun: false}, noSsh.deps)).rejects.toThrow('SSH context')
+    const {VAULT_SSH_KEY: _key, ...withoutKey} = KIT
+    const noSsh = makeDeps({env: {PATH: '/usr/bin', HOME: '/home/op'}, kit: kit(kitText(withoutKey))})
+    await expect(vaultDeployAction({local: true, dryRun: false, kitFile: '/kit.env'}, noSsh.deps)).rejects.toThrow(
+      'SSH context',
+    )
     expect(noSsh.spawned).toEqual([])
 
-    await expect(vaultDeployAction({local: true, dryRun: false}, makeDeps({}, 3).deps)).rejects.toThrow('exit code 3')
+    await expect(
+      vaultDeployAction({local: true, dryRun: false, kitFile: '/kit.env'}, makeDeps({kit: kit()}, 3).deps),
+    ).rejects.toThrow('exit code 3')
+  })
+})
+
+describe('vaultDeployAction: one kit file serves provisioning and the deploy', () => {
+  it('accepts DIGITALOCEAN_ACCESS_TOKEN in the kit and never forwards it to the deploy child', async () => {
+    const withToken = kitText({...KIT, DIGITALOCEAN_ACCESS_TOKEN: 'placeholder-do-token'})
+    const {deps, spawned, lines} = makeDeps({kit: kit(withToken)})
+    await vaultDeployAction({local: true, dryRun: false, kitFile: '/kit.env'}, deps)
+    expect(spawned).toHaveLength(1)
+    expect(Object.keys(spawned[0]?.env ?? {})).not.toContain('DIGITALOCEAN_ACCESS_TOKEN')
+    expect(Object.values(spawned[0]?.env ?? {})).not.toContain('placeholder-do-token')
+    expect(lines.join('\n')).not.toContain('placeholder-do-token')
+  })
+
+  it('still refuses a name the deploy takes from no kit', async () => {
+    const {deps, spawned} = makeDeps({kit: kit(kitText({...KIT, CLIPROXY_MANAGEMENT_KEY: 'x'}))})
+    await expect(vaultDeployAction({local: true, dryRun: false, kitFile: '/kit.env'}, deps)).rejects.toThrow(
+      'CLIPROXY_MANAGEMENT_KEY',
+    )
+    expect(spawned).toEqual([])
+  })
+})
+
+describe('vaultDeployAction: --local with the shipped vault flag on', () => {
+  afterEach(() => {
+    resetSharedSessionStore()
+  })
+
+  it('reaches the child on the kit identity without a store call or a Touch ID prompt', async () => {
+    // The default identity wiring, the vault flag ON, a recording Touch ID helper and a fetch that fails the test.
+    const helper = fakeTouchIdHelper()
+    resetSharedSessionStore(helper.helper)
+    const refused = Object.assign(
+      () => {
+        throw new Error('the recovery deploy must not call the store')
+      },
+      {preconnect: globalThis.fetch.preconnect},
+    )
+    const fetched = spyOn(globalThis, 'fetch').mockImplementation(refused)
+    try {
+      const {deps, spawned} = makeDeps({kit: kit(), identityFlags: certHostsOn('vault'), openIdentity: undefined})
+      await vaultDeployAction({local: true, dryRun: false, kitFile: '/kit.env'}, deps)
+
+      expect(spawned).toHaveLength(1)
+      expect(helper.releases).toEqual([])
+      expect(fetched).not.toHaveBeenCalled()
+      const [call] = spawned
+      // The script is told it runs on the kit identity, and gets the kit's key, not a certificate directory.
+      expect(call?.command.slice(-1)).toEqual(['--offline-kit'])
+      expect(call?.env?.VAULT_SSH_KEY).toBe(KIT.VAULT_SSH_KEY)
+      expect(call?.env).not.toHaveProperty('INFRA_SSH_CERT_DIR')
+    } finally {
+      fetched.mockRestore()
+    }
+  })
+
+  it('with a kit that has no key it needs the agent, and stops without one', async () => {
+    const {VAULT_SSH_KEY: _key, ...withoutKey} = KIT
+    const {deps, spawned} = makeDeps({
+      env: {PATH: '/usr/bin', HOME: '/home/op'},
+      kit: kit(kitText(withoutKey)),
+      identityFlags: certHostsOn('vault'),
+      openIdentity: undefined,
+    })
+    await expect(vaultDeployAction({local: true, dryRun: false, kitFile: '/kit.env'}, deps)).rejects.toThrow(
+      'SSH context',
+    )
+    expect(spawned).toEqual([])
   })
 })
 
 describe('getLocalDeployCommand', () => {
   it('runs the script by path under --env-file=/dev/null', () => {
-    expect(getLocalDeployCommand(SCRIPT)).toEqual([process.execPath, '--env-file=/dev/null', SCRIPT])
+    expect(getLocalDeployCommand(SCRIPT)).toEqual([process.execPath, '--env-file=/dev/null', SCRIPT, '--offline-kit'])
   })
 
   it('does not hand a .env in the working directory to the deploy script', async () => {

@@ -118,7 +118,7 @@ describe('cliproxy deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
 
-      expect(getLocalDeployEnv()).toEqual({
+      expect(getLocalDeployEnv(process.env)).toEqual({
         CLIPROXY_API_KEY: '',
         CLIPROXY_DOMAIN: 'cliproxy.example.com',
         CLIPROXY_MANAGEMENT_KEY: 'test-management-key',
@@ -138,7 +138,7 @@ describe('cliproxy deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
 
-      const env = getLocalDeployEnv()
+      const env = getLocalDeployEnv(process.env)
 
       expect(env.CLIPROXY_OPENCODE_GO_KEY).toBe('go-key-value')
       expect(env.CLIPROXY_API_KEY).toBe('downstream-key-value')
@@ -151,7 +151,7 @@ describe('cliproxy deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
 
-      expect(() => getLocalDeployEnv()).toThrow(/PATH/)
+      expect(() => getLocalDeployEnv(process.env)).toThrow(/PATH/)
     })
 
     it('throws when HOME is missing', () => {
@@ -161,7 +161,7 @@ describe('cliproxy deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
 
-      expect(() => getLocalDeployEnv()).toThrow(/HOME/)
+      expect(() => getLocalDeployEnv(process.env)).toThrow(/HOME/)
     })
 
     it('throws when SSH_AUTH_SOCK is missing', () => {
@@ -171,7 +171,7 @@ describe('cliproxy deploy', () => {
         SSH_AUTH_SOCK: undefined,
       })
 
-      expect(() => getLocalDeployEnv()).toThrow(/SSH_AUTH_SOCK/)
+      expect(() => getLocalDeployEnv(process.env)).toThrow(/SSH_AUTH_SOCK/)
     })
   })
 
@@ -202,21 +202,21 @@ describe('cliproxy deploy', () => {
       expect(stderr).toBe('')
       expect(stdout).toContain('Dry run: local CLIProxyAPI deploy')
       expect(stdout).toContain(deployScriptPath)
-      expect(stdout).toContain('CLIPROXY_DOMAIN=')
+      expect(stdout).toContain('inputs: read from the store at run time (deploy:cliproxy)')
       expect(stdout).toContain('--env-file=/dev/null')
       expect(stdout).not.toContain('--no-env-file')
     })
 
-    it('reports whether the OpenCode Go keys are set without printing them', async () => {
+    it('does not read the keys from the environment, and prints no value', async () => {
       const {stdout, exitCode} = await runDeployCommand(['--local', '--dry-run'], {
         CLIPROXY_API_KEY: 'downstream-key-value',
-        CLIPROXY_OPENCODE_GO_KEY: undefined,
+        CLIPROXY_OPENCODE_GO_KEY: 'go-key-value',
       })
 
       expect(exitCode).toBe(0)
-      expect(stdout).toContain('CLIPROXY_OPENCODE_GO_KEY: (unset)')
-      expect(stdout).toContain('CLIPROXY_API_KEY: set')
       expect(stdout).not.toContain('downstream-key-value')
+      expect(stdout).not.toContain('go-key-value')
+      expect(stdout).not.toContain('CLIPROXY_API_KEY:')
     })
 
     it('rejects invalid options with a non-zero exit code', async () => {

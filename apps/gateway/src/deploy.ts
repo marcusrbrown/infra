@@ -108,6 +108,10 @@ export interface MainOpts {
 export interface DeployArgs {
   dryRun: boolean
   forceRecreate: boolean
+  /** The inputs came from the store (`infra ... deploy --local`): a deploy that would remove the push files stops first. */
+  storeBacked: boolean
+  /** A deliberate rollback: the four push inputs are gone, and the cleanup may remove the files. */
+  disablePush: boolean
 }
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -1872,16 +1876,20 @@ ${announceBlock}${operatorBlock}  handle {
  * of silently ignoring a misspelled destructive-ish flag.
  */
 export function parseDeployArgs(args: string[]): DeployArgs {
-  const known = new Set(['--dry-run', '--force-recreate'])
+  const known = new Set(['--dry-run', '--force-recreate', '--store-backed', '--disable-push'])
   const unknown = args.filter(arg => !known.has(arg))
 
   if (unknown.length > 0) {
-    throw new Error(`Unknown deploy argument(s): ${unknown.join(', ')}. Supported: --dry-run, --force-recreate`)
+    throw new Error(
+      `Unknown deploy argument(s): ${unknown.join(', ')}. Supported: --dry-run, --force-recreate, --store-backed, --disable-push`,
+    )
   }
 
   return {
     dryRun: args.includes('--dry-run'),
     forceRecreate: args.includes('--force-recreate'),
+    storeBacked: args.includes('--store-backed'),
+    disablePush: args.includes('--disable-push'),
   }
 }
 
@@ -2254,6 +2262,65 @@ async function remoteGitExists(
     `Could not determine whether a remote git checkout exists at ${REMOTE_DIR}/.git (exit code: ${exitCode}${
       stderr ? `, stderr: ${stderr}` : ''
     }). Aborting deploy: treating an inconclusive probe as "checkout absent" would trigger an unnecessary fresh clone.`,
+  )
+}
+
+/**
+ * The probe's shell script: read-only (no redirect, no write, no `rm`), one line, ending in the marker the tests look for.
+ * It prints exactly one of three answers:
+ * - `PUSH_PRESENT`: one of the four files exists, or is a symlink (a dangling one included: `test -e` follows it and calls
+ *   it absent, and the deploy's `rm -f` would remove it all the same);
+ * - `PUSH_ABSENT`: none is there, and the lookup could really tell: the nearest path that exists above the secrets
+ *   directory is a directory this user can search. A missing tree under a searchable ancestor is plain ENOENT, which is what
+ *   a first install looks like (the deploy creates `/opt/gateway/deploy/secrets` only after the clone, later than this);
+ * - `PUSH_INCONCLUSIVE`, with a non-zero exit: anything else, such as a directory that cannot be searched (a permission
+ *   error reads as "no such file"), a path component that is a file, or a missing tree under a dangling symlink.
+ */
+export function buildPushFilesProbe(secretsDir: string): string {
+  const files = OPERATOR_PUSH_VAPID_SECRET_SPECS.map(spec => `'${secretsDir}/${spec.hostFile}'`).join(' ')
+  return [
+    'present=no',
+    `for p in ${files}; do if [ -e "$p" ] || [ -L "$p" ]; then present=yes; fi; done`,
+    'if [ "$present" = yes ]; then echo PUSH_PRESENT',
+    `else d='${secretsDir}'`,
+    // eslint-disable-next-line no-template-curly-in-string -- a POSIX parameter expansion in the remote script, not a template
+    'while [ ! -e "$d" ] && [ ! -L "$d" ] && [ "$d" != / ]; do d="${d%/*}"; [ -n "$d" ] || d=/; done',
+    'if [ -d "$d" ] && [ -x "$d" ]; then echo PUSH_ABSENT; else echo PUSH_INCONCLUSIVE; exit 1; fi',
+    'fi # PUSH_FILES_PROBE',
+  ].join('; ')
+}
+
+/**
+ * Whether the host already holds any of the operator push files, read-only and before anything on the host changes. With
+ * the four push inputs empty, the deploy removes those files (`stalePushCleanup`): that is right for a gateway that never
+ * had push, and a silent push outage for one that did and whose inputs simply were not supplied (the first deploy that
+ * resolves them from the store). So an empty set over a host that has the files is a stop. A probe that is inconclusive
+ * (an ssh failure, an unrecognised answer) is a stop too: guessing "no files" would delete them.
+ */
+async function remotePushFilesExist(
+  host: string,
+  deployEnv: DeployEnv,
+  spawnFn: SpawnFn,
+  keyPath?: string,
+  controlPath?: string,
+): Promise<boolean> {
+  const proc = spawnFn(sshCommand(host, buildPushFilesProbe(SECRETS_DIR), keyPath, controlPath), {
+    env: deployEnv,
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  const stdout = (await new Response(proc.stdout).text()).trim()
+  const stderr = (await new Response(proc.stderr).text()).trim()
+  const exitCode = await proc.exited
+
+  if (exitCode === 0 && stdout === 'PUSH_PRESENT') return true
+  if (exitCode === 0 && stdout === 'PUSH_ABSENT') return false
+  // Anything else fails closed: `PUSH_INCONCLUSIVE` (a directory that cannot be searched, a path that is a file, a dangling
+  // symlink above the files), an ssh failure, or an answer that is not exactly one of the two.
+  throw new Error(
+    `Could not determine whether the host holds the operator push files (exit code: ${exitCode}${
+      stdout === 'PUSH_INCONCLUSIVE' ? ', the lookup was inconclusive' : ''
+    }${stderr ? `, stderr: ${stderr}` : ''}). Nothing was changed: treating an inconclusive probe as "no push files" would delete them.`,
   )
 }
 
@@ -2687,7 +2754,7 @@ async function runMain(opts: MainOpts): Promise<void> {
   const probeIntervalMs = opts.probeIntervalMs ?? 3_000
   const probePerAttemptTimeoutMs = opts.probePerAttemptTimeoutMs ?? 5_000
 
-  const {dryRun: isDryRun, forceRecreate} = parseDeployArgs(args)
+  const {dryRun: isDryRun, forceRecreate, storeBacked, disablePush} = parseDeployArgs(args)
 
   // Phase 1: Validate env
   // SSH_AUTH_SOCK check in local mode (not CI)
@@ -2866,6 +2933,12 @@ async function runMain(opts: MainOpts): Promise<void> {
   // secret materialization, or remote write. The independent upstream enable
   // variable is deliberately ignored; a valid quartet is the only enablement.
   const pushState = getPushState(env)
+  if (disablePush && pushState !== 'disabled') {
+    // A rollback confirms that the push inputs are gone. With any of them still set, it is not one.
+    throw new Error(
+      '--disable-push confirms a deliberate rollback, and at least one operator push VAPID input is still set. Unset all four (or leave them out of the store), then run it again. Nothing was changed.',
+    )
+  }
   if (pushState === 'invalid') {
     const missingPush = OPERATOR_PUSH_VAPID_SECRET_SPECS.filter(spec => !env[spec.envKey]?.trim())
       .map(spec => spec.envKey)
@@ -2988,6 +3061,23 @@ async function runMain(opts: MainOpts): Promise<void> {
     // %C expands to a hash of the connection tuple.
     const controlPath = join(controlTmpDir, 'cm-%C')
     closePath = controlPath
+
+    // Phase 3j: the push inputs are empty, so this deploy would remove the push files. For a deploy whose inputs came from
+    // the store (`--store-backed`, passed by `infra ... deploy --local`; never by a workflow), read the host first, before
+    // any command that changes it, and stop if it still has them: an input that was simply never stored must not turn push
+    // off. A workflow, and a deliberate rollback (`--disable-push`), are not stopped: unsetting the four values and
+    // deploying is the documented rollback (docs/runbooks/operator-push-enablement.md).
+    if (
+      storeBacked &&
+      !disablePush &&
+      pushState === 'disabled' &&
+      (await remotePushFilesExist(host, deployEnv, spawnFn, keyPath, controlPath))
+    ) {
+      throw new Error(
+        'The host already holds the operator push files, but none of the four push inputs was supplied, so this deploy would remove them and turn push off. Nothing was changed. ' +
+          `Either supply all four (${OPERATOR_PUSH_VAPID_SECRET_SPECS.map(spec => spec.envKey).join(', ')}): store each with \`infra vault inputs set <NAME>\`, then deploy again; or, to turn push off on purpose, run \`infra gateway deploy --local --disable-push\`.`,
+      )
+    }
 
     // Phase 4: Ensure droplet workspace
     await runCommand(

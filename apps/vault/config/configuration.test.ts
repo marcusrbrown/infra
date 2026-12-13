@@ -1,4 +1,13 @@
+import {
+  checkManifestAgainstPolicies,
+  inputsInRecord,
+  parseInputManifest,
+  VPN_ADDRESS_NAME,
+  VPN_ADDRESS_RECORD,
+} from '@marcusrbrown/infra-shared/vault/input-manifest'
 import {describe, expect, it} from 'bun:test'
+
+import {VAULT_DEPLOY_SECRETS} from '../src/deploy'
 
 // The declarative store configuration: policies, roles, host names. Each assertion pins a finding of the sign-in proof
 // of concept (docs/solutions/best-practices/openbao-dex-signin-poc-2026-12-04.md) or a decision of Unit 4, so a later
@@ -60,11 +69,30 @@ function policyPaths(hcl: string): PolicyPath[] {
 const find = (paths: PolicyPath[], path: string): PolicyPath | undefined => paths.find(entry => entry.path === path)
 
 describe('policies/status.hcl', () => {
-  it('lets a status token update ssh/sign/status and read config/hosts, and nothing else', async () => {
+  it('lets a status token update ssh/sign/status and read config/hosts and the VPN address, and nothing else', async () => {
     const paths = policyPaths(await read('policies/status.hcl'))
-    expect(paths.map(entry => entry.path).toSorted()).toEqual(['kv/data/config/hosts', 'ssh/sign/status'])
+    expect(paths.map(entry => entry.path).toSorted()).toEqual([
+      'kv/data/config/hosts',
+      'kv/data/vpn/address',
+      'ssh/sign/status',
+    ])
     expect(find(paths, 'ssh/sign/status')?.capabilities).toEqual(['update'])
     expect(find(paths, 'kv/data/config/hosts')?.capabilities).toEqual(['read'])
+    expect(find(paths, 'kv/data/vpn/address')?.capabilities).toEqual(['read'])
+  })
+
+  it('reads no other record: every kv path it names is a manifest record that offers the status tier', async () => {
+    const manifest = parseInputManifest(await readJson('inputs.json'))
+    const offered = Object.entries(manifest.records)
+      .filter(([, record]) => record.readers.includes('status'))
+      .map(([path]) => `kv/data/${path}`)
+      .toSorted()
+    const kv = policyPaths(await read('policies/status.hcl'))
+      .map(entry => entry.path)
+      .filter(path => path.startsWith('kv/'))
+      .toSorted()
+    expect(kv).toEqual(offered)
+    expect(kv).toEqual(['kv/data/config/hosts', 'kv/data/vpn/address'])
   })
 
   it('denies critical_options, extensions, valid_principals, ttl and key_id whatever their value (D7)', async () => {
@@ -105,6 +133,37 @@ describe('policies/operator.hcl', () => {
   it('reads and writes the non-secret host config', async () => {
     const hosts = find(policyPaths(await read('policies/operator.hcl')), 'kv/data/config/hosts')
     expect(hosts?.capabilities.toSorted()).toEqual(['create', 'read', 'update'])
+  })
+
+  it('creates and updates each declared record by its exact path, repeats read there, and never deletes', async () => {
+    const manifest = parseInputManifest(await readJson('inputs.json'))
+    const paths = policyPaths(await read('policies/operator.hcl'))
+    for (const record of Object.keys(manifest.records)) {
+      // An exact path replaces the glob's capabilities in OpenBao, so `read` has to be on the exact block too.
+      expect(find(paths, `kv/data/${record}`)?.capabilities.toSorted(), record).toEqual(['create', 'read', 'update'])
+    }
+    for (const entry of paths.filter(candidate => candidate.path.startsWith('kv/'))) {
+      expect(entry.capabilities, entry.path).not.toContain('delete')
+      expect(entry.capabilities, entry.path).not.toContain('sudo')
+    }
+  })
+
+  it('writes no path the manifest does not declare: the app globs stay read-only', async () => {
+    const manifest = parseInputManifest(await readJson('inputs.json'))
+    const writable = policyPaths(await read('policies/operator.hcl'))
+      .filter(
+        entry =>
+          entry.path.startsWith('kv/data/') && entry.capabilities.some(cap => cap === 'create' || cap === 'update'),
+      )
+      .map(entry => entry.path.slice('kv/data/'.length))
+      .toSorted()
+    expect(writable).toEqual(Object.keys(manifest.records).toSorted())
+    for (const entry of policyPaths(await read('policies/operator.hcl')).filter(
+      candidate => candidate.path.startsWith('kv/') && candidate.path.endsWith('/*'),
+    )) {
+      expect(entry.capabilities, entry.path).not.toContain('create')
+      expect(entry.capabilities, entry.path).not.toContain('update')
+    }
   })
 
   it('manages status and snapshot tokens through their roles only', async () => {
@@ -282,6 +341,104 @@ describe('hosts.json', () => {
 
   it('includes the store itself', async () => {
     expect((await readJson('hosts.json')).VAULT_HOST).toBe('vault.fro.bot')
+  })
+})
+
+describe('inputs.json', () => {
+  const manifest = async () => parseInputManifest(await readJson('inputs.json'))
+
+  it('parses, and agrees with the operator and status policies in both directions', async () => {
+    const problems = checkManifestAgainstPolicies(await manifest(), {
+      operator: await read('policies/operator.hcl'),
+      status: await read('policies/status.hcl'),
+    })
+    expect(problems).toEqual([])
+  })
+
+  it('covers every record with a policy: dropping a grant is named as a problem', async () => {
+    const operator = (await read('policies/operator.hcl')).replace(/path "kv\/data\/gateway\/deploy" \{[^}]*\}/, '')
+    const problems = checkManifestAgainstPolicies(await manifest(), {
+      operator,
+      status: await read('policies/status.hcl'),
+    })
+    expect(problems).toEqual([expect.stringContaining('gateway/deploy')])
+  })
+
+  it('holds exactly the host names hosts.json declares in config/hosts, plus the ones the import adds', async () => {
+    const {inputs} = await manifest()
+    const declared = Object.keys(await readJson('hosts.json')).toSorted()
+    const configured = inputsInRecord(await manifest(), 'config/hosts')
+      .filter(input => input.recovery === 'configure')
+      .map(input => input.name)
+    expect(configured).toEqual(declared)
+    // Anything else in config/hosts has to come from the .env: `vault configure` would never write it.
+    for (const input of inputsInRecord(await manifest(), 'config/hosts')) {
+      if (input.recovery !== 'configure') expect(input.recovery, input.name).toBe('env-import')
+      expect(inputs[input.name]?.record).toBe('config/hosts')
+    }
+  })
+
+  it('keeps the VPN address in its own record, readable by the operator, the status tier and the vpn role only', async () => {
+    const parsed = await manifest()
+    expect(parsed.inputs[VPN_ADDRESS_NAME]?.record).toBe(VPN_ADDRESS_RECORD)
+    expect(inputsInRecord(parsed, VPN_ADDRESS_RECORD).map(input => input.name)).toEqual([VPN_ADDRESS_NAME])
+    expect(parsed.records[VPN_ADDRESS_RECORD]?.readers).toEqual(['operator', 'status', 'ci:vpn'])
+    expect(Object.keys(await readJson('hosts.json'))).not.toContain(VPN_ADDRESS_NAME)
+    expect(inputsInRecord(parsed, 'config/hosts').map(input => input.name)).not.toContain(VPN_ADDRESS_NAME)
+  })
+
+  it('lists the six keys no code reads as skipped, by name, and nowhere else', async () => {
+    const parsed = await manifest()
+    const unread = Object.values(parsed.skipped)
+      .filter(entry => entry.reason === 'unread')
+      .map(entry => entry.name)
+      .toSorted()
+    expect(unread).toEqual([
+      'AGENT_ACTION_REF',
+      'BRAVE_API_KEY',
+      'CONTEXT7_API_KEY',
+      'EXA_API_KEY',
+      'NPM_TOKEN',
+      'TAVILY_API_KEY',
+    ])
+    for (const name of unread) expect(parsed.inputs[name], name).toBeUndefined()
+  })
+
+  it('keeps the vault’s own deploy inputs out of the store: each is the offline kit, or a host name', async () => {
+    const {inputs} = await manifest()
+    for (const name of VAULT_DEPLOY_SECRETS) {
+      const input = inputs[name]
+      expect(input, name).toBeDefined()
+      // VAULT_HOST is a public name with a default, in config/hosts; every other one is the kit's.
+      if (name === 'VAULT_HOST') expect(input?.offlineKit, name).toContain('deploy:vault')
+      else expect([input?.record, input?.recovery], name).toEqual([null, 'offline-kit'])
+    }
+    for (const input of Object.values(inputs)) {
+      expect(input.uses.some(use => use.endsWith(':vault')) && input.record !== null, input.name).toBe(false)
+    }
+  })
+
+  it('keeps provisioning inputs in operator-only records, so a CI deploy role never reads one', async () => {
+    const parsed = await manifest()
+    for (const [path, record] of Object.entries(parsed.records)) {
+      if (path.endsWith('/provision')) expect(record.readers, path).toEqual(['operator'])
+    }
+    for (const input of Object.values(parsed.inputs)) {
+      if (input.record?.endsWith('/provision') === true) {
+        expect(
+          input.uses.every(use => use.startsWith('provision:')),
+          input.name,
+        ).toBe(true)
+      }
+    }
+  })
+
+  it('puts the two shared records in exact-reader paths: CLIPROXY_MANAGEMENT_KEY and GATEWAY_VPC_IP', async () => {
+    const {inputs, records} = await manifest()
+    expect(inputs.CLIPROXY_MANAGEMENT_KEY?.record).toBe('shared/cliproxy-management')
+    expect(inputs.GATEWAY_VPC_IP?.record).toBe('shared/gateway-vpc')
+    expect(records['shared/cliproxy-management']?.readers).toEqual(['operator', 'ci:broker', 'ci:cliproxy'])
+    expect(records['shared/gateway-vpc']?.readers).toEqual(['operator', 'ci:dashboard', 'ci:gateway'])
   })
 })
 

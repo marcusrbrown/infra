@@ -85,6 +85,23 @@ export function managementHeaders(key: string): Headers {
 }
 
 /**
+ * `fetch` for a request that carries a key (a management key or a proxy API key). A key goes to the origin the operator
+ * named and nowhere else, so a redirect is never followed: `redirect: 'manual'` makes the 3xx come back, and it is an error
+ * that names the status and the origin it was sent to (never the `Location`, which may be anywhere, and never the key).
+ * Every request that carries a key from the store goes through this function.
+ */
+export async function fetchWithKey(endpoint: string, init: RequestInit): Promise<Response> {
+  const response = await fetch(endpoint, {...init, redirect: 'manual'})
+  if (response.status >= 300 && response.status < 400) {
+    const {origin, pathname} = new URL(endpoint)
+    throw new Error(
+      `${init.method ?? 'GET'} ${origin}${pathname} answered HTTP ${response.status}, a redirect. A request that carries a key is never redirected: it was not followed.`,
+    )
+  }
+  return response
+}
+
+/**
  * Fetch a JSON endpoint with a timeout. Throws on non-2xx or malformed JSON.
  * Returns null on 204 No Content.
  *
@@ -94,7 +111,7 @@ export function managementHeaders(key: string): Headers {
  * entire key list with just the new key.
  */
 export async function requestJson(endpoint: string, init: RequestInit): Promise<unknown> {
-  const response = await fetch(endpoint, {
+  const response = await fetchWithKey(endpoint, {
     ...init,
     signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
   })

@@ -1,6 +1,10 @@
+import type {OperatorInputsDeps} from '../../lib/vault/operator-inputs'
+
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
 import {createCapturedCtx, expectCapturedToInclude} from '../../lib/mcp-ctx-fixture'
+import {fakeSessionStore} from '../../lib/vault/__fixtures__/fakes'
+import {fakeKv, type FakeKvOptions} from '../../lib/vault/__fixtures__/kv'
 import {cliproxyKeysAddAction, cliproxyKeysListAction, cliproxyKeysRemoveAction, toStringArray} from './keys'
 
 const originalFetch = globalThis.fetch
@@ -204,6 +208,69 @@ describe('cliproxyKeysRemoveAction (Mode A, positional arg, Tier-2 ctx capture)'
   })
 })
 
+/** A store that holds nothing: the management key is missing from it, whatever the shell's environment says. */
+function emptyStore(records: FakeKvOptions['records'] = {}): OperatorInputsDeps {
+  const kv = fakeKv({records})
+  return {env: {VAULT_HOST: 'vault.example.test'}, fetch: kv.fetch, session: fakeSessionStore().store}
+}
+
+describe('cliproxy keys take the management key from the store', () => {
+  const originalFetch2 = globalThis.fetch
+  afterEach(() => {
+    globalThis.fetch = originalFetch2
+  })
+
+  it('sends the key the store holds and not an ambient one', async () => {
+    const seen: string[] = []
+    globalThis.fetch = createFetchImplementation(async (_url, init) => {
+      seen.push(new Headers(init?.headers).get('x-management-key') ?? '')
+      return new Response(JSON.stringify(['sk-1']), {status: 200})
+    })
+    process.env.CLIPROXY_MANAGEMENT_KEY = 'decoy-ambient-key-must-not-be-used'
+    const {ctx} = createCapturedCtx()
+    await cliproxyKeysListAction(
+      {url: 'https://cliproxy.fro.bot'},
+      ctx,
+      emptyStore({'shared/cliproxy-management': {CLIPROXY_MANAGEMENT_KEY: 'store-mgmt-key'}}),
+    )
+    delete process.env.CLIPROXY_MANAGEMENT_KEY
+    expect(seen).toEqual(['store-mgmt-key'])
+  })
+
+  it('under GitHub Actions uses the injected environment and never the store', async () => {
+    const seen: string[] = []
+    globalThis.fetch = createFetchImplementation(async (_url, init) => {
+      seen.push(new Headers(init?.headers).get('x-management-key') ?? '')
+      return new Response(JSON.stringify([]), {status: 200})
+    })
+    const {ctx} = createCapturedCtx()
+    await cliproxyKeysListAction({url: 'https://cliproxy.example.com'}, ctx, {
+      env: {GITHUB_ACTIONS: 'true', CLIPROXY_MANAGEMENT_KEY: 'actions-injected-key'},
+    })
+    expect(seen).toEqual(['actions-injected-key'])
+  })
+
+  it('names the sealed store and the next step, and sends no management request', async () => {
+    let sent = 0
+    globalThis.fetch = createFetchImplementation(async () => {
+      sent += 1
+      return new Response('[]')
+    })
+    const kv = fakeKv({records: {}})
+    kv.state.seal = 'sealed'
+    const {ctx, captured} = createCapturedCtx()
+    await expect(
+      cliproxyKeysListAction({url: 'https://cliproxy.fro.bot'}, ctx, {
+        env: {VAULT_HOST: 'vault.example.test'},
+        fetch: kv.fetch,
+        session: fakeSessionStore().store,
+      }),
+    ).rejects.toMatchObject({name: 'MockProcessExit'})
+    expect(captured.stderr.join('')).toContain('infra vault unseal')
+    expect(sent).toBe(0)
+  })
+})
+
 describe('cliproxyKeysListAction (Tier-2 failure-path parity)', () => {
   const originalManagementKey = process.env.CLIPROXY_MANAGEMENT_KEY
 
@@ -216,15 +283,16 @@ describe('cliproxyKeysListAction (Tier-2 failure-path parity)', () => {
     }
   })
 
-  it('Tier-2: missing CLIPROXY_MANAGEMENT_KEY routes to ctx.console.error + exit(1)', async () => {
-    delete process.env.CLIPROXY_MANAGEMENT_KEY
+  it('Tier-2: a management key the store lacks (and an ambient decoy) routes to ctx.console.error + exit(1)', async () => {
+    process.env.CLIPROXY_MANAGEMENT_KEY = 'decoy-ambient-key-must-not-be-used'
 
     const {ctx, captured} = createCapturedCtx()
-    await expect(cliproxyKeysListAction({url: 'https://cliproxy.example.com'}, ctx)).rejects.toMatchObject({
+    await expect(cliproxyKeysListAction({url: 'https://cliproxy.fro.bot'}, ctx, emptyStore())).rejects.toMatchObject({
       name: 'MockProcessExit',
       code: 1,
     })
-    expect(captured.stderr.join('')).toContain('Management API key')
+    expect(captured.stderr.join('')).toContain('CLIPROXY_MANAGEMENT_KEY')
+    expect(captured.stderr.join('')).not.toContain('decoy-ambient-key')
     expect(captured.exit).toEqual({code: 1})
   })
 
@@ -255,17 +323,18 @@ describe('cliproxyKeysAddAction (Tier-2 failure-path parity)', () => {
     }
   })
 
-  it('Tier-2: missing CLIPROXY_MANAGEMENT_KEY routes to ctx.console.error + exit(1)', async () => {
-    delete process.env.CLIPROXY_MANAGEMENT_KEY
+  it('Tier-2: a management key the store lacks (and an ambient decoy) routes to ctx.console.error + exit(1)', async () => {
+    process.env.CLIPROXY_MANAGEMENT_KEY = 'decoy-ambient-key-must-not-be-used'
 
     const {ctx, captured} = createCapturedCtx()
     await expect(
-      cliproxyKeysAddAction('sk-live-new', {url: 'https://cliproxy.example.com'}, ctx),
+      cliproxyKeysAddAction('sk-live-new', {url: 'https://cliproxy.fro.bot'}, ctx, emptyStore()),
     ).rejects.toMatchObject({
       name: 'MockProcessExit',
       code: 1,
     })
-    expect(captured.stderr.join('')).toContain('Management API key')
+    expect(captured.stderr.join('')).toContain('CLIPROXY_MANAGEMENT_KEY')
+    expect(captured.stderr.join('')).not.toContain('decoy-ambient-key')
     expect(captured.exit).toEqual({code: 1})
   })
 
@@ -296,17 +365,18 @@ describe('cliproxyKeysRemoveAction (Tier-2 failure-path parity)', () => {
     }
   })
 
-  it('Tier-2: missing CLIPROXY_MANAGEMENT_KEY routes to ctx.console.error + exit(1)', async () => {
-    delete process.env.CLIPROXY_MANAGEMENT_KEY
+  it('Tier-2: a management key the store lacks (and an ambient decoy) routes to ctx.console.error + exit(1)', async () => {
+    process.env.CLIPROXY_MANAGEMENT_KEY = 'decoy-ambient-key-must-not-be-used'
 
     const {ctx, captured} = createCapturedCtx()
     await expect(
-      cliproxyKeysRemoveAction('sk-live-old', {url: 'https://cliproxy.example.com'}, ctx),
+      cliproxyKeysRemoveAction('sk-live-old', {url: 'https://cliproxy.fro.bot'}, ctx, emptyStore()),
     ).rejects.toMatchObject({
       name: 'MockProcessExit',
       code: 1,
     })
-    expect(captured.stderr.join('')).toContain('Management API key')
+    expect(captured.stderr.join('')).toContain('CLIPROXY_MANAGEMENT_KEY')
+    expect(captured.stderr.join('')).not.toContain('decoy-ambient-key')
     expect(captured.exit).toEqual({code: 1})
   })
 

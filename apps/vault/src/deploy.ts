@@ -262,9 +262,20 @@ export interface DeployOptions {
    * identity, as before.
    */
   sshCertDir?: string | undefined
+  /**
+   * The recovery deploy, run from the offline kit (`--offline-kit` on the command line). The store may be what is being
+   * rebuilt, so no certificate can be signed: the kit's `VAULT_SSH_KEY` (or the agent, when the kit has none) is the
+   * identity, over `-F /dev/null`, the pinned host keys, `IdentitiesOnly`, `IdentityAgent=none` when a key file is used,
+   * and no shared connection. It cannot be combined with a certificate directory. It also skips CA trust reconciliation,
+   * which would fetch the CA key from the store and may change the host's trust.
+   */
+  offlineKit?: boolean | undefined
 }
 
 export async function deploy(options: DeployOptions = {}): Promise<DeployResult> {
+  if (options.offlineKit === true && (options.sshCertDir ?? process.env[SSH_CERT_DIR_ENV]) !== undefined) {
+    throw new Error('An offline kit deploy cannot use a certificate directory: it takes the kit identity only.')
+  }
   const restoreCertPolicy = useCertPolicy(options.sshCertDir ?? process.env[SSH_CERT_DIR_ENV])
   try {
     return await runDeploy(options, certModeActive())
@@ -281,7 +292,12 @@ async function runDeploy(options: DeployOptions, certificate: boolean): Promise<
 
   const result = await withRemote(
     deps,
-    {privateKey: inputs.sshKey, remoteUser: REMOTE_USER, knownHostsFile: deps.knownHostsFile},
+    {
+      privateKey: inputs.sshKey,
+      remoteUser: REMOTE_USER,
+      knownHostsFile: deps.knownHostsFile,
+      ...(options.offlineKit === true ? {offlineKit: true} : {}),
+    },
     inputs.host,
     async exec => {
       log('Checking the volume')
@@ -348,7 +364,11 @@ echo VAULT_PRUNED`,
       // deploying (it still fails the run), and it uses this session and its control socket: no second connection. It
       // never touches `authorized_keys`, so the CI deploy key and the kit key keep working through every run.
       if (edgeStarted) await checkPublicRoute(inputs.host, deps)
-      if (options.caTrust) {
+      if (options.offlineKit === true) {
+        // The recovery deploy needs no store: reconciling trust reads the CA key from it (`/v1/ssh/public_key`), so it is
+        // skipped whatever `caTrust` says, and the host's trust is not touched. A run that can reach the store reconciles it.
+        log('Offline kit deploy: host trust was left alone (no store call; run an ordinary deploy to reconcile it).')
+      } else if (options.caTrust) {
         await ensureCaTrust({
           hostType: 'vault',
           mode: 'reconcile',
@@ -379,7 +399,10 @@ echo VAULT_PRUNED`,
 }
 
 if (import.meta.main) {
-  deploy({caTrust: {fetch: (url, init) => globalThis.fetch(url, init)}}).catch((error: unknown) => {
+  deploy({
+    caTrust: {fetch: (url, init) => globalThis.fetch(url, init)},
+    offlineKit: process.argv.slice(2).includes('--offline-kit'),
+  }).catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : error)
     process.exit(1)
   })

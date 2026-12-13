@@ -66,7 +66,7 @@ describe('getUmamiDeployEnv', () => {
       UMAMI_DOMAIN: 'metrics.fro.bot',
     })
 
-    const env = getUmamiDeployEnv()
+    const env = getUmamiDeployEnv(process.env)
 
     expect(env.PATH).toBe('/usr/bin:/bin')
     expect(env.HOME).toBe('/home/user')
@@ -77,13 +77,13 @@ describe('getUmamiDeployEnv', () => {
   it('throws when PATH is missing', () => {
     setManagedEnv({PATH: undefined, HOME: '/home/user', SSH_AUTH_SOCK: '/tmp/ssh-agent.sock'})
 
-    expect(() => getUmamiDeployEnv()).toThrow('PATH is required')
+    expect(() => getUmamiDeployEnv(process.env)).toThrow('PATH is required')
   })
 
   it('throws when HOME is missing', () => {
     setManagedEnv({PATH: '/usr/bin:/bin', HOME: undefined, SSH_AUTH_SOCK: '/tmp/ssh-agent.sock'})
 
-    expect(() => getUmamiDeployEnv()).toThrow('HOME is required')
+    expect(() => getUmamiDeployEnv(process.env)).toThrow('HOME is required')
   })
 
   it('throws when SSH_AUTH_SOCK is missing and no UMAMI_SSH_KEY either', () => {
@@ -94,7 +94,7 @@ describe('getUmamiDeployEnv', () => {
       UMAMI_SSH_KEY: undefined,
     })
 
-    expect(() => getUmamiDeployEnv()).toThrow('Local deploy needs an SSH context')
+    expect(() => getUmamiDeployEnv(process.env)).toThrow('Local deploy needs an SSH context')
   })
 
   it('succeeds with only SSH_AUTH_SOCK set (no UMAMI_SSH_KEY)', () => {
@@ -105,7 +105,7 @@ describe('getUmamiDeployEnv', () => {
       UMAMI_SSH_KEY: undefined,
     })
 
-    const env = getUmamiDeployEnv()
+    const env = getUmamiDeployEnv(process.env)
 
     expect(env.SSH_AUTH_SOCK).toBe('/tmp/ssh-agent.sock')
     expect('UMAMI_SSH_KEY' in env).toBe(false)
@@ -119,7 +119,7 @@ describe('getUmamiDeployEnv', () => {
       UMAMI_SSH_KEY: 'ssh-ed25519 AAAA...',
     })
 
-    const env = getUmamiDeployEnv()
+    const env = getUmamiDeployEnv(process.env)
 
     expect(env.UMAMI_SSH_KEY).toBe('ssh-ed25519 AAAA...')
     expect('SSH_AUTH_SOCK' in env).toBe(false)
@@ -135,7 +135,7 @@ describe('getUmamiDeployEnv', () => {
       UMAMI_ADMIN_PASSWORD: 'adminpass',
     })
 
-    const env = getUmamiDeployEnv()
+    const env = getUmamiDeployEnv(process.env)
 
     expect(env.UMAMI_APP_SECRET).toBe('secret123')
     expect(env.UMAMI_DB_PASSWORD).toBe('dbpass')

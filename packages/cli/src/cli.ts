@@ -10,6 +10,7 @@ import {registerDashboardCommands} from './commands/dashboard'
 import {registerGatewayCommands} from './commands/gateway'
 import {registerKeewebCommands} from './commands/keeweb'
 import {registerMcp} from './commands/mcp'
+import {registerRun} from './commands/run'
 import {registerStatus} from './commands/status'
 import {registerTracesCommands} from './commands/traces'
 import {registerUmamiCommands} from './commands/umami'
@@ -36,6 +37,7 @@ registerDashboardCommands(cli)
 registerVpnCommands(cli)
 registerTracesCommands(cli)
 registerVaultCommands(cli)
+registerRun(cli)
 registerStatus(cli)
 registerMcp(cli)
 

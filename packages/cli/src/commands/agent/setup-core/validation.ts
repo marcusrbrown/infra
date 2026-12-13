@@ -1,5 +1,6 @@
 import type {SetupOptions} from './index'
 
+import {fetchWithKey} from '@marcusrbrown/infra-shared/cliproxy/management'
 import {z} from 'zod'
 
 import {parseProviders, type ProviderId} from './providers'
@@ -119,7 +120,7 @@ export async function verifyModelsAvailable(
   }
 
   const endpoint = `${baseUrl}/v1/models`
-  const response = await fetch(endpoint, {
+  const response = await fetchWithKey(endpoint, {
     headers: {Authorization: `Bearer ${key}`},
     signal: AbortSignal.timeout(10_000),
   })
@@ -218,7 +219,7 @@ export async function assertProxyReachable(baseUrl: string): Promise<void> {
 
 export async function assertProxyKeyWorks(baseUrl: string, keyValue: string): Promise<void> {
   try {
-    const response = await fetch(`${baseUrl}/v1/models`, {
+    const response = await fetchWithKey(`${baseUrl}/v1/models`, {
       headers: {
         authorization: `Bearer ${keyValue}`,
       },

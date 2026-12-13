@@ -4,7 +4,17 @@ import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
-import {vpnClientAdd, vpnClientList, vpnClientRemove, type KeypairGenFn, type SpawnFn} from './client'
+import {resetSharedSessionStore} from '../../lib/auth/session-store'
+import {fakeSessionStore, fakeTouchIdHelper} from '../../lib/vault/__fixtures__/fakes'
+import {fakeKv} from '../../lib/vault/__fixtures__/kv'
+import {
+  resolveVpnClientInputs,
+  vpnClientAdd,
+  vpnClientList,
+  vpnClientRemove,
+  type KeypairGenFn,
+  type SpawnFn,
+} from './client'
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -945,5 +955,56 @@ describe('vpnClientAdd: client .conf file permissions', () => {
     const fileStat = await stat(result.confPath)
     const permBits = fileStat.mode & 0o777
     expect(permBits).toBe(0o600)
+  })
+})
+
+describe('resolveVpnClientInputs', () => {
+  const holding = (records: Record<string, Record<string, unknown>>) => ({
+    env: {
+      VAULT_HOST: 'vault.example.test',
+      VPN_HOST: 'decoy-ambient-host.example',
+      VPN_SERVER_PUBKEY: 'decoy-ambient-key',
+    },
+    fetch: fakeKv({records}).fetch,
+    session: fakeSessionStore().store,
+  })
+  const RECORDS = {'vpn/deploy': {VPN_SERVER_PUBKEY: 'store-pubkey'}, 'vpn/address': {VPN_HOST: '203.0.113.7'}}
+
+  afterEach(() => {
+    resetSharedSessionStore()
+  })
+
+  it('reads both from the store with one Touch ID and ignores the shell environment', async () => {
+    // The default wiring: the shared session store over a recording Touch ID helper. Two reads, one release.
+    const helper = fakeTouchIdHelper()
+    resetSharedSessionStore(helper.helper)
+    const kv = fakeKv({records: RECORDS})
+    const result = await resolveVpnClientInputs(
+      {},
+      {
+        env: {
+          VAULT_HOST: 'vault.example.test',
+          VPN_HOST: 'decoy-ambient-host.example',
+          VPN_SERVER_PUBKEY: 'decoy-ambient-key',
+        },
+        fetch: kv.fetch,
+      },
+    )
+    expect(result).toEqual({ok: true, serverPublicKey: 'store-pubkey', endpoint: '203.0.113.7'})
+    expect(kv.reads.toSorted()).toEqual(['vpn/address', 'vpn/deploy'])
+    expect(helper.releases).toHaveLength(1)
+  })
+
+  it('a flag wins and the store is not asked for that name', async () => {
+    const kv = fakeKv({records: RECORDS})
+    const deps = {env: {VAULT_HOST: 'vault.example.test'}, fetch: kv.fetch, session: fakeSessionStore().store}
+    const result = await resolveVpnClientInputs({serverPubkey: 'flag-key', endpoint: 'flag.example.test'}, deps)
+    expect(result).toEqual({ok: true, serverPublicKey: 'flag-key', endpoint: 'flag.example.test'})
+    expect(kv.reads).toEqual([])
+  })
+
+  it('names the missing input and how to store it, never a value', async () => {
+    const result = await resolveVpnClientInputs({}, holding({'vpn/deploy': {VPN_SERVER_PUBKEY: 'store-pubkey'}}))
+    expect(result).toMatchObject({ok: false, message: expect.stringContaining('infra vault inputs set VPN_HOST')})
   })
 })

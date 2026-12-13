@@ -1,9 +1,12 @@
 import type {ParsedSnapshot} from '@marcusrbrown/infra-shared/opencode-go/eligibility'
 
-import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test'
+import type {OperatorInputsDeps} from '../../lib/vault/operator-inputs'
 
+import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test'
 import {certFixture, recordingSpawn, statusScriptOutput} from '../../lib/__fixtures__/cert-access'
 import {createCapturedCtx, expectCapturedToInclude, MockProcessExit} from '../../lib/mcp-ctx-fixture'
+import {fakeSessionStore} from '../../lib/vault/__fixtures__/fakes'
+import {fakeKv} from '../../lib/vault/__fixtures__/kv'
 import {
   GO_SETTINGS_URL,
   GO_SNAPSHOT_URL,
@@ -39,6 +42,16 @@ const managedEnvKeys = ['CLIPROXY_URL', 'CLIPROXY_MANAGEMENT_KEY', 'CLIPROXY_API
 type ManagedEnvKey = (typeof managedEnvKeys)[number]
 
 let savedEnv: Partial<Record<ManagedEnvKey, string | undefined>>
+
+/** A store holding these cliproxy inputs. The shell's own environment never stands in for it. */
+function storeHolding(fields: Record<string, string>): OperatorInputsDeps {
+  const records: Record<string, Record<string, unknown>> = {}
+  if ('CLIPROXY_MANAGEMENT_KEY' in fields) {
+    records['shared/cliproxy-management'] = {CLIPROXY_MANAGEMENT_KEY: fields.CLIPROXY_MANAGEMENT_KEY}
+  }
+  if ('CLIPROXY_API_KEY' in fields) records['cliproxy/deploy'] = {CLIPROXY_API_KEY: fields.CLIPROXY_API_KEY}
+  return {env: {VAULT_HOST: 'vault.example.test'}, fetch: fakeKv({records}).fetch, session: fakeSessionStore().store}
+}
 
 function saveEnv(): void {
   savedEnv = Object.fromEntries(managedEnvKeys.map(key => [key, process.env[key]]))
@@ -1123,7 +1136,7 @@ describe('cliproxyStatusAction — ambient key does not follow agent-supplied UR
     expect(capturedRequestsByHost['evil.example.com'] ?? []).not.toContain('secret-ambient-key')
   })
 
-  it('still uses the ambient key when --url matches the default trusted URL', async () => {
+  it('still uses the stored key when --url matches the default trusted URL', async () => {
     const capturedManagementKeys: string[] = []
 
     globalThis.fetch = createFetchImplementation(async (url, init) => {
@@ -1150,9 +1163,15 @@ describe('cliproxyStatusAction — ambient key does not follow agent-supplied UR
       {url: 'https://cliproxy.fro.bot'},
       ctx,
       makeSpawnResult('eceasy/cli-proxy-api:v7.2.139\n'),
+      undefined,
+      undefined,
+      undefined,
+      storeHolding({CLIPROXY_MANAGEMENT_KEY: 'secret-store-key'}),
     )
 
-    expect(capturedManagementKeys).toContain('secret-ambient-key')
+    // The store's key is sent, and the shell's ambient one (set in beforeEach) never is.
+    expect(capturedManagementKeys).toContain('secret-store-key')
+    expect(capturedManagementKeys).not.toContain('secret-ambient-key')
   })
 
   it('uses an explicit --key even when --url is a non-trusted host', async () => {
@@ -1599,8 +1618,8 @@ describe('cliproxyStatusAction — provider auth probe wiring', () => {
     expect(capturedAuthHeaders.some(h => h.includes('ambient-api-key-secret'))).toBe(false)
   })
 
-  it('uses ambient CLIPROXY_API_KEY when URL is the trusted default', async () => {
-    process.env.CLIPROXY_API_KEY = 'ambient-api-key-trusted'
+  it('uses the stored CLIPROXY_API_KEY when URL is the trusted default', async () => {
+    process.env.CLIPROXY_API_KEY = 'ambient-api-key-decoy'
 
     const capturedAuthHeaders: string[] = []
 
@@ -1640,9 +1659,14 @@ describe('cliproxyStatusAction — provider auth probe wiring', () => {
       {url: 'https://cliproxy.fro.bot'},
       ctx,
       makeSpawnResult('eceasy/cli-proxy-api:v7.2.139\n'),
+      undefined,
+      undefined,
+      undefined,
+      storeHolding({CLIPROXY_API_KEY: 'store-api-key-trusted'}),
     )
 
-    expect(capturedAuthHeaders.some(h => h.includes('ambient-api-key-trusted'))).toBe(true)
+    expect(capturedAuthHeaders.some(h => h.includes('store-api-key-trusted'))).toBe(true)
+    expect(capturedAuthHeaders.some(h => h.includes('ambient-api-key-decoy'))).toBe(false)
   })
 
   it('provider auth error (401) causes exit(1) — dead upstream is a real error', async () => {

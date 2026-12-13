@@ -3,7 +3,12 @@ import {resolve} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test'
 
 import {RELEASE_INPUT_NAME, runStubDeploy, SENTINEL_NAME} from '../../lib/local-deploy-fixture'
-import {getGatewayDeployEnv, getGatewayLocalDeployCommand, validateGatewayRemotePreconditions} from './deploy'
+import {
+  getGatewayDeployEnv,
+  getGatewayLocalDeployCommand,
+  getGatewayLocalDeployPlan,
+  validateGatewayRemotePreconditions,
+} from './deploy'
 
 const cliDir = resolve(import.meta.dir, '../../..')
 
@@ -137,7 +142,7 @@ describe('gateway deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
 
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
 
       expect(env.GATEWAY_HOST).toBe('gateway.example.com')
       expect(env.HOME).toBe('/tmp/test-home')
@@ -153,7 +158,7 @@ describe('gateway deploy', () => {
         SSH_AUTH_SOCK: undefined,
       })
 
-      expect(() => getGatewayDeployEnv()).toThrow('SSH_AUTH_SOCK')
+      expect(() => getGatewayDeployEnv(process.env)).toThrow('SSH_AUTH_SOCK')
     })
 
     it('throws when PATH is missing', () => {
@@ -164,7 +169,7 @@ describe('gateway deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
 
-      expect(() => getGatewayDeployEnv()).toThrow('PATH')
+      expect(() => getGatewayDeployEnv(process.env)).toThrow('PATH')
     })
 
     it('passes required gateway env vars to the child process', () => {
@@ -185,7 +190,7 @@ describe('gateway deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
 
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
 
       expect(env.DISCORD_TOKEN).toBe('test-token')
       expect(env.AWS_ACCESS_KEY_ID).toBe('test-key-id')
@@ -215,7 +220,7 @@ describe('gateway deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
 
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
 
       expect(env.S3_ENDPOINT).toBe('https://r2.example.com')
       expect(env.OBJECT_STORE_HOSTS).toBe('r2.example.com minio.example.com')
@@ -230,7 +235,7 @@ describe('gateway deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
 
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
 
       expect(env.AWS_SESSION_TOKEN).toBe('sts-temporary-token-value')
     })
@@ -246,7 +251,7 @@ describe('gateway deploy', () => {
       process.env.GH_APP_PRIVATE_KEY = '-----BEGIN RSA PRIVATE KEY-----\nfakekey\n-----END RSA PRIVATE KEY-----\n'
 
       try {
-        const env = getGatewayDeployEnv()
+        const env = getGatewayDeployEnv(process.env)
         expect(env.GH_APP_ID).toBe('999888')
         expect(env.GH_APP_PRIVATE_KEY).toBe('-----BEGIN RSA PRIVATE KEY-----\nfakekey\n-----END RSA PRIVATE KEY-----\n')
       } finally {
@@ -265,7 +270,7 @@ describe('gateway deploy', () => {
       process.env.DISCORD_PRIVILEGED_INTENTS = 'GUILD_MEMBERS'
 
       try {
-        const env = getGatewayDeployEnv()
+        const env = getGatewayDeployEnv(process.env)
         expect(env.DISCORD_PRIVILEGED_INTENTS).toBe('GUILD_MEMBERS')
       } finally {
         delete process.env.DISCORD_PRIVILEGED_INTENTS
@@ -281,7 +286,7 @@ describe('gateway deploy', () => {
       })
       delete process.env.DISCORD_PRIVILEGED_INTENTS
 
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
       expect(env.DISCORD_PRIVILEGED_INTENTS).toBe('')
     })
 
@@ -295,7 +300,7 @@ describe('gateway deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
         WORKSPACE_OPENCODE_TOKEN: 'ws-tok-123',
       })
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
       expect(env.WORKSPACE_OPENCODE_TOKEN).toBe('ws-tok-123')
     })
 
@@ -307,7 +312,7 @@ describe('gateway deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
         WORKSPACE_OPENCODE_AUTH: '{"provider":{}}',
       })
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
       expect(env.WORKSPACE_OPENCODE_AUTH).toBe('{"provider":{}}')
     })
 
@@ -319,7 +324,7 @@ describe('gateway deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
         WORKSPACE_OPENCODE_URL: 'http://workspace:9200',
       })
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
       expect(env.WORKSPACE_OPENCODE_URL).toBe('http://workspace:9200')
     })
 
@@ -331,7 +336,7 @@ describe('gateway deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
         WORKSPACE_OPENCODE_URL: undefined,
       })
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
       expect(env.WORKSPACE_OPENCODE_URL).toBe('')
     })
 
@@ -343,7 +348,7 @@ describe('gateway deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
         WORKSPACE_OPENCODE_MODEL: 'anthropic/claude-sonnet-4-6',
       })
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
       expect(env.WORKSPACE_OPENCODE_MODEL).toBe('anthropic/claude-sonnet-4-6')
     })
 
@@ -355,7 +360,7 @@ describe('gateway deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
         WORKSPACE_OPENCODE_CONFIG: '{"provider":{}}',
       })
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
       expect(env.WORKSPACE_OPENCODE_CONFIG).toBe('{"provider":{}}')
     })
 
@@ -367,7 +372,7 @@ describe('gateway deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
         GATEWAY_TRIGGER_ROLE_ID: '987654321098765432',
       })
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
       expect(env.GATEWAY_TRIGGER_ROLE_ID).toBe('987654321098765432')
     })
 
@@ -379,7 +384,7 @@ describe('gateway deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
         GATEWAY_BINDER_ALLOWLIST: '123456789012345678,223456789012345678',
       })
-      expect(getGatewayDeployEnv().GATEWAY_BINDER_ALLOWLIST).toBe('123456789012345678,223456789012345678')
+      expect(getGatewayDeployEnv(process.env).GATEWAY_BINDER_ALLOWLIST).toBe('123456789012345678,223456789012345678')
 
       setManagedEnv({
         GATEWAY_HOST: 'gateway.example.com',
@@ -387,7 +392,7 @@ describe('gateway deploy', () => {
         PATH: '/usr/bin:/bin',
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
-      expect(getGatewayDeployEnv().GATEWAY_BINDER_ALLOWLIST).toBe('')
+      expect(getGatewayDeployEnv(process.env).GATEWAY_BINDER_ALLOWLIST).toBe('')
     })
 
     // ── announce opt-in vars parity ───────────────────────────────────────────
@@ -400,7 +405,7 @@ describe('gateway deploy', () => {
         PATH: '/usr/bin:/bin',
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
       expect(env.GATEWAY_WEBHOOK_SECRET).toBe('hmac-secret-value')
     })
 
@@ -412,7 +417,7 @@ describe('gateway deploy', () => {
         PATH: '/usr/bin:/bin',
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
       expect(env.GATEWAY_WEBHOOK_SECRET).toBe('')
     })
 
@@ -424,7 +429,7 @@ describe('gateway deploy', () => {
         PATH: '/usr/bin:/bin',
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
       expect(env.GATEWAY_PRESENCE_CHANNEL_ID).toBe('111222333444555666')
     })
 
@@ -440,7 +445,7 @@ describe('gateway deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
 
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
 
       expect(env.GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY).toBe('public-key-material')
       expect(env.GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY).toBe('private-key-material-without-logging')
@@ -456,7 +461,7 @@ describe('gateway deploy', () => {
         PATH: '/usr/bin:/bin',
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
-      const env = getGatewayDeployEnv()
+      const env = getGatewayDeployEnv(process.env)
       expect(env.GATEWAY_PRESENCE_CHANNEL_ID).toBe('')
     })
   })
@@ -533,6 +538,34 @@ describe('gateway deploy', () => {
       expect(exitCode).toBe(0)
       expect(stdout).toContain('--force-recreate')
     })
+  })
+})
+
+describe('getGatewayLocalDeployCommand: the store-backed marker and --disable-push', () => {
+  it('a plan for a store-backed local run carries --store-backed, and only that unless asked', () => {
+    const plan = getGatewayLocalDeployPlan({forceRecreate: false})
+    expect(plan.argv.slice(-1)).toEqual(['--store-backed'])
+  })
+
+  it('--disable-push and --force-recreate are passed to the script after it', () => {
+    const plan = getGatewayLocalDeployPlan({forceRecreate: true, disablePush: true})
+    expect(plan.argv.slice(-3)).toEqual(['--force-recreate', '--store-backed', '--disable-push'])
+  })
+
+  it('--disable-push is refused when the store holds any push input, before the child starts', () => {
+    const plan = getGatewayLocalDeployPlan({forceRecreate: false, disablePush: true})
+    const base = {PATH: '/usr/bin', HOME: '/home/op', SSH_AUTH_SOCK: '/tmp/a'}
+    expect(() => plan.buildEnv(base, {certificate: false})).not.toThrow()
+    expect(() =>
+      plan.buildEnv({...base, GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT: 'https://x.test'}, {certificate: false}),
+    ).toThrow('--disable-push')
+    // Empty values are what "unset" looks like.
+    expect(() => plan.buildEnv({...base, GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT: ''}, {certificate: false})).not.toThrow()
+    // A run that is not a rollback never looks.
+    const normal = getGatewayLocalDeployPlan({forceRecreate: false})
+    expect(() =>
+      normal.buildEnv({...base, GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT: 'https://x.test'}, {certificate: false}),
+    ).not.toThrow()
   })
 })
 

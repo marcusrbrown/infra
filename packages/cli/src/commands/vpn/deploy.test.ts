@@ -103,7 +103,7 @@ describe('vpn deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
 
-      const env = getVpnDeployEnv()
+      const env = getVpnDeployEnv(process.env)
 
       expect(env.VPN_HOST).toBe('1.2.3.4')
       expect(env.HOME).toBe('/tmp/test-home')
@@ -119,7 +119,7 @@ describe('vpn deploy', () => {
         SSH_AUTH_SOCK: undefined,
       })
 
-      expect(() => getVpnDeployEnv()).toThrow('SSH_AUTH_SOCK')
+      expect(() => getVpnDeployEnv(process.env)).toThrow('SSH_AUTH_SOCK')
     })
 
     it('throws when PATH is missing', () => {
@@ -130,7 +130,7 @@ describe('vpn deploy', () => {
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
 
-      expect(() => getVpnDeployEnv()).toThrow('PATH')
+      expect(() => getVpnDeployEnv(process.env)).toThrow('PATH')
     })
   })
 

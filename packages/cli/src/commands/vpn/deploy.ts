@@ -3,12 +3,7 @@ import type {goke} from 'goke'
 import {z} from 'zod'
 
 import {getAppLocalDeployCommand, type LocalDeployCommand} from '../../lib/local-deploy'
-import {localDeployUsesCertificate, openLocalDeployIdentity} from '../../lib/local-deploy-identity'
-
-declare const process: {
-  env: Record<string, string | undefined>
-  exitCode?: number
-}
+import {runLocalDeploy, type LocalDeployPlan} from '../../lib/local-deploy-run'
 
 const REPO = 'marcusrbrown/infra'
 const WORKFLOW_NAME = 'Deploy VPN'
@@ -18,10 +13,13 @@ type CliInstance = ReturnType<typeof goke>
 
 // ─── Env helpers ─────────────────────────────────────────────────────────────
 
-export function getVpnDeployEnv(options: {certificate?: boolean} = {}): Record<string, string> {
-  const path = process.env.PATH
-  const home = process.env.HOME
-  const sshAuthSock = process.env.SSH_AUTH_SOCK
+export function getVpnDeployEnv(
+  source: Record<string, string | undefined>,
+  options: {certificate?: boolean} = {},
+): Record<string, string> {
+  const path = source.PATH
+  const home = source.HOME
+  const sshAuthSock = source.SSH_AUTH_SOCK
 
   if (!path) {
     throw new Error('PATH is required for local deploy')
@@ -40,13 +38,19 @@ export function getVpnDeployEnv(options: {certificate?: boolean} = {}): Record<s
     PATH: path,
     HOME: home,
     ...(sshAuthSock ? {SSH_AUTH_SOCK: sshAuthSock} : {}),
-    VPN_HOST: process.env.VPN_HOST ?? '',
+    VPN_HOST: source.VPN_HOST ?? '',
   }
 }
 
 /** `bun --env-file=/dev/null run src/deploy.ts` in `apps/vpn`; a `.env` there never reaches the script (see lib/local-deploy). */
 export function getVpnLocalDeployCommand(options: {forceServerKey: boolean}, appDir = 'apps/vpn'): LocalDeployCommand {
   return getAppLocalDeployCommand(appDir, options.forceServerKey ? ['--force-server-key'] : [])
+}
+
+/** The local deploy as `runLocalDeploy` runs it: the inputs `deploy:vpn` declares, from the store. */
+export function getVpnLocalDeployPlan(options: {forceServerKey: boolean}, appDir = 'apps/vpn'): LocalDeployPlan {
+  const {argv, cwd} = getVpnLocalDeployCommand(options, appDir)
+  return {app: 'vpn', inputs: 'deploy:vpn', command: 'vpn deploy', argv, cwd, buildEnv: getVpnDeployEnv}
 }
 
 export function validateVpnRemotePreconditions(): void {
@@ -102,28 +106,11 @@ export function registerVpnDeploy(cli: CliInstance): void {
           console.log('Dry run: local vpn deploy')
           console.log(`- command: ${command.join(' ')}`)
           console.log(`- cwd: ${cwd}`)
+          console.log('- inputs: read from the store at run time (deploy:vpn); a dry run opens no session')
           return
         }
 
-        const certificate = localDeployUsesCertificate('vpn')
-        const env = getVpnDeployEnv({certificate})
-
-        const identity = await openLocalDeployIdentity({app: 'vpn', command: 'vpn deploy'})
-        try {
-          const child = Bun.spawn(command, {
-            cwd,
-            env: identity.apply(env),
-            stdout: 'inherit',
-            stderr: 'inherit',
-          })
-
-          const exitCode = await child.exited
-          if (exitCode !== 0) {
-            throw new Error(`Local deploy failed with exit code ${exitCode}`)
-          }
-        } finally {
-          identity.cleanup()
-        }
+        await runLocalDeploy(getVpnLocalDeployPlan({forceServerKey: options.forceServerKey}))
 
         return
       }

@@ -336,9 +336,13 @@ record.
 
 `DASHBOARD_OPERATOR_PUSH_ENABLED` is an independent, server-side dashboard flag, currently set to
 `true` in the `dashboard` Environment. Only the exact string `true` is rendered as
-`DASHBOARD_OPERATOR_PUSH_ENABLED=true`; absent, false, whitespace-variant, or malformed input is
-omitted and disables push — silently, with no deploy error, unlike the gateway quartet which hard-fails
-on a partial set.
+`DASHBOARD_OPERATOR_PUSH_ENABLED=true`. The deploy now refuses a value that is set but is not exactly
+`true` or `false` (`TRUE`, `yes`, `1`, a padded value): it stops before any remote action and names the
+input, never the value. Unset or empty still disables push, which is what a workflow with the repository
+variable unset passes. A local deploy (`deploy:dashboard`, `dashboard deploy --local`) takes it from the
+store, where it is a required input: `infra vault inputs set DASHBOARD_OPERATOR_PUSH_ENABLED` stores
+`true` or `false` (anything else is refused before it is written), and `infra vault inputs status` lists it
+as missing until it is set.
 
 The dashboard deploy accepts no VAPID material and no endpoint pointer. At runtime, the existing
 consent flow and a trusted user gesture own subscription; the flag alone never auto-prompts or

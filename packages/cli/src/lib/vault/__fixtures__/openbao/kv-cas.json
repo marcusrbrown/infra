@@ -1,0 +1,237 @@
+{
+  "openbao": "2.7.3",
+  "exchanges": [
+    {
+      "method": "GET",
+      "path": "kv/data/umami/provision",
+      "status": 404,
+      "body": {
+        "errors": []
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "kv/data/umami/provision",
+      "request": {
+        "options": {
+          "cas": 0
+        },
+        "data": {
+          "A": "1"
+        }
+      },
+      "status": 200,
+      "body": {
+        "request_id": "<id>",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "created_time": "<time>",
+          "custom_metadata": null,
+          "deletion_time": "",
+          "destroyed": false,
+          "version": 1
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "kv/data/umami/provision",
+      "request": {
+        "options": {
+          "cas": 0
+        },
+        "data": {
+          "A": "2"
+        }
+      },
+      "status": 400,
+      "body": {
+        "errors": ["check-and-set parameter did not match the current version"]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "kv/data/umami/provision",
+      "status": 200,
+      "body": {
+        "request_id": "<id>",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "data": {
+            "A": "1"
+          },
+          "metadata": {
+            "created_time": "<time>",
+            "custom_metadata": null,
+            "deletion_time": "",
+            "destroyed": false,
+            "version": 1
+          }
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "kv/data/umami/provision",
+      "request": {
+        "options": {
+          "cas": 1
+        },
+        "data": {
+          "A": "1",
+          "B": "2"
+        }
+      },
+      "status": 200,
+      "body": {
+        "request_id": "<id>",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "created_time": "<time>",
+          "custom_metadata": null,
+          "deletion_time": "",
+          "destroyed": false,
+          "version": 2
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "kv/data/umami/provision",
+      "request": {
+        "options": {
+          "cas": 1
+        },
+        "data": {
+          "A": "x"
+        }
+      },
+      "status": 400,
+      "body": {
+        "errors": ["check-and-set parameter did not match the current version"]
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "kv/data/umami/provision",
+      "request": {
+        "options": {
+          "cas": 99
+        },
+        "data": {
+          "A": "x"
+        }
+      },
+      "status": 400,
+      "body": {
+        "errors": ["check-and-set parameter did not match the current version"]
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "kv/data/umami/deploy",
+      "request": {
+        "options": {
+          "cas": 3
+        },
+        "data": {
+          "A": "x"
+        }
+      },
+      "status": 400,
+      "body": {
+        "errors": ["check-and-set parameter did not match the current version"]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "kv/data/umami/deploy",
+      "status": 404,
+      "body": {
+        "errors": []
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "kv/data/umami/provision",
+      "request": {
+        "options": {
+          "cas": "x"
+        },
+        "data": {
+          "A": "x"
+        }
+      },
+      "status": 400,
+      "body": {
+        "errors": ["error parsing check-and-set parameter"]
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "kv/data/umami/undeclared",
+      "request": {
+        "options": {
+          "cas": 0
+        },
+        "data": {
+          "A": "x"
+        }
+      },
+      "status": 403,
+      "body": {
+        "errors": ["1 error occurred:\n\t* permission denied\n\n"]
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "kv/data/umami/provision",
+      "status": 403,
+      "body": {
+        "errors": ["1 error occurred:\n\t* permission denied\n\n"]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "kv/data/umami/provision",
+      "status": 200,
+      "body": {
+        "request_id": "<id>",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "data": {
+            "A": "1",
+            "B": "2"
+          },
+          "metadata": {
+            "created_time": "<time>",
+            "custom_metadata": null,
+            "deletion_time": "",
+            "destroyed": false,
+            "version": 2
+          }
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    }
+  ]
+}

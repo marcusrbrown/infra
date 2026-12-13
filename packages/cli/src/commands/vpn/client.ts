@@ -1,10 +1,12 @@
 import type {goke} from 'goke'
+import type {OperatorInputsDeps} from '../../lib/vault/operator-inputs'
 
 import {mkdir, writeFile} from 'node:fs/promises'
 import {join, resolve} from 'node:path'
 
 import {z} from 'zod'
 import {findRepoRoot} from '../../lib/repo-root'
+import {dailyInput} from '../../lib/vault/daily-input'
 import {addPeer, readPeersOrEmpty, removePeer, renderClientConfig, writePeers, type Peer} from './peers'
 
 declare const process: {
@@ -365,6 +367,44 @@ function resolveDefaultClientsDir(): string {
   return join(findRepoRoot(), 'apps', 'vpn', 'clients')
 }
 
+// ─── Inputs ───────────────────────────────────────────────────────────────────
+
+export type VpnClientInputs = {ok: true; serverPublicKey: string; endpoint: string} | {ok: false; message: string}
+
+/**
+ * The server's public key and the endpoint a new client config needs. A flag wins; otherwise, locally, each comes from the
+ * store (`VPN_SERVER_PUBKEY` from `vpn/deploy`, `VPN_HOST` from `vpn/address`) with one Touch ID, never from the shell's
+ * environment or a `.env`. Under GitHub Actions the injected environment is the source, as before.
+ */
+export async function resolveVpnClientInputs(
+  flags: {serverPubkey?: string | undefined; endpoint?: string | undefined},
+  deps: OperatorInputsDeps = {},
+): Promise<VpnClientInputs> {
+  try {
+    const serverPublicKey =
+      flags.serverPubkey ??
+      (await dailyInput({name: 'VPN_SERVER_PUBKEY', inputs: 'daily:vpn', command: 'vpn client add'}, deps))
+    if (!serverPublicKey) {
+      return {
+        ok: false,
+        message:
+          'Server public key is required. Pass --server-pubkey, or store it with `infra vault inputs set VPN_SERVER_PUBKEY`.',
+      }
+    }
+    const endpoint =
+      flags.endpoint ?? (await dailyInput({name: 'VPN_HOST', inputs: 'daily:vpn', command: 'vpn client add'}, deps))
+    if (!endpoint) {
+      return {
+        ok: false,
+        message: 'VPN endpoint is required. Pass --endpoint, or store it with `infra vault inputs set VPN_HOST`.',
+      }
+    }
+    return {ok: true, serverPublicKey, endpoint}
+  } catch (error) {
+    return {ok: false, message: error instanceof Error ? error.message : String(error)}
+  }
+}
+
 // ─── Command registration ─────────────────────────────────────────────────────
 
 export function registerVpnClient(cli: ReturnType<typeof goke>): void {
@@ -378,30 +418,26 @@ export function registerVpnClient(cli: ReturnType<typeof goke>): void {
       z.string().describe('Comma-separated CIDRs for split-tunnel routing. Defaults to 0.0.0.0/0 (full tunnel).'),
     )
     .option('--dns [dns]', z.string().describe('DNS server for the client config.'))
-    .option('--server-pubkey [key]', z.string().describe('Server public key. Falls back to VPN_SERVER_PUBKEY env var.'))
+    .option(
+      '--server-pubkey [key]',
+      z.string().describe('Server public key. Falls back to VPN_SERVER_PUBKEY from the store.'),
+    )
     .option(
       '--endpoint [host]',
-      z.string().describe('VPN server endpoint (IP or hostname). Falls back to VPN_HOST env var.'),
+      z.string().describe('VPN server endpoint (IP or hostname). Falls back to VPN_HOST from the store.'),
     )
     .example('# Add a new client named "laptop"')
     .example('infra vpn client add laptop')
     .example('# Add a split-tunnel client')
     .example('infra vpn client add laptop --split-tunnel 10.0.0.0/8,192.168.0.0/16')
     .action(async (name, options) => {
-      const serverPublicKey = options.serverPubkey ?? process.env.VPN_SERVER_PUBKEY
-      const endpoint = options.endpoint ?? process.env.VPN_HOST
-
-      if (!serverPublicKey) {
-        console.error('Server public key is required. Pass --server-pubkey or set VPN_SERVER_PUBKEY.')
+      const inputs = await resolveVpnClientInputs({serverPubkey: options.serverPubkey, endpoint: options.endpoint})
+      if (!inputs.ok) {
+        console.error(inputs.message)
         process.exitCode = 1
         return
       }
-
-      if (!endpoint) {
-        console.error('VPN endpoint is required. Pass --endpoint or set VPN_HOST.')
-        process.exitCode = 1
-        return
-      }
+      const {serverPublicKey, endpoint} = inputs
 
       try {
         const result = await vpnClientAdd(name as string, {

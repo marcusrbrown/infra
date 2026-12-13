@@ -1,6 +1,6 @@
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
-import {certFixture, recordingSpawn, statusScriptOutput} from '../../lib/__fixtures__/cert-access'
+import {certFixture, recordingSpawn, statusScriptOutput, STORE_VPN_ADDRESS} from '../../lib/__fixtures__/cert-access'
 import {createCapturedCtx, expectCapturedToInclude, MockProcessExit} from '../../lib/mcp-ctx-fixture'
 import {vpnStatusAction} from './status'
 
@@ -143,22 +143,132 @@ describe('vpnStatusAction — ctx capture', () => {
 })
 
 describe('vpnStatusAction over a certificate (flag on)', () => {
-  it('prints the summary from the one connection', async () => {
+  const DECOY = '203.0.113.99'
+  const wg = statusScriptOutput('vpn', {wg: 'interface: wg0\n  public key: serverpubkey==\npeer-count: 3\n'})
+  let saved: string | undefined
+
+  beforeEach(() => {
+    saved = process.env.VPN_HOST
+    process.env.VPN_HOST = DECOY
+  })
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env.VPN_HOST
+    else process.env.VPN_HOST = saved
+  })
+
+  it('reads the address from vpn/address with the status token, ignores VPN_HOST, and never prints the address', async () => {
     const fixture = certFixture('vpn')
-    const saved = process.env.VPN_HOST
-    process.env.VPN_HOST = '1.2.3.4'
     try {
-      const run = recordingSpawn(
-        statusScriptOutput('vpn', {wg: 'interface: wg0\n  public key: serverpubkey==\npeer-count: 3\n'}),
-      )
+      const run = recordingSpawn(wg)
       const {ctx, captured} = createCapturedCtx()
       await vpnStatusAction({}, ctx, run.spawn, fixture.access)
       expect(run.calls).toHaveLength(1)
+      expect(run.calls[0]?.argv).toContain(`infra-status@${STORE_VPN_ADDRESS}`)
+      expect(fixture.store.calls.filter(call => call.path === 'kv/data/vpn/address')).toHaveLength(1)
+      expect(fixture.store.calls.some(call => call.path === 'kv/data/config/hosts')).toBe(false)
+      expect(fixture.session.calls).toEqual([])
       expect(expectCapturedToInclude(captured, 'Peers: 3')).toBe(true)
       expect(expectCapturedToInclude(captured, 'Status: OK')).toBe(true)
+      expect([...captured.stdout, ...captured.stderr].join('\n')).not.toContain(STORE_VPN_ADDRESS)
     } finally {
-      if (saved === undefined) delete process.env.VPN_HOST
-      else process.env.VPN_HOST = saved
+      fixture.dispose()
+    }
+  })
+
+  it('stops with a store message when the record is absent, and does not fall back to VPN_HOST', async () => {
+    const fixture = certFixture('vpn', {vpnAddress: null})
+    try {
+      const run = recordingSpawn(wg)
+      const {ctx, captured} = createCapturedCtx()
+      await expect(vpnStatusAction({}, ctx, run.spawn, fixture.access)).rejects.toBeInstanceOf(MockProcessExit)
+      expect(run.calls).toHaveLength(0)
+      const message = captured.stderr.join('')
+      expect(message).toContain('vpn/address')
+      expect(message).not.toContain(DECOY)
+      expect(captured.exit?.code).toBe(1)
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('stops with the denial when the store refuses the record', async () => {
+    const fixture = certFixture('vpn')
+    fixture.store.set('GET kv/data/vpn/address', {status: 403})
+    try {
+      const run = recordingSpawn(wg)
+      const {ctx, captured} = createCapturedCtx()
+      await expect(vpnStatusAction({}, ctx, run.spawn, fixture.access)).rejects.toBeInstanceOf(MockProcessExit)
+      expect(run.calls).toHaveLength(0)
+      expect(captured.stderr.join('')).toContain('denied')
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('stops with the token guidance when there is no status token, with no store request', async () => {
+    const fixture = certFixture('vpn', {noToken: true})
+    try {
+      const run = recordingSpawn(wg)
+      const {ctx, captured} = createCapturedCtx()
+      await expect(vpnStatusAction({}, ctx, run.spawn, fixture.access)).rejects.toBeInstanceOf(MockProcessExit)
+      expect(run.calls).toHaveLength(0)
+      expect(fixture.store.calls).toEqual([])
+      expect(captured.stderr.join('')).not.toContain(DECOY)
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('uses the injected VPN_HOST under GitHub Actions, with no store read', async () => {
+    const fixture = certFixture('vpn', {env: {GITHUB_ACTIONS: 'true'}})
+    try {
+      const run = recordingSpawn(wg)
+      const {ctx} = createCapturedCtx()
+      // The static path ssh is not under test here: the spawn answers the plain `wg show`.
+      await vpnStatusAction({}, ctx, run.spawn, fixture.access).catch(() => undefined)
+      expect(fixture.store.calls.some(call => call.path === 'kv/data/vpn/address')).toBe(false)
+      expect(run.calls[0]?.argv).toContain(`ubuntu@${DECOY}`)
+    } finally {
+      fixture.dispose()
+    }
+  })
+
+  it('--key names an env variable to use instead of the store', async () => {
+    const fixture = certFixture('vpn')
+    process.env.VPN_TEST_HOST = '203.0.113.50'
+    try {
+      const run = recordingSpawn(wg)
+      const {ctx} = createCapturedCtx()
+      await vpnStatusAction({key: 'VPN_TEST_HOST'}, ctx, run.spawn, fixture.access)
+      expect(run.calls[0]?.argv).toContain('infra-status@203.0.113.50')
+      expect(fixture.store.calls.some(call => call.path === 'kv/data/vpn/address')).toBe(false)
+    } finally {
+      delete process.env.VPN_TEST_HOST
+      fixture.dispose()
+    }
+  })
+
+  it.each([
+    ['unset', undefined],
+    ['empty', ''],
+  ])('--key naming an %s variable stops naming the variable: no store read, no ssh', async (_label, value) => {
+    const fixture = certFixture('vpn')
+    if (value === undefined) delete process.env.VPN_TEST_HOST
+    else process.env.VPN_TEST_HOST = value
+    try {
+      const run = recordingSpawn(wg)
+      const {ctx, captured} = createCapturedCtx()
+      await expect(vpnStatusAction({key: 'VPN_TEST_HOST'}, ctx, run.spawn, fixture.access)).rejects.toBeInstanceOf(
+        MockProcessExit,
+      )
+      expect(run.calls).toHaveLength(0)
+      expect(fixture.store.calls).toEqual([])
+      expect(captured.stderr.join('')).toContain('VPN_TEST_HOST')
+      expect(captured.stderr.join('')).not.toContain(DECOY)
+      expect(captured.exit?.code).toBe(1)
+    } finally {
+      delete process.env.VPN_TEST_HOST
       fixture.dispose()
     }
   })

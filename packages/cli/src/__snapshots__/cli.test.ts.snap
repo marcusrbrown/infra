@@ -203,7 +203,7 @@ Commands:
     --key [key]                                  Environment variable name holding the SSH host. Falls back to DASHBOARD_DOMAIN when omitted.
 
   vpn status                                     Show operational health of the VPN box via SSH and wg show.
-    --key [key]                                  Environment variable name holding the SSH host. Falls back to VPN_HOST when omitted.
+    --key [key]                                  Environment variable name holding the SSH host, used instead of the store. When omitted the address comes from the store (vpn/address); under GitHub Actions VPN_HOST.
 
   vpn deploy                                     Deploy the VPN. Default mode triggers the GitHub Deploy VPN workflow, while --local runs apps/vpn deploy directly with Bun.
     --local                                      Run local deployment with Bun using apps/vpn instead of triggering GitHub Actions. (default: false)
@@ -213,7 +213,7 @@ Commands:
   vpn logs                                       Stream WireGuard VPN logs via SSH and journalctl.
     --tail [n]                                   Number of log lines to tail. (default: 100)
     --allow-ci                                   Allow log streaming in CI environments. Logs may contain sensitive VPN data. (default: false)
-    --key [key]                                  Environment variable name holding the SSH host. Falls back to VPN_HOST when omitted.
+    --key [key]                                  Environment variable name holding the SSH host, used instead of the store. When omitted the address comes from the store (vpn/address); under GitHub Actions VPN_HOST.
 
   vpn client add <name>                          Add a new VPN client peer. Generates a keypair, assigns a tunnel IP, writes the client .conf to apps/vpn/clients/, and syncs the roster to the VPN_PEERS GitHub secret (best-effort).
     --split-tunnel [cidrs]                       Comma-separated CIDRs for split-tunnel routing. Defaults to 0.0.0.0/0 (full tunnel).

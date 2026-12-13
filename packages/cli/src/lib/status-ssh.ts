@@ -9,7 +9,7 @@ import {CERT_HOSTS, certHostEnabled, statusHostTypeFor} from './cert-hosts'
 import {buildKnownHostsArgs} from './known-hosts'
 import {openSshAccess} from './ssh-identity'
 import {openSession} from './vault/client'
-import {readHosts} from './vault/secrets'
+import {readHosts, readSecret, VPN_ADDRESS_FIELD, VPN_ADDRESS_PATH, type SecretRead} from './vault/secrets'
 
 /**
  * The status tier's SSH read. Every status command asks this for its host's output, and it answers one of three ways:
@@ -239,12 +239,30 @@ export function needsHostLookup(request: HostRequest, access?: SshAccessDeps): b
 }
 
 /**
+ * The env value a VPN status command may use. The VPN address lives in the store's `vpn/address` and nowhere else, so on
+ * a workstation whose vpn flag is on the shell's `VPN_HOST` is not an address source: it is read only under GitHub
+ * Actions (the injected env, no store) or while the flag is off (the static path). A command's explicit `--key` is the
+ * caller's own choice and does not go through here.
+ */
+export function vpnEnvValue(env: Record<string, string | undefined>, access?: SshAccessDeps): string | undefined {
+  const injected = (access?.env ?? env).GITHUB_ACTIONS === 'true'
+  return injected || !certHostEnabled('vpn', access?.flags ?? CERT_HOSTS) ? env.VPN_HOST : undefined
+}
+
+/** The VPN address is not in `config/hosts`: it has its own record, which the status token can read. */
+const isVpn = (request: HostRequest): boolean => request.app === 'vpn'
+
+/**
  * The hosts a status run talks to. An env value always wins. The rest, for hosts whose certificate flag is on, come from
- * the store's `config/hosts` (public names, which the status token can read): ONE session and ONE read serve every host
- * that needs it, and the whole lookup is bounded by `deadlineMs`. A host whose flag is off is env only, as it always was.
+ * the store: public names from `config/hosts` and the VPN address from `vpn/address` (both of which the status token can
+ * read). ONE session serves every host that needs it, one read per record, run together, and the whole lookup is bounded
+ * by `deadlineMs`. Each record's answer is kept as it arrives: at the deadline only the record still unanswered times out
+ * (`hosts-timeout` for the hosts, `vpn-address-timeout` for the VPN address), and a session that never opened times out
+ * every host. A host whose flag is off is env only, as it always was.
  *
- * It never throws and never waits longer than the bound. A lookup that fails gives each host that needed it the same
- * `message` and `reason`; a host with no failure and no value (the key is not in `config/hosts`) has neither.
+ * It never throws and never waits longer than the bound. A session or deadline failure gives each host that needed it the
+ * same `message` and `reason`; a refused or failed record read affects only the hosts that record serves; a host with no
+ * failure and no value (the key is not in the record, or the VPN record does not exist) has neither.
  */
 export async function resolveStatusHosts(
   requests: readonly HostRequest[],
@@ -265,41 +283,104 @@ export async function resolveStatusHosts(
     return resolved
   }
   const unknownHost = (request: HostRequest, why: string): string =>
-    `${why}, so the ${request.envKey} address is unknown. Check \`infra vault status\`, or set ${request.envKey}.`
+    isVpn(request)
+      ? `${why}, so the ${request.envKey} address is unknown. Check \`infra vault status\`, or store it with \`infra vault inputs set ${request.envKey}\`.`
+      : `${why}, so the ${request.envKey} address is unknown. Check \`infra vault status\`, or set ${request.envKey}.`
 
   const env = access?.env ?? process.env
   let timer: ReturnType<typeof setTimeout> | undefined
   const expired = new Promise<'expired'>(resolve => {
     timer = setTimeout(() => resolve('expired'), deadlineMs)
   })
-  const lookup = (async (): Promise<
-    {ok: true; values: Record<string, string>} | {ok: false; failure: string; message: (request: HostRequest) => string}
-  > => {
+  const wantsHosts = pending.some(request => !isVpn(request))
+  const wantsAddress = pending.some(isVpn)
+  // Each record's answer is kept as it settles, so a record that stalls to the deadline costs only the hosts it serves:
+  // the other record's answer, already in, is still used.
+  const state: {
+    session?: {ok: true; store: boolean} | {ok: false; failure: string; message: string}
+    hosts?: SecretRead
+    address?: SecretRead
+  } = {}
+  const lookup = (async (): Promise<void> => {
     const opened = await openSession(
       {tier: 'status', command: 'status'},
       {...access?.client, env: access?.client?.env ?? env},
     )
-    if (!opened.ok) return {ok: false, failure: opened.reason, message: () => opened.message}
-    if (opened.session.kind !== 'store') return {ok: true, values: {}}
-    const hosts = await readHosts(opened.session.api)
-    if (!hosts.ok) {
-      return {
-        ok: false,
-        failure: `hosts-${hosts.reason}`,
-        message: request => unknownHost(request, `Could not read config/hosts from the store (${hosts.reason})`),
-      }
+    if (!opened.ok) {
+      state.session = {ok: false, failure: opened.reason, message: opened.message}
+      return
     }
-    return {ok: true, values: hosts.values}
+    state.session = {ok: true, store: opened.session.kind === 'store'}
+    if (opened.session.kind !== 'store') return
+    const {api} = opened.session
+    // One read per record, only for the records a pending host needs, started together.
+    await Promise.all([
+      wantsHosts
+        ? readHosts(api).then(result => {
+            state.hosts = result
+          })
+        : undefined,
+      wantsAddress
+        ? readSecret(api, VPN_ADDRESS_PATH).then(result => {
+            state.address = result
+          })
+        : undefined,
+    ])
   })()
   // A lookup abandoned at the deadline must not surface its late failure as unhandled.
   lookup.catch(() => undefined)
+
+  const resolveVpn = (request: HostRequest): HostResolution => {
+    const {address} = state
+    if (address === undefined) {
+      return {
+        host: undefined,
+        reason: 'vpn-address-timeout',
+        message: unknownHost(request, 'The store did not answer vpn/address in time'),
+      }
+    }
+    if (!address.ok && address.reason === 'not-found') return {host: undefined}
+    if (!address.ok) {
+      return {
+        host: undefined,
+        reason: `vpn-address-${address.reason}`,
+        message: unknownHost(request, `Could not read vpn/address from the store (${address.reason})`),
+      }
+    }
+    return {host: address.values[VPN_ADDRESS_FIELD]}
+  }
+  const resolveHost = (request: HostRequest): HostResolution => {
+    const {hosts} = state
+    if (hosts === undefined) {
+      return {
+        host: undefined,
+        reason: 'hosts-timeout',
+        message: unknownHost(request, 'The store did not answer config/hosts in time'),
+      }
+    }
+    if (hosts.ok) return {host: hosts.values[request.envKey]}
+    return {
+      host: undefined,
+      reason: `hosts-${hosts.reason}`,
+      message: unknownHost(request, `Could not read config/hosts from the store (${hosts.reason})`),
+    }
+  }
+
   try {
-    const outcome = await Promise.race([lookup, expired])
-    if (outcome === 'expired') {
+    await Promise.race([lookup, expired])
+    const {session} = state
+    // No session by the deadline: every host waited on it.
+    if (session === undefined) {
       return failAll('hosts-timeout', request => unknownHost(request, 'The store did not answer config/hosts in time'))
     }
-    if (!outcome.ok) return failAll(outcome.failure, outcome.message)
-    for (const request of pending) resolved[request.app] = {host: outcome.values[request.envKey]}
+    if (!session.ok) return failAll(session.failure, () => session.message)
+    for (const request of pending) {
+      if (session.store) {
+        resolved[request.app] = isVpn(request) ? resolveVpn(request) : resolveHost(request)
+      } else {
+        resolved[request.app] = {host: undefined}
+      }
+    }
     return resolved
   } catch {
     return failAll('hosts-unexpected', request => unknownHost(request, 'The store lookup failed'))

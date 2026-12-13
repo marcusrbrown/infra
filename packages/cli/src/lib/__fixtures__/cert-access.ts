@@ -46,7 +46,12 @@ export interface CertFixtureOptions {
   flagOff?: boolean
   /** The `config/hosts` the fake store serves. Default: one host per app, under `*.hosts.example.test`. */
   hosts?: Record<string, string>
+  /** The `vpn/address` record the fake store serves: its `VPN_HOST`, or `null` for a record that does not exist. */
+  vpnAddress?: string | null
 }
+
+/** TEST-NET-3 (RFC 5737): never a real address. */
+export const STORE_VPN_ADDRESS = '203.0.113.7'
 
 export const STORE_HOSTS = {
   GATEWAY_HOST: 'gateway.hosts.example.test',
@@ -78,6 +83,10 @@ export function certFixture(apps: CertApp | CertApp[], options: CertFixtureOptio
   }
   const store = fakeStore({
     'GET kv/data/config/hosts': {status: 200, body: {data: {data: options.hosts ?? STORE_HOSTS}}},
+    'GET kv/data/vpn/address':
+      options.vpnAddress === null
+        ? {status: 404}
+        : {status: 200, body: {data: {data: {VPN_HOST: options.vpnAddress ?? STORE_VPN_ADDRESS}}}},
     'POST ssh/sign/status': {
       status: 200,
       body: {data: {signed_key: 'ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29t'}},

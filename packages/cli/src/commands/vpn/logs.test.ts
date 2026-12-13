@@ -6,13 +6,14 @@ import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
 import {certHostsOn, NO_CERT_HOSTS} from '../../lib/cert-hosts-fixture'
 import {fakeSessionStore, fakeStore, refusal} from '../../lib/vault/__fixtures__/fakes'
-import {streamVpnLogs} from './logs'
+import {fakeKv} from '../../lib/vault/__fixtures__/kv'
+import {resolveVpnLogsHost, streamVpnLogs, vpnLogsAction} from './logs'
 
 // ─── SpawnFn type ─────────────────────────────────────────────────────────────
 
 type SpawnFn = (
   cmd: string[],
-  opts: {env: Record<string, string>; stdout: 'inherit'; stderr: 'inherit'},
+  opts: {env: Record<string, string>; stdout: 'inherit'; stderr: 'pipe'},
 ) => {
   exited: Promise<number>
 }
@@ -501,5 +502,205 @@ describe('streamVpnLogs — certificate access', () => {
       expect(t.session.calls).toEqual([])
       expect(t.store.calls).toEqual([])
     })
+  })
+})
+
+// ─── resolveVpnLogsHost ───────────────────────────────────────────────────────
+
+describe('resolveVpnLogsHost', () => {
+  // TEST-NET-3 (RFC 5737): never a real address.
+  const STORE_ADDRESS = '203.0.113.7'
+  const DECOY = '203.0.113.99'
+  const stored = (env: Record<string, string | undefined> = {}) => {
+    const kv = fakeKv({records: {'vpn/address': {VPN_HOST: STORE_ADDRESS}}})
+    const session = fakeSessionStore()
+    return {
+      kv,
+      session,
+      deps: {env: {VAULT_HOST: 'vault.example.test', VPN_HOST: DECOY, ...env}, fetch: kv.fetch, session: session.store},
+    }
+  }
+
+  it('reads the address from vpn/address in the operator session and ignores VPN_HOST in the environment', async () => {
+    const t = stored()
+    expect(await resolveVpnLogsHost(undefined, {...t.deps, flags: certHostsOn('vpn')})).toBe(STORE_ADDRESS)
+    expect(t.kv.reads).toEqual(['vpn/address'])
+  })
+
+  it('stops with an error naming the input when the store has no record, never the environment value', async () => {
+    const kv = fakeKv({records: {}})
+    const deps = {
+      env: {VAULT_HOST: 'vault.example.test', VPN_HOST: DECOY},
+      fetch: kv.fetch,
+      session: fakeSessionStore().store,
+      flags: certHostsOn('vpn'),
+    }
+    await expect(resolveVpnLogsHost(undefined, deps)).rejects.toThrow('VPN_HOST')
+  })
+
+  it('uses the injected VPN_HOST under GitHub Actions and never touches the store', async () => {
+    const t = stored({GITHUB_ACTIONS: 'true'})
+    expect(await resolveVpnLogsHost(undefined, {...t.deps, flags: certHostsOn('vpn')})).toBe(DECOY)
+    expect(t.kv.reads).toEqual([])
+  })
+
+  it('keeps the environment value while the vpn flag is off', async () => {
+    const t = stored()
+    expect(await resolveVpnLogsHost(undefined, {...t.deps, flags: NO_CERT_HOSTS})).toBe(DECOY)
+    expect(t.kv.reads).toEqual([])
+  })
+
+  it('--key names an env variable to use instead of the store', async () => {
+    const t = stored({VPN_TEST_HOST: '203.0.113.50'})
+    expect(await resolveVpnLogsHost('VPN_TEST_HOST', {...t.deps, flags: certHostsOn('vpn')})).toBe('203.0.113.50')
+    expect(t.kv.reads).toEqual([])
+  })
+})
+
+// ─── stderr never carries the address ─────────────────────────────────────────
+
+describe('streamVpnLogs — ssh stderr is redacted', () => {
+  const ADDRESS = '203.0.113.7'
+  const stream = (text: string): ReadableStream<Uint8Array> =>
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(text))
+        controller.close()
+      },
+    })
+
+  it('captures stderr, keeps stdout inherited, and writes the diagnostic with the address replaced', async () => {
+    delete process.env.CI
+    const seen: {stdout?: unknown; stderr?: unknown} = {}
+    const spawn = ((_cmd: string[], opts: {stdout: unknown; stderr: unknown}) => {
+      seen.stdout = opts.stdout
+      seen.stderr = opts.stderr
+      return {
+        exited: Promise.resolve(255),
+        stderr: stream(
+          `ssh: connect to host ${ADDRESS} port 22: Connection refused\nWarning: Permanently added '${ADDRESS}' (ED25519)\n`,
+        ),
+      }
+    }) as unknown as SpawnFn
+    const errors: string[] = []
+
+    const result = await streamVpnLogs({host: ADDRESS, tail: 100, allowCi: false}, spawn, undefined, msg =>
+      errors.push(msg),
+    )
+
+    expect(result).toEqual({refused: false, exitCode: 255})
+    expect(seen.stdout).toBe('inherit')
+    expect(seen.stderr).toBe('pipe')
+    const written = errors.join('\n')
+    expect(written).not.toContain(ADDRESS)
+    expect(written).toContain('Connection refused')
+    expect(written).toContain('<host>')
+  })
+
+  it('redacts an address that a chunk boundary splits', async () => {
+    delete process.env.CI
+    const spawn = ((_cmd: string[], _opts: unknown) => ({
+      exited: Promise.resolve(255),
+      stderr: new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('ssh: connect to host 203.0.1'))
+          controller.enqueue(new TextEncoder().encode('13.7 port 22: Connection refused\n'))
+          controller.close()
+        },
+      }),
+    })) as unknown as SpawnFn
+    const errors: string[] = []
+
+    await streamVpnLogs({host: ADDRESS, tail: 100, allowCi: false}, spawn, undefined, msg => errors.push(msg))
+
+    expect(errors.join('\n')).not.toContain(ADDRESS)
+    expect(errors.join('\n')).not.toContain('203.0.1')
+  })
+})
+
+// ─── vpnLogsAction: the CI guard runs before the host is resolved ─────────────
+
+describe('vpnLogsAction', () => {
+  let originalCI: string | undefined
+  beforeEach(() => {
+    originalCI = process.env.CI
+  })
+  afterEach(() => {
+    if (originalCI === undefined) delete process.env.CI
+    else process.env.CI = originalCI
+  })
+
+  it('a refused CI run never touches the store or Touch ID', async () => {
+    process.env.CI = 'true'
+    const kv = fakeKv({records: {'vpn/address': {VPN_HOST: '203.0.113.7'}}})
+    const session = fakeSessionStore()
+    const messages: string[] = []
+
+    const code = await vpnLogsAction(
+      {allowCi: false},
+      {
+        resolve: {
+          env: {VAULT_HOST: 'vault.example.test'},
+          fetch: kv.fetch,
+          session: session.store,
+          flags: certHostsOn('vpn'),
+        },
+        spawn: makeNeverSpawn(),
+        printOut: msg => messages.push(msg),
+      },
+    )
+
+    expect(code).toBe(1)
+    expect(messages.join('\n')).toContain('--allow-ci')
+    expect(kv.reads).toEqual([])
+    expect(session.calls).toEqual([])
+  })
+
+  it('with --allow-ci it resolves the host from the store and streams', async () => {
+    process.env.CI = 'true'
+    const kv = fakeKv({records: {'vpn/address': {VPN_HOST: '203.0.113.7'}}})
+    let capturedCmd: string[] = []
+    const spawn: SpawnFn = cmd => {
+      capturedCmd = cmd
+      return {exited: Promise.resolve(0)}
+    }
+
+    const code = await vpnLogsAction(
+      {allowCi: true},
+      {
+        resolve: {
+          env: {VAULT_HOST: 'vault.example.test'},
+          fetch: kv.fetch,
+          session: fakeSessionStore().store,
+          flags: certHostsOn('vpn'),
+        },
+        spawn,
+        access: {flags: NO_CERT_HOSTS, env: {PATH: '/usr/bin:/bin', HOME: '/home/op'}},
+        printErr: () => {},
+      },
+    )
+
+    expect(code).toBe(0)
+    expect(kv.reads).toEqual(['vpn/address'])
+    expect(capturedCmd.at(-2)).toBe('ubuntu@203.0.113.7')
+  })
+
+  it('an unset --key variable stops naming the variable, with no store read', async () => {
+    delete process.env.CI
+    const kv = fakeKv({records: {'vpn/address': {VPN_HOST: '203.0.113.7'}}})
+    const errors: string[] = []
+
+    const code = await vpnLogsAction(
+      {key: 'VPN_TEST_HOST_UNSET'},
+      {
+        resolve: {env: {VAULT_HOST: 'vault.example.test'}, fetch: kv.fetch, flags: certHostsOn('vpn')},
+        spawn: makeNeverSpawn(),
+        printErr: msg => errors.push(msg),
+      },
+    )
+
+    expect(code).toBe(1)
+    expect(errors.join('\n')).toContain('VPN_TEST_HOST_UNSET')
+    expect(kv.reads).toEqual([])
   })
 })

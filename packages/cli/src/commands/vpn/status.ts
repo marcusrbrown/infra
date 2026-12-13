@@ -3,6 +3,7 @@ import type {ActionCtx} from '../../lib/action-ctx'
 import type {SshAccessDeps} from '../../lib/ssh-identity'
 import {z} from 'zod'
 
+import {needsHostLookup, resolveStatusHost, vpnEnvValue} from '../../lib/status-ssh'
 import {validateVpnHost} from './host'
 import {getVpnWgStatus, type SpawnFn} from './shared'
 
@@ -21,13 +22,32 @@ export async function vpnStatusAction(
   spawn?: SpawnFn,
   access?: SshAccessDeps,
 ): Promise<void> {
-  const hostEnvKey = options.key ?? 'VPN_HOST'
-  const host = process.env[hostEnvKey]
-
-  if (!host) {
-    ctx.console.error(`VPN host not set. Export ${hostEnvKey} or pass --key <env-name> pointing to a set variable.`)
-    ctx.process.exit(1)
-    return
+  // Locally the address is the store's `vpn/address`, read with the status token (no prompt). The shell's VPN_HOST is
+  // used only under GitHub Actions, or while the host's certificate flag is off. `--key` names an env variable to use
+  // instead, and only that variable: an unset or empty one stops here, with no store read and no SSH.
+  let host: string | undefined
+  if (options.key === undefined) {
+    const envValue = vpnEnvValue(process.env, access)
+    const resolved = await resolveStatusHost('vpn', 'VPN_HOST', envValue, access)
+    host = resolved.host
+    if (!host) {
+      const fromStore = needsHostLookup({app: 'vpn', envKey: 'VPN_HOST', envValue}, access)
+      ctx.console.error(
+        resolved.message ??
+          (fromStore
+            ? 'VPN address not found in the store (vpn/address). Store it with `infra vault inputs set VPN_HOST`, or pass --key <env-name> pointing to a set variable.'
+            : 'VPN host not set. Export VPN_HOST or pass --key <env-name> pointing to a set variable.'),
+      )
+      ctx.process.exit(1)
+      return
+    }
+  } else {
+    host = process.env[options.key]
+    if (!host) {
+      ctx.console.error(`VPN host not set. Export ${options.key} or pass --key <env-name> pointing to a set variable.`)
+      ctx.process.exit(1)
+      return
+    }
   }
 
   try {
@@ -73,7 +93,11 @@ export function registerVpnStatus(cli: ReturnType<typeof goke>): void {
     .command('vpn status', 'Show operational health of the VPN box via SSH and wg show.')
     .option(
       '--key [key]',
-      z.string().describe('Environment variable name holding the SSH host. Falls back to VPN_HOST when omitted.'),
+      z
+        .string()
+        .describe(
+          'Environment variable name holding the SSH host, used instead of the store. When omitted the address comes from the store (vpn/address); under GitHub Actions VPN_HOST.',
+        ),
     )
     .action((options, ctx) => vpnStatusAction(options, ctx))
 }

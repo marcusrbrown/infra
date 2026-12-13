@@ -119,6 +119,10 @@ async function put(api: RecordApi, path: string, fields: Record<string, unknown>
     return {kind: 'ok', version: typeof version === 'number' ? version : undefined}
   }
   if (reply.status === 403) return {kind: 'denied'}
+  // A 5xx (a proxy's 502, a store that fell over after it applied the write) does not say the write failed: it may have
+  // committed. It is treated as a lost answer, so the caller reads back and either confirms it or says the outcome is
+  // unknown. A 4xx other than 403 and the check-and-set mismatch is a confirmed rejection.
+  if (reply.status >= 500) return {kind: 'lost'}
   // OpenBao 2.7.3 answers a check-and-set mismatch (a `cas: 0` on an existing record, a stale or future version, any
   // non-zero `cas` on a missing record) with HTTP 400 and exactly this error. A malformed `cas` is a different 400
   // (`error parsing check-and-set parameter`), so only the full sentence says the record moved.
@@ -178,11 +182,55 @@ export type EnsureResult =
 const ENSURE_ATTEMPTS = 3
 
 /**
+ * What a record held says about each desired field. Per field (not in a group): absent → `missing`; the desired value →
+ * `present` (`created` when this call is the one that added it); a different value → `conflict`.
+ *
+ * A group is judged as one, against this very read: every member absent → all `missing` together; every member holding
+ * the desired value → all `present`/`created`; anything else (a partial set, or any member that differs) → every member
+ * `conflict`, and none is written. Members of a group that are not in `desired` are ignored.
+ */
+export function evaluateFields(
+  held: Readonly<Record<string, unknown>>,
+  desired: Readonly<Record<string, string>>,
+  groups: readonly (readonly string[])[] = [],
+  attempted: ReadonlySet<string> = new Set(),
+): {outcomes: Record<string, FieldOutcome>; missing: Record<string, string>} {
+  const outcomes: Record<string, FieldOutcome> = {}
+  const missing: Record<string, string> = {}
+  const grouped = new Set<string>()
+
+  for (const group of groups) {
+    const members = group.filter(name => name in desired)
+    for (const name of members) grouped.add(name)
+    const states = members.map(name => (name in held ? (held[name] === desired[name] ? 'same' : 'differs') : 'absent'))
+    if (states.every(state => state === 'absent')) {
+      for (const name of members) missing[name] = desired[name] ?? ''
+    } else if (states.every(state => state === 'same')) {
+      for (const name of members) outcomes[name] = attempted.has(name) ? 'created' : 'present'
+    } else {
+      for (const name of members) outcomes[name] = 'conflict'
+    }
+  }
+
+  for (const [name, value] of Object.entries(desired)) {
+    if (grouped.has(name)) continue
+    if (!(name in held)) missing[name] = value
+    else if (held[name] === value) outcomes[name] = attempted.has(name) ? 'created' : 'present'
+    else outcomes[name] = 'conflict'
+  }
+  return {outcomes, missing}
+}
+
+/**
  * Makes each of `desired` present in the record without ever replacing a value. Per field:
  * - `created`: the field was absent and is now there (the record is created with `cas: 0`, or the field is added with
  *   the version just read, keeping every other field);
  * - `present`: the field holds this value already;
  * - `conflict`: the field holds a different value, and is left alone (`infra vault inputs set` rotates it).
+ *
+ * `groups` name fields that are written whole or not at all (see `evaluateFields`). They are judged again against every
+ * read, after a moved record and after a lost answer too, so a member that changes between two reads can never be
+ * written alongside the others.
  *
  * A write the store refuses because the record moved is read again and worked out again, up to three times. A write
  * whose answer was lost is read back before anything is sent: a field that now holds the value this call tried to add
@@ -192,6 +240,7 @@ export async function ensureFields(
   api: RecordApi,
   path: string,
   desired: Record<string, string>,
+  groups: readonly (readonly string[])[] = [],
 ): Promise<EnsureResult> {
   if (!validPath(path)) return {ok: false, reason: 'invalid-path'}
   if (refuses(path, desired)) return {ok: false, reason: 'refused'}
@@ -202,18 +251,13 @@ export async function ensureFields(
   for (let attempt = 0; attempt < ENSURE_ATTEMPTS; attempt += 1) {
     const current = await readSecretRecord(api, path)
     if (!current.ok && current.reason !== 'not-found') {
-      // After a lost answer, a read-back that fails too leaves the record's state unknown, which is its own outcome.
-      return {ok: false, reason: answerLost && current.reason === 'unreachable' ? 'unknown-outcome' : current.reason}
+      // After a lost answer the earlier write may have committed, so a read-back that fails for any reason (refused, an
+      // error, unreachable) leaves the record's state unknown, which is its own outcome.
+      return {ok: false, reason: answerLost ? 'unknown-outcome' : current.reason}
     }
     const held = current.ok ? current.fields : {}
 
-    const outcomes: Record<string, FieldOutcome> = {}
-    const missing: Record<string, string> = {}
-    for (const [name, value] of Object.entries(desired)) {
-      if (!(name in held)) missing[name] = value
-      else if (held[name] === value) outcomes[name] = attempted.has(name) ? 'created' : 'present'
-      else outcomes[name] = 'conflict'
-    }
+    const {outcomes, missing} = evaluateFields(held, desired, groups, attempted)
     if (Object.keys(missing).length === 0) return {ok: true, outcomes}
 
     for (const name of Object.keys(missing)) attempted.add(name)
@@ -222,7 +266,10 @@ export async function ensureFields(
       for (const name of Object.keys(missing)) outcomes[name] = 'created'
       return {ok: true, outcomes}
     }
-    if (written.kind === 'denied' || written.kind === 'other') return {ok: false, reason: WRITE_FAILURE[written.kind]}
+    if (written.kind === 'denied' || written.kind === 'other') {
+      // Refused or odd, but an earlier write whose answer was lost may have landed: that is not "nothing was written".
+      return {ok: false, reason: answerLost ? 'unknown-outcome' : WRITE_FAILURE[written.kind]}
+    }
     // `cas` (the record moved) and `lost` (the answer never came) both go round again, from a read.
     if (written.kind === 'lost') answerLost = true
   }

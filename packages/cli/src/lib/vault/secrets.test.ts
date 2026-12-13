@@ -120,9 +120,12 @@ describe('createSecret: create-only (cas 0)', () => {
       reason: 'denied',
     })
     expect(await createSecret(apiFor(unreachableFetch), 'a/b', {X: '1'})).toEqual({ok: false, reason: 'unreachable'})
+    // A 5xx may have committed, so it is as undecided as a lost connection (and not "unexpected", which says it was refused).
     const broken = fakeKv()
     broken.state.failWith = 500
-    expect(await createSecret(apiFor(broken.fetch), 'a/b', {X: '1'})).toEqual({ok: false, reason: 'unexpected'})
+    expect(await createSecret(apiFor(broken.fetch), 'a/b', {X: '1'})).toEqual({ok: false, reason: 'unreachable'})
+    const rejected = fakeStore({'PUT kv/data/a/b': {status: 422, body: {errors: ['unprocessable']}}})
+    expect(await createSecret(apiFor(rejected.fetch), 'a/b', {X: '1'})).toEqual({ok: false, reason: 'unexpected'})
   })
 
   it('treats a 400 that is not a check-and-set mismatch as unexpected, not as an existing record', async () => {
@@ -271,6 +274,158 @@ describe('ensureFields', () => {
     expect(result).toEqual({ok: false, reason: 'unknown-outcome'})
   })
 
+  describe('groups: written whole or not at all, judged against every read', () => {
+    const GROUP = [['G1', 'G2']]
+    const record = 'umami/deploy'
+
+    it('all absent: the group is written together with the other fields in one write', async () => {
+      const kv = fakeKv()
+      const result = await ensureFields(apiFor(kv.fetch), record, {G1: 'a', G2: 'b', X: 'x'}, GROUP)
+      expect(result).toEqual({ok: true, outcomes: {G1: 'created', G2: 'created', X: 'created'}})
+      expect(kv.writes).toHaveLength(1)
+    })
+
+    it('all present with the desired values: present, nothing written', async () => {
+      const kv = fakeKv({records: {[record]: {G1: 'a', G2: 'b'}}})
+      const result = await ensureFields(apiFor(kv.fetch), record, {G1: 'a', G2: 'b'}, GROUP)
+      expect(result).toEqual({ok: true, outcomes: {G1: 'present', G2: 'present'}})
+      expect(kv.writes).toEqual([])
+    })
+
+    it('a partial set is a conflict for every member, nothing in the group is written, and other fields still are', async () => {
+      const kv = fakeKv({records: {[record]: {G1: 'a'}}})
+      const result = await ensureFields(apiFor(kv.fetch), record, {G1: 'a', G2: 'b', X: 'x'}, GROUP)
+      expect(result).toEqual({ok: true, outcomes: {G1: 'conflict', G2: 'conflict', X: 'created'}})
+      expect(kv.get(record)?.data).toEqual({G1: 'a', X: 'x'})
+    })
+
+    it('one member that differs is a conflict for every member', async () => {
+      const kv = fakeKv({records: {[record]: {G1: 'a', G2: 'other'}}})
+      const result = await ensureFields(apiFor(kv.fetch), record, {G1: 'a', G2: 'b'}, GROUP)
+      expect(result).toEqual({ok: true, outcomes: {G1: 'conflict', G2: 'conflict'}})
+      expect(kv.writes).toEqual([])
+    })
+
+    it('a member that changes between a CAS-mismatch retry’s reads: no member is written, other fields are', async () => {
+      const kv = fakeKv({records: {[record]: {OTHER: 'o'}}})
+      kv.state.beforeWrite = path => {
+        kv.state.beforeWrite = undefined
+        kv.put(path, {G1: 'theirs'})
+      }
+      const result = await ensureFields(apiFor(kv.fetch), record, {G1: 'a', G2: 'b', X: 'x'}, GROUP)
+      expect(result).toEqual({ok: true, outcomes: {G1: 'conflict', G2: 'conflict', X: 'created'}})
+      expect(kv.get(record)?.data).toEqual({OTHER: 'o', G1: 'theirs', X: 'x'})
+    })
+
+    it('after a lost answer that landed, the group is confirmed as created, not written twice', async () => {
+      const kv = fakeKv()
+      kv.state.loseResponses = 1
+      const result = await ensureFields(apiFor(kv.fetch), record, {G1: 'a', G2: 'b'}, GROUP)
+      expect(result).toEqual({ok: true, outcomes: {G1: 'created', G2: 'created'}})
+      expect(kv.writes).toHaveLength(1)
+    })
+
+    it('after a lost answer and a half-changed group on read-back, nothing more is written', async () => {
+      const kv = fakeKv()
+      kv.state.loseRequests = 1
+      let reads = 0
+      const wrapped: typeof kv.fetch = async (url, init) => {
+        if ((init?.method ?? 'GET') === 'GET' && new URL(String(url)).pathname.includes('/kv/data/')) {
+          reads += 1
+          if (reads === 2) kv.put(record, {G2: 'theirs'})
+        }
+        return kv.fetch(url, init)
+      }
+      const result = await ensureFields(apiFor(wrapped), record, {G1: 'a', G2: 'b'}, GROUP)
+      expect(result).toEqual({ok: true, outcomes: {G1: 'conflict', G2: 'conflict'}})
+      expect(kv.get(record)?.data).toEqual({G2: 'theirs'})
+    })
+
+    it('without groups, every field keeps the per-field rule', async () => {
+      const kv = fakeKv({records: {[record]: {G1: 'a'}}})
+      const result = await ensureFields(apiFor(kv.fetch), record, {G1: 'a', G2: 'b'})
+      expect(result).toEqual({ok: true, outcomes: {G1: 'present', G2: 'created'}})
+    })
+  })
+
+  describe('after a lost answer, any later failure is an unknown outcome (the lost write may have committed)', () => {
+    type Fetch = typeof fakeKv extends (...args: never[]) => infer K ? (K extends {fetch: infer F} ? F : never) : never
+    /** Call 1 reads, call 2 is a write whose answer is lost; `after` answers every call from the third on. */
+    function lostThen(
+      after: (
+        n: number,
+        method: string,
+        kv: ReturnType<typeof fakeKv>,
+        args: Parameters<Fetch>,
+      ) => Promise<Response> | undefined,
+    ) {
+      const kv = fakeKv()
+      kv.state.loseResponses = 1
+      let calls = 0
+      const wrapped: Fetch = async (url, init) => {
+        calls += 1
+        if (calls > 2) {
+          const answer = after(calls, init?.method ?? 'GET', kv, [url, init])
+          if (answer !== undefined) return answer
+        }
+        return kv.fetch(url, init)
+      }
+      return {kv, fetch: wrapped}
+    }
+    const status = (code: number) => Promise.resolve(new Response(JSON.stringify({errors: ['no']}), {status: code}))
+
+    it('a read-back refused (403) is unknown-outcome, not denied', async () => {
+      const h = lostThen(() => status(403))
+      expect(await ensureFields(apiFor(h.fetch), 'umami/deploy', {A: '1'})).toEqual({
+        ok: false,
+        reason: 'unknown-outcome',
+      })
+    })
+
+    it('a read-back that errors (500) is unknown-outcome, not unexpected', async () => {
+      const h = lostThen(() => status(500))
+      expect(await ensureFields(apiFor(h.fetch), 'umami/deploy', {A: '1'})).toEqual({
+        ok: false,
+        reason: 'unknown-outcome',
+      })
+    })
+
+    it('a later write that is refused is unknown-outcome, not denied', async () => {
+      // The first write never arrived, so the read-back shows the field absent and it is sent again; that one is refused.
+      const kv = fakeKv()
+      kv.state.loseRequests = 1
+      const wrapped: Fetch = async (url, init) => {
+        if (init?.method === 'PUT' && kv.state.loseRequests === 0) return status(403)
+        return kv.fetch(url, init)
+      }
+      expect(await ensureFields(apiFor(wrapped), 'umami/deploy', {A: '1'})).toEqual({
+        ok: false,
+        reason: 'unknown-outcome',
+      })
+    })
+
+    it('a later write the store answers oddly (500) is unknown-outcome, not unexpected', async () => {
+      const kv = fakeKv()
+      kv.state.loseRequests = 1
+      const wrapped: Fetch = async (url, init) => {
+        if (init?.method === 'PUT' && kv.state.loseRequests === 0) return status(500)
+        return kv.fetch(url, init)
+      }
+      expect(await ensureFields(apiFor(wrapped), 'umami/deploy', {A: '1'})).toEqual({
+        ok: false,
+        reason: 'unknown-outcome',
+      })
+    })
+
+    it('keeps the plain reasons when no answer was lost', async () => {
+      const kv = fakeKv()
+      const refusing: Fetch = async (url, init) => (init?.method === 'PUT' ? status(403) : kv.fetch(url, init))
+      expect(await ensureFields(apiFor(refusing), 'umami/deploy', {A: '1'})).toEqual({ok: false, reason: 'denied'})
+      const erroring: Fetch = async (url, init) => (init?.method === 'PUT' ? status(422) : kv.fetch(url, init))
+      expect(await ensureFields(apiFor(erroring), 'umami/deploy', {A: '1'})).toEqual({ok: false, reason: 'unexpected'})
+    })
+  })
+
   it('stops on a refusal or an unreachable store before writing', async () => {
     const denied = fakeKv({denied: ['umami/deploy']})
     expect(await ensureFields(apiFor(denied.fetch), 'umami/deploy', {A: '1'})).toEqual({ok: false, reason: 'denied'})
@@ -278,6 +433,101 @@ describe('ensureFields', () => {
     expect(await ensureFields(apiFor(unreachableFetch), 'umami/deploy', {A: '1'})).toEqual({
       ok: false,
       reason: 'unreachable',
+    })
+  })
+})
+
+describe('an ambiguous write: any 5xx may have committed', () => {
+  type KvFetch = ReturnType<typeof fakeKv>['fetch']
+  const reply = (code: number, errors: string[] = ['bad gateway']) =>
+    new Response(JSON.stringify({errors}), {status: code})
+
+  /** Applies the write, then answers `code` (a proxy that commits and then fails). */
+  function commitThen(kv: ReturnType<typeof fakeKv>, code: number): KvFetch {
+    return async (url, init) => {
+      const answer = await kv.fetch(url, init)
+      return init?.method === 'PUT' ? reply(code) : answer
+    }
+  }
+  /** Answers `code` without applying the write. */
+  function failWith(kv: ReturnType<typeof fakeKv>, code: number, errors?: string[]): KvFetch {
+    return async (url, init) => (init?.method === 'PUT' ? reply(code, errors) : kv.fetch(url, init))
+  }
+
+  for (const code of [500, 502, 503, 504]) {
+    it(`ensureFields: a write that commits and then answers ${code} is confirmed by the read-back, not written twice`, async () => {
+      const kv = fakeKv()
+      const result = await ensureFields(apiFor(commitThen(kv, code)), 'umami/deploy', {A: '1'})
+      expect(result).toEqual({ok: true, outcomes: {A: 'created'}})
+      expect(kv.writes).toHaveLength(1)
+    })
+  }
+
+  it('ensureFields: a 502 that did not commit is tried again, and a store that keeps failing is unknown-outcome', async () => {
+    const kv = fakeKv()
+    expect(await ensureFields(apiFor(failWith(kv, 502)), 'umami/deploy', {A: '1'})).toEqual({
+      ok: false,
+      reason: 'unknown-outcome',
+    })
+    expect(kv.get('umami/deploy')).toBeUndefined()
+  })
+
+  it('ensureFields: 403 stays denied, and a 4xx that is not a check-and-set mismatch stays a confirmed rejection', async () => {
+    const kv = fakeKv()
+    expect(await ensureFields(apiFor(failWith(kv, 403)), 'umami/deploy', {A: '1'})).toEqual({
+      ok: false,
+      reason: 'denied',
+    })
+    expect(
+      await ensureFields(apiFor(failWith(kv, 400, ['error parsing check-and-set parameter'])), 'umami/deploy', {
+        A: '1',
+      }),
+    ).toEqual({
+      ok: false,
+      reason: 'unexpected',
+    })
+    expect(await ensureFields(apiFor(failWith(kv, 404, [])), 'umami/deploy', {A: '1'})).toEqual({
+      ok: false,
+      reason: 'unexpected',
+    })
+    expect(kv.writes).toEqual([])
+  })
+
+  it('setSecretField: a write that commits and then answers 502 is confirmed by the read-back, never "not written"', async () => {
+    const kv = fakeKv({records: {'cliproxy/deploy': {A: '1'}}})
+    const result = await setSecretField(apiFor(commitThen(kv, 502)), 'cliproxy/deploy', 'A', '2')
+    expect(result).toEqual({ok: true, created: false, confirmedByReadBack: true})
+    expect(kv.writes).toHaveLength(1)
+  })
+
+  it('setSecretField: a 502 that did not commit is sent once more with the original version, then unknown-outcome', async () => {
+    const kv = fakeKv({records: {'cliproxy/deploy': {A: '1'}}})
+    const result = await setSecretField(apiFor(failWith(kv, 502)), 'cliproxy/deploy', 'A', '2')
+    expect(result).toEqual({ok: false, reason: 'unknown-outcome'})
+    expect(kv.get('cliproxy/deploy')?.data).toEqual({A: '1'})
+  })
+
+  it('setSecretField: a non-CAS 4xx stays a confirmed rejection', async () => {
+    const kv = fakeKv({records: {'cliproxy/deploy': {A: '1'}}})
+    expect(await setSecretField(apiFor(failWith(kv, 400, ['no'])), 'cliproxy/deploy', 'A', '2')).toEqual({
+      ok: false,
+      reason: 'unexpected',
+    })
+  })
+
+  it('unsetSecretFields: a write that commits and then answers 502 is confirmed by the read-back', async () => {
+    const kv = fakeKv({records: {'cliproxy/deploy': {A: '1', KEEP: 'k'}}})
+    const result = await unsetSecretFields(apiFor(commitThen(kv, 502)), 'cliproxy/deploy', ['A'])
+    expect(result).toMatchObject({ok: true, confirmedByReadBack: true})
+    expect(kv.get('cliproxy/deploy')?.data).toEqual({KEEP: 'k'})
+    expect(kv.writes).toHaveLength(1)
+  })
+
+  it('unsetSecretFields: a 502 that did not commit is unknown-outcome, never "not written"', async () => {
+    const kv = fakeKv({records: {'cliproxy/deploy': {A: '1', KEEP: 'k'}}})
+    expect(await unsetSecretFields(apiFor(failWith(kv, 502)), 'cliproxy/deploy', ['A'])).toEqual({
+      ok: false,
+      reason: 'unknown-outcome',
     })
   })
 })

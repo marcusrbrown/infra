@@ -86,6 +86,7 @@
     "infra_vault_configure": "deny",
     "infra_vault_snapshot-token": "deny",
     "infra_vault_inputs_import": "deny",
+    "infra_vault_inputs_recover": "deny",
     "infra_vault_inputs_set": "deny",
     "infra_vault_inputs_unset": "deny",
     "infra_vault_inputs_status": "deny",

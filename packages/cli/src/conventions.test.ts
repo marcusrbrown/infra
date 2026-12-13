@@ -102,6 +102,7 @@ const SENSITIVE_MCP_COMMANDS: readonly string[] = [
   'vault configure',
   'vault snapshot-token',
   'vault inputs import',
+  'vault inputs recover',
   'vault inputs set',
   'vault inputs unset',
   'vault inputs status',
@@ -1256,6 +1257,12 @@ const SSH_UNMULTIPLEXED_ALLOWLIST: readonly SshUnmultiplexedEntry[] = [
     file: 'packages/cli/src/commands/vault/snapshot-token.ts',
     maxSites: 1,
     reason: 'one remote install script, run once per command',
+  },
+  {
+    file: 'packages/cli/src/commands/vault/recover.ts',
+    maxSites: 1,
+    reason:
+      'one builder, run once per host over its own operator certificate (`openSshAccess` passes ControlMaster=no); one read-only script per connection',
   },
   {
     file: 'packages/cli/src/commands/cliproxy/login.ts',
@@ -8187,7 +8194,13 @@ describe('vault: the CLI commands are gated like the other sensitive commands', 
     expect(MCP_ALLOWLIST.has('vault unseal')).toBe(false)
     expect(MCP_ALLOWLIST.has('vault configure')).toBe(false)
     expect(MCP_ALLOWLIST.has('vault snapshot-token')).toBe(false)
-    for (const command of ['vault inputs import', 'vault inputs set', 'vault inputs unset', 'vault inputs status']) {
+    for (const command of [
+      'vault inputs import',
+      'vault inputs recover',
+      'vault inputs set',
+      'vault inputs unset',
+      'vault inputs status',
+    ]) {
       expect(MCP_ALLOWLIST.has(command), command).toBe(false)
       expect(SENSITIVE_MCP_COMMANDS, command).toContain(command)
     }

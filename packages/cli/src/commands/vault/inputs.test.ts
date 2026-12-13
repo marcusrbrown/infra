@@ -1122,6 +1122,18 @@ describe('an unconfirmed write never claims that nothing changed', () => {
     expect(text(result)).not.toContain('decoy-new-value-3333')
   })
 
+  it('set, when the outcome is unknown: running it again is another rotation, not a read-back, and status shows presence only', async () => {
+    const h = lostAnswerAndReadBack()
+    const result = await runInputsSet({name: 'DISCORD_TOKEN'}, h.deps)
+    const message = result.ok ? '' : result.message
+    expect(message).not.toMatch(/\bsafe\b/i)
+    expect(message).toMatch(/another rotation/)
+    expect(message).toMatch(/overwrite a change made in between/)
+    expect(message).toMatch(/not a read-back/)
+    expect(message).toMatch(/shows only that a field is present, not which value is stored/)
+    expect(text(result)).not.toContain('decoy-new-value-3333')
+  })
+
   it('set, when both attempts are lost: the same, and still no value', async () => {
     const h = bothWritesLost()
     const result = await runInputsSet({name: 'DISCORD_TOKEN'}, h.deps)

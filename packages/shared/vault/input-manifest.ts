@@ -22,13 +22,23 @@ export const VPN_ADDRESS_NAME = 'VPN_HOST'
 const STATUS_RECORDS: readonly string[] = [HOSTS_RECORD, VPN_ADDRESS_RECORD]
 
 const REQUIREMENTS = ['required', 'optional', 'derived'] as const
-const RECOVERIES = ['env-import', 'host-file', 're-entry', 'offline-kit', 'ci-only', 'configure'] as const
+const RECOVERIES = [
+  'env-import',
+  'host-file',
+  'github-variable',
+  're-entry',
+  'offline-kit',
+  'ci-only',
+  'configure',
+] as const
 const SKIP_REASONS = ['unread', 'per-run-override'] as const
 
 export type Requirement = (typeof REQUIREMENTS)[number]
 /**
  * Where a missing input comes from. `env-import` is the repo `.env`, read once by `inputs import`. `host-file` is a file
- * on the host that holds it, read over an operator certificate. `re-entry` is `inputs set` at a hidden prompt.
+ * on the host that holds it, read over an operator certificate by `inputs recover`. `github-variable` is a GitHub
+ * Actions variable (not a secret), read by `inputs recover`, with the host file as the fallback where the deploy leaves
+ * one. `re-entry` is `inputs set` at a hidden prompt.
  * `offline-kit` is the vault's own inputs, which never go through the store. `ci-only` exists only in a GitHub
  * Environment or a workflow, and is not stored here. `configure` is written by `vault configure` from `hosts.json`.
  */

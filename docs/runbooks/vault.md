@@ -162,7 +162,10 @@ The operator policy gets create, read and update on each declared record by its 
 bun packages/cli/src/cli.ts vault configure                  # applies the policies that grant the records (checkout only)
 bunx @marcusrbrown/infra vault inputs import --dry-run       # which names would go to which record; contacts nothing
 bunx @marcusrbrown/infra vault inputs import                 # Touch ID once; names and counts only
+bunx @marcusrbrown/infra vault inputs recover --dry-run      # what the hosts and GitHub hold; Touch ID once, writes nothing
+bunx @marcusrbrown/infra vault inputs recover                # the same, then writes it create-only
 bunx @marcusrbrown/infra vault inputs status                 # coverage by record, and what is still missing
+bunx @marcusrbrown/infra vault inputs set <NAME>             # whatever is still missing and no source holds
 ```
 
 `import` reads the repo `.env` by name, in memory, and writes each input whose recovery is `env-import` to its record, create-only. It checks that the store is up and unsealed before it asks for Touch ID, reads every record before it writes the first, and reports by name:
@@ -177,7 +180,59 @@ bunx @marcusrbrown/infra vault inputs status                 # coverage by recor
 
 `import` exits 1 while a conflict remains: the report is printed, then the failure names the conflicting inputs (never a value) and says the store's existing values were left unchanged. A second import changes nothing. If a response is lost the command reads the record back before it sends anything again, so a retry cannot write twice or overwrite; if even the read-back fails it says the outcome is unknown and to run it again, which is safe. A host-name field that holds an address is refused (`config/hosts` holds names), and `VPN_HOST` goes to `vpn/address` only.
 
-Inputs that exist only in GitHub cannot come from `.env`. Their recovery is shown by `inputs status`: read from the host that holds them (the traces host `.env`, the gateway and dashboard secret files, over an operator certificate, into memory, then `inputs set`), or enter them again with `inputs set`. Nothing is read back from GitHub. A PEM (a GitHub App key, a deploy key) has newlines the hidden prompt cannot take, so pipe it: `infra vault inputs set DASHBOARD_GITHUB_APP_KEY --stdin < app-key.pem`. `--stdin` stores the exact bytes it is given, the trailing newline of a PEM included, refuses an empty value and refuses a terminal (it never takes the value from an argument and never echoes it). Do not pipe it from a command that adds a newline you do not want (`echo`); use `printf %s` for a single-line value. The hidden prompt stays the default and strips only the line ending the terminal adds.
+Inputs that exist only in a GitHub Environment (a secret is write-only) cannot come from `.env`: [`inputs recover`](#recovering-what-only-a-host-or-github-holds) reads them back from the host the deploy wrote them to, or from the GitHub variable, and `inputs set` enters the rest. A PEM (a GitHub App key, a deploy key) has newlines the hidden prompt cannot take, so pipe it: `infra vault inputs set DASHBOARD_GITHUB_APP_KEY --stdin < app-key.pem`. `--stdin` stores the exact bytes it is given, the trailing newline of a PEM included, refuses an empty value and refuses a terminal (it never takes the value from an argument and never echoes it). Do not pipe it from a command that adds a newline you do not want (`echo`); use `printf %s` for a single-line value. The hidden prompt stays the default and strips only the line ending the terminal adds.
+
+### Recovering what only a host or GitHub holds
+
+`import` fills what the repo `.env` holds. Sixty-odd inputs live only in a GitHub Environment, where a secret cannot be read back, but every deploy writes each of them to its host, so the host holds the bytes. `inputs recover` reads them back, then writes them to the store, create-only. Run it after `import`:
+
+```bash
+bunx @marcusrbrown/infra vault inputs recover --dry-run            # all three apps and GitHub; writes nothing
+bunx @marcusrbrown/infra vault inputs recover                      # the same, then create-only writes
+bunx @marcusrbrown/infra vault inputs recover --app dashboard      # one app: one host, one GitHub scope
+bunx @marcusrbrown/infra vault inputs status                       # what is still missing
+```
+
+One Touch ID covers the whole run: the same kept operator session signs one operator certificate per host (it lives five minutes and is removed as soon as that host's read ends) and then makes the store writes. The host names come from `config/hosts` (`vault configure`). The store must be up and unsealed first; a sealed or unreachable store stops the command before the prompt.
+
+| Source | What is read | How |
+| --- | --- | --- |
+| Gateway `/opt/gateway/deploy` | `secrets/<file>` for the Discord, AWS, S3, GitHub App, workspace, announce, operator-auth and VAPID inputs; `.env` (`WORKSPACE_OPENCODE_MODEL`, `_CONFIG`, `_READY_TIMEOUT_MS`); `compose.override.yaml` (the operator listener's bind host, port, public origin and OAuth tuning, the trusted proxy → `DASHBOARD_VPC_IP`, the published port's IP → `GATEWAY_VPC_IP`) | one read-only SSH script |
+| Dashboard `/opt/dashboard` | `.env` (cookie key, the two App IDs, OAuth client, operator login, `GATEWAY_VPC_IP`); `config/github-app.pem`, `config/fro-bot-app.pem` | one read-only SSH script |
+| Traces `/mnt/traces/app` | `.env` (renamed back: `POSTGRES_PASSWORD` → `TRACES_POSTGRES_PASSWORD`, `REDIS_AUTH` → `TRACES_REDIS_PASSWORD`, `MINIO_ROOT_PASSWORD`, `SALT`, `ENCRYPTION_KEY`, `NEXTAUTH_SECRET`, `LANGFUSE_INIT_USER_*`, the Discord webhook); `secrets/grafana/admin-password`, `secrets/grafana/secret-key`; `secrets/collector/langfuse-basic` | one read-only SSH script |
+| GitHub variables | the gateway Environment (`GATEWAY_BINDER_ALLOWLIST`), the dashboard Environment (`DASHBOARD_OPERATOR_PUSH_ENABLED`) and the repository (`TRACES_INGEST_OPEN`) | `gh variable list --repo marcusrbrown/infra [--env <app>] --json name,value`, held in memory; `gh` runs with `PATH`, `HOME` and `GH_CONFIG_DIR` only. Only the scopes the run needs are listed. A scope that cannot be read (no `gh`, not signed in, output that is not a variable list, more than 2 MB) **fails the run** (exit 1) and names the inputs that depended on it |
+
+The read script only reads. For each file it tests the directory and the file and prints the file as hex (`od -An -v -tx1`) between two markers, so no value can look like a marker and the exact bytes survive. It has no redirect, no `/dev` path and no write command, and carries no value: only fixed paths. A file is reported absent only when its directory can be searched and the entry is neither a file nor a symlink; an unsearchable directory or a dangling symlink is `unreadable`. Only the operator certificate is used: a host whose certificate flag is off is reported unreadable, never read on a static key or the agent. Each answer is read incrementally and the connection is stopped past 2 MB. A test holds it to that. `--app` limits both the SSH and the GitHub reads to that app.
+
+Each input is reported by name, record, source and outcome (never a value):
+
+| Outcome | Meaning |
+| --- | --- |
+| created | absent from the store, now written. A record's fields go in one write: the record is created with `cas: 0`, or the fields are added with the version just read, keeping the record's other fields |
+| already present | the store holds this exact value |
+| conflict | the store holds a different value (left alone, never overwritten; replace it with `inputs set`), or two sources of one value disagree (`GATEWAY_VPC_IP` on the gateway and on the dashboard: neither is written) |
+| unset on host | the host proves it is not set: the file is empty or not there under a directory that is, or the `.env` has no such line |
+| unset in GitHub | the input is read from a GitHub variable only and that variable does not exist |
+| unreadable | the SSH or `gh` call failed, the answer did not follow the protocol, a file could not be read, a needed directory is not on the host, or a value is malformed. Never read as "unset". A required one fails the run |
+| not written / outcome unknown | the store failed part-way through the writes. Records are written in order. `not written`: the store refused that record. `outcome unknown`: the write was sent and its answer lost (check `inputs status`; rerunning is safe because every write is create-only). Later records are `not attempted`; earlier ones stay written |
+| not recoverable | no source holds it: `OBJECT_STORE_HOSTS` (derived by the deploy), `S3_PREFIX` (never written), the Langfuse bootstrap keys (deleted after the first deploy), and the values the host writes only while the operator listener is on, when the gateway's override shows it off: the operator auth files and their OAuth tuning (a GitHub secret that was set would be ignored by the deploy, so the host's silence proves nothing), and the VPC addresses. The tuning lines are also not recoverable while the listener is on but its auth values are off. If the override itself cannot be read these are `unreadable`, not unset |
+
+`--dry-run` reads the hosts and GitHub, and the store records to say `would create` / `already present` / `conflict`; it writes nothing. The command exits 1 on any conflict, any required input that is unreadable, or a store failure; it still prints the whole report first. A second run changes nothing.
+
+Where the host holds something other than the bytes the operator entered, `recover` stores what the host holds, and says so:
+
+- **`WORKSPACE_OPENCODE_CONFIG`** is stored as the deploy wrote it: each `$$` turned back into `$`, and with the `permission` block the deploy injected and the JSON re-serialised. The operator's original text (its whitespace, key order and any `permission` block of its own) cannot be told apart from that, so the report marks the line `transformed`. The deploy overwrites the `permission` block and re-serialises on every run, so the stored value deploys to the same bytes.
+- **PEMs** (`GH_APP_PRIVATE_KEY`, `DASHBOARD_GITHUB_APP_KEY`, `DASHBOARD_FRO_BOT_APP_KEY`) are stored as the host holds them, real newlines and one trailing newline. The deploy adds that newline when it is missing, so the stored form is a fixed point of the same step and a deploy from the store writes the same file.
+- **`GATEWAY_BINDER_ALLOWLIST`** comes from its GitHub variable, the original. A scope that was read and has no value, or a blank one, is `unset in GitHub`: the host's file (what the last deploy left, normalised to one id per line) is never consulted, so an allowlist removed in GitHub is not resurrected from the host. A scope that could not be read leaves it `unreadable (GitHub scope unreadable)`, named in the failure, and nothing is stored: the host copy is normalised and is not a stand-in for the original, because storing it would make the original a `conflict` later. Fix `gh` and run again.
+- **The four `GATEWAY_OPERATOR_PUSH_VAPID_*` inputs** are one group, recovered from the gateway host's four files only (the deploy writes all four or none). All four present: all four are written, in the one record write. All four absent: unset on host (push is off). Any other mix, or any one unreadable: all four are reported unreadable, naming the group, and none is written. If the store already holds any of the four with a different value, or only some of them, all four are a `conflict` and none is written (the record's other inputs still are).
+- **`TRACES_LANGFUSE_PUBLIC_KEY` / `_SECRET_KEY`** are the two halves of `base64(public:secret)`. The placeholder `pk-lf-unset:sk-lf-unset` (no key issued yet) means unset, and neither is stored. They are one pair: both or neither. If the store holds either with a different value, or only one half, the pair is a `conflict` and neither is written.
+- **`DASHBOARD_OPERATOR_PUSH_ENABLED`** is read from its GitHub variable only: the dashboard host writes the line only when it is `true`, so its absence does not mean `false`. A variable that is not exactly `true` or `false` is reported unreadable, not stored.
+
+`.env` files are read with a raw `KEY=value` parser (everything after the first `=`, byte for byte), not `node:util` `parseEnv`: the deploys write no quotes and no escapes (except the `$$` above), and `parseEnv` would cut a JSON value at a `#`.
+
+**Do not run `inputs recover` while a deploy of that app is running.** A deploy rewrites a host's files one at a time, so a read part-way through can pair values from two deploys (an old `.env` with a new secret file). Wait for the deploy to finish, then run it (or run it again).
+
+Run it again after any change to a deploy host's inputs that you want in the store: it never overwrites, so a rotated value is a `conflict` to settle with `inputs set`.
 
 ### Running from the store
 
@@ -191,7 +246,7 @@ Every operator command that needs an input takes it from the store: one Touch ID
 
 A key held in the store is sent only to `https://cliproxy.fro.bot`. With `--url` or `CLIPROXY_URL` pointing anywhere else, `cliproxy keys|config|reset-quota|models|status` and `agent setup` refuse to read the store, and say to pass `--key` (or `--api-key`). `--gateway-image-digest`, `--workspace-image-digest`, `--collector-image`, `--kit-file` and `--kit-prompt` apply to a local deploy only; without `--local` the command stops naming the flag, before it dispatches anything.
 
-If the store cannot answer, the command stops before any remote action and says what to do: a sealed store says `infra vault unseal`, an unreachable one `infra vault status`, a refused session `infra login`. A missing required input is named with its recovery (`infra vault inputs import` or `infra vault inputs set <NAME>`), never its value. Under GitHub Actions the injected environment is used as before and the store is never contacted. Inside `infra mcp` the tools read the environment their host configured, until the service-token unit moves them.
+If the store cannot answer, the command stops before any remote action and says what to do: a sealed store says `infra vault unseal`, an unreachable one `infra vault status`, a refused session `infra login`. A missing required input is named with its recovery (`infra vault inputs import`, `infra vault inputs recover` or `infra vault inputs set <NAME>`), never its value. Under GitHub Actions the injected environment is used as before and the store is never contacted. Inside `infra mcp` the tools read the environment their host configured, until the service-token unit moves them.
 
 The vault's own inputs never come from the store. `provision:vault` and the recovery form of the deploy take them from the offline kit: `bun run provision:vault -- --kit-file <path>` or `bun run deploy:vault -- --kit-file <path>` (a regular file you own, mode 0600, one `NAME=value` per line), or `--kit-prompt` to type each value at a hidden prompt. With neither the command refuses and nothing runs; it does not fall back to the store, `.env` or the shell.
 
@@ -202,7 +257,7 @@ bunx @marcusrbrown/infra vault inputs set CLIPROXY_MANAGEMENT_KEY    # the value
 bunx @marcusrbrown/infra vault inputs set DASHBOARD_GITHUB_APP_KEY --stdin < app-key.pem   # a PEM: exact bytes, newlines kept
 ```
 
-Rotation is one version-checked write: the record is read, the one field changed, and the whole written with `cas: <the version read>`, so the record's other fields are kept and a record that changed in between is a `conflict` (nothing is overwritten; run it again). A record that is not there is created. A refused or sealed store stops before the prompt or the write and names the next step: `infra vault unseal`, `infra login`, or `vault configure` for a record the policy does not cover yet. The command prints the name, the record and the commands that read it, never the value.
+Rotation is one version-checked write: the record is read, the one field changed, and the whole written with `cas: <the version read>`, so the record's other fields are kept and a record that changed in between is a `conflict` (nothing is overwritten; run it again). A record that is not there is created. If a write's answer is lost and the store cannot be read back, the outcome is unknown: `inputs status` shows only that the field is present, not which value is stored, and running `set` again is another rotation (not a read-back) that can overwrite a change made in between, so re-enter the value you intend to be current. A refused or sealed store stops before the prompt or the write and names the next step: `infra vault unseal`, `infra login`, or `vault configure` for a record the policy does not cover yet. The command prints the name, the record and the commands that read it, never the value.
 
 ### Removing an input
 

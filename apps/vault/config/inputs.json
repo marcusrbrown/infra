@@ -151,19 +151,19 @@
     "AWS_ACCESS_KEY_ID": {
       "record": "gateway/deploy",
       "requirement": "required",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "AWS_SECRET_ACCESS_KEY": {
       "record": "gateway/deploy",
       "requirement": "required",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "AWS_SESSION_TOKEN": {
       "record": "gateway/deploy",
       "requirement": "optional",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "BROKER_AUD": {
@@ -247,7 +247,7 @@
     "DASHBOARD_COOKIE_KEY": {
       "record": "dashboard/deploy",
       "requirement": "required",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:dashboard"]
     },
     "DASHBOARD_DOMAIN": {
@@ -259,7 +259,7 @@
     "DASHBOARD_FRO_BOT_APP_ID": {
       "record": "dashboard/deploy",
       "requirement": "required",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:dashboard"]
     },
     "DASHBOARD_FRO_BOT_APP_KEY": {
@@ -271,7 +271,7 @@
     "DASHBOARD_GITHUB_APP_ID": {
       "record": "dashboard/deploy",
       "requirement": "required",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:dashboard"]
     },
     "DASHBOARD_GITHUB_APP_KEY": {
@@ -283,25 +283,25 @@
     "DASHBOARD_OAUTH_CLIENT_ID": {
       "record": "dashboard/deploy",
       "requirement": "required",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:dashboard"]
     },
     "DASHBOARD_OAUTH_CLIENT_SECRET": {
       "record": "dashboard/deploy",
       "requirement": "required",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:dashboard"]
     },
     "DASHBOARD_OPERATOR_LOGIN": {
       "record": "dashboard/deploy",
       "requirement": "required",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:dashboard"]
     },
     "DASHBOARD_OPERATOR_PUSH_ENABLED": {
       "record": "dashboard/deploy",
       "requirement": "required",
-      "recovery": "re-entry",
+      "recovery": "github-variable",
       "uses": ["deploy:dashboard"]
     },
     "DASHBOARD_SSH_KEY": {
@@ -319,7 +319,7 @@
     "DASHBOARD_VPC_IP": {
       "record": "gateway/deploy",
       "requirement": "optional",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway", "provision:gateway"]
     },
     "DIGITALOCEAN_ACCESS_TOKEN": {
@@ -332,31 +332,31 @@
     "DISCORD_APPLICATION_ID": {
       "record": "gateway/deploy",
       "requirement": "required",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "DISCORD_GUILD_ID": {
       "record": "gateway/deploy",
       "requirement": "required",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "DISCORD_PRIVILEGED_INTENTS": {
       "record": "gateway/deploy",
       "requirement": "optional",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "DISCORD_TOKEN": {
       "record": "gateway/deploy",
       "requirement": "required",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "GATEWAY_BINDER_ALLOWLIST": {
       "record": "gateway/deploy",
       "requirement": "optional",
-      "recovery": "re-entry",
+      "recovery": "github-variable",
       "uses": ["deploy:gateway"]
     },
     "GATEWAY_HOST": {
@@ -380,13 +380,13 @@
     "GATEWAY_OPERATOR_BIND_HOST": {
       "record": "gateway/deploy",
       "requirement": "optional",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "GATEWAY_OPERATOR_BIND_PORT": {
       "record": "gateway/deploy",
       "requirement": "optional",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "GATEWAY_OPERATOR_CSRF_SECRET": {
@@ -410,25 +410,25 @@
     "GATEWAY_OPERATOR_OAUTH_ALLOWED_RETURN_PATHS": {
       "record": "gateway/deploy",
       "requirement": "optional",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "GATEWAY_OPERATOR_OAUTH_MAX_OUTSTANDING_ATTEMPTS": {
       "record": "gateway/deploy",
       "requirement": "optional",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "GATEWAY_OPERATOR_OAUTH_STATE_TTL_MS": {
       "record": "gateway/deploy",
       "requirement": "optional",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "GATEWAY_OPERATOR_PUBLIC_ORIGIN": {
       "record": "gateway/deploy",
       "requirement": "optional",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION": {
@@ -475,14 +475,14 @@
     },
     "GATEWAY_TRIGGER_ROLE_ID": {
       "record": "gateway/deploy",
-      "requirement": "optional",
-      "recovery": "re-entry",
+      "requirement": "required",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "GATEWAY_VPC_IP": {
       "record": "shared/gateway-vpc",
       "requirement": "optional",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway", "provision:gateway", "deploy:dashboard"]
     },
     "GATEWAY_WEBHOOK_SECRET": {
@@ -493,14 +493,14 @@
     },
     "GH_APP_ID": {
       "record": "gateway/deploy",
-      "requirement": "optional",
-      "recovery": "re-entry",
+      "requirement": "required",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "GH_APP_PRIVATE_KEY": {
       "record": "gateway/deploy",
-      "requirement": "optional",
-      "recovery": "re-entry",
+      "requirement": "required",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "OBJECT_STORE_HOSTS": {
@@ -512,13 +512,13 @@
     "S3_BUCKET": {
       "record": "gateway/deploy",
       "requirement": "required",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway", "provision:gateway"]
     },
     "S3_ENDPOINT": {
       "record": "gateway/deploy",
       "requirement": "optional",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway", "provision:gateway"]
     },
     "S3_PREFIX": {
@@ -530,7 +530,7 @@
     "S3_REGION": {
       "record": "gateway/deploy",
       "requirement": "required",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway", "provision:gateway"]
     },
     "TRACES_CLICKHOUSE_PASSWORD": {
@@ -590,7 +590,7 @@
     "TRACES_INGEST_OPEN": {
       "record": "traces/deploy",
       "requirement": "optional",
-      "recovery": "re-entry",
+      "recovery": "github-variable",
       "uses": ["deploy:traces"]
     },
     "TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY": {
@@ -806,38 +806,38 @@
     },
     "WORKSPACE_OPENCODE_AUTH": {
       "record": "gateway/deploy",
-      "requirement": "optional",
-      "recovery": "re-entry",
+      "requirement": "required",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "WORKSPACE_OPENCODE_CONFIG": {
       "record": "gateway/deploy",
       "requirement": "optional",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "WORKSPACE_OPENCODE_MODEL": {
       "record": "gateway/deploy",
       "requirement": "optional",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "WORKSPACE_OPENCODE_READY_TIMEOUT_MS": {
       "record": "gateway/deploy",
       "requirement": "optional",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "WORKSPACE_OPENCODE_TOKEN": {
       "record": "gateway/deploy",
-      "requirement": "optional",
-      "recovery": "re-entry",
+      "requirement": "required",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
     "WORKSPACE_OPENCODE_URL": {
       "record": "gateway/deploy",
       "requirement": "optional",
-      "recovery": "re-entry",
+      "recovery": "host-file",
       "uses": ["deploy:gateway"]
     }
   },

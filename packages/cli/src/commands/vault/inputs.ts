@@ -54,7 +54,7 @@ const processStdin: StdinSource = {
 
 export type InputsResult = {ok: true; lines: string[]} | {ok: false; message: string; lines?: string[]}
 
-const fail = (message: string, lines?: string[]): InputsResult => ({
+export const fail = (message: string, lines?: string[]): InputsResult => ({
   ok: false,
   message,
   ...(lines === undefined ? {} : {lines}),
@@ -64,7 +64,7 @@ const INPUT_NAME = /^[A-Z][A-Z\d_]*$/
 
 // ─── The store: state, session, access ────────────────────────────────────────
 
-async function operatorSession(
+export async function operatorSession(
   deps: InputsDeps,
   command: string,
   target?: string,
@@ -80,10 +80,10 @@ async function operatorSession(
   return {ok: true, session: opened.session}
 }
 
-type Refusal = Exclude<SecretReadFailure, 'not-found'> | Exclude<SecretWriteFailure, 'not-found' | 'exists'>
+export type Refusal = Exclude<SecretReadFailure, 'not-found'> | Exclude<SecretWriteFailure, 'not-found' | 'exists'>
 
 /** One sentence for a record the store would not give or take. Names the record and the next step, never a value. */
-function describeRefusal(reason: Refusal, record: string, suffix: string): string {
+export function describeRefusal(reason: Refusal, record: string, suffix: string): string {
   switch (reason) {
     case 'denied': {
       return `The store refused access to ${record} (HTTP 403): the session has expired or been revoked, or the operator policy does not cover this record yet. Run \`infra login\`; if it persists, apply the policies with \`bun packages/cli/src/cli.ts vault configure\`. ${suffix}`
@@ -98,7 +98,7 @@ function describeRefusal(reason: Refusal, record: string, suffix: string): strin
       return `${record} changed while this was being written (another write moved its version), so this command changed nothing. Run it again to set the value against the current record. ${suffix}`
     }
     case 'unknown-outcome': {
-      return `The write to ${record} was sent and its answer was lost, and the store could not be read back, so it is not known whether it landed. Check \`infra vault status\`, then run this again: it reads the record first and will not write twice. ${suffix}`
+      return `The write to ${record} was sent and its answer was lost, and the store could not be read back, so it is not known whether it landed. Check \`infra vault status\`, then run this again: it reads the record first, and a repeat is safe because the write is checked against the version it read, so it cannot overwrite a newer value. ${suffix}`
     }
     case 'invalid-path': {
       return `${record} is not a path this command may use. ${suffix}`
@@ -122,7 +122,10 @@ function whyNotImported(input: ManifestInput): string {
       return 'written by `vault configure` from apps/vault/config/hosts.json'
     }
     case 'host-file': {
-      return 'recovered from the host that holds it, or entered with `infra vault inputs set`'
+      return 'recovered from the host that holds it with `infra vault inputs recover`, or entered with `infra vault inputs set`'
+    }
+    case 'github-variable': {
+      return 'recovered from its GitHub variable with `infra vault inputs recover`, or entered with `infra vault inputs set`'
     }
     case 're-entry': {
       return 'enter it with `infra vault inputs set`'
@@ -303,7 +306,7 @@ export async function runInputsImport(options: ImportOptions, deps: InputsDeps =
       // The store itself is in trouble: the rest are not tried, and a rerun is safe.
       for (const rest of records.slice(position + 1)) notAttempted.push(...Object.keys(plan.byRecord.get(rest) ?? {}))
       return fail(
-        `${describeRefusal(result.reason, record, 'Run `infra vault inputs import` again: it reads each record first and never writes a value twice.')}`,
+        `${describeRefusal(result.reason, record, 'Run `infra vault inputs import` again: it reads each record first and every write is create-only, so a repeat cannot overwrite a stored value.')}`,
         report(),
       )
     }
@@ -430,7 +433,7 @@ export async function runInputsSet(options: SetOptions, deps: InputsDeps = {}): 
     if (result.reason === 'unknown-outcome' || result.reason === 'unexpected') {
       // The write may have been sent: no claim that nothing changed, the record and the name only.
       return fail(
-        `The write of ${name} to ${record} was sent and ${result.reason === 'unknown-outcome' ? 'its answer was lost, and the store could not be read back' : 'the store answered in a way that cannot be read'}, so it is not known whether the value was stored: it may or may not have been. Check with \`infra vault inputs status\`, or repeat \`infra vault inputs set ${name}\`: it reads the record first and will not write twice. The value was not shown.`,
+        `The write of ${name} to ${record} was sent and ${result.reason === 'unknown-outcome' ? 'its answer was lost, and the store could not be read back' : 'the store answered in a way that cannot be read'}, so it is not known whether the value was stored: it may or may not have been. \`infra vault inputs status\` shows only that a field is present, not which value is stored, so it cannot settle this. Running \`infra vault inputs set ${name}\` again is another rotation, not a read-back: it reads the record as it is now and writes the value you enter, so it can overwrite a change made in between (if the first write did land, it adds another version). Re-enter the value you intend to be current. The value was not shown.`,
       )
     }
     return fail(describeRefusal(result.reason, record, 'The value was not shown.'))
@@ -627,7 +630,7 @@ export async function runInputsStatus(options: StatusOptions, deps: InputsDeps =
 
 // ─── actions and registration ─────────────────────────────────────────────────
 
-function report(ctx: ActionCtx, result: InputsResult): void {
+export function report(ctx: ActionCtx, result: InputsResult): void {
   if (result.ok) {
     for (const line of result.lines) ctx.console.log(line)
     return

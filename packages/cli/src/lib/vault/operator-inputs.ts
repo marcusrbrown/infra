@@ -60,7 +60,9 @@ export type OperatorInputs =
 export function recoveryStep(recovery: string, name: string): string {
   if (recovery === 'env-import') return ` — \`infra vault inputs import\`, or \`infra vault inputs set ${name}\``
   if (recovery === 'configure') return ' — `vault configure`'
-  if (recovery === 'host-file') return ` — read it from its host, or \`infra vault inputs set ${name}\``
+  if (recovery === 'host-file' || recovery === 'github-variable') {
+    return ` — \`infra vault inputs recover\` (from its host or GitHub), or \`infra vault inputs set ${name}\``
+  }
   return ` — \`infra vault inputs set ${name}\``
 }
 

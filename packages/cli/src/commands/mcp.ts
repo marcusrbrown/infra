@@ -58,6 +58,7 @@ import {createMcpAction} from '@goke/mcp'
  * - `vault snapshot-token`   — secret-bearing: issues the host's snapshot token, installs it on the vault host over SSH stdin, revokes the one it replaces and runs one snapshot; CLI-only
  * - `vault inputs import`   — secret-bearing: reads the repo .env by name and writes the manifest's inputs to the store, create-only; CLI-only
  * - `vault inputs set`      — secret-bearing: takes one input at a hidden prompt and writes it to the store, version-checked; CLI-only
+ * - `vault inputs unset`    — mutating: removes the named inputs' fields from the store, version-checked; CLI-only
  * - `vault inputs status`   — sensitive: reads every manifest record through the operator session to report coverage by name; CLI-only
  * - `run`                    — secret-bearing and mutating: starts an app's provision script with the inputs the store holds for it (the vault's from the offline kit); CLI-only
  * - `login`                  — secret-bearing: Touch ID, GitHub sign-in and the phone TOTP code, then stores the operator session; an agent must never start it; CLI-only

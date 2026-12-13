@@ -87,6 +87,7 @@
     "infra_vault_snapshot-token": "deny",
     "infra_vault_inputs_import": "deny",
     "infra_vault_inputs_set": "deny",
+    "infra_vault_inputs_unset": "deny",
     "infra_vault_inputs_status": "deny",
     // Run: starts a provision script with the inputs the store holds for it. CLI-only (defense-in-depth backstop).
     "infra_run": "deny",

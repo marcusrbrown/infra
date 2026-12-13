@@ -12,6 +12,7 @@ import {
   readSecretRecord,
   refuseField,
   setSecretField,
+  unsetSecretFields,
   updateSecret,
 } from './secrets'
 
@@ -430,5 +431,157 @@ describe('setSecretField', () => {
       ok: false,
       reason: 'unknown-outcome',
     })
+  })
+})
+
+describe('unsetSecretFields', () => {
+  const PATH = 'gateway/deploy'
+  const apiForKv = (kv: ReturnType<typeof fakeKv>) => apiFor(kv.fetch)
+  const RECORD = {
+    A: 'one',
+    B: 'two',
+    KEEP: '-----BEGIN KEY-----\nline\n-----END KEY-----\n',
+    COUNT: 7,
+    NESTED: {x: [1, 2]},
+  }
+
+  it('removes only the named fields and writes the rest back with the version it read, byte for byte', async () => {
+    const kv = fakeKv({records: {[PATH]: {...RECORD}}})
+    const result = await unsetSecretFields(apiForKv(kv), PATH, ['A', 'B'])
+    expect(result).toEqual({
+      ok: true,
+      outcomes: {A: 'removed', B: 'removed'},
+      emptied: false,
+      confirmedByReadBack: false,
+    })
+    expect(kv.get(PATH)?.data).toEqual({KEEP: RECORD.KEEP, COUNT: 7, NESTED: {x: [1, 2]}})
+    expect(kv.writes).toEqual([{path: PATH, cas: 1, fields: ['KEEP', 'COUNT', 'NESTED']}])
+  })
+
+  it('reads the record once for any number of names', async () => {
+    const kv = fakeKv({records: {[PATH]: {...RECORD}}})
+    await unsetSecretFields(apiForKv(kv), PATH, ['A', 'B'])
+    expect(kv.reads.filter(path => path === PATH)).toHaveLength(1)
+  })
+
+  it('a field that is already absent is reported as absent, and a record with none of them is not written', async () => {
+    const kv = fakeKv({records: {[PATH]: {...RECORD}}})
+    expect(await unsetSecretFields(apiForKv(kv), PATH, ['NOPE', 'ALSO_NOPE'])).toEqual({
+      ok: true,
+      outcomes: {NOPE: 'absent', ALSO_NOPE: 'absent'},
+      emptied: false,
+      confirmedByReadBack: false,
+    })
+    expect(kv.writes).toEqual([])
+    expect(kv.get(PATH)?.version).toBe(1)
+  })
+
+  it('a mix: the present one is removed, the absent one is reported', async () => {
+    const kv = fakeKv({records: {[PATH]: {...RECORD}}})
+    const result = await unsetSecretFields(apiForKv(kv), PATH, ['A', 'NOPE'])
+    expect(result).toMatchObject({ok: true, outcomes: {A: 'removed', NOPE: 'absent'}})
+    expect(Object.keys(kv.get(PATH)?.data ?? {})).not.toContain('A')
+  })
+
+  it('a record that is not there is every name absent, and nothing is written (the record is not created)', async () => {
+    const kv = fakeKv()
+    expect(await unsetSecretFields(apiForKv(kv), PATH, ['A'])).toMatchObject({ok: true, outcomes: {A: 'absent'}})
+    expect(kv.writes).toEqual([])
+    expect(kv.get(PATH)).toBeUndefined()
+  })
+
+  it('removing the last fields keeps the record, with an empty data map (the operator policy cannot delete)', async () => {
+    const kv = fakeKv({records: {[PATH]: {A: '1', B: '2'}}})
+    const result = await unsetSecretFields(apiForKv(kv), PATH, ['A', 'B'])
+    expect(result).toMatchObject({ok: true, emptied: true})
+    expect(kv.get(PATH)).toEqual({version: 2, data: {}})
+    // The empty record reads back as a record, so a later `set` is a version-checked update and not a create.
+    expect(await readSecretRecord(apiForKv(kv), PATH)).toEqual({ok: true, fields: {}, version: 2})
+  })
+
+  it('is a conflict naming the record and the fields when the record moved, and overwrites nothing', async () => {
+    const kv = fakeKv({records: {[PATH]: {A: '1', KEEP: 'k'}}})
+    kv.state.beforeWrite = path => kv.put(path, {A: '1', KEEP: 'k', THEIRS: 't'})
+    const result = await unsetSecretFields(apiForKv(kv), PATH, ['A'])
+    expect(result).toEqual({ok: false, reason: 'conflict', record: PATH, fields: ['A']})
+    expect(kv.get(PATH)?.data).toEqual({A: '1', KEEP: 'k', THEIRS: 't'})
+  })
+
+  describe('a lost reply', () => {
+    it('answer lost, write landed: the read-back confirms the fields are gone, and nothing is written twice', async () => {
+      const kv = fakeKv({records: {[PATH]: {A: '1', KEEP: 'k'}}})
+      kv.state.loseResponses = 1
+      const result = await unsetSecretFields(apiForKv(kv), PATH, ['A'])
+      expect(result).toEqual({ok: true, outcomes: {A: 'removed'}, emptied: false, confirmedByReadBack: true})
+      expect(kv.writes).toHaveLength(1)
+      expect(kv.get(PATH)?.data).toEqual({KEEP: 'k'})
+    })
+
+    it('request lost: the same write is sent once more with the ORIGINAL version', async () => {
+      const kv = fakeKv({records: {[PATH]: {A: '1', KEEP: 'k'}}})
+      kv.state.loseRequests = 1
+      const result = await unsetSecretFields(apiForKv(kv), PATH, ['A'])
+      expect(result).toMatchObject({ok: true, confirmedByReadBack: false})
+      expect(kv.writes).toEqual([{path: PATH, cas: 1, fields: ['KEEP']}])
+    })
+
+    it('request lost and another writer moved the record: the retry is refused, a conflict, never a rebase', async () => {
+      const kv = fakeKv({records: {[PATH]: {A: '1', KEEP: 'k'}}})
+      kv.state.loseRequests = 1
+      const moving = async (url: Parameters<typeof kv.fetch>[0], init?: Parameters<typeof kv.fetch>[1]) => {
+        try {
+          return await kv.fetch(url, init)
+        } catch (error) {
+          kv.put(PATH, {A: '1', KEEP: 'k', THEIRS: 't'})
+          throw error
+        }
+      }
+      const result = await unsetSecretFields(apiFor(moving), PATH, ['A'])
+      expect(result).toEqual({ok: false, reason: 'conflict', record: PATH, fields: ['A']})
+      expect(kv.writes.map(write => write.cas)).toEqual([1])
+      expect(kv.get(PATH)?.data).toEqual({A: '1', KEEP: 'k', THEIRS: 't'})
+    })
+
+    it('answer lost, then another writer put a field back: conflict, not a second write over theirs', async () => {
+      const kv = fakeKv({records: {[PATH]: {A: '1', KEEP: 'k'}}})
+      kv.state.loseResponses = 1
+      const moving = async (url: Parameters<typeof kv.fetch>[0], init?: Parameters<typeof kv.fetch>[1]) => {
+        try {
+          return await kv.fetch(url, init)
+        } catch (error) {
+          kv.put(PATH, {A: 'theirs', KEEP: 'k'})
+          throw error
+        }
+      }
+      const result = await unsetSecretFields(apiFor(moving), PATH, ['A'])
+      expect(result).toEqual({ok: false, reason: 'conflict', record: PATH, fields: ['A']})
+      expect(kv.get(PATH)?.data).toEqual({A: 'theirs', KEEP: 'k'})
+    })
+
+    it('answer lost and the read-back fails too: the outcome is unknown', async () => {
+      const kv = fakeKv({records: {[PATH]: {A: '1'}}})
+      kv.state.loseResponses = 1
+      let calls = 0
+      const flaky = async (url: Parameters<typeof kv.fetch>[0], init?: Parameters<typeof kv.fetch>[1]) => {
+        calls += 1
+        if (calls > 2) throw new Error('connection refused')
+        return kv.fetch(url, init)
+      }
+      expect(await unsetSecretFields(apiFor(flaky), PATH, ['A'])).toEqual({ok: false, reason: 'unknown-outcome'})
+    })
+  })
+
+  it('a refusal and a denied record are reported as such, and a result never carries a value', async () => {
+    const denied = fakeKv({records: {[PATH]: {A: 'secret-value-zzzz'}}, denied: [PATH]})
+    const result = await unsetSecretFields(apiForKv(denied), PATH, ['A'])
+    expect(result).toEqual({ok: false, reason: 'denied'})
+    const ok = fakeKv({records: {[PATH]: {A: 'secret-value-zzzz', B: 'other-secret-yyyy'}}})
+    expect(JSON.stringify(await unsetSecretFields(apiForKv(ok), PATH, ['A']))).not.toContain('secret-')
+  })
+
+  it('refuses an invalid path before any request', async () => {
+    const kv = fakeKv()
+    expect(await unsetSecretFields(apiForKv(kv), '../x', ['A'])).toEqual({ok: false, reason: 'invalid-path'})
+    expect(kv.reads).toEqual([])
   })
 })

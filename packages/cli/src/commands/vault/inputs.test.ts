@@ -8,6 +8,7 @@ import {
   runInputsImport,
   runInputsSet,
   runInputsStatus,
+  runInputsUnset,
   vaultInputsImportAction,
   vaultInputsSetAction,
   vaultInputsStatusAction,
@@ -27,6 +28,7 @@ const manifest = parseInputManifest({
     'umami/deploy': {readers: ['operator', 'ci:umami']},
     'umami/provision': {readers: ['operator']},
     'dashboard/deploy': {readers: ['operator', 'ci:dashboard']},
+    'gateway/deploy': {readers: ['operator', 'ci:gateway']},
   },
   inputs: {
     GATEWAY_HOST: {record: 'config/hosts', requirement: 'derived', recovery: 'configure', uses: ['deploy:gateway']},
@@ -62,6 +64,31 @@ const manifest = parseInputManifest({
       requirement: 'required',
       recovery: 're-entry',
       uses: ['deploy:dashboard'],
+    },
+    DISCORD_TOKEN: {record: 'gateway/deploy', requirement: 'required', recovery: 're-entry', uses: ['deploy:gateway']},
+    GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY: {
+      record: 'gateway/deploy',
+      requirement: 'optional',
+      recovery: 'host-file',
+      uses: ['deploy:gateway'],
+    },
+    GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY: {
+      record: 'gateway/deploy',
+      requirement: 'optional',
+      recovery: 'host-file',
+      uses: ['deploy:gateway'],
+    },
+    GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT: {
+      record: 'gateway/deploy',
+      requirement: 'optional',
+      recovery: 'host-file',
+      uses: ['deploy:gateway'],
+    },
+    GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION: {
+      record: 'gateway/deploy',
+      requirement: 'optional',
+      recovery: 'host-file',
+      uses: ['deploy:gateway'],
     },
     VAULT_SSH_KEY: {record: null, requirement: 'required', recovery: 'offline-kit', uses: ['deploy:vault']},
     VPN_PEERS: {record: null, requirement: 'optional', recovery: 'ci-only', uses: ['deploy:vpn']},
@@ -866,5 +893,150 @@ describe('inputs set: a record that moves while the answer is lost', () => {
     expect(message).toContain('CLIPROXY_API_KEY')
     for (const value of ['old-secret', 'theirs-secret', 'new-secret']) expect(message).not.toContain(value)
     expect(kv.get('cliproxy/deploy')?.data).toEqual({CLIPROXY_API_KEY: 'theirs-secret'})
+  })
+})
+
+describe('inputs unset', () => {
+  const VAPID = [
+    'GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY',
+    'GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY',
+    'GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT',
+    'GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION',
+  ]
+  const GATEWAY_RECORD = {
+    DISCORD_TOKEN: 'decoy-discord-token-1111',
+    EXTRA: 7,
+    GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY: 'decoy-vapid-public-2222',
+    GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY: 'decoy-vapid-private-3333',
+    GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT: 'https://dashboard.example.test/privacy',
+    GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION: '1',
+  }
+  const gateway = () => harness({kv: {records: {'gateway/deploy': {...GATEWAY_RECORD}}}})
+
+  it('removes the four VAPID inputs together, keeps every other field byte for byte, and shows no value', async () => {
+    const h = gateway()
+    const result = await runInputsUnset({names: VAPID}, h.deps)
+    expect(result.ok).toBe(true)
+    expect(h.kv.get('gateway/deploy')?.data).toEqual({DISCORD_TOKEN: GATEWAY_RECORD.DISCORD_TOKEN, EXTRA: 7})
+    expect(h.kv.writes).toEqual([{path: 'gateway/deploy', cas: 1, fields: ['DISCORD_TOKEN', 'EXTRA']}])
+    const output = text(result)
+    for (const name of VAPID) expect(output).toContain(`${name}: removed`)
+    for (const value of Object.values(GATEWAY_RECORD)) expect(output).not.toContain(String(value))
+    expect(h.session.reasons).toEqual(['vault inputs unset'])
+  })
+
+  it('refuses a partial gateway VAPID set, naming the ones left out, before the store is contacted', async () => {
+    for (const subset of [[VAPID[0] ?? ''], VAPID.slice(0, 3), [VAPID[3] ?? '', 'DISCORD_TOKEN']]) {
+      const h = gateway()
+      const result = await runInputsUnset({names: subset}, h.deps)
+      expect(result.ok).toBe(false)
+      const message = result.ok ? '' : result.message
+      expect(message).toContain('all four')
+      for (const name of VAPID.filter(name => !subset.includes(name))) expect(message).toContain(name)
+      expect(h.kv.writes).toEqual([])
+      expect(h.session.calls).toEqual([])
+    }
+  })
+
+  it('refuses an unknown name, one the store never holds, and a malformed one, before the store is contacted', async () => {
+    for (const name of [
+      'NOT_A_REAL_INPUT',
+      'VAULT_SSH_KEY',
+      'VPN_PEERS',
+      'GATEWAY_HOST',
+      'lower_case',
+      'BRAVE_API_KEY',
+    ]) {
+      const h = gateway()
+      const result = await runInputsUnset({names: [name]}, h.deps)
+      expect(result.ok, name).toBe(false)
+      expect(h.kv.writes).toEqual([])
+      expect(h.session.calls).toEqual([])
+    }
+  })
+
+  it('one bad name stops the whole command: nothing is removed', async () => {
+    const h = gateway()
+    const result = await runInputsUnset({names: ['DISCORD_TOKEN', 'NOT_A_REAL_INPUT']}, h.deps)
+    expect(result.ok).toBe(false)
+    expect(h.kv.writes).toEqual([])
+    expect(h.kv.get('gateway/deploy')?.data.DISCORD_TOKEN).toBe(GATEWAY_RECORD.DISCORD_TOKEN)
+  })
+
+  it('refuses no names', async () => {
+    const result = await runInputsUnset({names: []}, gateway().deps)
+    expect(result.ok).toBe(false)
+  })
+
+  it('a field that is already absent is reported as absent, not an error, and nothing is written', async () => {
+    const h = harness({kv: {records: {'gateway/deploy': {DISCORD_TOKEN: 'decoy-discord-token-1111'}}}})
+    const result = await runInputsUnset({names: VAPID}, h.deps)
+    expect(result.ok).toBe(true)
+    for (const name of VAPID) expect(text(result)).toContain(`${name}: already absent`)
+    expect(h.kv.writes).toEqual([])
+  })
+
+  it('a record that is not in the store is every name absent, and is not created', async () => {
+    const h = harness()
+    const result = await runInputsUnset({names: ['DISCORD_TOKEN']}, h.deps)
+    expect(result.ok).toBe(true)
+    expect(text(result)).toContain('DISCORD_TOKEN: already absent')
+    expect(h.kv.get('gateway/deploy')).toBeUndefined()
+  })
+
+  it('names across two records are handled one record at a time, each read once, in one session', async () => {
+    const h = harness({
+      kv: {
+        records: {
+          'gateway/deploy': {...GATEWAY_RECORD},
+          'umami/deploy': {UMAMI_APP_SECRET: 'decoy-a', UMAMI_DB_PASSWORD: 'decoy-b'},
+        },
+      },
+    })
+    const result = await runInputsUnset({names: ['UMAMI_APP_SECRET', 'DISCORD_TOKEN']}, h.deps)
+    expect(result.ok).toBe(true)
+    expect(h.kv.get('umami/deploy')?.data).toEqual({UMAMI_DB_PASSWORD: 'decoy-b'})
+    expect(Object.keys(h.kv.get('gateway/deploy')?.data ?? {})).not.toContain('DISCORD_TOKEN')
+    expect(h.kv.reads.filter(path => path === 'umami/deploy')).toHaveLength(1)
+    expect(h.session.reasons).toEqual(['vault inputs unset'])
+  })
+
+  it('says when a record is left empty, and that it is kept', async () => {
+    const h = harness({kv: {records: {'umami/deploy': {UMAMI_APP_SECRET: 'decoy-a'}}}})
+    const result = await runInputsUnset({names: ['UMAMI_APP_SECRET']}, h.deps)
+    expect(result.ok).toBe(true)
+    expect(text(result)).toMatch(/umami\/deploy[^\n]*no field[^\n]*kept/)
+    expect(h.kv.get('umami/deploy')).toEqual({version: 2, data: {}})
+  })
+
+  it('a lost reply is confirmed by the read-back, and the output says so', async () => {
+    const h = gateway()
+    h.kv.state.loseResponses = 1
+    const result = await runInputsUnset({names: VAPID}, h.deps)
+    expect(result.ok).toBe(true)
+    expect(text(result)).toContain('a read back confirmed it')
+    expect(h.kv.writes).toHaveLength(1)
+  })
+
+  it('a record that moves is a conflict naming the record and fields, with no value, and nothing is overwritten', async () => {
+    const h = gateway()
+    h.kv.state.beforeWrite = path => h.kv.put(path, {...GATEWAY_RECORD, THEIRS: 'decoy-theirs-4444'})
+    const result = await runInputsUnset({names: VAPID}, h.deps)
+    expect(result.ok).toBe(false)
+    const message = result.ok ? '' : result.message
+    expect(message).toContain('gateway/deploy')
+    for (const name of VAPID) expect(message).toContain(name)
+    for (const value of [...Object.values(GATEWAY_RECORD), 'decoy-theirs-4444'])
+      expect(message).not.toContain(String(value))
+    expect(h.kv.get('gateway/deploy')?.data.GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY).toBe('decoy-vapid-public-2222')
+  })
+
+  it('a sealed store stops before the session', async () => {
+    const h = gateway()
+    h.kv.state.seal = 'sealed'
+    const result = await runInputsUnset({names: VAPID}, h.deps)
+    expect(result.ok).toBe(false)
+    expect(result.ok ? '' : result.message).toContain('infra vault unseal')
+    expect(h.session.calls).toEqual([])
   })
 })

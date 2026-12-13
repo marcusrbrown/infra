@@ -14,7 +14,7 @@ import {findRepoRoot} from '../../lib/repo-root'
 import {openSession} from '../../lib/vault/client'
 import {loadInputManifest} from '../../lib/vault/input-manifest'
 import {recoveryStep} from '../../lib/vault/operator-inputs'
-import {ensureFields, readSecretRecord, setSecretField} from '../../lib/vault/secrets'
+import {ensureFields, readSecretRecord, setSecretField, unsetSecretFields} from '../../lib/vault/secrets'
 import {storeReady} from '../../lib/vault/store-ready'
 
 /**
@@ -440,6 +440,100 @@ export async function runInputsSet(options: SetOptions, deps: InputsDeps = {}): 
   }
 }
 
+// ─── unset ────────────────────────────────────────────────────────────────────
+
+export interface UnsetOptions {
+  names: readonly string[]
+}
+
+/**
+ * Inputs that are all set or all unset together: the gateway deploy takes the VAPID quartet as one (a partial set makes
+ * the deploy fail, and an unset of part of it would leave exactly that).
+ */
+const ALL_OR_NONE_GROUPS: readonly (readonly string[])[] = [
+  [
+    'GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY',
+    'GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY',
+    'GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT',
+    'GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION',
+  ],
+]
+
+/**
+ * Removes inputs from the store: for each record it reads, drops only the named fields and writes the rest back with the
+ * version it read. Everything is checked before the store is contacted: every name is declared and storable, and a
+ * group that goes all or none is named whole. A field that is already absent is reported, not an error. A record left with
+ * no field is kept (the operator policy has no delete). Names and outcomes are shown, never a value.
+ */
+export async function runInputsUnset(options: UnsetOptions, deps: InputsDeps = {}): Promise<InputsResult> {
+  const manifest = deps.manifest ?? loadInputManifest()
+  const names = [...new Set(options.names)]
+  if (names.length === 0) return fail('Name at least one input to remove. Nothing was sent.')
+
+  for (const name of names) {
+    if (!INPUT_NAME.test(name)) {
+      return fail('An input name is upper-case letters, digits and underscores. Nothing was sent.')
+    }
+    const refused = cannotSet(manifest, name)
+    if (refused !== undefined) return fail(`${refused} Nothing was sent.`)
+    if (manifest.inputs[name]?.record == null) return fail(`${name} has no store record. Nothing was sent.`)
+  }
+  for (const group of ALL_OR_NONE_GROUPS) {
+    if (!group.some(name => names.includes(name))) continue
+    const left = group.filter(name => !names.includes(name))
+    if (left.length > 0) {
+      return fail(
+        `These inputs are removed all four together or not at all (a partial set makes the gateway deploy fail): also name ${left.join(', ')}. Nothing was sent.`,
+      )
+    }
+  }
+
+  const byRecord = new Map<string, string[]>()
+  for (const name of names) {
+    const record = manifest.inputs[name]?.record
+    if (record === null || record === undefined) continue
+    byRecord.set(record, [...(byRecord.get(record) ?? []), name])
+  }
+
+  const ready = await storeReady(deps, 'vault inputs unset')
+  if (!ready.ok) return fail(ready.message)
+  const opened = await operatorSession(deps, 'vault inputs unset')
+  if (!opened.ok) return fail(opened.message)
+  const {api} = opened.session
+
+  const lines: string[] = []
+  for (const [record, fields] of [...byRecord].toSorted(([a], [b]) => a.localeCompare(b))) {
+    const result = await unsetSecretFields(api, record, fields)
+    if (!result.ok) {
+      if (result.reason === 'conflict') {
+        return fail(
+          `${result.record} changed while ${result.fields.join(', ')} ${result.fields.length === 1 ? 'was' : 'were'} being removed (another write moved the record), so nothing was removed from it and nothing was overwritten. Run \`infra vault inputs unset\` again to remove them from the current record.`,
+          lines,
+        )
+      }
+      return fail(
+        describeRefusal(
+          result.reason,
+          record,
+          'Nothing was removed from this record. Run it again: removing is safe to repeat.',
+        ),
+        lines,
+      )
+    }
+    for (const name of fields) {
+      lines.push(`${name}: ${result.outcomes[name] === 'removed' ? 'removed' : 'already absent'} (${record})`)
+    }
+    if (result.confirmedByReadBack) lines.push(`${record}: the answer was lost; a read back confirmed it.`)
+    if (result.emptied) {
+      lines.push(
+        `${record} now has no field. The record is kept, with an empty data map: the operator policy cannot delete a record.`,
+      )
+    }
+  }
+  lines.push("No value was shown. The records' other fields are unchanged.")
+  return {ok: true, lines}
+}
+
 // ─── status ───────────────────────────────────────────────────────────────────
 
 export interface StatusOptions {
@@ -540,6 +634,14 @@ export async function vaultInputsSetAction(options: SetOptions, ctx: ActionCtx, 
   report(ctx, await runInputsSet(options, deps))
 }
 
+export async function vaultInputsUnsetAction(
+  options: UnsetOptions,
+  ctx: ActionCtx,
+  deps: InputsDeps = {},
+): Promise<void> {
+  report(ctx, await runInputsUnset(options, deps))
+}
+
 export async function vaultInputsStatusAction(
   options: StatusOptions,
   ctx: ActionCtx,
@@ -571,6 +673,16 @@ export function registerVaultInputs(cli: ReturnType<typeof goke>): void {
     .example('infra vault inputs set CLIPROXY_MANAGEMENT_KEY')
     .example('infra vault inputs set DASHBOARD_GITHUB_APP_KEY --stdin < app-key.pem')
     .action((name, options, ctx) => vaultInputsSetAction({name, stdin: options.stdin}, ctx))
+
+  cli
+    .command(
+      'vault inputs unset <...names>',
+      'Remove inputs from the store: for each record, reads it once, drops only the named fields and writes the rest back with the version it read, so every other field is kept exactly. Names are checked against the manifest first; the four gateway VAPID inputs go all four or none; a field already absent is reported, not an error. A record left empty is kept (the operator policy cannot delete). Shows names and outcomes, never a value. Needs the operator session (Touch ID once).',
+    )
+    .example(
+      'infra vault inputs unset GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION',
+    )
+    .action((names, _options, ctx) => vaultInputsUnsetAction({names}, ctx))
 
   cli
     .command(

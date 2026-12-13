@@ -273,3 +273,70 @@ export async function setSecretField(api: RecordApi, path: string, name: string,
   if (second.kind === 'lost') return {ok: false, reason: 'unknown-outcome'}
   return {ok: false, reason: WRITE_FAILURE[second.kind]}
 }
+
+export type UnsetOutcome = 'removed' | 'absent'
+
+export type UnsetResult =
+  | {
+      ok: true
+      outcomes: Record<string, UnsetOutcome>
+      /** The record now holds no field. It is kept, with an empty data map: the operator policy has no delete. */
+      emptied: boolean
+      confirmedByReadBack: boolean
+    }
+  | {ok: false; reason: 'conflict'; record: string; fields: string[]}
+  | {ok: false; reason: Exclude<SecretWriteFailure, 'exists' | 'conflict' | 'not-found'>}
+
+/**
+ * Removes the named fields from one record, version-checked, and keeps every other field exactly as it was (non-string
+ * values included). The record is read once; a field that is not there is `absent` and is not an error, and when none of
+ * the names is there nothing is written. The rest is written back with `cas: <the version read>`.
+ *
+ * A record left with no field is KEPT, written with an empty data map (checked on OpenBao 2.7.3: the write is accepted
+ * and the record reads back as `{}` at the next version). The operator policy has no delete, and a record that stays
+ * means a later `set` is still a version-checked update.
+ *
+ * A lost answer is read back: fields that are gone count as removed. Otherwise the same write is sent once more with the
+ * ORIGINAL version, never one read since, so a record that moved on is refused by the store and comes back as `conflict`
+ * naming the record and the fields (never a value). It is never rebased onto a newer version.
+ */
+export async function unsetSecretFields(api: RecordApi, path: string, names: readonly string[]): Promise<UnsetResult> {
+  if (!validPath(path)) return {ok: false, reason: 'invalid-path'}
+
+  const current = await readSecretRecord(api, path)
+  if (!current.ok && current.reason !== 'not-found') return {ok: false, reason: current.reason}
+
+  const held = current.ok ? current.fields : {}
+  const outcomes: Record<string, UnsetOutcome> = {}
+  const present = new Set<string>()
+  for (const name of names) {
+    if (Object.keys(held).includes(name)) {
+      present.add(name)
+      outcomes[name] = 'removed'
+    } else outcomes[name] = 'absent'
+  }
+  if (!current.ok || present.size === 0) return {ok: true, outcomes, emptied: false, confirmedByReadBack: false}
+
+  const remaining = Object.fromEntries(Object.entries(held).filter(([name]) => !present.has(name)))
+  const emptied = Object.keys(remaining).length === 0
+  const conflict: UnsetResult = {ok: false, reason: 'conflict', record: path, fields: [...present]}
+
+  const first = await put(api, path, remaining, current.version)
+  if (first.kind === 'ok') return {ok: true, outcomes, emptied, confirmedByReadBack: false}
+  if (first.kind === 'cas') return conflict
+  if (first.kind !== 'lost') return {ok: false, reason: WRITE_FAILURE[first.kind]}
+
+  // The answer was lost. Read back before anything more is sent.
+  const after = await readSecretRecord(api, path)
+  if (after.ok && ![...present].some(name => Object.keys(after.fields).includes(name))) {
+    return {ok: true, outcomes, emptied, confirmedByReadBack: true}
+  }
+  if (!after.ok && after.reason !== 'not-found') return {ok: false, reason: 'unknown-outcome'}
+
+  // Reachable, and a field is still there. Send the same write once more, with the same version.
+  const second = await put(api, path, remaining, current.version)
+  if (second.kind === 'ok') return {ok: true, outcomes, emptied, confirmedByReadBack: false}
+  if (second.kind === 'cas') return conflict
+  if (second.kind === 'lost') return {ok: false, reason: 'unknown-outcome'}
+  return {ok: false, reason: WRITE_FAILURE[second.kind]}
+}

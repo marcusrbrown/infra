@@ -257,7 +257,7 @@ bunx @marcusrbrown/infra vault inputs set CLIPROXY_MANAGEMENT_KEY    # the value
 bunx @marcusrbrown/infra vault inputs set DASHBOARD_GITHUB_APP_KEY --stdin < app-key.pem   # a PEM: exact bytes, newlines kept
 ```
 
-Rotation is one version-checked write: the record is read, the one field changed, and the whole written with `cas: <the version read>`, so the record's other fields are kept and a record that changed in between is a `conflict` (nothing is overwritten; run it again). A record that is not there is created. A refused or sealed store stops before the prompt or the write and names the next step: `infra vault unseal`, `infra login`, or `vault configure` for a record the policy does not cover yet. The command prints the name, the record and the commands that read it, never the value.
+Rotation is one version-checked write: the record is read, the one field changed, and the whole written with `cas: <the version read>`, so the record's other fields are kept and a record that changed in between is a `conflict` (nothing is overwritten; run it again). A record that is not there is created. If a write's answer is lost and the store cannot be read back, the outcome is unknown: `inputs status` shows only that the field is present, not which value is stored, and running `set` again is another rotation (not a read-back) that can overwrite a change made in between, so re-enter the value you intend to be current. A refused or sealed store stops before the prompt or the write and names the next step: `infra vault unseal`, `infra login`, or `vault configure` for a record the policy does not cover yet. The command prints the name, the record and the commands that read it, never the value.
 
 ### Removing an input
 

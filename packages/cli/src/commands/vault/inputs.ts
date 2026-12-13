@@ -433,7 +433,7 @@ export async function runInputsSet(options: SetOptions, deps: InputsDeps = {}): 
     if (result.reason === 'unknown-outcome' || result.reason === 'unexpected') {
       // The write may have been sent: no claim that nothing changed, the record and the name only.
       return fail(
-        `The write of ${name} to ${record} was sent and ${result.reason === 'unknown-outcome' ? 'its answer was lost, and the store could not be read back' : 'the store answered in a way that cannot be read'}, so it is not known whether the value was stored: it may or may not have been. Check with \`infra vault inputs status\`, or repeat \`infra vault inputs set ${name}\`: the write is version-checked against the record it reads first, so repeating it is safe (if the first write did land, the repeat adds another version of the same value). The value was not shown.`,
+        `The write of ${name} to ${record} was sent and ${result.reason === 'unknown-outcome' ? 'its answer was lost, and the store could not be read back' : 'the store answered in a way that cannot be read'}, so it is not known whether the value was stored: it may or may not have been. \`infra vault inputs status\` shows only that a field is present, not which value is stored, so it cannot settle this. Running \`infra vault inputs set ${name}\` again is another rotation, not a read-back: it reads the record as it is now and writes the value you enter, so it can overwrite a change made in between (if the first write did land, it adds another version). Re-enter the value you intend to be current. The value was not shown.`,
       )
     }
     return fail(describeRefusal(result.reason, record, 'The value was not shown.'))

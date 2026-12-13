@@ -296,6 +296,10 @@ bunx @marcusrbrown/infra auth status-token issue --role mcp-discord
 
 `issue --role mcp-discord` proves the new token by reading `mcp/discord` before it writes the file, so the record has to be filled in first; a missing record revokes the new token again and says so. Replace the token with `--replace` (prove, write, then revoke the old one), at most every 90 days; the launcher warns on stderr when 14 days or fewer are left. `auth status-token list` shows it with `role=mcp-discord`, and `auth status-token revoke --role mcp-discord` ends it and removes its file. Restart the Discord server in OpenCode after any change.
 
+**Overlapping runs and a stuck lock.** `status-token issue` and `revoke` take a lock file beside the token file (`<file>.json.lock`, holding the owner's pid), so two runs cannot change one file together; the second refuses at once with nothing sent. A run that was killed leaves its lock. The message then says the owner is not running and gives the one command that clears it, `rm <file>.lock`: first check that no `infra auth status-token` command is running. The lock is never removed for you.
+
+**A token file that will not load.** Other users can read it (`insecure-mode`): `chmod 600 <path>`, then `infra auth status-token issue --role mcp-discord --replace` (the token in it was readable, so it is replaced; the old one is revoked by the accessor still in the file). Corrupt or unreadable: revoke by accessor first if you know it (`infra auth status-token revoke <accessor>`; `auth status-token list` shows them), then delete the file and issue a new token.
+
 **Containment.** Revoking the token (by hand or with [revoke-all](#revoke-all)) blocks the next launch, not a bot that is already running. To contain a running bot: stop the container (`docker ps --filter ancestor=saseq/discord-mcp:1.0.0`, then `docker stop`), then revoke the Discord credential itself in the Discord developer portal and enter the replacement with `inputs set`. A restored snapshot brings back revoked tokens: revoke-all, then issue a new one.
 
 ### Retiring the repo `.env`

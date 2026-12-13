@@ -1,4 +1,4 @@
-import {existsSync, mkdtempSync, readFileSync, rmSync, statSync} from 'node:fs'
+import {existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
@@ -240,5 +240,133 @@ describe('status-token list and revoke with the Discord launcher token', () => {
     expect((await runStatusTokenRevoke({role: 'mcp-discord', consumer: 'x'}, h.deps)).ok).toBe(false)
     expect((await runStatusTokenRevoke({role: 'mcp-discord', accessor: 'a'}, h.deps)).ok).toBe(false)
     expect(h.store.calls).toEqual([])
+  })
+})
+
+function racingStore() {
+  const live = new Set<string>(['acc-old'])
+  let created = 0
+  let release: () => void = () => {}
+  const gate = new Promise<void>(resolve => {
+    release = resolve
+  })
+  let started: () => void = () => {}
+  const firstCreateStarted = new Promise<void>(resolve => {
+    started = resolve
+  })
+  const store = fakeStore({
+    'POST auth/token/create/mcp-discord': async () => {
+      created += 1
+      const accessor = `acc-new-${created}`
+      if (created === 1) {
+        started()
+        await gate
+      }
+      live.add(accessor)
+      return {
+        status: 200,
+        body: {
+          auth: {client_token: `hvs.token-${created}-0000000000000`, accessor, lease_duration: NINETY_DAYS_SECONDS},
+        },
+      }
+    },
+    'GET kv/data/mcp/discord': {
+      status: 200,
+      body: {data: {data: {MCP_DISCORD_TOKEN: 'x', MCP_DISCORD_GUILD_ID: '1'}}},
+    },
+    'POST auth/token/revoke-accessor': call => {
+      live.delete((call.body as {accessor: string}).accessor)
+      return {status: 204}
+    },
+    'POST auth/token/lookup-accessor': {status: 200, body: {data: {policies: ['mcp-discord']}}},
+  })
+  return {store, live, release, firstCreateStarted}
+}
+
+function depsFor(store: ReturnType<typeof fakeStore>) {
+  const session = fakeSessionStore()
+  return {
+    session,
+    deps: {env: {VAULT_HOST: 'vault.example.test'}, fetch: store.fetch, session: session.store, home, now: () => NOW},
+  }
+}
+
+describe('overlapping status-token commands on one token file', () => {
+  /** A store that remembers which tokens are alive, and holds the first token creation until released. */
+  it('two replace runs at once leave exactly one token live, and the loser changes nothing and never prompts', async () => {
+    seedService('acc-old', 60)
+    const r = racingStore()
+    const first = depsFor(r.store)
+    const second = depsFor(r.store)
+    const a = runStatusTokenIssue({role: 'mcp-discord', replace: true}, first.deps)
+    await r.firstCreateStarted
+    const b = await runStatusTokenIssue({role: 'mcp-discord', replace: true}, second.deps)
+    expect(b.ok).toBe(false)
+    const message = b.ok ? '' : b.message
+    expect(message).toContain(String(process.pid))
+    expect(message).toContain('Nothing was changed')
+    // The refused run touched nothing: no prompt, no request.
+    expect(second.session.calls).toEqual([])
+    r.release()
+    const done = await a
+    expect(done.ok).toBe(true)
+    expect([...r.live]).toEqual(['acc-new-1'])
+    expect(JSON.parse(readFileSync(serviceTokenPath(home, 'mcp-discord'), 'utf8')).accessor).toBe('acc-new-1')
+    expect(existsSync(`${serviceTokenPath(home, 'mcp-discord')}.lock`)).toBe(false)
+  })
+
+  it('revoke is refused while an issue holds the file, and a run after it works', async () => {
+    seedService('acc-old', 60)
+    const r = racingStore()
+    const a = runStatusTokenIssue({role: 'mcp-discord', replace: true}, depsFor(r.store).deps)
+    await r.firstCreateStarted
+    const revoke = await runStatusTokenRevoke({role: 'mcp-discord'}, depsFor(r.store).deps)
+    expect(revoke.ok).toBe(false)
+    expect(revoke.ok ? '' : revoke.message).toContain('Nothing was changed')
+    r.release()
+    expect((await a).ok).toBe(true)
+    const after = await runStatusTokenRevoke({role: 'mcp-discord'}, depsFor(r.store).deps)
+    expect(after.ok).toBe(true)
+    expect([...r.live]).toEqual([])
+  })
+
+  it('a lock left by a killed run stops the next one before any prompt, naming the path and the way out', async () => {
+    seedService('acc-old', 60)
+    const lock = `${serviceTokenPath(home, 'mcp-discord')}.lock`
+    writeFileSync(lock, '999999\n', {mode: 0o600})
+    const r = racingStore()
+    const run = depsFor(r.store)
+    const result = await runStatusTokenIssue({role: 'mcp-discord', replace: true}, run.deps)
+    expect(result.ok).toBe(false)
+    const message = result.ok ? '' : result.message
+    expect(message).toContain(`rm ${lock}`)
+    expect(run.session.calls).toEqual([])
+    expect(r.store.calls).toEqual([])
+    // Following the advice clears it.
+    rmSync(lock)
+    r.release()
+    expect((await runStatusTokenIssue({role: 'mcp-discord', replace: true}, depsFor(r.store).deps)).ok).toBe(true)
+  })
+
+  it('status tokens are serialized per file too, and different files do not block each other', async () => {
+    seedService('acc-old', 60)
+    const r = racingStore()
+    const a = runStatusTokenIssue({role: 'mcp-discord', replace: true}, depsFor(r.store).deps)
+    await r.firstCreateStarted
+    r.store.set('POST auth/token/create/status', {
+      status: 200,
+      body: {
+        auth: {
+          client_token: 'hvs.status-new-0000000000000',
+          accessor: 'acc-status',
+          lease_duration: NINETY_DAYS_SECONDS,
+        },
+      },
+    })
+    r.store.set('GET kv/data/config/hosts', {status: 200, body: {data: {data: {}}}})
+    const other = await runStatusTokenIssue({consumer: 'laptop'}, depsFor(r.store).deps)
+    expect(other.ok, other.ok ? '' : other.message).toBe(true)
+    r.release()
+    expect((await a).ok).toBe(true)
   })
 })

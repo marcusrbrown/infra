@@ -21,6 +21,7 @@ import {
   statusTokenPath,
   writeStatusToken,
 } from '../../lib/vault/status-token-file'
+import {withTokenFileLocks} from '../../lib/vault/token-file-lock'
 
 /**
  * `infra auth status-token issue | list | revoke`: the read-only tier's long-lived token.
@@ -162,7 +163,24 @@ export async function runStatusTokenIssue(options: IssueOptions, deps: StatusTok
   }
   const path =
     roleName === 'status' ? statusTokenPath(homeOf(deps), consumer) : serviceTokenPath(homeOf(deps), roleName)
-  const replace = options.replace === true
+  // One command at a time per token file, taken before the existence check and the old accessor are read: two overlapping
+  // `--replace` runs would otherwise both read the same old accessor and leave a token live with no file.
+  const locked = await withTokenFileLocks([path], () =>
+    issueUnderLock({roleName, role, consumer, path, replace: options.replace === true}, deps),
+  )
+  return locked.ok ? locked.value : {ok: false, message: locked.message}
+}
+
+interface IssueTarget {
+  roleName: TokenRole
+  role: (typeof ROLES)[TokenRole]
+  consumer: string
+  path: string
+  replace: boolean
+}
+
+async function issueUnderLock(target: IssueTarget, deps: StatusTokenDeps): Promise<IssueResult> {
+  const {roleName, role, consumer, path, replace} = target
   if (existsSync(path) && !replace) {
     return {
       ok: false,
@@ -484,6 +502,24 @@ export async function runStatusTokenRevoke(options: RevokeOptions, deps: StatusT
     return {ok: false, message: 'That is not an accessor.'}
   }
 
+  // The local files that record this accessor are held while it is revoked, so an overlapping `issue --replace` on one
+  // of them cannot swap the file under a revoke (or the reverse).
+  const files = filesRecording(home, accessor)
+  const locked = await withTokenFileLocks(files, () => revokeUnderLock(accessor, home, deps))
+  return locked.ok ? locked.value : {ok: false, message: locked.message}
+}
+
+/** Every token file in the config directory that records this accessor, whatever vault issued it. */
+function filesRecording(home: string, accessor: string): string[] {
+  const directory = dirname(statusTokenPath(home, DEFAULT_CONSUMER))
+  if (!existsSync(directory)) return []
+  return readdirSync(directory)
+    .filter(entry => FILE_NAME.test(entry))
+    .map(entry => join(directory, entry))
+    .filter(file => peekRecord(file)?.accessor === accessor)
+}
+
+async function revokeUnderLock(accessor: string, home: string, deps: StatusTokenDeps): Promise<RevokeResult> {
   const opened = await operatorSession(deps, 'auth status-token revoke', accessor)
   if (!opened.ok) return opened
   const {api} = opened.session

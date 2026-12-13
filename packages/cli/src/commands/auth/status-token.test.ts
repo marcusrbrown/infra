@@ -1,5 +1,4 @@
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -7,10 +6,11 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {dirname, join} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
 import {createCapturedCtx, MockProcessExit} from '../../lib/mcp-ctx-fixture'
@@ -47,6 +47,15 @@ beforeEach(() => {
 afterEach(() => {
   rmSync(home, {recursive: true, force: true})
 })
+
+/**
+ * Makes the token file's create fail after the lock is taken: a dangling symlink where the file goes. `existsSync` says
+ * no, and the exclusive create is refused because something is there.
+ */
+function blockCreate(consumer: string): void {
+  mkdirSync(dirname(statusTokenPath(home, consumer)), {recursive: true, mode: 0o700})
+  symlinkSync(join(home, 'nowhere'), statusTokenPath(home, consumer))
+}
 
 function harness(options: {routes?: Record<string, RouteHandler>; session?: FakeSessionOptions} = {}) {
   const store = fakeStore({
@@ -336,8 +345,7 @@ describe('status-token issue: partial and failed outcomes', () => {
   })
 
   it('revokes the new token when the file cannot be written at all, and exits 1 through the action', async () => {
-    // `~/.config` is a file, so the directory for the token file cannot be made.
-    writeFileSync(join(home, '.config'), 'not a directory')
+    blockCreate('workstation')
     const h = harness()
     const {ctx, captured} = createCapturedCtx()
     await expect(statusTokenIssueAction({consumer: 'workstation', replace: false}, ctx, h.deps)).rejects.toBeInstanceOf(
@@ -349,7 +357,7 @@ describe('status-token issue: partial and failed outcomes', () => {
   })
 
   it('prints the accessor and the revoke command when the new token cannot be revoked after a failed write', async () => {
-    writeFileSync(join(home, '.config'), 'not a directory')
+    blockCreate('workstation')
     const h = harness({routes: {'POST auth/token/revoke-accessor': {status: 500}}})
     const result = await runStatusTokenIssue({consumer: 'workstation', replace: false}, h.deps)
     expect(result.ok).toBe(false)
@@ -360,23 +368,27 @@ describe('status-token issue: partial and failed outcomes', () => {
     expect(message).toContain('may still be valid')
   })
 
-  it('leaves the old token file untouched, and its token alive, when the rotation cannot write the new file', async () => {
-    seedFile('workstation', 'acc-old', 60)
-    const before = readFileSync(statusTokenPath(home, 'workstation'), 'utf8')
-    const directory = join(home, '.config', 'infra')
-    chmodSync(directory, 0o500)
-    try {
-      const h = harness()
-      const result = await runStatusTokenIssue({consumer: 'workstation', replace: true}, h.deps)
-      expect(result.ok === false && result.message).toContain('issued then revoked, nothing kept')
-      expect(readFileSync(statusTokenPath(home, 'workstation'), 'utf8')).toBe(before)
-      // The new token is revoked and the old one is not touched.
-      expect(
-        h.store.calls.map(call => (call.body as {accessor?: string} | undefined)?.accessor).filter(Boolean),
-      ).toEqual(['acc-new'])
-    } finally {
-      chmodSync(directory, 0o700)
-    }
+  it('revokes the new token and touches nothing else when a rotation cannot write the new file', async () => {
+    // A directory where the file belongs: the lock and the temporary file are fine, the rename over it is not.
+    mkdirSync(statusTokenPath(home, 'workstation'), {recursive: true})
+    const h = harness()
+    const result = await runStatusTokenIssue({consumer: 'workstation', replace: true}, h.deps)
+    expect(result.ok === false && result.message).toContain('issued then revoked, nothing kept')
+    expect(statSync(statusTokenPath(home, 'workstation')).isDirectory()).toBe(true)
+    // The new token is revoked; nothing else is.
+    expect(h.store.calls.map(call => (call.body as {accessor?: string} | undefined)?.accessor).filter(Boolean)).toEqual(
+      ['acc-new'],
+    )
+  })
+
+  it('stops before any prompt or request when the directory cannot be written, so no token is made to be thrown away', async () => {
+    writeFileSync(join(home, '.config'), 'not a directory')
+    const h = harness()
+    const result = await runStatusTokenIssue({consumer: 'workstation', replace: false}, h.deps)
+    expect(result.ok).toBe(false)
+    expect(result.ok ? '' : result.message).toContain('Nothing was changed')
+    expect(h.store.calls).toEqual([])
+    expect(h.session.calls).toEqual([])
   })
 })
 
@@ -426,7 +438,7 @@ describe('a revoke is confirmed only by a 2xx or an "invalid accessor" 400', () 
 
   describe('issue: the cleanup of the token it just made', () => {
     it.each(NOT_CONFIRMED)('is unconfirmed when the revoke answers %s after a failed write', async (_name, reply) => {
-      writeFileSync(join(home, '.config'), 'not a directory')
+      blockCreate('workstation')
       const h = harness({routes: {'POST auth/token/revoke-accessor': reply}})
       const result = await runStatusTokenIssue({consumer: 'workstation', replace: false}, h.deps)
       const message = result.ok ? '' : result.message

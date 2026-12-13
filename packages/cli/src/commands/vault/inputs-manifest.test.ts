@@ -27,6 +27,7 @@ import {VAULT_DEPLOY_SECRETS} from '../../../../../apps/vault/src/deploy'
 import {findRepoRoot} from '../../lib/repo-root'
 import {loadInputManifest} from '../../lib/vault/input-manifest'
 import {DASHBOARD_LOCAL_DEPLOY_ENV} from '../dashboard/deploy'
+import {DISCORD_RECORD_FIELDS} from '../mcp-launch'
 import {TRACES_LOCAL_DEPLOY_ENV} from '../traces/deploy'
 import {VAULT_CONFIGURE_ENV} from './configure'
 import {VAULT_LOCAL_DEPLOY_ENV} from './deploy'
@@ -130,6 +131,8 @@ const SOURCES: Record<string, Set<string>> = {
     cli('cliproxy/open.ts'),
   ),
   'daily:dashboard': reads(cli('dashboard/status.ts'), cli('dashboard/logs.ts')),
+  // The Discord MCP launcher reads these two fields of its own record with its own service token, never the operator's.
+  'daily:mcp-discord': new Set(DISCORD_RECORD_FIELDS),
   'daily:gateway': reads(cli('gateway/status.ts'), cli('gateway/restore.ts')),
   'daily:status': reads(cli('status.ts'), 'packages/cli/src/status/public-probes.ts'),
   'daily:traces': reads(cli('traces/remote.ts'), cli('traces/host.ts')),

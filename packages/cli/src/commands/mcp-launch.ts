@@ -48,6 +48,9 @@ const RECORD_FIELDS: Readonly<Record<(typeof DISCORD_CONTAINER_ENV)[number], str
   DISCORD_GUILD_ID: 'MCP_DISCORD_GUILD_ID',
 }
 
+/** The record fields the launcher reads, which the manifest lists under `daily:mcp-discord`. */
+export const DISCORD_RECORD_FIELDS: readonly string[] = Object.values(RECORD_FIELDS)
+
 const ROLE = 'mcp-discord'
 const RECORD = 'mcp/discord'
 const LAUNCH_TIMEOUT_MS = 10_000

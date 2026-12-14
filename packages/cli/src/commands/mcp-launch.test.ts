@@ -1,6 +1,6 @@
-import {chmodSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
+import {chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {dirname, join} from 'node:path'
 import {inputsForCommand} from '@marcusrbrown/infra-shared/vault/input-manifest'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
@@ -232,6 +232,34 @@ describe('launchMcp discord: failures stop before the container, with the next s
     const message = await failure({...h, deps: {...h.deps, fetch: network.fetch}})
     expect(message).toContain('expired')
     expect(message).toContain('infra auth status-token issue --role mcp-discord --replace')
+    expect(network.calls()).toBe(0)
+  })
+
+  it('a file that records no vault: revoke its accessor on the issuing vault, delete it, then issue; never --replace', async () => {
+    const path = serviceTokenPath(home, 'mcp-discord')
+    mkdirSync(dirname(path), {recursive: true, mode: 0o700})
+    writeFileSync(
+      path,
+      JSON.stringify({
+        version: 1,
+        consumer: 'mcp-discord',
+        accessor: 'acc-legacy',
+        token: SERVICE_TOKEN,
+        issuedAt: new Date(NOW.getTime() - 5 * DAY).toISOString(),
+        expiresAt: new Date(NOW.getTime() + 80 * DAY).toISOString(),
+      }),
+      {mode: 0o600},
+    )
+    const network = forbiddenFetch()
+    const h = harness()
+    const message = await failure({...h, deps: {...h.deps, fetch: network.fetch}})
+    // The sentence `revoke` and `issue --replace` give for the same file: `--replace` refuses it, so it is not offered.
+    expect(message).toContain(
+      `revoke its accessor acc-legacy from the vault that issued it with \`infra auth status-token revoke acc-legacy\`, then delete ${path}`,
+    )
+    expect(message).toContain('Then run `infra auth status-token issue --role mcp-discord`')
+    expect(message).not.toContain('--replace')
+    expect(message).not.toContain(SERVICE_TOKEN)
     expect(network.calls()).toBe(0)
   })
 

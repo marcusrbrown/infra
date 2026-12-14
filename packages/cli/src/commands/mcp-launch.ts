@@ -7,7 +7,14 @@ import {homedir} from 'node:os'
 import {createTransport} from '../lib/vault/client'
 import {checkOrigin} from '../lib/vault/origin'
 import {KV_MOUNT} from '../lib/vault/secrets'
-import {expiryWarning, readStatusToken, serviceTokenPath, unusableFileGuidance} from '../lib/vault/status-token-file'
+import {
+  expiryWarning,
+  legacyFileGuidance,
+  peekRecord,
+  readStatusToken,
+  serviceTokenPath,
+  unusableFileGuidance,
+} from '../lib/vault/status-token-file'
 import {resolveVaultOrigin} from './vault/host'
 
 declare const process: {
@@ -120,7 +127,6 @@ function dockerEnv(
 const TOKEN_FILE_FAILURES = {
   missing: `There is no Discord launcher token on this machine. Run \`infra login\`, enter the credential with \`infra vault inputs set MCP_DISCORD_TOKEN\` and \`infra vault inputs set MCP_DISCORD_GUILD_ID\`, then \`${ISSUE}\`.`,
   expired: `The Discord launcher token has expired. Run \`infra login\`, then \`${REISSUE}\`.`,
-  'no-origin': `The Discord launcher token file records no vault. Run \`infra login\`, then \`${REISSUE}\`.`,
 } as const
 
 export async function launchMcp(server: string, deps: McpLaunchDeps = {}): Promise<LaunchResult> {
@@ -146,7 +152,14 @@ export async function launchMcp(server: string, deps: McpLaunchDeps = {}): Promi
   const file = readStatusToken(tokenPath, now)
   if (!file.ok) {
     const known = TOKEN_FILE_FAILURES[file.reason as keyof typeof TOKEN_FILE_FAILURES]
-    return fail(`${known ?? unusableFileGuidance(file.reason, tokenPath, ISSUE)} Nothing was started.`)
+    if (known !== undefined) return fail(`${known} Nothing was started.`)
+    // A file with no recorded vault cannot be replaced (`--replace` refuses it: no vault may be guessed). The way out is
+    // the one `revoke` gives: end the accessor on the vault that issued it, delete the file, then issue a fresh token.
+    const legacy = file.reason === 'no-origin' ? peekRecord(tokenPath) : undefined
+    if (legacy !== undefined) {
+      return fail(`${legacyFileGuidance(legacy.accessor, tokenPath)} Then run \`${ISSUE}\`. Nothing was started.`)
+    }
+    return fail(`${unusableFileGuidance(file.reason, tokenPath, ISSUE)} Nothing was started.`)
   }
   const bound = checkOrigin(file.record.origin, origin, {kind: 'service-token', role: ROLE})
   if (!bound.ok) return fail(`${bound.message} Nothing was started.`)

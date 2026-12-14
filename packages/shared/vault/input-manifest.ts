@@ -280,11 +280,20 @@ function grantsFor(paths: readonly PolicyPath[], path: string): string[] | undef
  */
 export function checkManifestAgainstPolicies(
   manifest: InputManifest,
-  policies: {operator: string; status: string},
+  policies: {
+    operator: string
+    status: string
+    /**
+     * The policy of each service token role, by the name in a `service:<name>` reader. A service reads exactly the
+     * records that name it, with `read` and nothing more, and no other path at all: it is one token for one job.
+     */
+    services?: Readonly<Record<string, string>>
+  },
 ): string[] {
   const problems: string[] = []
   const operator = policyPaths(policies.operator)
   const status = policyPaths(policies.status)
+  const services = policies.services ?? {}
 
   for (const [record, {readers}] of Object.entries(manifest.records)) {
     const path = `${KV_DATA}${record}`
@@ -328,6 +337,53 @@ export function checkManifestAgainstPolicies(
     if (!entry.capabilities.some(capability => capability === 'create' || capability === 'update')) continue
     if (!(entry.path.slice(KV_DATA.length) in manifest.records)) {
       problems.push(`the operator policy can write ${entry.path}, which no manifest record declares`)
+    }
+  }
+  problems.push(...checkServicePolicies(manifest, services))
+  return problems
+}
+
+/** The service names the manifest's records list as readers, with the records each one reads. */
+function serviceReaders(manifest: InputManifest): Map<string, string[]> {
+  const named = new Map<string, string[]>()
+  for (const [record, {readers}] of Object.entries(manifest.records)) {
+    for (const reader of readers) {
+      if (!reader.startsWith('service:')) continue
+      const name = reader.slice('service:'.length)
+      named.set(name, [...(named.get(name) ?? []), record])
+    }
+  }
+  return named
+}
+
+function checkServicePolicies(manifest: InputManifest, services: Readonly<Record<string, string>>): string[] {
+  const problems: string[] = []
+  const named = serviceReaders(manifest)
+  for (const name of Object.keys(services)) {
+    if (!named.has(name))
+      problems.push(`there is a policy for service ${name}, which no manifest record names as a reader`)
+  }
+  for (const [name, records] of named) {
+    const policy = services[name]
+    if (policy === undefined) {
+      problems.push(`service ${name} reads ${records.join(', ')} and has no policy`)
+      continue
+    }
+    const paths = policyPaths(policy)
+    const expected = records.map(record => `${KV_DATA}${record}`)
+    for (const record of records) {
+      const granted = grantsFor(paths, `${KV_DATA}${record}`)
+      if (granted === undefined) problems.push(`service ${name}: the policy has no read grant on ${KV_DATA}${record}`)
+      else if (granted.length !== 1 || granted[0] !== 'read') {
+        problems.push(
+          `service ${name}: the policy must grant read on ${KV_DATA}${record} and nothing more (found ${granted.join(', ')})`,
+        )
+      }
+    }
+    for (const entry of paths) {
+      if (!expected.includes(entry.path)) {
+        problems.push(`service ${name}: the policy grants ${entry.path}, which is not a record it reads`)
+      }
     }
   }
   return problems

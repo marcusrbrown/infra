@@ -110,4 +110,20 @@ describe('infra mcp launched with --no-env-file', () => {
     expect(text).toContain('Gateway host not set')
     expect(text).not.toContain('decoy')
   })
+
+  test('every other allowlisted tool answers with no .env: no crash, no decoy, and nothing outside the blocked fetch', async () => {
+    // These are the tools whose inputs used to come from the repo `.env`. With it gone they either report what is not
+    // configured or use a public default, and none of them hangs or leaks a decoy.
+    const seen: Record<string, string> = {}
+    for (const name of [...MCP_ALLOWLIST].map(entry => entry.replaceAll(' ', '_'))) {
+      const result = await client.callTool({name, arguments: {}})
+      const text = textOf(result)
+      seen[name] = text
+      expect(text, name).not.toContain(DECOY_KEY)
+      expect(text, name).not.toContain('decoy')
+    }
+    expect(Object.keys(seen).toSorted()).toEqual([...MCP_ALLOWLIST].map(entry => entry.replaceAll(' ', '_')).toSorted())
+    // The only requests are the ones the preload refuses, and none carries a credential.
+    for (const request of loggedFetches()) expect(request.credential, request.host).toBe(false)
+  })
 })

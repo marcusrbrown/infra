@@ -26,6 +26,8 @@ tags:
 
 # Docker-based MCP server fails with -32000 because OpenCode {env:} interpolation reads an empty process env
 
+> **Current state (2026-12, Unit 10b):** the shell wrapper described below is gone. The `discord` entry in `opencode.jsonc` now runs `bun --no-env-file run packages/cli/src/cli.ts mcp-launch discord`: a launcher that reads a dedicated Discord MCP credential from the secret store with its own expiring, revocable service token and starts the same container with only `DISCORD_TOKEN` and `DISCORD_GUILD_ID`. Nothing sources a `.env`, and the repo `.env` itself is retired. The diagnosis below (OpenCode's `{env:}` reads its own empty process env, so a credential cannot arrive that way) still holds and is why the launcher passes the values to the container itself. See `docs/runbooks/vault.md`, "The Discord MCP server".
+
 ## Problem
 
 A Docker-based MCP server (`saseq/discord-mcp:1.0.0`, a Spring Boot/JVM stdio server) added to `opencode.jsonc` failed instantly with `MCP error -32000: Connection closed`. The `{env:VAR}` interpolation that was supposed to inject `DISCORD_TOKEN`/`DISCORD_GUILD_ID` from the repo `.env` resolved to empty strings, so the container failed Discord login and exited before completing the MCP handshake.

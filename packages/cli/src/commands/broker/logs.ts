@@ -4,6 +4,7 @@ import {z} from 'zod'
 
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {openSshAccess, type SshAccessDeps} from '../../lib/ssh-identity'
+import {hostForCommand} from '../../lib/status-ssh'
 import {validateBrokerHost} from './host'
 
 declare const process: {
@@ -131,22 +132,30 @@ export function registerBrokerLogs(cli: ReturnType<typeof goke>): void {
         .describe('Allow log streaming in CI environments. Logs may contain sensitive broker data.'),
     )
     .option(
-      '--key [key]',
+      '--key <key>',
       z
         .string()
         .describe(
-          'Environment variable name holding the SSH host. Defaults to BROKER_HOST; falls back to BROKER_DOMAIN when that variable is unset.',
+          "Environment variable name holding the SSH host. Reads the environment only; without --key the host is BROKER_HOST or BROKER_DOMAIN, or the store's BROKER_DOMAIN when both are unset.",
         ),
     )
     .action(async options => {
-      const hostEnvKey = options.key ?? 'BROKER_HOST'
-      const host = process.env[hostEnvKey] ?? process.env.BROKER_DOMAIN
-
-      if (!host) {
-        console.error(`Broker host not set. Export ${hostEnvKey} or pass --key <env-name> pointing to a set variable.`)
+      // `config/hosts` holds the broker as BROKER_DOMAIN (apps/vault/config/hosts.json), so that is the field the store
+      // fallback asks for. BROKER_HOST is the env name the deploy has always used.
+      const resolved = await hostForCommand({
+        app: 'broker',
+        label: 'Broker',
+        storeKey: 'BROKER_DOMAIN',
+        envKeys: ['BROKER_HOST', 'BROKER_DOMAIN'],
+        key: options.key,
+        env: process.env,
+      })
+      if (!resolved.ok) {
+        console.error(resolved.message)
         process.exitCode = 1
         return
       }
+      const {host} = resolved
 
       const tail = typeof options.tail === 'number' ? options.tail : 100
       const service = typeof options.service === 'string' ? options.service : 'broker'

@@ -7,6 +7,7 @@ import {closeSync, constants as fsConstants, openSync, renameSync, unlinkSync, w
 import {z} from 'zod'
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {openSshAccess, type SshAccessDeps} from '../../lib/ssh-identity'
+import {hostForCommand} from '../../lib/status-ssh'
 import {validateGatewayHost} from './host'
 import {checkVolumeProbeResult, MITMPROXY_CERTS_VOLUME, volumeProbeCommand} from './volume'
 
@@ -187,14 +188,19 @@ export async function gatewayBackupAction(
   ctx: ActionCtx,
   spawn?: BackupSpawnFn,
 ): Promise<void> {
-  const hostEnvKey = 'GATEWAY_HOST'
-  const host = process.env[hostEnvKey]
-
-  if (!host) {
-    ctx.console.error(`Gateway host not set. Export ${hostEnvKey} before running backup.`)
+  const resolved = await hostForCommand({
+    app: 'gateway',
+    label: 'Gateway',
+    storeKey: 'GATEWAY_HOST',
+    envKeys: ['GATEWAY_HOST'],
+    env: process.env,
+  })
+  if (!resolved.ok) {
+    ctx.console.error(resolved.message)
     ctx.process.exit(1)
     return
   }
+  const {host} = resolved
 
   const output = typeof options.output === 'string' ? options.output : DEFAULT_OUTPUT
   const includeCa = options.includeCa !== false

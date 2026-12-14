@@ -14,7 +14,8 @@ import {fakeSessionStore, sessionToken} from '../../lib/vault/__fixtures__/fakes
 import {createTransport, openSession} from '../../lib/vault/client'
 import {readHosts, readSecret} from '../../lib/vault/secrets'
 import {signCertificate} from '../../lib/vault/ssh-cert'
-import {readStatusToken, statusTokenPath} from '../../lib/vault/status-token-file'
+import {readStatusToken, serviceTokenPath, statusTokenPath} from '../../lib/vault/status-token-file'
+import {launchMcp} from '../mcp-launch'
 import {runLogin} from './login'
 import {runLogout} from './logout'
 import {runRevokeAll} from './revoke-all'
@@ -502,6 +503,76 @@ if (reason === undefined) {
       expect(requests).toEqual([])
     })
 
+    describe('the Discord launcher token', () => {
+      const launch = (spawned: {argv: string[]; env: Record<string, string>}[]) =>
+        launchMcp('discord', {
+          env,
+          fetch: toLoopback,
+          home,
+          spawn: (argv, options) => {
+            spawned.push({argv, env: options.env})
+            return {exited: Promise.resolve(0), kill: () => {}}
+          },
+        })
+
+      it('is not issued until its record exists, and then reads exactly that record', async () => {
+        const operator = await operatorToken()
+        const before = await runStatusTokenIssue({role: 'mcp-discord'}, depsFor(holding(operator)))
+        expect(before.ok).toBe(false)
+        expect(existsSync(serviceTokenPath(home, 'mcp-discord'))).toBe(false)
+
+        const written = await withToken(operator)('POST', 'kv/data/mcp/discord', {
+          data: {MCP_DISCORD_TOKEN: 'not-a-real-bot-token', MCP_DISCORD_GUILD_ID: '99'},
+        })
+        expect(written.status).toBe(200)
+        await parent('POST', 'kv/data/gateway/deploy', {data: {DISCORD_TOKEN: 'not-the-gateway-bot'}})
+
+        const issued = await runStatusTokenIssue({role: 'mcp-discord'}, depsFor(holding(operator)))
+        expect(issued.ok, issued.ok ? '' : issued.message).toBe(true)
+        const file = readStatusToken(serviceTokenPath(home, 'mcp-discord'), new Date())
+        if (!file.ok) throw new Error('expected the service token file')
+        const looked = await parent('POST', 'auth/token/lookup-accessor', {accessor: file.record.accessor})
+        expect((looked.body as {data: Record<string, unknown>}).data).toMatchObject({
+          orphan: true,
+          renewable: false,
+          policies: ['mcp-discord'],
+          explicit_max_ttl: 7_776_000,
+          role: 'mcp-discord',
+        })
+        const bound = withToken(file.record.token)
+        expect((await bound('GET', 'kv/data/mcp/discord')).status).toBe(200)
+        for (const path of ['kv/data/gateway/deploy', 'kv/data/config/hosts', 'kv/data/vpn/address']) {
+          expect((await bound('GET', path)).status, path).toBe(403)
+        }
+        expect((await bound('POST', 'ssh/sign/operator', {public_key: publicKeyText})).status).toBe(403)
+        expect((await bound('POST', 'auth/token/create/mcp-discord', {})).status).toBe(403)
+      })
+
+      it('lets the launcher start the container with exactly the two names from the record, over a real store', async () => {
+        const spawned: {argv: string[]; env: Record<string, string>}[] = []
+        const result = await launch(spawned)
+        expect(result).toEqual({ok: true, exitCode: 0})
+        expect(spawned).toHaveLength(1)
+        expect(spawned[0]?.env.DISCORD_TOKEN).toBe('not-a-real-bot-token')
+        expect(spawned[0]?.env.DISCORD_GUILD_ID).toBe('99')
+        expect(JSON.stringify(spawned[0])).not.toContain('not-the-gateway-bot')
+      })
+
+      it('is listed beside the status tokens, and revoking it stops the next launch', async () => {
+        const operator = await operatorToken()
+        const listed = await runStatusTokenList({json: true}, depsFor(holding(operator)))
+        expect(listed.ok && listed.rows.some(row => row.role === 'mcp-discord')).toBe(true)
+        expect(listed.ok && JSON.stringify(listed.rows)).not.toContain('hvs.')
+
+        const revoked = await runStatusTokenRevoke({role: 'mcp-discord'}, depsFor(holding(operator)))
+        expect(revoked.ok, revoked.ok ? '' : revoked.message).toBe(true)
+        expect(existsSync(serviceTokenPath(home, 'mcp-discord'))).toBe(false)
+        const spawned: {argv: string[]; env: Record<string, string>}[] = []
+        expect((await launch(spawned)).ok).toBe(false)
+        expect(spawned).toEqual([])
+      })
+    })
+
     it('revoke-all ends every token, the caller last, and the caller is not covered by the OIDC prefix', async () => {
       const caller = await operatorToken()
       const other = await operatorToken()
@@ -510,9 +581,13 @@ if (reason === undefined) {
       const sweepFile = readStatusToken(statusTokenPath(home, 'sweep'), new Date())
       if (!sweepFile.ok) throw new Error('expected the sweep token file')
       const snapshot = await issue('auth/token/create/snapshot', {ttl: '1h', explicit_max_ttl: '1h'})
+      expect((await runStatusTokenIssue({role: 'mcp-discord'}, depsFor(holding(issuer)))).ok).toBe(true)
+      const discordFile = readStatusToken(serviceTokenPath(home, 'mcp-discord'), new Date())
+      if (!discordFile.ok) throw new Error('expected the Discord token file')
       const alive = async (token: string) => (await withToken(token)('GET', 'kv/data/config/hosts')).status
 
       expect(await alive(sweepFile.record.token)).toBe(200)
+      expect((await withToken(discordFile.record.token)('GET', 'kv/data/mcp/discord')).status).toBe(200)
       expect(await alive(other)).toBe(200)
       const session = holding(caller)
       const result = await runRevokeAll(depsFor(session))
@@ -521,6 +596,8 @@ if (reason === undefined) {
 
       // A status read and a privileged read both fail afterwards, as does every other token, the init root token included.
       expect(await alive(sweepFile.record.token)).toBe(403)
+      // The Discord launcher token is orphan, so the OIDC prefix does not reach it: the accessor sweep does.
+      expect((await withToken(discordFile.record.token)('GET', 'kv/data/mcp/discord')).status).toBe(403)
       expect(await alive(caller)).toBe(403)
       expect(await alive(other)).toBe(403)
       expect(await alive(issuer)).toBe(403)

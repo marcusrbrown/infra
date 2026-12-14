@@ -194,6 +194,8 @@ bunx @marcusrbrown/infra agent storage teardown --repo OWNER/REPO --manifest han
 
 Teardown reads the profile from the manifest. It removes the four variables and two secrets, then (through a provisioner child run with `--env-file=/dev/null` and an allowlisted environment) deletes the user's access keys, both locks, the inline policy and the user. Session objects are retained unless you add `--purge-state`; the shared bucket is preserved. If GitHub is unwired but AWS teardown fails, or a requested purge or a lock deletion could not finish, the provisioner completes the scoped IAM cleanup and exits nonzero naming what remains, and the CLI reports the teardown incomplete (nonzero); re-run, the operation is idempotent. `--plan` lists each GitHub variable and secret it would delete. Remove the `agent` workflow edits from the repository separately.
 
+For the `fro-bot-storage` (OIDC) profile the provisioner needs the workflow's display name (its `name:`, e.g. `Fro Bot`), because the role's trust policy matches it. Pass `--workflow-name "NAME"`; without it the command uses the handoff manifest's `workflow_name` if the manifest records one, then the stored `AGENT_WORKFLOW_NAME`. It is checked with the provisioner's own rule, and a missing or invalid name stops the command before any variable is removed. The `single-workflow` profile needs none.
+
 A full teardown refuses, before any write, while the **other** profile's own values are on the repository: an OIDC teardown while `FRO_BOT_S3_ACCESS_KEY_ID` or `FRO_BOT_S3_SECRET_ACCESS_KEY` exist, or a single-workflow teardown while `FRO_BOT_S3_ROLE_TO_ASSUME` exists. It names them and points at `--identity-only`.
 
 ### Migrating between profiles (`--identity-only`)

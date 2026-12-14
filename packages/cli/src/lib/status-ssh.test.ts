@@ -9,7 +9,7 @@ import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test'
 
 import {CERT_HOSTS} from './cert-hosts'
 import * as knownHosts from './known-hosts'
-import {fetchStatusSections, resolveStatusHost, resolveStatusHosts} from './status-ssh'
+import {fetchStatusSections, hostForCommand, resolveStatusHost, resolveStatusHosts} from './status-ssh'
 import {FAKE_ORIGIN, fakeSessionStore, fakeStore} from './vault/__fixtures__/fakes'
 import {statusTokenPath, writeStatusToken} from './vault/status-token-file'
 
@@ -660,5 +660,110 @@ describe('resolveStatusHosts', () => {
     expect(result.gateway).toMatchObject({host: undefined, reason: 'hosts-timeout'})
     expect(result.umami).toMatchObject({host: undefined, reason: 'hosts-timeout'})
     expect(result.umami?.message).toContain('UMAMI_DOMAIN')
+  })
+})
+
+describe('hostForCommand', () => {
+  const hostsRoute = {
+    status: 200,
+    body: {
+      data: {
+        data: {
+          GATEWAY_HOST: 'gateway.hosts.example.test',
+          BROKER_DOMAIN: 'broker.hosts.example.test',
+          DASHBOARD_DOMAIN: 'dashboard.hosts.example.test',
+        },
+      },
+    },
+  }
+  const gateway = {app: 'gateway', label: 'Gateway', storeKey: 'GATEWAY_HOST', envKeys: ['GATEWAY_HOST']} as const
+  const broker = {
+    app: 'broker',
+    label: 'Broker',
+    storeKey: 'BROKER_DOMAIN',
+    envKeys: ['BROKER_HOST', 'BROKER_DOMAIN'],
+  } as const
+
+  it('uses the env value when there is one, with no store request', async () => {
+    writeToken()
+    const t = deps()
+    expect(await hostForCommand({...gateway, env: {GATEWAY_HOST: 'env.example.test'}, access: t.deps.access})).toEqual({
+      ok: true,
+      host: 'env.example.test',
+    })
+    expect(t.store.calls).toEqual([])
+  })
+
+  it('takes the host from the store through the status token when the env has none', async () => {
+    writeToken()
+    const t = deps()
+    t.store.set('GET kv/data/config/hosts', hostsRoute)
+    expect(await hostForCommand({...gateway, env: {}, access: t.deps.access})).toEqual({
+      ok: true,
+      host: 'gateway.hosts.example.test',
+    })
+  })
+
+  it('broker: both env names unset resolves BROKER_DOMAIN, the field config/hosts really holds', async () => {
+    writeToken()
+    const t = deps({access: {flags: {...ON, broker: true}, env: ENV, client: {env: ENV, home}}})
+    t.deps.access.client.fetch = t.store.fetch
+    t.deps.access.client.session = t.session.store
+    t.deps.access.client.now = () => NOW
+    t.store.set('GET kv/data/config/hosts', hostsRoute)
+    expect(await hostForCommand({...broker, env: {}, access: t.deps.access})).toEqual({
+      ok: true,
+      host: 'broker.hosts.example.test',
+    })
+    // The env still wins, and BROKER_DOMAIN is accepted as the env fallback for BROKER_HOST.
+    expect(
+      await hostForCommand({...broker, env: {BROKER_DOMAIN: 'env-domain.example.test'}, access: t.deps.access}),
+    ).toEqual({
+      ok: true,
+      host: 'env-domain.example.test',
+    })
+    expect(
+      await hostForCommand({
+        ...broker,
+        env: {BROKER_HOST: 'a.example.test', BROKER_DOMAIN: 'b.example.test'},
+        access: t.deps.access,
+      }),
+    ).toEqual({
+      ok: true,
+      host: 'a.example.test',
+    })
+  })
+
+  it('an explicit --key reads the environment only: unset means no host and no store request', async () => {
+    writeToken()
+    const t = deps()
+    t.store.set('GET kv/data/config/hosts', hostsRoute)
+    const result = await hostForCommand({
+      ...gateway,
+      key: 'DASHBOARD_HOST',
+      env: {GATEWAY_HOST: 'ignored.example.test'},
+      access: t.deps.access,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.ok ? '' : result.message).toContain('DASHBOARD_HOST')
+    expect(t.store.calls).toEqual([])
+    expect(
+      await hostForCommand({...gateway, key: 'MY_HOST', env: {MY_HOST: 'mine.example.test'}, access: t.deps.access}),
+    ).toEqual({ok: true, host: 'mine.example.test'})
+    // An empty value counts as unset, and still never reaches the store.
+    expect((await hostForCommand({...gateway, key: 'MY_HOST', env: {MY_HOST: ''}, access: t.deps.access})).ok).toBe(
+      false,
+    )
+    expect(t.store.calls).toEqual([])
+  })
+
+  it('says what is missing and why, in one message, when neither has it', async () => {
+    const t = deps()
+    const result = await hostForCommand({...gateway, env: {}, access: t.deps.access})
+    expect(result.ok).toBe(false)
+    const message = result.ok ? '' : result.message
+    expect(message).toContain('Gateway host not set')
+    expect(message).toContain('GATEWAY_HOST')
+    expect(message).toContain('status token')
   })
 })

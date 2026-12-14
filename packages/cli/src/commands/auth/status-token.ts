@@ -16,10 +16,12 @@ import {
   isConsumerName,
   legacyFileGuidance,
   peekRecord,
+  serviceTokenPath,
   STATUS_TOKEN_DAYS,
   statusTokenPath,
   writeStatusToken,
 } from '../../lib/vault/status-token-file'
+import {withTokenFileLocks, type LockDeps} from '../../lib/vault/token-file-lock'
 
 /**
  * `infra auth status-token issue | list | revoke`: the read-only tier's long-lived token.
@@ -31,15 +33,36 @@ import {
  * - The token is written once to a 0600 file and never printed. `list` shows accessors, ages and expiries only.
  * - Rotation (`--replace`) issues the new token, proves it reads `config/hosts`, writes it, and only then revokes the old
  *   one, so a failed rotation leaves the working token in place.
+ * - `--role mcp-discord` runs the same flow for the Discord MCP launcher's token: the `mcp-discord` role, the file
+ *   `service-token-mcp-discord.json`, and a proof that reads the one record that token exists to read. It is the same
+ *   token shape (orphan, non-renewable, 90 days), so list, revoke and `revoke-all` treat it like a status token.
  */
+
+/** The token roles this command manages. A role's proof is a read its token is allowed and no other token's is. */
+const ROLES = {
+  status: {policy: 'status', label: 'status token'},
+  'mcp-discord': {policy: 'mcp-discord', label: 'Discord launcher token'},
+} as const
+export type TokenRole = keyof typeof ROLES
+const isRole = (value: string): value is TokenRole => Object.keys(ROLES).includes(value)
+const MCP_DISCORD_RECORD = 'mcp/discord'
+
+/** The role a looked-up token belongs to, or `undefined` for an operator token or any other. */
+function roleOf(policies: readonly string[]): TokenRole | undefined {
+  if (policies.includes('operator')) return undefined
+  return (Object.keys(ROLES) as TokenRole[]).find(role => policies.includes(ROLES[role].policy))
+}
 
 const LIFETIME_HOURS = STATUS_TOKEN_DAYS * 24
 const LIFETIME = `${LIFETIME_HOURS}h`
 const MIN_LIFETIME_SECONDS = (STATUS_TOKEN_DAYS - 1) * 86_400
 const DAY_MS = 86_400_000
-const FILE_NAME = /^status-token-[a-z][a-z\d-]{0,30}\.json$/
+const FILE_NAME = /^(?:status|service)-token-[a-z][a-z\d-]{0,30}\.json$/
 
-export type StatusTokenDeps = ClientDeps
+export interface StatusTokenDeps extends ClientDeps {
+  /** How the per-file lock behaves: tests inject a pid check, a hook in the window before the lock, and the file calls. */
+  lock?: LockDeps | undefined
+}
 
 export interface Failure {
   ok: false
@@ -114,13 +137,26 @@ function refuseFile(
 
 export interface IssueOptions {
   consumer?: string | undefined
+  /** `status` (the default) or `mcp-discord`. */
+  role?: string | undefined
   replace?: boolean | undefined
 }
 
 export type IssueResult = {ok: true; lines: string[]} | Failure | PartialResult
 
 export async function runStatusTokenIssue(options: IssueOptions, deps: StatusTokenDeps = {}): Promise<IssueResult> {
-  const consumer = options.consumer ?? DEFAULT_CONSUMER
+  const roleName = options.role ?? 'status'
+  if (!isRole(roleName)) {
+    return {ok: false, message: `The role is one of ${Object.keys(ROLES).join(' or ')}.`}
+  }
+  const role = ROLES[roleName]
+  if (roleName !== 'status' && options.consumer !== undefined) {
+    return {
+      ok: false,
+      message: `The ${role.label} has no consumer name: leave out --consumer. It is issued for ${roleName} only.`,
+    }
+  }
+  const consumer = roleName === 'status' ? (options.consumer ?? DEFAULT_CONSUMER) : roleName
   if (!isConsumerName(consumer)) {
     return {
       ok: false,
@@ -128,8 +164,28 @@ export async function runStatusTokenIssue(options: IssueOptions, deps: StatusTok
         'The consumer name is lower-case letters, digits and hyphens, starting with a letter (31 characters at most).',
     }
   }
-  const path = statusTokenPath(homeOf(deps), consumer)
-  const replace = options.replace === true
+  const path =
+    roleName === 'status' ? statusTokenPath(homeOf(deps), consumer) : serviceTokenPath(homeOf(deps), roleName)
+  // One command at a time per token file, taken before the existence check and the old accessor are read: two overlapping
+  // `--replace` runs would otherwise both read the same old accessor and leave a token live with no file.
+  const locked = await withTokenFileLocks(
+    [path],
+    () => issueUnderLock({roleName, role, consumer, path, replace: options.replace === true}, deps),
+    deps.lock,
+  )
+  return locked.ok ? locked.value : {ok: false, message: locked.message}
+}
+
+interface IssueTarget {
+  roleName: TokenRole
+  role: (typeof ROLES)[TokenRole]
+  consumer: string
+  path: string
+  replace: boolean
+}
+
+async function issueUnderLock(target: IssueTarget, deps: StatusTokenDeps): Promise<IssueResult> {
+  const {roleName, role, consumer, path, replace} = target
   if (existsSync(path) && !replace) {
     return {
       ok: false,
@@ -147,17 +203,17 @@ export async function runStatusTokenIssue(options: IssueOptions, deps: StatusTok
   if (!opened.ok) return opened
   const {api, bind} = opened.session
 
-  const created = await api('POST', 'auth/token/create/status', {
-    policies: ['status'],
+  const created = await api('POST', `auth/token/create/${roleName}`, {
+    policies: [role.policy],
     ttl: LIFETIME,
     explicit_max_ttl: LIFETIME,
     renewable: false,
     no_default_policy: true,
-    display_name: `status-${consumer}`,
+    display_name: roleName === 'status' ? `status-${consumer}` : roleName,
     meta: {consumer},
   })
   if (created.kind !== 'reply' || created.status !== 200) {
-    return {ok: false, message: `${describeReply(created, 'operator', 'issue a status token')} Nothing was written.`}
+    return {ok: false, message: `${describeReply(created, 'operator', `issue a ${role.label}`)} Nothing was written.`}
   }
   const auth = (created.body as {auth?: {client_token?: unknown; accessor?: unknown; lease_duration?: unknown}} | null)
     ?.auth
@@ -181,14 +237,20 @@ export async function runStatusTokenIssue(options: IssueOptions, deps: StatusTok
     }
   }
 
-  // The status policy has no `lookup-self`, so the proof is the one read it does allow. configure always writes
-  // `config/hosts`, so only a 200 proves the token works: a 404 would mean the store is not the one configured.
-  const proof = await bind(auth.client_token)('GET', `${KV_MOUNT}/data/${HOSTS_PATH}`)
+  // Neither policy has `lookup-self`, so the proof is the one read the role allows. A status token reads `config/hosts`,
+  // which configure always writes, so only a 200 proves the token works: a 404 would mean the store is not the one
+  // configured. A Discord launcher token reads its own record, which an operator writes first.
+  const proofRecord = roleName === 'status' ? HOSTS_PATH : MCP_DISCORD_RECORD
+  const proof = await bind(auth.client_token)('GET', `${KV_MOUNT}/data/${proofRecord}`)
   if (proof.kind !== 'reply' || proof.status !== 200) {
     const ended = await endNew()
+    const next =
+      roleName !== 'status' && proof.kind === 'reply' && proof.status === 404
+        ? ' The record is not there yet: enter the credential first with `infra vault inputs set MCP_DISCORD_TOKEN` and `infra vault inputs set MCP_DISCORD_GUILD_ID`, then issue the token again.'
+        : ''
     return {
       ok: false,
-      message: `The new token did not verify (it could not read config/hosts). ${ended.confirmed ? 'It was revoked' : unconfirmedNew} The existing file, if any, is unchanged.`,
+      message: `The new token did not verify (it could not read ${proofRecord}).${next} ${ended.confirmed ? 'It was revoked.' : unconfirmedNew} The existing file, if any, is unchanged.`,
     }
   }
 
@@ -223,7 +285,7 @@ export async function runStatusTokenIssue(options: IssueOptions, deps: StatusTok
   }
 
   const lines = [
-    `Issued a status token for ${consumer}.`,
+    roleName === 'status' ? `Issued a status token for ${consumer}.` : `Issued a ${role.label}.`,
     `  accessor: ${accessor}`,
     `  expires:  ${expiresAt} (not renewable)`,
     `  file:     ${path} (0600). The token is in that file only and is never printed.`,
@@ -256,6 +318,7 @@ export interface ListOptions {
 
 export interface TokenRow {
   accessor: string
+  role: TokenRole
   consumer: string | null
   issuedAt: string | null
   expiresAt: string | null
@@ -316,11 +379,13 @@ export async function runStatusTokenList(options: ListOptions, deps: StatusToken
       failed.push({accessor, why: 'the answer could not be read'})
       continue
     }
-    if (!policies.includes('status') || policies.includes('operator')) continue
+    const role = roleOf(policies)
+    if (role === undefined) continue
     const issuedAt = isoOf(data?.creation_time)
     const expiresAt = isoOf(data?.expire_time)
     rows.push({
       accessor,
+      role,
       consumer: typeof data?.meta?.consumer === 'string' ? data.meta.consumer : null,
       issuedAt,
       expiresAt,
@@ -343,7 +408,7 @@ export async function runStatusTokenList(options: ListOptions, deps: StatusToken
       ? ['No status tokens.']
       : rows.map(
           row =>
-            `${row.accessor}  consumer=${row.consumer ?? '-'}  age=${row.ageDays === null ? '?' : `${row.ageDays} days`}  expires=${row.expiresAt ?? '?'}${row.daysLeft === null ? '' : ` (${row.daysLeft} days left)`}`,
+            `${row.accessor}  ${row.role === 'status' ? '' : `role=${row.role}  `}consumer=${row.consumer ?? '-'}  age=${row.ageDays === null ? '?' : `${row.ageDays} days`}  expires=${row.expiresAt ?? '?'}${row.daysLeft === null ? '' : ` (${row.daysLeft} days left)`}`,
         )
   if (failed.length > 0) {
     lines.push(
@@ -362,6 +427,8 @@ export async function runStatusTokenList(options: ListOptions, deps: StatusToken
 export interface RevokeOptions {
   accessor?: string | undefined
   consumer?: string | undefined
+  /** `mcp-discord`: the token in this machine's service file. */
+  role?: string | undefined
 }
 
 export type RevokeResult = {ok: true; lines: string[]} | Failure
@@ -398,29 +465,93 @@ function localFilesFor(
 }
 
 export async function runStatusTokenRevoke(options: RevokeOptions, deps: StatusTokenDeps = {}): Promise<RevokeResult> {
-  if ((options.accessor === undefined) === (options.consumer === undefined)) {
-    return {ok: false, message: 'Give either an accessor or --consumer, not both and not neither.'}
+  const named = [options.accessor, options.consumer, options.role].filter(value => value !== undefined)
+  if (named.length !== 1) {
+    return {ok: false, message: 'Give one of an accessor, --consumer or --role, not several and not none.'}
   }
   const home = homeOf(deps)
-  let accessor = options.accessor
+
+  // By role or consumer the file is named, so its lock is taken FIRST and the accessor is read from the file only while the
+  // lock is held, through the whole revocation: an `issue --replace` that finished a moment earlier is the token this
+  // revoke ends, and one that starts later is refused until it is done. Reading before locking would revoke the old
+  // accessor and leave the replacement live.
+  if (options.role !== undefined) {
+    if (!isRole(options.role) || options.role === 'status') {
+      return {
+        ok: false,
+        message: 'The only role with a file of its own is mcp-discord. Use --consumer for a status token.',
+      }
+    }
+    const role = options.role
+    const file = serviceTokenPath(home, role)
+    const missing = `No ${ROLES[role].label} file on this machine. Pass the accessor from \`infra auth status-token list\`.`
+    return revokeNamedFile(file, missing, home, deps)
+  }
   if (options.consumer !== undefined) {
     if (!isConsumerName(options.consumer)) return {ok: false, message: 'That is not a consumer name.'}
     const file = statusTokenPath(home, options.consumer)
-    const record = peekRecord(file)
-    if (record === undefined) {
-      return {
-        ok: false,
-        message: `No status token file for ${options.consumer} on this machine. Pass the accessor from \`infra auth status-token list\`.`,
-      }
-    }
-    const refused = refuseFile(record, file, deps)
-    if (refused !== undefined) return refused
-    accessor = record.accessor
+    const missing = `No status token file for ${options.consumer} on this machine. Pass the accessor from \`infra auth status-token list\`.`
+    return revokeNamedFile(file, missing, home, deps)
   }
+
+  const accessor = options.accessor
   if (accessor === undefined || !/^[\w-]{1,128}$/.test(accessor)) {
     return {ok: false, message: 'That is not an accessor.'}
   }
+  // By accessor, the files that record it are found, locked, and read again under the lock: one that was replaced in the
+  // meantime no longer records it, and keeps its new token.
+  const candidates = filesRecording(home, accessor)
+  const locked = await withTokenFileLocks(
+    candidates,
+    async () => {
+      const stale = candidates.filter(file => peekRecord(file)?.accessor !== accessor)
+      const result = await revokeUnderLock(accessor, home, deps)
+      if (!result.ok || stale.length === 0) return result
+      return {
+        ...result,
+        lines: [
+          ...result.lines,
+          ...stale.map(file => `Left ${file}: it no longer records this accessor (it was replaced).`),
+        ],
+      }
+    },
+    deps.lock,
+  )
+  return locked.ok ? locked.value : {ok: false, message: locked.message}
+}
 
+async function revokeNamedFile(
+  file: string,
+  missing: string,
+  home: string,
+  deps: StatusTokenDeps,
+): Promise<RevokeResult> {
+  const locked = await withTokenFileLocks(
+    [file],
+    async (): Promise<RevokeResult> => {
+      const record = peekRecord(file)
+      if (record === undefined) return {ok: false, message: missing}
+      const refused = refuseFile(record, file, deps)
+      if (refused !== undefined) return refused
+      if (!/^[\w-]{1,128}$/.test(record.accessor)) return {ok: false, message: 'That is not an accessor.'}
+      return revokeUnderLock(record.accessor, home, deps)
+    },
+    deps.lock,
+  )
+  return locked.ok ? locked.value : {ok: false, message: locked.message}
+}
+
+/** Every token file in the config directory that records this accessor, whatever vault issued it. */
+function filesRecording(home: string, accessor: string): string[] {
+  const directory = dirname(statusTokenPath(home, DEFAULT_CONSUMER))
+  if (!existsSync(directory)) return []
+  return readdirSync(directory)
+    .filter(entry => FILE_NAME.test(entry))
+    .map(entry => join(directory, entry))
+    .filter(file => peekRecord(file)?.accessor === accessor)
+}
+
+async function revokeUnderLock(accessor: string, home: string, deps: StatusTokenDeps): Promise<RevokeResult> {
   const opened = await operatorSession(deps, 'auth status-token revoke', accessor)
   if (!opened.ok) return opened
   const {api} = opened.session
@@ -429,17 +560,18 @@ export async function runStatusTokenRevoke(options: RevokeOptions, deps: StatusT
   const looked = await api('POST', 'auth/token/lookup-accessor', {accessor})
   if (looked.kind === 'reply' && looked.status === 200) {
     const policies = (looked.body as {data?: {policies?: unknown}} | null)?.data?.policies
-    if (!Array.isArray(policies) || !policies.includes('status') || policies.includes('operator')) {
+    const kind = Array.isArray(policies) ? roleOf(policies as string[]) : undefined
+    if (kind === undefined) {
       return {
         ok: false,
-        message: `That accessor is not a status token, so this command will not revoke it. Nothing was changed.`,
+        message: `That accessor is not a status token or a Discord launcher token, so this command will not revoke it. Nothing was changed.`,
       }
     }
     const revoked = await api('POST', 'auth/token/revoke-accessor', {accessor})
     if (!revokeConfirmed(revoked).confirmed) {
       return {ok: false, message: `${describeReply(revoked, 'operator', 'revoke the token')} The local file was kept.`}
     }
-    lines.push(`Revoked the status token with accessor ${accessor}.`)
+    lines.push(`Revoked the ${ROLES[kind].label} with accessor ${accessor}.`)
   } else if (looked.kind === 'reply' && looked.status === 400 && isInvalidAccessor(looked.body)) {
     // Only the store's own "invalid accessor" proves the token is gone. A 404 or any other 400 proves nothing, so the
     // file stays and the command fails, as it does for any other unreadable answer.
@@ -507,24 +639,44 @@ export function registerStatusToken(cli: ReturnType<typeof goke>): void {
         .string()
         .describe(`Who reads the token, as a lower-case name. Default workstation; infra mcp reads the same file.`),
     )
+    .option(
+      '--role [role]',
+      z
+        .string()
+        .describe(
+          'status (default) or mcp-discord. mcp-discord issues the Discord MCP launcher token to ~/.config/infra/service-token-mcp-discord.json: same lifetime, proven by reading its one record (enter the credential with `infra vault inputs set MCP_DISCORD_TOKEN` first). Takes no --consumer.',
+        ),
+    )
     .option('--replace', 'Rotate an existing token file: the old token is revoked only after the new one is proven.')
     .example('infra auth status-token issue')
     .example('infra auth status-token issue --consumer workstation --replace')
-    .action((options, ctx) => statusTokenIssueAction({consumer: options.consumer, replace: options.replace}, ctx))
+    .example('infra auth status-token issue --role mcp-discord --replace')
+    .action((options, ctx) =>
+      statusTokenIssueAction({consumer: options.consumer, role: options.role, replace: options.replace}, ctx),
+    )
 
   cli
     .command(
       'auth status-token list',
-      'List status tokens in the store: accessor, consumer, age and expiry. Never a token. Needs the operator session (Touch ID).',
+      'List status tokens and the Discord launcher token in the store: accessor, role, consumer, age and expiry. Never a token. Needs the operator session (Touch ID).',
     )
-    .option('--json', 'Output one JSON object: tokens (accessor, consumer, issuedAt, expiresAt, ageDays, daysLeft).')
+    .option(
+      '--json',
+      'Output one JSON object: tokens (accessor, role, consumer, issuedAt, expiresAt, ageDays, daysLeft).',
+    )
     .action((options, ctx) => statusTokenListAction({json: options.json}, ctx))
 
   cli
     .command(
       'auth status-token revoke [accessor]',
-      'Revoke one status token by accessor, or by --consumer using the accessor in its local file. Refuses an accessor that is not a status token. Removes a local file only when it records this accessor and was issued by the vault that revoked it; a file from another vault, or with no recorded vault, is left alone (by --consumer it is refused, with nothing sent).',
+      'Revoke one status token or Discord launcher token by accessor, by --consumer using the accessor in its local status file, or by --role mcp-discord using the accessor in its service file. Refuses an accessor that is neither. Removes a local file only when it records this accessor and was issued by the vault that revoked it; a file from another vault, or with no recorded vault, is left alone (by --consumer it is refused, with nothing sent).',
     )
     .option('--consumer [name]', z.string().describe("Revoke the token recorded in this consumer's local file."))
-    .action((accessor, options, ctx) => statusTokenRevokeAction({accessor, consumer: options.consumer}, ctx))
+    .option(
+      '--role [role]',
+      z.string().describe('mcp-discord: revoke the token recorded in the Discord launcher token file.'),
+    )
+    .action((accessor, options, ctx) =>
+      statusTokenRevokeAction({accessor, consumer: options.consumer, role: options.role}, ctx),
+    )
 }

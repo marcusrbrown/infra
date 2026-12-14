@@ -186,7 +186,8 @@ describe('inputs import', () => {
     for (const name of ['BROKER_HOST', 'VPN_HOST', 'CLIPROXY_MANAGEMENT_KEY', 'UMAMI_APP_SECRET']) {
       expect(output).toContain(name)
     }
-    expect(output).not.toContain('UNRELATED')
+    // An unlisted name is reported by name, never imported and never shown with its value.
+    expect(output).toContain('not in the manifest (1): UNRELATED')
   })
 
   it('writes every record create-only or with the version it read, never blind', async () => {
@@ -437,6 +438,19 @@ describe('inputs import', () => {
     expect(result.ok).toBe(false)
     expect(text(result)).toMatch(/run (it|this) again/i)
     expectNoDecoy(text(result))
+  })
+
+  it('names what the .env holds that the manifest does not account for, so nothing is lost when the file is deleted', async () => {
+    const h = harness()
+    const dry = text(await runInputsImport({dryRun: true}, h.deps))
+    expect(dry).toContain('not in the manifest (1): UNRELATED')
+    expectNoDecoy(dry)
+    const real = text(await runInputsImport({}, h.deps))
+    expect(real).toContain('not in the manifest (1): UNRELATED')
+    expectNoDecoy(real)
+    // A file whose every name is accounted for says nothing about it.
+    const clean = harness({env: dotenv(['BROKER_HOST', 'VPN_HOST'])})
+    expect(text(await runInputsImport({dryRun: true}, clean.deps))).not.toContain('not in the manifest')
   })
 
   it('--dry-run lists what would be written, by record and name, and contacts nothing', async () => {

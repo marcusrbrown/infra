@@ -4,6 +4,7 @@ import {z} from 'zod'
 
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {openSshAccess, type SshAccessDeps} from '../../lib/ssh-identity'
+import {hostForCommand} from '../../lib/status-ssh'
 import {validateGatewayHost} from './host'
 
 declare const process: {
@@ -140,8 +141,12 @@ export function registerGatewayLogs(cli: ReturnType<typeof goke>): void {
         .describe('Allow log streaming in CI environments. Logs may contain sensitive credentials.'),
     )
     .option(
-      '--key [key]',
-      z.string().describe('Environment variable name holding the SSH host. Falls back to GATEWAY_HOST when omitted.'),
+      '--key <key>',
+      z
+        .string()
+        .describe(
+          "Environment variable name holding the SSH host. Reads the environment only; without --key the host is GATEWAY_HOST, or the store's when that is unset.",
+        ),
     )
     .action(async (service, options) => {
       const targetService = (service as string | undefined) ?? 'gateway'
@@ -154,14 +159,20 @@ export function registerGatewayLogs(cli: ReturnType<typeof goke>): void {
         return
       }
 
-      const hostEnvKey = options.key ?? 'GATEWAY_HOST'
-      const host = process.env[hostEnvKey]
-
-      if (!host) {
-        console.error(`Gateway host not set. Export ${hostEnvKey} or pass --key <env-name> pointing to a set variable.`)
+      const resolved = await hostForCommand({
+        app: 'gateway',
+        label: 'Gateway',
+        storeKey: 'GATEWAY_HOST',
+        envKeys: ['GATEWAY_HOST'],
+        key: options.key,
+        env: process.env,
+      })
+      if (!resolved.ok) {
+        console.error(resolved.message)
         process.exitCode = 1
         return
       }
+      const {host} = resolved
 
       const tail = typeof options.tail === 'number' ? options.tail : 100
       const allowCi = options.allowCi === true

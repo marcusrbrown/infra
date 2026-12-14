@@ -4,6 +4,7 @@ import {z} from 'zod'
 
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {openSshAccess, type SshAccessDeps} from '../../lib/ssh-identity'
+import {hostForCommand} from '../../lib/status-ssh'
 import {validateDashboardHost} from './host'
 
 declare const process: {
@@ -153,10 +154,12 @@ export function registerDashboardLogs(cli: ReturnType<typeof goke>): void {
         .describe('Allow log streaming in CI environments. Logs may contain sensitive credentials.'),
     )
     .option(
-      '--key [key]',
+      '--key <key>',
       z
         .string()
-        .describe('Environment variable name holding the SSH host. Falls back to DASHBOARD_DOMAIN when omitted.'),
+        .describe(
+          "Environment variable name holding the SSH host. Reads the environment only; without --key the host is DASHBOARD_DOMAIN, or the store's when that is unset.",
+        ),
     )
     .action(async (service, options) => {
       const targetService = (service as string | undefined) ?? 'dashboard'
@@ -169,16 +172,20 @@ export function registerDashboardLogs(cli: ReturnType<typeof goke>): void {
         return
       }
 
-      const hostEnvKey = options.key ?? 'DASHBOARD_DOMAIN'
-      const host = process.env[hostEnvKey]
-
-      if (!host) {
-        console.error(
-          'Dashboard host not set. Export DASHBOARD_DOMAIN or pass --key <env-name> pointing to a set variable.',
-        )
+      const resolved = await hostForCommand({
+        app: 'dashboard',
+        label: 'Dashboard',
+        storeKey: 'DASHBOARD_DOMAIN',
+        envKeys: ['DASHBOARD_DOMAIN'],
+        key: options.key,
+        env: process.env,
+      })
+      if (!resolved.ok) {
+        console.error(resolved.message)
         process.exitCode = 1
         return
       }
+      const {host} = resolved
 
       const tail = typeof options.tail === 'number' ? options.tail : 100
       const allowCi = options.allowCi === true

@@ -399,3 +399,48 @@ export async function resolveStatusHost(
   const result = (await resolveStatusHosts([{app, envKey, envValue}], access))[app] ?? {host: undefined}
   return result.message === undefined ? {host: result.host} : {host: result.host, message: result.message}
 }
+
+export interface HostForCommandOptions {
+  app: Exclude<CertApp, 'vpn'>
+  label: string
+  /** The app's own field in `config/hosts`: the one name the store is ever asked for. */
+  storeKey: string
+  /** The env names consulted when no `--key` was given; the first non-empty one wins. */
+  envKeys: readonly string[]
+  /** An explicit `--key`: the environment variable the operator named. */
+  key?: string | undefined
+  env: Record<string, string | undefined>
+  access?: SshAccessDeps | undefined
+}
+
+/**
+ * The SSH host for a command that only needs an address (`logs`, `backup`, `restore` for the apps whose name is public).
+ *
+ * - An explicit `--key` reads the environment only. The operator named a variable, so an unset one is a stop, never a
+ *   reason to ask the store for the app's own host (that would aim the command at a host they did not choose).
+ * - With no `--key`: the app's env names first, then the app's own field in `config/hosts` through the status token.
+ *
+ * There is no prompt. Without a host, one sentence says what is missing and why. Not for the VPN box: its address is a
+ * secret in its own record, which `vpn status` and `vpn logs` read through their own paths.
+ */
+export async function hostForCommand(
+  options: HostForCommandOptions,
+): Promise<{ok: true; host: string} | {ok: false; message: string}> {
+  const {label, env} = options
+  if (options.key !== undefined) {
+    const value = env[options.key]
+    if (hasValue(value)) return {ok: true, host: value}
+    return {
+      ok: false,
+      message: `${label} host not set. Export ${options.key} (--key reads the environment only) or leave out --key to use ${options.storeKey}.`,
+    }
+  }
+  for (const name of options.envKeys) {
+    const value = env[name]
+    if (hasValue(value)) return {ok: true, host: value}
+  }
+  const resolved = await resolveStatusHost(options.app, options.storeKey, undefined, options.access)
+  if (resolved.host !== undefined) return {ok: true, host: resolved.host}
+  const base = `${label} host not set. Export ${options.envKeys.join(' or ')} or pass --key <env-name> pointing to a set variable.`
+  return {ok: false, message: resolved.message === undefined ? base : `${base} ${resolved.message}`}
+}

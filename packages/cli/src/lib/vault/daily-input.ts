@@ -23,9 +23,10 @@ export const CANONICAL_CLIPROXY_URL = 'https://cliproxy.fro.bot'
 export interface DailyInputDeps extends OperatorInputsDeps {
   /**
    * The command is running as a tool of `infra mcp` (goke's `matchedCommandName` is `mcp`). The MCP server is a long-lived
-   * process an agent drives, and it starts with no operator session: it reads the environment its host configured and
-   * never opens Touch ID. Local MCP servers move to a service token in the follow-up unit (10b); until then this keeps
-   * them as they were.
+   * process an agent drives, and it starts with no operator session: it reads the environment OpenCode gave it and never
+   * opens Touch ID. OpenCode gives it no `.env` (`--no-env-file`) and no key, so the key-bearing parts of `cliproxy models`
+   * and `cliproxy status` report "No API key" there by design: an inference key is not a status-tier read. The Discord MCP
+   * server is the one local server that needs a credential, and it has its own launcher and token (`mcp-launch.ts`).
    */
   mcp?: boolean | undefined
 }

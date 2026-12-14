@@ -44,6 +44,7 @@ Commands:
     --purge-state                                Delete versioned session-prefix objects instead of retaining them.
     --identity-only                              Remove only the manifest profile's IAM identity and its own GitHub values; keep the shared variables, locks and sessions. Incompatible with --purge-state.
     --plan                                       Read back and report teardown actions without mutating.
+    --workflow-name <name>                       The workflow's display name (its \`name:\`, e.g. "Fro Bot"), which the fro-bot-storage provisioner needs. Wins over the manifest's workflow_name and the store's AGENT_WORKFLOW_NAME. Not used by single-workflow.
 
   agent plugin systematic                        Publish a Systematic routing profile from your user config as each named repository's FRO_BOT_SYSTEMATIC_CONFIG variable. Requires --repo and --profile. Validates every payload before the first write, reports whether each fro-bot/agent step passes the variable, and checks the profile against the Systematic version each step's pinned agent loads (a plan warns; an apply fails the repository before its write). Run one at a time.
     --repo <repo>                                OWNER/REPO to publish to (repeatable, or a comma list). Required, with --profile.
@@ -57,16 +58,18 @@ Commands:
 
   login                                          Sign in to the secret store: Touch ID, GitHub (with Dex's approval screen), then the authenticator code. The session goes to the Keychain with the vault that issued it, and is released only after Touch ID; later commands refuse it when VAULT_HOST resolves to another vault. Needs a terminal on the Mac's desktop. Never run it for a sign-in you did not start.
   logout                                         Revoke the operator session token and clear it from the Keychain. Takes a Touch ID prompt to read the token for the revoke; the Keychain item is cleared even if that is refused or the store is unreachable, and the output says when the remote revocation did not happen (exit 1). A session issued by another vault than VAULT_HOST resolves to is not sent anywhere and is kept: unset VAULT_HOST and run it again.
-  auth revoke-all                                End every token in the store: all other accessors (status tokens, the host snapshot token, any other token), then the auth/oidc prefix, which ends this session last. Takes a Touch ID prompt. Stops with the session intact if any other token cannot be revoked. It covers the tokens that exist while it runs: do not issue a status token (or sign in) while it runs, because a token issued after its last check can survive it. Use after a suspected compromise or a restore.
+  auth revoke-all                                End every token in the store: all other accessors (status tokens, the Discord launcher token, the host snapshot token, any other token), then the auth/oidc prefix, which ends this session last. Takes a Touch ID prompt. Stops with the session intact if any other token cannot be revoked. It covers the tokens that exist while it runs: do not issue a status token (or sign in) while it runs, because a token issued after its last check can survive it. Use after a suspected compromise or a restore.
   auth status-token issue                        Issue a read-only status token for a consumer and write it to ~/.config/infra/status-token-<consumer>.json (0600). It lives 90 days, is not renewable, and survives the end of your session. It records the vault that issued it, and is refused when VAULT_HOST resolves to another one. It is never printed. Needs the operator session (Touch ID). With --replace: issue, prove, write, then revoke the old token. A file from another vault (or with no recorded vault) is refused, with nothing sent.
     --consumer [name]                            Who reads the token, as a lower-case name. Default workstation; infra mcp reads the same file.
+    --role [role]                                status (default) or mcp-discord. mcp-discord issues the Discord MCP launcher token to ~/.config/infra/service-token-mcp-discord.json: same lifetime, proven by reading its one record (enter the credential with \`infra vault inputs set MCP_DISCORD_TOKEN\` first). Takes no --consumer.
     --replace                                    Rotate an existing token file: the old token is revoked only after the new one is proven.
 
-  auth status-token list                         List status tokens in the store: accessor, consumer, age and expiry. Never a token. Needs the operator session (Touch ID).
-    --json                                       Output one JSON object: tokens (accessor, consumer, issuedAt, expiresAt, ageDays, daysLeft).
+  auth status-token list                         List status tokens and the Discord launcher token in the store: accessor, role, consumer, age and expiry. Never a token. Needs the operator session (Touch ID).
+    --json                                       Output one JSON object: tokens (accessor, role, consumer, issuedAt, expiresAt, ageDays, daysLeft).
 
-  auth status-token revoke [accessor]            Revoke one status token by accessor, or by --consumer using the accessor in its local file. Refuses an accessor that is not a status token. Removes a local file only when it records this accessor and was issued by the vault that revoked it; a file from another vault, or with no recorded vault, is left alone (by --consumer it is refused, with nothing sent).
+  auth status-token revoke [accessor]            Revoke one status token or Discord launcher token by accessor, by --consumer using the accessor in its local status file, or by --role mcp-discord using the accessor in its service file. Refuses an accessor that is neither. Removes a local file only when it records this accessor and was issued by the vault that revoked it; a file from another vault, or with no recorded vault, is left alone (by --consumer it is refused, with nothing sent).
     --consumer [name]                            Revoke the token recorded in this consumer's local file.
+    --role [role]                                mcp-discord: revoke the token recorded in the Discord launcher token file.
 
   auth reads <accessor>                          List what a token read, from the store's audit log: the accessor is hashed with sys/audit-hash and the audit files on the vault host are searched over an operator-certificate SSH session (the vault host's certificate flag must be on; there is no static-key fallback). Needs the operator session (Touch ID, asked once). Exit 0: search complete; 2: PARTIAL (rotated files or post-restore records may be missing, so rotate everything the token's policies could read); 1: failure.
     --policy [name]                              A policy the token held, for a token the store no longer knows (repeatable).
@@ -149,7 +152,7 @@ Commands:
     --tail [n]                                   Number of log lines to tail. (default: 100)
     --service [service]                          Docker Compose service name to stream logs from. (default: broker)
     --allow-ci                                   Allow log streaming in CI environments. Logs may contain sensitive broker data. (default: false)
-    --key [key]                                  Environment variable name holding the SSH host. Defaults to BROKER_HOST; falls back to BROKER_DOMAIN when that variable is unset.
+    --key <key>                                  Environment variable name holding the SSH host. Reads the environment only; without --key the host is BROKER_HOST or BROKER_DOMAIN, or the store's BROKER_DOMAIN when both are unset.
 
   gateway status                                 Show operational health of the gateway deployment via docker compose ps.
     --key [key]                                  Environment variable name holding the SSH host. Falls back to GATEWAY_HOST when omitted.
@@ -166,7 +169,7 @@ Commands:
   gateway logs [service]                         Stream logs from a gateway service via SSH and docker compose.
     --tail [n]                                   Number of log lines to tail from each service. (default: 100)
     --allow-ci                                   Allow log streaming in CI environments. Logs may contain sensitive credentials. (default: false)
-    --key [key]                                  Environment variable name holding the SSH host. Falls back to GATEWAY_HOST when omitted.
+    --key <key>                                  Environment variable name holding the SSH host. Reads the environment only; without --key the host is GATEWAY_HOST, or the store's when that is unset.
 
   gateway backup                                 Back up the mitmproxy CA certificate and private key from the gateway Docker volume to a local tarball. The output contains the CA private trust anchor — treat it as sensitive material.
     --output [file]                              Local path to write the CA tarball. File permissions are set to 0600 after writing. (default: apps/gateway/.local/mitmproxy-ca.tar)
@@ -186,7 +189,7 @@ Commands:
   umami logs [service]                           Stream logs from an Umami service via SSH and docker compose.
     --tail [n]                                   Number of log lines to tail from each service. (default: 100)
     --allow-ci                                   Allow log streaming in CI environments. Logs may contain sensitive credentials. (default: false)
-    --key [key]                                  Environment variable name holding the SSH host. Falls back to UMAMI_DOMAIN when omitted.
+    --key <key>                                  Environment variable name holding the SSH host. Reads the environment only; without --key the host is UMAMI_DOMAIN, or the store's when that is unset.
 
   dashboard status                               Show operational health of the dashboard deployment via docker compose ps.
     --key [key]                                  Environment variable name holding the SSH host. Falls back to DASHBOARD_DOMAIN when omitted.
@@ -200,7 +203,7 @@ Commands:
   dashboard logs [service]                       Stream logs from a dashboard service via SSH and docker compose.
     --tail [n]                                   Number of log lines to tail from each service. (default: 100)
     --allow-ci                                   Allow log streaming in CI environments. Logs may contain sensitive credentials. (default: false)
-    --key [key]                                  Environment variable name holding the SSH host. Falls back to DASHBOARD_DOMAIN when omitted.
+    --key <key>                                  Environment variable name holding the SSH host. Reads the environment only; without --key the host is DASHBOARD_DOMAIN, or the store's when that is unset.
 
   vpn status                                     Show operational health of the VPN box via SSH and wg show.
     --key [key]                                  Environment variable name holding the SSH host, used instead of the store. When omitted the address comes from the store (vpn/address); under GitHub Actions VPN_HOST.
@@ -336,6 +339,7 @@ Commands:
 
   status history-locate                          Find the newest usable status-history artifact for the snapshot workflow. Needs GITHUB_TOKEN or GH_TOKEN (read-only, actions: read) and reads GITHUB_REPOSITORY. Prints exactly "found run-id=<id>" or "empty" and exits 0; any API error, truncated listing or exhausted call budget exits non-zero, so an outage is never mistaken for an empty history. When GITHUB_OUTPUT is set it also appends state= and run-id= lines. CLI-only: not exposed over MCP.
   mcp                                            Start a stdio MCP server exposing all CLI commands as tools for coding agents
+  mcp-launch <server>                            Start a local MCP server that needs a credential from the store, for OpenCode. \`discord\` reads the dedicated Discord MCP credential with its own service token (~/.config/infra/service-token-mcp-discord.json, issued by \`infra auth status-token issue --role mcp-discord\`) and starts saseq/discord-mcp:1.0.0 with only DISCORD_TOKEN and DISCORD_GUILD_ID. No .env, no operator session, no Touch ID. Failures go to stderr and stdout stays the MCP stream. Not an MCP tool.
 
 Options:
   --verbose      Enable verbose output for all commands

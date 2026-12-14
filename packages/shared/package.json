@@ -14,6 +14,7 @@
     "./cliproxy/management": "./cliproxy/management.ts",
     "./agent/key-layout": "./agent/key-layout.ts",
     "./agent/storage-policy": "./agent/storage-policy.ts",
+    "./agent/workflow-name": "./agent/workflow-name.ts",
     "./docs/frontmatter": "./docs/frontmatter.ts",
     "./status/history-schema": "./status/history-schema.ts",
     "./status/vault-snapshot-marker": "./status/vault-snapshot-marker.ts",

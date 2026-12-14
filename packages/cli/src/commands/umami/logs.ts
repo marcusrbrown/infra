@@ -144,7 +144,7 @@ export function registerUmamiLogs(cli: ReturnType<typeof goke>): void {
         .describe('Allow log streaming in CI environments. Logs may contain sensitive credentials.'),
     )
     .option(
-      '--key [key]',
+      '--key <key>',
       z
         .string()
         .describe(

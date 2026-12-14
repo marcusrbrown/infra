@@ -48,6 +48,19 @@ describe('infra CLI', () => {
     expect(stdout).toContain('--dry-run')
   })
 
+  it.each(['gateway', 'umami', 'dashboard', 'broker'])(
+    '%s logs: a bare --key is a usage error, and --key shows its operand in the help',
+    async app => {
+      const bare = await runCli(app, 'logs', '--key')
+      expect(bare.exitCode).toBe(1)
+      expect(bare.stderr).toMatch(/--key|key/i)
+      expect(bare.stdout).toBe('')
+      const help = await runCli(app, 'logs', '--help')
+      expect(help.stdout).toContain('--key <key>')
+      expect(help.stdout).not.toContain('--key [key]')
+    },
+  )
+
   it('errors on an unknown command', async () => {
     const {stderr, exitCode} = await runCli('nonexistent')
 

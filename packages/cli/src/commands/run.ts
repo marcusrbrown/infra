@@ -117,7 +117,9 @@ export async function runProvision(request: RunRequest, deps: RunDeps = {}): Pro
   const spec: ProvisionSpec = PROVISION_SCRIPTS[command]
   const manifest = deps.manifest ?? loadInputManifest()
   const parent = deps.env ?? process.env
-  const log = deps.log ?? ((line: string) => console.log(line))
+  // stdout belongs to the script (`provision:agent -- … > handoff.json` must stay one JSON document), so every
+  // notice this command prints itself goes to stderr.
+  const log = deps.log ?? ((line: string) => console.error(line))
 
   let root: string
   try {
@@ -200,10 +202,10 @@ export function registerRun(cli: ReturnType<typeof goke>): void {
   cli
     .command(
       'run <command>',
-      "Run an app's provision script with exactly the inputs the manifest declares for it. Opens the operator session once (one Touch ID), reads the declared records and starts the script under `bun --env-file=/dev/null` with those names and the process basics only: no `.env`, no `process.env` spread. A missing required input stops the run before the script starts and is named, never its value. The vault's provisioning never takes the store: pass `--kit-file <path>` (a 0600 file) or `--kit-prompt` after `--`, and name a restore or rehearsal with `--restore-uuid`, `--data-volume`, `--droplet-name` and `--firewall-name`. Arguments after `--` go to the script.",
+      "Run an app's provision script with exactly the inputs the manifest declares for it. Opens the operator session once (one Touch ID), reads the declared records and starts the script under `bun --env-file=/dev/null` with those names and the process basics only: no `.env`, no `process.env` spread. A missing required input stops the run before the script starts and is named, never its value. The vault's provisioning never takes the store: pass `--kit-file <path>` (a 0600 file) or `--kit-prompt` after `--`, and name a restore or rehearsal with `--restore-uuid`, `--data-volume`, `--droplet-name` and `--firewall-name`. Arguments after `--` go to the script. The command's own notices go to stderr, so the script's stdout can be redirected to a file.",
     )
     .example('infra run provision:umami')
-    .example('infra run provision:agent -- --profile fro-bot-storage --plan')
+    .example('infra run provision:agent -- --profile single-workflow --repo OWNER/REPO > handoff.json')
     .example('infra run provision:vault -- --kit-file ~/offline-kit/vault.env')
     .example('infra run provision:vault -- --kit-file ~/offline-kit/vault.env --restore-uuid <filesystem UUID>')
     .action((command, options, ctx) => runAction(command, options['--'] ?? [], ctx))

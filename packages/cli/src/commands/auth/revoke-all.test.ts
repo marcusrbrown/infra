@@ -21,6 +21,7 @@ const STATUS_TOKEN = 'hvs.status-token-for-tests-00000001'
 const SELF_ACCESSOR = 'acc-self'
 const LATE_TOKEN = 'hvs.late-status-token-0000000001'
 const DISCORD_LAUNCHER_TOKEN = 'hvs.discord-launcher-token-0000001'
+const CI_TOKEN = 'hvs.ci-deploy-token-for-tests-00001'
 
 /**
  * A store that remembers which tokens are alive. Each token has an accessor; revoking an accessor kills its token, and
@@ -40,9 +41,21 @@ function statefulStore(
     directRevoke?: 500 | 'unreachable'
     /** A Discord launcher token is alive too: orphan, so no OIDC prefix revoke reaches it. */
     discordToken?: boolean
+    /** A token the GitHub Actions mount issued: alive, with an accessor the list shows. */
+    ciToken?: boolean
+    /** The same, but the accessor list misses it (issued between the lists): only the mount's prefix ends it. */
+    ciTokenUnlisted?: boolean
+    /** What the GitHub Actions prefix revoke answers, instead of revoking. */
+    ciPrefix?: 500 | 'unreachable'
+    /** What `sys/capabilities-self` says the caller may do on the CI prefix. Default: the current operator policy. */
+    capabilities?: string[]
+    /** What the capabilities lookup answers instead of the list. */
+    capabilitiesReply?: {status: number; body?: unknown} | 'unreachable'
+    /** Whether `sys/auth` lists the GitHub Actions mount (default true), or how the read fails. */
+    mount?: boolean | {status: number}
   } = {},
 ) {
-  const tokens = new Map<string, {accessor: string; oidc: boolean; alive: boolean}>([
+  const tokens = new Map<string, {accessor: string; oidc: boolean; ci?: boolean; alive: boolean}>([
     [SESSION_TOKEN_TEXT, {accessor: SELF_ACCESSOR, oidc: options.selfIsOidc ?? true, alive: true}],
     [STATUS_TOKEN, {accessor: 'acc-status', oidc: false, alive: true}],
     ['hvs.other-operator-token-0000001', {accessor: 'acc-other', oidc: true, alive: true}],
@@ -50,6 +63,9 @@ function statefulStore(
   ])
   if (options.discordToken === true) {
     tokens.set(DISCORD_LAUNCHER_TOKEN, {accessor: 'acc-discord', oidc: false, alive: true})
+  }
+  if (options.ciToken === true || options.ciTokenUnlisted === true) {
+    tokens.set(CI_TOKEN, {accessor: 'acc-ci', oidc: false, ci: true, alive: true})
   }
   const order: string[] = []
   let prefixed = false
@@ -64,7 +80,16 @@ function statefulStore(
     },
     'LIST auth/token/accessors': call =>
       alive(call)
-        ? {status: 200, body: {data: {keys: [...tokens.values()].filter(t => t.alive).map(t => t.accessor)}}}
+        ? {
+            status: 200,
+            body: {
+              data: {
+                keys: [...tokens.values()]
+                  .filter(t => t.alive && !(options.ciTokenUnlisted === true && t.ci === true))
+                  .map(t => t.accessor),
+              },
+            },
+          }
         : denied,
     'POST auth/token/revoke-accessor': call => {
       if (!alive(call)) return denied
@@ -76,6 +101,30 @@ function statefulStore(
       if (accessor === options.failAccessor) return {status: 500}
       if (accessor === options.sweepReply?.accessor) return options.sweepReply.reply
       for (const token of tokens.values()) if (token.accessor === accessor) token.alive = false
+      return {status: 204}
+    },
+    'POST sys/capabilities-self': call => {
+      if (options.capabilitiesReply === 'unreachable') throw new Error('connection reset')
+      if (options.capabilitiesReply !== undefined) return options.capabilitiesReply
+      if (!alive(call)) return denied
+      order.push('capabilities')
+      const capabilities = options.capabilities ?? ['sudo', 'update']
+      return {status: 200, body: {capabilities, data: {capabilities}}}
+    },
+    'GET sys/auth': call => {
+      if (!alive(call)) return denied
+      order.push('sys-auth')
+      if (typeof options.mount === 'object') return options.mount
+      const mounts: Record<string, unknown> = {'token/': {type: 'token'}, 'oidc/': {type: 'oidc'}}
+      if (options.mount !== false) mounts['github-actions/'] = {type: 'jwt'}
+      return {status: 200, body: {data: mounts}}
+    },
+    'POST sys/leases/revoke-prefix/auth/github-actions': call => {
+      if (options.ciPrefix === 'unreachable') throw new Error('connection reset')
+      if (options.ciPrefix === 500) return {status: 500}
+      if (!alive(call)) return denied
+      order.push('ci-prefix')
+      for (const token of tokens.values()) if (token.ci === true) token.alive = false
       return {status: 204}
     },
     'POST sys/leases/revoke-prefix/auth/oidc': call => {
@@ -253,6 +302,135 @@ describe('runRevokeAll', () => {
     const result = await runRevokeAll(harness().deps)
     expect(result.message).toContain('snapshot')
   })
+})
+
+describe('runRevokeAll: the GitHub Actions mount', () => {
+  it('revokes the auth/github-actions prefix after the accessor sweep and before the OIDC prefix, with sync=true', async () => {
+    const h = harness()
+    const result = await runRevokeAll(h.deps)
+    expect(result.ok).toBe(true)
+    const last = h.order.lastIndexOf(h.order.findLast(step => step.startsWith('accessor:')) ?? '')
+    expect(h.order.indexOf('ci-prefix')).toBeGreaterThan(last)
+    expect(h.order.indexOf('ci-prefix')).toBeLessThan(h.order.indexOf('prefix'))
+    expect(h.order.at(-1)).toBe('prefix')
+    const call = h.store.calls.find(entry => entry.path === 'sys/leases/revoke-prefix/auth/github-actions')
+    expect(call?.body).toEqual({sync: true})
+    expect(result.message).toContain('auth/github-actions')
+    expect(result.message).toContain('auth/oidc')
+  })
+
+  it('ends an issued CI token: by its accessor in the sweep, and by the prefix when the list missed it', async () => {
+    const listed = harness({ciToken: true})
+    expect((await runRevokeAll(listed.deps)).ok).toBe(true)
+    expect(listed.tokens.get(CI_TOKEN)?.alive).toBe(false)
+    expect(listed.order).toContain('accessor:acc-ci')
+
+    const unlisted = harness({ciTokenUnlisted: true})
+    expect((await runRevokeAll(unlisted.deps)).ok).toBe(true)
+    expect(unlisted.tokens.get(CI_TOKEN)?.alive).toBe(false)
+    expect(unlisted.order).not.toContain('accessor:acc-ci')
+    expect(unlisted.order).toContain('ci-prefix')
+  })
+
+  it.each([[500], ['unreachable']] as const)(
+    'stops with the session intact, and the OIDC prefix unsent, when the GitHub Actions prefix answers %j',
+    async ciPrefix => {
+      const h = harness({ciPrefix})
+      const result = await runRevokeAll(h.deps)
+      expect(result.ok).toBe(false)
+      expect(result.message).toContain('auth/github-actions')
+      expect(result.message).toContain('run `infra auth revoke-all` again')
+      expect(h.order).not.toContain('prefix')
+      expect(h.session.calls).toEqual(['release'])
+      expect(h.tokens.get(SESSION_TOKEN_TEXT)?.alive).toBe(true)
+    },
+  )
+})
+
+describe('runRevokeAll: an operator policy older than the GitHub Actions mount', () => {
+  const MUTATIONS = ['ci-prefix', 'prefix', 'revoke-self']
+
+  it('asks what the caller may do on the CI prefix before it revokes anything', async () => {
+    const h = harness()
+    await runRevokeAll(h.deps)
+    expect(h.order[0]).toBe('capabilities')
+    const call = h.store.calls.find(entry => entry.path === 'sys/capabilities-self')
+    expect(call?.body).toEqual({path: 'sys/leases/revoke-prefix/auth/github-actions'})
+    expect(h.store.calls.findIndex(entry => entry.path === 'sys/capabilities-self')).toBeLessThan(
+      h.store.calls.findIndex(entry => entry.method === 'POST' && entry.path === 'auth/token/revoke-accessor'),
+    )
+    // The policy is current, so the mount list is not needed.
+    expect(h.order).not.toContain('sys-auth')
+  })
+
+  it.each([
+    ['no capability at all', []],
+    ['update without sudo', ['update']],
+    ['sudo without update', ['sudo']],
+    ['denied', ['deny']],
+    ['update and sudo but denied', ['update', 'sudo', 'deny']],
+  ])(
+    'stops before any mutation, with an upgrade message, on an old ACL (%s) while the mount exists',
+    async (_name, capabilities) => {
+      const h = harness({capabilities})
+      const result = await runRevokeAll(h.deps)
+      expect(result.ok).toBe(false)
+      expect(result.message).toContain('Nothing was revoked')
+      expect(result.message).toContain('vault configure')
+      expect(result.message).toContain('--root')
+      expect(result.message).toContain('infra auth revoke-all')
+      expect(h.order.filter(step => step.startsWith('accessor:') || MUTATIONS.includes(step))).toEqual([])
+      expect(h.store.calls.some(call => call.method === 'LIST')).toBe(false)
+      expect(h.session.calls).toEqual(['release'])
+      expect(h.tokens.get(SESSION_TOKEN_TEXT)?.alive).toBe(true)
+    },
+  )
+
+  it('accepts a root token’s capabilities', async () => {
+    const h = harness({capabilities: ['root', 'sudo', 'update']})
+    expect((await runRevokeAll(h.deps)).ok).toBe(true)
+  })
+
+  it('goes on without the CI prefix only when the store positively shows there is no GitHub Actions mount', async () => {
+    const h = harness({capabilities: [], mount: false})
+    const result = await runRevokeAll(h.deps)
+    expect(result.ok).toBe(true)
+    expect(h.order).not.toContain('ci-prefix')
+    expect(h.store.calls.some(call => call.path === 'sys/leases/revoke-prefix/auth/github-actions')).toBe(false)
+    expect(h.order.at(-1)).toBe('prefix')
+    expect(result.message).toContain('no auth/github-actions mount')
+    expect(result.message).not.toContain('then the auth/github-actions prefix')
+  })
+
+  it.each([
+    ['sys/auth answers 403', {status: 403}],
+    ['sys/auth answers 500', {status: 500}],
+    ['sys/auth answers 200 with no data', {status: 200, body: null}],
+  ])('stops, rather than guess, when the policy is old and %s', async (_name, mount) => {
+    const h = harness({capabilities: [], mount})
+    const result = await runRevokeAll(h.deps)
+    expect(result.ok).toBe(false)
+    expect(result.message).toContain('Nothing was revoked')
+    expect(h.order.filter(step => step.startsWith('accessor:') || MUTATIONS.includes(step))).toEqual([])
+  })
+
+  it.each([
+    ['500', {status: 500}],
+    ['403', {status: 403}],
+    ['unreachable', 'unreachable'],
+    ['200 with no capability list', {status: 200, body: {data: {}}}],
+    ['200 with a capability list of non-strings', {status: 200, body: {data: {capabilities: [1]}}}],
+  ] as const)(
+    'stops before any mutation when the capabilities lookup answers %s and the mount exists',
+    async (_name, capabilitiesReply) => {
+      const h = harness({capabilitiesReply})
+      const result = await runRevokeAll(h.deps)
+      expect(result.ok).toBe(false)
+      expect(result.message).toContain('Nothing was revoked')
+      expect(h.order.filter(step => step.startsWith('accessor:') || MUTATIONS.includes(step))).toEqual([])
+      expect(h.session.calls).toEqual(['release'])
+    },
+  )
 })
 
 describe('runRevokeAll: revoking the caller itself must be confirmed', () => {

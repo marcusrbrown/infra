@@ -42,6 +42,15 @@ import {
   parseInputManifest,
 } from '@marcusrbrown/infra-shared/vault/input-manifest'
 
+import {
+  applyCiAuth,
+  ciPolicies,
+  disableCiRoles,
+  ensureCiMount,
+  loadCiConfiguration,
+  validateCiConfiguration,
+  type CiConfiguration,
+} from './ci-auth'
 import {validateVaultHost, VAULT_DEFAULT_HOST} from './host'
 import {readOidcClientSecret} from './inputs'
 
@@ -55,7 +64,7 @@ const CONFIGURE_COMMAND = 'bun packages/cli/src/cli.ts vault configure'
 
 // ─── The API seam ─────────────────────────────────────────────────────────────
 
-export type BaoMethod = 'GET' | 'POST' | 'PUT' | 'LIST'
+export type BaoMethod = 'GET' | 'POST' | 'PUT' | 'LIST' | 'DELETE'
 
 export interface BaoReply {
   status: number
@@ -134,6 +143,8 @@ export interface Configuration {
   githubUserId: string
   /** Which record holds each operator input. Names only; checked against the policies, never applied to the store. */
   inputs: InputManifest
+  /** The GitHub Actions JWT mount, its audience, and the CI roles (none until claims are captured). Policies are generated. */
+  ci: CiConfiguration
 }
 
 const USER_ID_POINTER = '/federated_claims/user_id'
@@ -174,6 +185,7 @@ export function loadConfiguration(configDir: string = DEFAULT_CONFIG_DIR): Confi
     hosts,
     githubUserId: String(bound[USER_ID_POINTER] ?? ''),
     inputs: parseInputManifest(readJson(configDir, 'inputs.json')),
+    ci: loadCiConfiguration(configDir),
   }
 }
 
@@ -265,6 +277,7 @@ export function validateConfiguration(config: Configuration): void {
       `inputs.json expects \`vault configure\` to write ${unwritten.join(', ')} to ${HOSTS_RECORD}, and hosts.json does not declare it`,
     )
   }
+  validateCiConfiguration(config.ci, config.inputs)
 }
 
 // ─── Comparison ───────────────────────────────────────────────────────────────
@@ -578,6 +591,14 @@ export async function applyConfiguration(
   } else if (authMounts['oidc/']?.type !== 'oidc') {
     throw new Error('auth/oidc/ is mounted as a different type of auth method. Nothing was changed.')
   }
+  // The GitHub Actions JWT mount: root only, like every auth mount. Before any write below on an operator run.
+  await ensureCiMount(
+    config.ci,
+    authMounts,
+    kind,
+    (label, method, path, body) => write(label, method, path, body),
+    needRoot,
+  )
   const oidcAccessor = authMounts['oidc/']?.accessor
   if (typeof oidcAccessor !== 'string' || oidcAccessor === '')
     throw new Error('Could not read the OIDC mount accessor.')
@@ -615,6 +636,7 @@ export async function applyConfiguration(
       await write(`policy ${name}`, 'PUT', `sys/policies/acl/${name}`, {policy: text})
     }
   }
+  // The generated `ci-<app>` policies are written in the CI step below, after the mount and the roles.
 
   // Login MFA: the TOTP method, enforced on the OIDC mount.
   step('login MFA (TOTP) on the OIDC mount')
@@ -699,6 +721,17 @@ export async function applyConfiguration(
       await write(`token role ${name}`, 'POST', `auth/token/roles/${name}`, desired)
     }
   }
+
+  // GitHub Actions sign-in: the CEL inventory, the mount's config, the CI roles, and only then their generated
+  // policies. A refusal before the policies leaves every `ci-*` policy as it was.
+  step('GitHub Actions sign-in (CI roles, then their policies)')
+  await applyCiAuth(config.ci, ciPolicies(config.ci, config.inputs), {
+    read,
+    write: (label, method, path, body) => write(label, method, path, body),
+    reconcile: (label, desired, current, ignored) => reconcile(label, desired, current, ignored),
+    samePolicy: (stored, wanted) => typeof stored === 'string' && sameText(stored, wanted),
+    log,
+  })
 
   // Host names: the declared keys are authoritative, keys the operator added are kept.
   step('host names')
@@ -920,6 +953,8 @@ interface ParsedArgs {
   rotate: boolean
   revokeRoot: boolean
   reenrol: boolean
+  /** The kill switch: delete every CI role on the GitHub Actions mount, and do nothing else. */
+  disableCiRoles: boolean
 }
 
 function parseArgs(argv: readonly string[]): ParsedArgs | string {
@@ -927,6 +962,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs | string {
   let rotate = false
   let revokeRoot = false
   let reenrol = false
+  let disableCi = false
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index] ?? ''
     if (arg === '--token-kind') {
@@ -940,6 +976,8 @@ function parseArgs(argv: readonly string[]): ParsedArgs | string {
       revokeRoot = true
     } else if (arg === '--reenrol') {
       reenrol = true
+    } else if (arg === '--disable-ci-roles') {
+      disableCi = true
     } else {
       return `Unknown argument: ${arg}`
     }
@@ -950,7 +988,10 @@ function parseArgs(argv: readonly string[]): ParsedArgs | string {
     return '--revoke-root does nothing else: it cannot be combined with --reenrol or --rotate-oidc-secret.'
   if (reenrol && kind !== 'root')
     return '--reenrol needs --token-kind root: only the root token may destroy a TOTP secret.'
-  return {kind, rotate, revokeRoot, reenrol}
+  if (disableCi && (revokeRoot || reenrol || rotate)) {
+    return '--disable-ci-roles does nothing else: it cannot be combined with --revoke-root, --reenrol or --rotate-oidc-secret.'
+  }
+  return {kind, rotate, revokeRoot, reenrol, disableCiRoles: disableCi}
 }
 
 /** Exit code for a revoke whose outcome is unknown: the CLI must not say the token is still valid. */
@@ -984,8 +1025,8 @@ export async function runConfigure(deps: RunDeps): Promise<number> {
   let oidcClientSecret: string | undefined
   try {
     origin = `https://${validateVaultHost(deps.env.VAULT_HOST?.trim() || VAULT_DEFAULT_HOST)}`
-    // The revoke step applies nothing, so it never reads, or checks, the client secret.
-    if (!parsed.revokeRoot) oidcClientSecret = readOidcClientSecret(deps.env)
+    // The revoke step and the kill switch apply nothing, so they never read, or check, the client secret.
+    if (!parsed.revokeRoot && !parsed.disableCiRoles) oidcClientSecret = readOidcClientSecret(deps.env)
   } catch (error) {
     deps.write(error instanceof Error ? error.message : String(error))
     return 1
@@ -1002,6 +1043,19 @@ export async function runConfigure(deps: RunDeps): Promise<number> {
     const host = new URL(origin).hostname
     if (parsed.revokeRoot) {
       await revokeRootToken(api, line => deps.write(line))
+      return 0
+    }
+    if (parsed.disableCiRoles) {
+      const {deleted, policies} = await disableCiRoles(api, line => deps.write(line))
+      const count = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`
+      deps.write(
+        deleted.length === 0 && policies.length === 0
+          ? 'No CI role exists: no new CI login can succeed.'
+          : `Deleted ${count(deleted.length, 'CI role', 'CI roles')} and ${count(policies.length, 'ci-* policy', 'ci-* policies')}: no new CI login can succeed.`,
+      )
+      deps.write(
+        'Tokens already issued live until their TTL (about a minute). End them now with `bun packages/cli/src/cli.ts auth revoke-all`.',
+      )
       return 0
     }
     const config = loadConfiguration(deps.configDir)

@@ -19,6 +19,9 @@ import {applyConfiguration, createBaoApi, loadConfiguration, revokeRootToken} fr
 //   bun --env-file=/dev/null test apps/vault/src/configure.integration.test.ts
 //   bun --env-file=/dev/null apps/vault/src/__fixtures__/local-store.ts down
 //
+// Run it as its own invocation, before `github-actions.integration.test.ts`: both apply from a root token, and bun gives
+// no order between the files of one invocation.
+//
 // `local-store.ts` starts the stack's own OpenBao, Dex and Caddy pins on throwaway volumes, initialised 1/1 and unsealed.
 // Dex has to be there because OpenBao checks the OIDC discovery URL (`https://<host>/dex`) when the client config is
 // written. By hand it takes VAULT_INTEGRATION_ADDR (http://127.0.0.1:8200), VAULT_INTEGRATION_ROOT_TOKEN and

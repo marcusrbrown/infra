@@ -32,11 +32,19 @@ const RECORDINGS = [
   'operator-run',
   'recovered-root-run',
   'reenrol-run',
+  'ci-role-run',
+  'ci-role-rerun',
+  'ci-role-removed-run',
   'revoke-root-run',
   'revoke-root-rerun',
 ] as const
 
-const normalise = (path: string): string => path.replace(/^(identity\/mfa\/method\/totp)\/[\da-f-]{36}$/, '$1/:id')
+const CEL_ROLE_PATH = 'auth/github-actions/cel/role'
+
+const normalise = (path: string): string =>
+  path
+    .replace(/^(identity\/mfa\/method\/totp)\/[\da-f-]{36}$/, '$1/:id')
+    .replace(/^(auth\/github-actions\/role)\/[^/]+$/, '$1/:name')
 
 /** `data` of every recorded 200 answer, by `METHOD path`. A later recording replaces an earlier one. */
 const TEMPLATES = new Map<string, Rec>()
@@ -130,6 +138,14 @@ export class FakeOpenBao {
   sshRoles = new Map<string, Rec>()
   tokenRoles = new Map<string, Rec>()
   hosts: Rec | undefined
+  /** `auth/github-actions/config`, as written. */
+  ciConfig: Rec | undefined
+  /** `auth/github-actions/role/<name>`, as written. */
+  ciRoles = new Map<string, Rec>()
+  /** `auth/github-actions/cel/role/<name>`: a second inventory on the mount, that the files never declare. */
+  ciCelRoles = new Map<string, Rec>()
+  /** What `LIST auth/github-actions/cel/role` answers instead of the inventory, to try a shape the store never gives. */
+  ciCelListReply: BaoReply | undefined
 
   // Fault knobs.
   /** The enforcement write is accepted and then not kept. */
@@ -263,6 +279,11 @@ export class FakeOpenBao {
       if (method === 'GET') {
         const text = this.policies.get(name)
         return text === undefined ? missing : ok({name, policy: text})
+      }
+      if (method === 'DELETE') {
+        // Recorded on 2.7.3: deleting a policy answers 204, stored or not.
+        this.policies.delete(name)
+        return empty
       }
       this.policies.set(name, String(input.policy))
       return empty
@@ -402,6 +423,39 @@ export class FakeOpenBao {
         return stored === undefined ? missing : ok(readBack(path, {...stored, name}))
       }
       this.tokenRoles.set(name, {...input})
+      return empty
+    }
+
+    if (path === 'auth/github-actions/config') {
+      if (method === 'GET') {
+        return this.ciConfig === undefined || !this.authMounts.has('github-actions/')
+          ? missing
+          : ok({...template('GET', path), ...this.ciConfig})
+      }
+      this.ciConfig = {...input}
+      return empty
+    }
+    if (path === CEL_ROLE_PATH && method === 'LIST') {
+      if (this.ciCelListReply !== undefined) return this.ciCelListReply
+      // Recorded on 2.7.3: no CEL role answers 404 with an empty error list; one or more answer data.keys.
+      return this.ciCelRoles.size === 0 ? missing : ok({keys: [...this.ciCelRoles.keys()]})
+    }
+    if (path === 'auth/github-actions/role' && method === 'LIST') {
+      // Recorded: a mount with no role answers 404, not an empty list.
+      return this.ciRoles.size === 0 ? missing : ok({keys: [...this.ciRoles.keys()]})
+    }
+    const ciRole = /^auth\/github-actions\/role\/([^/]+)$/.exec(path)
+    if (ciRole !== null) {
+      const name = ciRole[1] ?? ''
+      if (method === 'GET') {
+        const stored = this.ciRoles.get(name)
+        return stored === undefined ? missing : ok(readBack('auth/github-actions/role/:name', stored))
+      }
+      if (method === 'DELETE') {
+        this.ciRoles.delete(name)
+        return empty
+      }
+      this.ciRoles.set(name, {...input})
       return empty
     }
 

@@ -192,7 +192,17 @@ path "auth/token/accessors" {
   capabilities = ["list", "sudo"]
 }
 
-# ─── Revoke-all: every token the OIDC mount ever issued. Goes last, because it revokes the caller too ───
+# ─── Revoke-all: every CI token first, then every token the OIDC mount ever issued ───
+#
+# The GitHub Actions prefix goes before the OIDC one: the OIDC prefix revokes the caller too, so it is the last step.
+
+path "sys/leases/revoke-prefix/auth/github-actions" {
+  capabilities = ["update", "sudo"]
+}
+
+path "sys/leases/revoke-prefix/auth/github-actions/*" {
+  capabilities = ["update", "sudo"]
+}
 
 path "sys/leases/revoke-prefix/auth/oidc" {
   capabilities = ["update", "sudo"]
@@ -234,6 +244,45 @@ path "auth/oidc/config" {
 
 path "auth/oidc/role/operator" {
   capabilities = ["create", "read", "update"]
+}
+
+# ─── GitHub Actions sign-in: the mount's config, the CI roles and their policies ───
+#
+# The mount itself is created by a root apply only (`sys/auth/*` is not here). A role is created, updated and, for the
+# kill switch, deleted; the roles' own tokens read declared records through the `ci-<app>` policies, never through this one.
+
+path "auth/github-actions/config" {
+  capabilities = ["create", "read", "update"]
+}
+
+path "auth/github-actions/role" {
+  capabilities = ["list"]
+}
+
+# The CEL role inventory of the same mount: listed (names only, never read or written) so the kill switch and every
+# apply can prove there is none. A CEL role logs in through the same endpoint and no operator command deletes it.
+path "auth/github-actions/cel/role" {
+  capabilities = ["list"]
+}
+
+path "auth/github-actions/role/*" {
+  capabilities = ["create", "read", "update", "delete"]
+}
+
+# `delete` here is for the CI policies only: a removed role takes its policy with it (the apply and the kill switch), so a
+# role made again starts from none. The operator, status and snapshot policies above have no delete.
+path "sys/policies/acl/ci-*" {
+  capabilities = ["create", "delete", "read", "update"]
+}
+
+# The list of policy names, to find a `ci-*` policy that no role file names. Names only: reading a policy is per path.
+path "sys/policies/acl" {
+  capabilities = ["list"]
+}
+
+# Break-glass: disabling the mount revokes its tokens and deletes its config. Putting it back needs a root apply.
+path "sys/auth/github-actions" {
+  capabilities = ["delete", "sudo"]
 }
 
 path "identity/mfa/method/totp" {

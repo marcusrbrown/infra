@@ -1,26 +1,51 @@
 #!/usr/bin/env bun
 
-import type {BaoApi} from '../configure'
+import type {BaoApi, Configuration} from '../configure'
 // Records what a REAL, local OpenBao answers to the apply, as `openbao/*.json`, so the tests can replay it.
 //
 //   VAULT_RECORD_ADDR=http://127.0.0.1:8200 VAULT_RECORD_ROOT_TOKEN=... VAULT_RECORD_HOST=vault.example.test \
 //     bun --env-file=/dev/null apps/vault/src/__fixtures__/record-openbao.ts
 //
-// The store must be fresh (initialised, unsealed, nothing configured) and on loopback. It records six runs through the
+// The store must be fresh (initialised, unsealed, nothing configured) and on loopback. It records nine runs through the
 // real code path: the first root run, a second run with an operator token, a root run on an already configured store (a
-// recovered root token: no new seed), `--reenrol` (destroy, then a new seed), the separate root revocation, and its rerun
-// with the same token (already revoked). Every exchange is written with its method, path, status and body, after `scrub`: tokens,
-// accessors, the OIDC client secret, the TOTP seed and the barcode never reach a file. The request bodies are not kept.
+// recovered root token: no new seed), `--reenrol` (destroy, then a new seed), an operator run that brings the made-up
+// `umami` CI role (`ci-role-run`), the same again (`ci-role-rerun`), the role leaving the files (`ci-role-removed-run`),
+// the separate root revocation, and its rerun with the same token (already revoked). The store needs the local issuer
+// stand-in of `local-store.ts` so the real `auth/github-actions` config can be written. Every exchange is written with
+// its method, path, status and body, after `scrub`: tokens, accessors, the OIDC client secret, the TOTP seed and the
+// barcode never reach a file. The request bodies are not kept.
 import {mkdirSync, writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 
-import {applyConfiguration, createBaoApi, loadConfiguration, revokeRootToken} from '../configure'
+import {
+  applyConfiguration,
+  createBaoApi,
+  loadConfiguration,
+  revokeRootToken,
+  RevokeTokenRejectedError,
+} from '../configure'
+import {sampleCiRole} from './ci-sample'
 
 export interface Exchange {
   method: string
   path: string
   status: number
   body: unknown
+}
+
+/** Which CI roles a run's configuration carries: none (what the repository ships), or the made-up `umami` sample. */
+export type CiSet = 'none' | 'sample'
+
+/** `config` with the sample CI role added (its policy is generated), or as it is. The sample's claim values are invented. */
+export function withCiSet(config: Configuration, ci: CiSet): Configuration {
+  if (ci === 'none') return config
+  return {
+    ...config,
+    ci: {
+      ...config.ci,
+      roles: {umami: sampleCiRole('umami', config.ci.audience, config.inputs)},
+    },
+  }
 }
 
 /** The seed every replayed enrolment carries. It is a made-up value, long enough to look like one. */
@@ -87,6 +112,7 @@ async function main(): Promise<void> {
     kind: 'root' | 'operator'
     action: 'apply' | 'revoke-root'
     reenrol: boolean
+    ci?: CiSet
     token: () => Promise<string>
   }
   let revoked: Promise<string> | undefined
@@ -96,6 +122,24 @@ async function main(): Promise<void> {
     {name: 'operator-run', kind: 'operator', action: 'apply', reenrol: false, token: () => child(['operator'])},
     {name: 'recovered-root-run', kind: 'root', action: 'apply', reenrol: false, token: () => child(['root'])},
     {name: 'reenrol-run', kind: 'root', action: 'apply', reenrol: true, token: () => child(['root'])},
+    // A CI role arrives (operator run: policy then role), is read back unchanged, and is then removed from the files.
+    {
+      name: 'ci-role-run',
+      kind: 'operator',
+      action: 'apply',
+      reenrol: false,
+      ci: 'sample',
+      token: () => child(['operator']),
+    },
+    {
+      name: 'ci-role-rerun',
+      kind: 'operator',
+      action: 'apply',
+      reenrol: false,
+      ci: 'sample',
+      token: () => child(['operator']),
+    },
+    {name: 'ci-role-removed-run', kind: 'operator', action: 'apply', reenrol: false, token: () => child(['operator'])},
     {name: 'revoke-root-run', kind: 'root', action: 'revoke-root', reenrol: false, token: revokedToken},
     // The same token again: a rerun after an unknown outcome finds it already revoked.
     {name: 'revoke-root-rerun', kind: 'root', action: 'revoke-root', reenrol: false, token: revokedToken},
@@ -105,10 +149,13 @@ async function main(): Promise<void> {
     const api = recording(createBaoApi({origin: addr, token: await run.token()}), exchanges)
     let writes: string[] = []
     if (run.action === 'revoke-root') {
-      await revokeRootToken(api, () => {})
+      // The rerun's token is already revoked: the lookup is a 403 and the call throws, after the exchange is recorded.
+      await revokeRootToken(api, () => {}).catch((error: unknown) => {
+        if (!(error instanceof RevokeTokenRejectedError)) throw error
+      })
     } else {
       const result = await applyConfiguration(
-        config,
+        withCiSet(config, run.ci ?? 'none'),
         {host, oidcClientSecret: secret, reenrol: run.reenrol},
         run.kind,
         {
@@ -122,7 +169,7 @@ async function main(): Promise<void> {
     }
     writeFileSync(
       join(outDir, `${run.name}.json`),
-      `${JSON.stringify({kind: run.kind, action: run.action, reenrol: run.reenrol, host, writes, exchanges}, null, 2)}\n`,
+      `${JSON.stringify({kind: run.kind, action: run.action, reenrol: run.reenrol, ci: run.ci ?? 'none', host, writes, exchanges}, null, 2)}\n`,
     )
     process.stdout.write(`${run.name}: ${exchanges.length} exchanges, ${writes.length} writes\n`)
   }

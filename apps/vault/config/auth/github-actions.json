@@ -1,0 +1,24 @@
+{
+  "$comment": "The GitHub Actions JWT mount. `mount` is what sys/auth lists; `config` is the whole of auth/github-actions/config, every non-secret field declared so none is left at what the store holds; `audience` is the one audience every CI role accepts. Roles live in roles/ci-<app>.json and are made only from claims captured on a protected run (docs/plans/2026-12-11-001). Mounting needs a root apply.",
+  "mount": {
+    "type": "jwt",
+    "description": "GitHub Actions deploy jobs"
+  },
+  "audience": "https://vault.fro.bot/github-actions",
+  "config": {
+    "oidc_discovery_url": "https://token.actions.githubusercontent.com",
+    "bound_issuer": "https://token.actions.githubusercontent.com",
+    "jwt_supported_algs": ["RS256"],
+    "jwt_validation_pubkeys": [],
+    "jwks_url": "",
+    "jwks_ca_pem": "",
+    "oidc_discovery_ca_pem": "",
+    "default_role": "",
+    "oidc_client_id": "",
+    "oidc_response_mode": "",
+    "oidc_response_types": [],
+    "provider_config": {},
+    "override_allowed_server_names": [],
+    "namespace_in_state": true
+  }
+}

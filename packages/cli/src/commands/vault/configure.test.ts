@@ -62,6 +62,7 @@ const options = (overrides: Partial<Parameters<typeof vaultConfigureAction>[0]> 
   rotateOidcSecret: false,
   revokeRoot: false,
   reenrol: false,
+  disableCiRoles: false,
   dryRun: false,
   ...overrides,
 })
@@ -323,6 +324,55 @@ describe('vaultConfigureAction: when VAULT_OIDC_CLIENT_SECRET is needed', () => 
       'VAULT_OIDC_CLIENT_SECRET',
     )
     expect(spawned).toEqual([])
+  })
+})
+
+describe('vaultConfigureAction --disable-ci-roles: the kill switch', () => {
+  const OPERATOR_TOKEN = 'hvs.operator-token-for-tests-0001'
+  const operator = {tokenSources: {operator: async () => ({ok: true, token: OPERATOR_TOKEN}) as const}}
+
+  it('hands the script --disable-ci-roles with the operator session on stdin and no OIDC client secret', async () => {
+    const {deps, spawned, prompts} = makeDeps(operator)
+    await vaultConfigureAction(options({disableCiRoles: true}), deps)
+    expect(prompts).toEqual([])
+    expect(spawned[0]?.command.slice(-3)).toEqual(['--token-kind', 'operator', '--disable-ci-roles'])
+    expect(spawned[0]?.stdin).toBe(`${OPERATOR_TOKEN}\n`)
+    expect(spawned[0]?.env).toEqual({PATH: '/usr/bin', HOME: '/home/op', VAULT_HOST: 'vault.example.test'})
+  })
+
+  it('needs no VAULT_OIDC_CLIENT_SECRET, and no terminal', async () => {
+    const {PATH, HOME, VAULT_HOST} = makeDeps().deps.env
+    const {deps, spawned} = makeDeps({...operator, env: {PATH, HOME, VAULT_HOST}, isTty: false})
+    await vaultConfigureAction(options({disableCiRoles: true}), deps)
+    expect(spawned).toHaveLength(1)
+  })
+
+  it('cannot be combined with --revoke-root, --reenrol or --rotate-oidc-secret, and sends nothing', async () => {
+    for (const extra of [{revokeRoot: true}, {reenrol: true, root: true}, {rotateOidcSecret: true}]) {
+      const {deps, spawned} = makeDeps(operator)
+      await expect(vaultConfigureAction(options({disableCiRoles: true, ...extra}), deps)).rejects.toThrow(
+        'does nothing else',
+      )
+      expect(spawned).toEqual([])
+    }
+  })
+
+  it('a dry run says what it would do and what comes next, and asks for no token', async () => {
+    const {deps, lines, prompts, spawned} = makeDeps(operator)
+    await vaultConfigureAction(options({disableCiRoles: true, dryRun: true}), deps)
+    expect(spawned).toEqual([])
+    expect(prompts).toEqual([])
+    expect(lines.join('\n')).toContain('delete every role on auth/github-actions')
+    expect(lines.join('\n')).toContain('infra auth revoke-all')
+  })
+
+  it('adds the flag to the command, and only when asked', () => {
+    expect(getConfigureCommand(SCRIPT, 'operator', {disableCiRoles: true}).slice(-3)).toEqual([
+      '--token-kind',
+      'operator',
+      '--disable-ci-roles',
+    ])
+    expect(getConfigureCommand(SCRIPT, 'operator', {})).not.toContain('--disable-ci-roles')
   })
 })
 

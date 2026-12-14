@@ -510,7 +510,7 @@ Setup: write the kit's inputs to one file only you can read (`( umask 077; cat >
 
    `C` is the shell function defined in [cert-ssh-cutover.md](cert-ssh-cutover.md#the-tool) (`bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts "$@"`, run from the checkout). `--static` forces the pinned static path whatever the host's flag says, and runs `ssh -F /dev/null`, so no user ssh config is read: what it offers is the ssh-agent's keys (the kit key you loaded) and ssh's default identity files, and no certificate. Host keys come from the repo's `.github/known_hosts` with `StrictHostKeyChecking=yes` and `HostKeyAlias=vault.fro.bot` (the host is given by address). The run prints that it used the static path and what it offered. It still fetches the CA public key from `https://vault.fro.bot/v1/ssh/public_key`, so it needs the store unsealed (step 4) and `vault.fro.bot` leading to the forward (the hosts entry and the ssh forward from step 3): port 443 is closed at the firewall, and the fetch goes through them with TLS validated by Caddy's restored certificate. The restored store signs with the CA it held when the snapshot was taken, which is the one the other hosts trust unless the CA was rotated since: if it was, finish the [CA rotation](#ca-rotation) host by host. Pass: `PASS the host trusts the CA (installed over the static path), and a second run changes nothing`. The kit key stays in `authorized_keys`; nothing else is touched. If it prints that the store gave no CA key, the store is still sealed or the forward is not up: fix that, do not continue.
 
-   Then:
+   Then, before revoke-all: a snapshot taken after the GitHub Actions mount holds its CI roles, generated policies, mount config and any CI token, so reconcile them to the checked-in files first: [GitHub Actions sign-in, after a restore](#after-a-restore) (`vault configure` with the operator session from step 4; a role the files do not declare is deleted, a stored CEL role stops it and sends you to [CEL roles on the mount](#cel-roles-on-the-mount)). Port 443 is still closed, so no CI run can reach the store meanwhile. Then:
 
    ```bash
    infra auth revoke-all
@@ -1058,15 +1058,118 @@ The store signs host SSH certificates with one CA key. Rotate it when the CA key
 
 Hosts that still accept a static key keep working throughout; that is the rollback.
 
+## GitHub Actions sign-in (CI roles)
+
+A CI deploy job signs in to the store with its own GitHub OIDC token, at `auth/github-actions`, separate from the operator's Dex sign-in. This section is the store side: the mount, the rules every CI role must meet, the kill switch and what a restore changes. The workflows that use it come later (`docs/plans/2026-12-11-001-feat-vault-ci-gateway-oidc-plan.md`, Unit 2 onward). The vault's own deploy, backup and status workflows never use it, and recovery and bootstrap never depend on it.
+
+What the mount is:
+
+- The auth method is `jwt`, with GitHub's issuer (`https://token.actions.githubusercontent.com`) found by discovery, `RS256` only, no pinned key and no default role. The file is `apps/vault/config/auth/github-actions.json`; `vault configure` compares every field of it and repairs drift.
+- Every role accepts one audience, `https://vault.fro.bot/github-actions`. The deploy job must ask GitHub for a token with that audience; a token minted for any other audience, including the operator's sign-in, is refused.
+- A role file (`config/roles/ci-<app>.json`) is the only per-app file. It binds the numeric `repository_id` and `repository_owner_id`, the `environment` (the app's own Environment, named exactly `<app>`), `ref` (`refs/heads/main`), `ref_protected` (`true`), `job_workflow_ref` (`marcusrbrown/infra/.github/workflows/deploy-<app>.yaml@refs/heads/main`: the app's own called workflow), `workflow_ref` (`marcusrbrown/infra/.github/workflows/deploy.yaml@refs/heads/main`: the router) and `event_name` (`push` and `workflow_dispatch` only). All are exact strings; the role type is `string` matching, so a `*` would not be a wildcard, and the checker refuses one anyway. It never binds `sub`. Two roles that bind the same identity (a copied role file) are refused.
+- Its token is a `service` token (it has an accessor), with no default policy, a `token_num_uses` of one per record the manifest names for `ci:<app>` plus one for `auth/token/revoke-self`, and a TTL, max TTL and explicit max TTL of about a minute (two minutes is the most the checker allows). Its three JWT leeways (`clock_skew_leeway`, `expiration_leeway`, `not_before_leeway`) are each written explicitly, 1 to 60 seconds: a `0` is OpenBao's unstated default (60 seconds on a real 2.7.3, though its API page says 150 for `exp` and `nbf`) and `-1` means no slack at all, so neither is accepted.
+- The policy is not a file. `vault configure` generates `ci-<app>` from `apps/vault/config/inputs.json`: `read` on exactly the records the manifest names for `ci:<app>`, `update` on `auth/token/revoke-self`, nothing else. It writes that text and compares it on every run, so a policy widened by hand is rewritten. A `policies/ci-<app>.hcl` file is refused. To change what an app reads, change the manifest, never a policy.
+- The apply runs the CI part in a fixed order: the CEL inventory, then the mount config, then the roles (declared ones created or repaired, undeclared ones deleted), then the `ci-*` policies no role file names (deleted: the apply converges to exactly the declared set, and a role removed never leaves its policy behind), and only then the `ci-<app>` policies. A refusal in an earlier step leaves every stored `ci-*` policy as it was; a refused policy delete stops the apply and names the policy. A role made again under a removed name therefore starts from no policy, and its token reads nothing until the new one is written. The same holds when a role is not live yet and a stored `ci-<app>` policy is found (a removed role whose policy delete was refused): the apply deletes that policy before it creates the role, and stops there, naming the policy, if the delete is refused. A role that is already live keeps the order above: its policy is rewritten last. A role whose policy is not stored yet only has fewer rights: OpenBao 2.7.3 accepts a role naming a policy that does not exist, and its token matches nothing until the policy is written (recorded on a real store).
+- `vault configure` checks all of that before any request. A role with a missing claim, a glob, a missing token limit, a leeway outside 1 to 60, another app's Environment or workflow, or the same identity as another role is refused, naming the file.
+- No role exists yet. A role is added only from the claims a protected run printed (Unit 2), so the live store has the mount and no CI role.
+
+**A refused request spends a use** (recorded on OpenBao 2.7.3): the count drops before the policy check. A CI token that makes one request its policy refuses cannot also read its record and call `revoke-self`; the minute-long TTL then ends it. The deploy step must make only the requests its policy grants.
+
+### Mounting it: a root apply
+
+The operator policy cannot mount an auth method, so the first apply of this mount is a root apply, explicit and separate from every later change. An operator apply that finds the mount missing stops with "Mounting the GitHub Actions auth method needs the root token" before it writes anything.
+
+1. Recover a root token from the unseal share: [Root recovery from the unseal share](#root-recovery-from-the-unseal-share).
+2. In a terminal, from the checkout, with `VAULT_OIDC_CLIENT_SECRET` set from the offline kit (the apply writes it only when the OIDC config differs):
+
+   ```bash
+   bun packages/cli/src/cli.ts vault configure --root
+   ```
+
+   On a configured store this writes `mount auth/github-actions`, `github-actions config` and the updated `policy operator`, shows no new TOTP seed ("already enrolled"), and leaves the root token valid.
+3. Revoke the recovered root token: `bun packages/cli/src/cli.ts vault configure --revoke-root`.
+4. `infra login`, then `bun packages/cli/src/cli.ts vault configure` as the operator: it must report "No changes: the store already matches." A second run that writes anything is a bug.
+5. Check: `bunx @marcusrbrown/infra vault status` is unchanged, and the store lists `github-actions/` with type `jwt` and no role under it.
+
+### Capturing claims before a role exists
+
+A role is created only from claims a protected run printed (decoded names and values, never the token). Capture them from a run of that app's deploy job through the router, once for a push and once for a manual dispatch, and check the values against the rules above (the `job_workflow_ref` must be the called workflow, the `workflow_ref` the router, `event_name` the event of the run). Write the role file from those values (the policy is generated, so there is no second file), and apply with `vault configure`. The workflow steps that print them arrive with Unit 2.
+
+### Operator constraints
+
+- **Never create a CEL role on `auth/github-actions`** (`auth/github-actions/cel/role/...`). The kill switch deletes standard roles (`auth/github-actions/role/...`) only, and `vault configure` manages those only. Both now **list** the CEL inventory and fail closed on any CEL role, or on a list they cannot read (see [CEL roles on the mount](#cel-roles-on-the-mount)): nothing deletes a CEL role short of disabling the mount, so one that exists keeps its logins after the kill switch.
+- **Never rebind a role's workflow and widen its records in the same `vault configure` run.** Do one, apply, check, then the other. A role moved to another workflow while its policy grows in the same apply is one change that nobody reviewed as two: if the new workflow is wrong, the wider policy is already behind it.
+
+### Kill switch
+
+To stop CI from reading the store, in this order:
+
+1. Delete every CI role. The operator session does it, and it needs no OIDC client secret:
+
+   ```bash
+   bun packages/cli/src/cli.ts vault configure --disable-ci-roles
+   ```
+
+   It deletes whatever standard role the mount holds, declared or not, confirms the list is empty, deletes every `ci-*` policy the store holds (a role made again must start from none; a refused delete stops it, names the policy, and a rerun finishes the job), and then lists the mount's CEL roles (`auth/github-actions/cel/role`). Only when that list is a clean 404 or an empty list does it say that no new CI login can succeed (a login names a role). A CEL role, or a CEL list it cannot read or does not understand, ends the command with an error and exit code 1 and without that sentence: follow [CEL roles on the mount](#cel-roles-on-the-mount). It is safe to run again.
+2. End the CI tokens already issued: `bunx @marcusrbrown/infra auth revoke-all`. It revokes them by accessor, then the whole `auth/github-actions` prefix, then the operator's own session. Without it an issued token lives until its TTL, about a minute.
+
+   **With CI roles still enabled, revoke-all is not containment.** It ends the tokens that exist, and the next run signs in again. Containment with CI enabled is `--disable-ci-roles` first, then revoke-all.
+
+   Revoke-all first asks the store (`sys/capabilities-self`) whether the operator token may revoke the `auth/github-actions` prefix, and stops with nothing revoked if it may not: the policy is older than the mount. Apply the current policies with `vault configure` (with `--root` first, per [Mounting it](#mounting-it-a-root-apply), if the mount does not exist yet), then run it again. A store with no `github-actions/` mount in `sys/auth` is revoked without that step.
+3. To restore CI, run `bun packages/cli/src/cli.ts vault configure` as the operator: it re-creates the declared roles from the files.
+
+Disabling the mount itself (`DELETE sys/auth/github-actions`, which the operator policy allows with `sudo`) is break-glass. It revokes the mount's tokens and deletes its config, and putting it back needs a [root apply](#mounting-it-a-root-apply).
+
+### CEL roles on the mount
+
+OpenBao's JWT auth method has a second kind of role, a CEL role, kept in its own inventory at `auth/github-actions/cel/role` (recorded on 2.7.3: `LIST` answers 404 when there is none and `data.keys` when there are some; the standard `LIST .../role` never shows one). A CEL role logs in through the same `auth/github-actions/login`, and no operator command deletes or manages it. So the kill switch and every `vault configure` apply list the inventory, and stop, writing nothing more, on:
+
+- any CEL role (the error names them);
+- a list they cannot read: any status other than 200 or 404, a lost answer, or a 200 whose `data.keys` is missing or not a list of strings.
+
+The operator policy grants `list` on that one path and nothing under it. The checked-in files never declare a CEL role, so one that exists was made by hand.
+
+To clear it, break-glass: disable the mount as root. This revokes every token the mount issued and deletes its config and both role inventories; putting it back needs a [root apply](#mounting-it-a-root-apply).
+
+1. Recover a root token ([Root recovery from the unseal share](#root-recovery-from-the-unseal-share)), and in the same `vault_ssh -t` session on the host paste this subshell. It reads the token at a hidden prompt into `BAO_TOKEN`, which exists only inside the subshell: nothing is written to a file, `~/.vault-token` included (this does not use `bao login`, which writes the token helper's file), and the token is in no argument list (`-e BAO_TOKEN` passes it by name). It stops at the first failure and its exit status is the verdict:
+
+   ```bash
+   cd /opt/vault
+   (
+     set -u
+     read -rs -p 'Root token: ' BAO_TOKEN; echo
+     export BAO_TOKEN
+     docker compose exec -T -e BAO_TOKEN openbao bao auth disable github-actions \
+       || { echo 'FAIL: bao auth disable failed, so github-actions/ may still be mounted'; exit 1; }
+     mounts=$(docker compose exec -T -e BAO_TOKEN openbao bao auth list) \
+       || { echo 'FAIL: could not list the auth methods'; exit 1; }
+     if printf '%s\n' "$mounts" | grep -q '^github-actions/'; then echo 'FAIL: github-actions/ is still mounted'; exit 1; fi
+     echo 'OK: github-actions/ is not mounted'
+   )
+   echo "exit status: $?"
+   ```
+
+   It must print `OK: github-actions/ is not mounted` and `exit status: 0`. Any `FAIL` line, or a non-zero status, means the mount may still exist: do not go on, and run it again once the cause (a mistyped token, a sealed store) is fixed. Checked on a local 2.7.3 with a temporary `HOME`: a wrong token printed the `FAIL: bao auth disable failed` line and exited 1 with the mount still there; the real root token printed `OK` and exited 0; neither run left any file in that `HOME` or a `~/.vault-token`.
+2. Retire the root token: `bun packages/cli/src/cli.ts vault configure --revoke-root`.
+3. Put the mount back with a root apply ([Mounting it](#mounting-it-a-root-apply)); the operator apply that follows re-creates the declared roles.
+
+### After a restore
+
+A restore brings back the CI roles, the generated `ci-<app>` policies and the mount config as they were at the snapshot, and any CI token the snapshot held. Before public 443 reopens:
+
+1. Run `vault configure` (the operator session, or the recovered root token if the mount is missing) so the mount config, roles and policies match the checked-in files; a role the files do not declare is deleted by that apply, and a stored CEL role stops it ([CEL roles on the mount](#cel-roles-on-the-mount)).
+2. Run [revoke-all](#revoke-all), which also ends restored CI tokens.
+3. [Reissue the snapshot token](#snapshot-token-reissue).
+
 ## Revoke-all
 
-After a suspected compromise, a restore, or a TOTP seed rotation:
+After a suspected compromise, a restore, or a TOTP seed rotation. With CI roles enabled, run `bun packages/cli/src/cli.ts vault configure --disable-ci-roles` first: revoke-all alone is not containment, because the next CI run signs in again ([Kill switch](#kill-switch)).
 
 ```bash
 bunx @marcusrbrown/infra auth revoke-all
 ```
 
-It takes a Touch ID prompt. It revokes every other accessor the session can list (every status token, the Discord launcher token and the host snapshot token included), then the `auth/oidc` prefix, which ends the session last. It stops with the session intact if any other token cannot be revoked. Do not issue a status token or sign in while it runs: a token issued after its last check can survive it.
+It takes a Touch ID prompt. It revokes every other accessor the session can list (every status token, the Discord launcher token, every CI deploy token and the host snapshot token included), then the `auth/github-actions` prefix (a CI token the lists missed), then the `auth/oidc` prefix, which ends the session last. It stops with the session intact if any other token cannot be revoked. Do not issue a status token or sign in while it runs: a token issued after its last check can survive it.
 
 Afterwards, in order:
 
@@ -1084,7 +1187,7 @@ To find what a token read before it was revoked: `bunx @marcusrbrown/infra auth 
 
 A revoked token stops new signing at once. Certificates already signed live out their 5 minutes 30 seconds, and an open SSH ControlMaster kept working after its certificate expired (the proof-of-concept record, finding 5). Containment, in this order:
 
-1. **Stop new signing.** [Revoke-all](#revoke-all). If the store itself is not trusted, seal it: `vault_ssh 'cd /opt/vault && docker compose exec openbao bao operator seal'` needs a token; without one, `vault_ssh 'cd /opt/vault && docker compose stop openbao'`.
+1. **Stop new signing.** With CI roles enabled, first `bun packages/cli/src/cli.ts vault configure --disable-ci-roles` (a revoke-all with the roles still enabled is not containment: the next CI run signs in again), then [Revoke-all](#revoke-all). If the store itself is not trusted, seal it: `vault_ssh 'cd /opt/vault && docker compose exec openbao bao operator seal'` needs a token; without one, `vault_ssh 'cd /opt/vault && docker compose stop openbao'`.
 2. **Close the session on each affected host.** On every host a certificate could have logged in to, as the kit key (or the host's static key) from a session you trust, list and kill the sshd sessions. Each session has an `sshd: root@...` process; the `[priv]` one is its parent:
 
    ```bash

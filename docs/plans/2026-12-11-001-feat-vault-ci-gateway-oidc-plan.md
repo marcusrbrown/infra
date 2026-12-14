@@ -220,7 +220,7 @@ sequenceDiagram
 
 **Files:**
 - Create: `packages/cli/src/commands/ci/exec.ts` and its test: `infra ci exec --app <app> -- <cmd>`, Actions-only, run from the checked-out source.
-- Create: `apps/vault/config/roles/ci-umami.json`, `apps/vault/config/policies/ci-umami.hcl`.
+- Create: `apps/vault/config/roles/ci-umami.json` (the `ci-umami` policy is generated from the manifest).
 - Modify: `.github/workflows/deploy-umami.yaml` (the deploy step runs through `ci exec`; `id-token: write` on the deploy job only; direct `workflow_dispatch` removed), `.github/workflows/deploy.yaml` (the umami caller job grants `contents: read` and `id-token: write`; dispatch inputs for a target app and per-app options).
 - Modify: `packages/cli/src/commands/umami/deploy.ts` (dispatch the router), `packages/cli/src/commands/auth/reads.ts` (look up a CI accessor taken from a run log), `packages/cli/src/conventions.test.ts`.
 - Modify: `.github/workflows/fro-bot.yaml` (umami's check becomes "the last deploy ran from the store").
@@ -258,7 +258,7 @@ sequenceDiagram
 **Dependencies:** Unit 2.
 
 **Files:**
-- Create: `apps/vault/config/roles/ci-<app>.json` and `apps/vault/config/policies/ci-<app>.hcl` per app.
+- Create: `apps/vault/config/roles/ci-<app>.json` per app (each `ci-<app>` policy is generated from the manifest).
 - Modify: each `.github/workflows/deploy-<app>.yaml`, `.github/workflows/deploy.yaml`, `.github/workflows/cancel-superseded-dashboard-deploys.yaml`, each `packages/cli/src/commands/<app>/deploy.ts`, `.github/workflows/fro-bot.yaml`, `packages/cli/src/conventions.test.ts`.
 - Modify: `packages/cli/src/commands/vpn/client.ts` and `apps/vpn/src/deploy.ts` (roster read and written in the store; no file fallback).
 - Modify: per-app `AGENTS.md`, `docs/runbooks/vpn-egress-box.md`, `docs/runbooks/vault.md`.
@@ -295,7 +295,7 @@ sequenceDiagram
 **Dependencies:** Unit 3.
 
 **Files:**
-- Create: `apps/vault/config/roles/ci-gateway.json`, `apps/vault/config/policies/ci-gateway.hcl`.
+- Create: `apps/vault/config/roles/ci-gateway.json` (the `ci-gateway` policy is generated from the manifest).
 - Modify: `.github/workflows/deploy-gateway.yaml`, `.github/workflows/deploy.yaml`, `.github/workflows/fro-bot.yaml`, `packages/cli/src/commands/gateway/deploy.ts`, `apps/gateway/src/deploy.ts` (export the input list), `packages/cli/src/conventions.test.ts`.
 - Test: `apps/gateway/src/deploy.test.ts` (byte preservation), a workspace isolation check in the gateway post-deploy verification.
 - Modify: `apps/gateway/AGENTS.md`, `docs/runbooks/vault.md`.

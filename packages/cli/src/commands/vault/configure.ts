@@ -65,6 +65,8 @@ export interface ConfigureOptions {
   revokeRoot: boolean
   /** Destroy the operator's TOTP secret and show a new seed once. For a seed that never arrived. */
   reenrol: boolean
+  /** The kill switch: delete every CI role on the GitHub Actions mount, and do nothing else. */
+  disableCiRoles: boolean
   dryRun: boolean
 }
 
@@ -148,7 +150,7 @@ export function resolveConfigureScriptPath(repoRoot: string): string {
 export function getConfigureCommand(
   scriptPath: string,
   kind: ConfigureTokenKind,
-  flags: {rotateOidcSecret?: boolean; revokeRoot?: boolean; reenrol?: boolean},
+  flags: {rotateOidcSecret?: boolean; revokeRoot?: boolean; reenrol?: boolean; disableCiRoles?: boolean},
 ): string[] {
   return getScriptLocalDeployArgv(scriptPath, [
     '--token-kind',
@@ -156,6 +158,7 @@ export function getConfigureCommand(
     ...(flags.rotateOidcSecret === true ? ['--rotate-oidc-secret'] : []),
     ...(flags.revokeRoot === true ? ['--revoke-root'] : []),
     ...(flags.reenrol === true ? ['--reenrol'] : []),
+    ...(flags.disableCiRoles === true ? ['--disable-ci-roles'] : []),
   ])
 }
 
@@ -214,6 +217,11 @@ export async function vaultConfigureAction(options: ConfigureOptions, deps: Conf
   if (options.revokeRoot && (options.reenrol || options.rotateOidcSecret)) {
     throw new Error('--revoke-root does nothing else: it cannot be combined with --reenrol or --rotate-oidc-secret.')
   }
+  if (options.disableCiRoles && (options.revokeRoot || options.reenrol || options.rotateOidcSecret)) {
+    throw new Error(
+      '--disable-ci-roles does nothing else: it cannot be combined with --revoke-root, --reenrol or --rotate-oidc-secret.',
+    )
+  }
   // --revoke-root reads the root token itself, so it needs no --root beside it.
   if (options.revokeRoot && !options.root) options = {...options, root: true}
   if (options.reenrol && !options.root) {
@@ -227,8 +235,10 @@ export async function vaultConfigureAction(options: ConfigureOptions, deps: Conf
     throw new Error(CHECKOUT_ONLY_MESSAGE)
   }
   if (!deps.exists(scriptPath)) throw new Error(CHECKOUT_ONLY_MESSAGE)
-  // The revocation applies nothing, so it forwards no OIDC client secret.
-  const env = getConfigureEnv(options.revokeRoot ? {...deps.env, VAULT_OIDC_CLIENT_SECRET: undefined} : deps.env)
+  // The revocation and the kill switch apply nothing, so they forward no OIDC client secret.
+  const env = getConfigureEnv(
+    options.revokeRoot || options.disableCiRoles ? {...deps.env, VAULT_OIDC_CLIENT_SECRET: undefined} : deps.env,
+  )
   const kind: ConfigureTokenKind = options.root ? 'root' : 'operator'
   const command = getConfigureCommand(scriptPath, kind, options)
 
@@ -244,6 +254,10 @@ export async function vaultConfigureAction(options: ConfigureOptions, deps: Conf
         : '- token: the operator session, passed on stdin',
     )
     if (options.revokeRoot) deps.log('- does: revoke the root token (revoke-self) and confirm a 403. Nothing else.')
+    if (options.disableCiRoles) {
+      deps.log('- does: delete every role on auth/github-actions, then check the list is empty. Nothing else.')
+      deps.log('- next: `infra auth revoke-all` ends the CI tokens already issued.')
+    }
     return
   }
 
@@ -251,7 +265,7 @@ export async function vaultConfigureAction(options: ConfigureOptions, deps: Conf
   // so they need it before any token is asked for. A later run needs it only when the script finds the config drifted,
   // and then says so itself, with nothing written.
   if (
-    ((options.root && !options.revokeRoot) || options.rotateOidcSecret) &&
+    ((options.root && !options.revokeRoot && !options.disableCiRoles) || options.rotateOidcSecret) &&
     (env.VAULT_OIDC_CLIENT_SECRET ?? '').trim() === ''
   ) {
     throw new Error(
@@ -345,6 +359,15 @@ export function registerVaultConfigure(
         ),
     )
     .option(
+      '--disable-ci-roles',
+      z
+        .boolean()
+        .default(false)
+        .describe(
+          'The CI kill switch, first half: delete every role on the auth/github-actions mount (operator session, or --root) and check the list is empty. No new CI login can succeed afterwards. Run `infra auth revoke-all` next to end the CI tokens already issued. Re-create the roles with a normal `vault configure`. Does nothing else, needs no VAULT_OIDC_CLIENT_SECRET, and is safe to run again. Disabling the mount itself is break-glass and not done here.',
+        ),
+    )
+    .option(
       '--dry-run',
       z.boolean().default(false).describe('Print what would run, with input names and no values, and ask for nothing.'),
     )
@@ -354,6 +377,9 @@ export function registerVaultConfigure(
     .example('bun packages/cli/src/cli.ts vault configure --revoke-root')
     .example('# The seed never arrived: destroy it and make a new one')
     .example('bun packages/cli/src/cli.ts vault configure --root --reenrol')
+    .example('# Stop new CI logins (delete the CI roles), then end the CI tokens already issued')
+    .example('bun packages/cli/src/cli.ts vault configure --disable-ci-roles')
+    .example('bun packages/cli/src/cli.ts auth revoke-all')
     .example('# Show the plan without asking for a token')
     .example('bun packages/cli/src/cli.ts vault configure --root --dry-run')
     .action(async options => {
@@ -364,6 +390,7 @@ export function registerVaultConfigure(
             rotateOidcSecret: options.rotateOidcSecret,
             revokeRoot: options.revokeRoot,
             reenrol: options.reenrol,
+            disableCiRoles: options.disableCiRoles,
             dryRun: options.dryRun,
           },
           makeDeps(),

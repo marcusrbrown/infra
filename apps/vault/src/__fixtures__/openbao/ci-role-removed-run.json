@@ -1,0 +1,1041 @@
+{
+  "kind": "operator",
+  "action": "apply",
+  "reenrol": false,
+  "ci": "none",
+  "host": "vault.localtest.example",
+  "writes": ["ci role umami removed", "policy ci-umami removed"],
+  "exchanges": [
+    {
+      "method": "GET",
+      "path": "sys/health",
+      "status": 200,
+      "body": {
+        "initialized": true,
+        "sealed": false,
+        "standby": false,
+        "replication_performance_mode": "primary",
+        "replication_dr_mode": "disabled",
+        "server_time_utc": 1797268763,
+        "version": "2.7.3",
+        "cluster_name": "vault-cluster-7d24285f",
+        "cluster_id": "a6266a02-a057-c8d1-712b-7f14bc04beea"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "auth/token/lookup-self",
+      "status": 200,
+      "body": {
+        "request_id": "18e15b5a-f624-290b-2858-e70e233b5fa1",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "accessor": "scrubbed",
+          "creation_time": 1797268763,
+          "creation_ttl": 3600,
+          "display_name": "token",
+          "entity_id": "",
+          "expire_time": "2026-12-14T18:19:23.489545931Z",
+          "explicit_max_ttl": 0,
+          "id": "scrubbed",
+          "issue_time": "2026-12-14T17:19:23.489548431Z",
+          "meta": null,
+          "num_uses": 0,
+          "orphan": false,
+          "path": "auth/token/create",
+          "policies": ["default", "operator"],
+          "renewable": true,
+          "ttl": 3600,
+          "type": "service"
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "sys/audit",
+      "status": 200,
+      "body": {
+        "file/": {
+          "description": "Audit log on the store volume",
+          "local": false,
+          "options": {
+            "file_path": "/openbao/logs/audit.log",
+            "mode": "0600"
+          },
+          "path": "file/",
+          "type": "file"
+        },
+        "request_id": "2ef7191e-4248-9ff4-05a3-c54e5acfa78f",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "file/": {
+            "description": "Audit log on the store volume",
+            "local": false,
+            "options": {
+              "file_path": "/openbao/logs/audit.log",
+              "mode": "0600"
+            },
+            "path": "file/",
+            "type": "file"
+          }
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "sys/auth",
+      "status": 200,
+      "body": {
+        "oidc/": {
+          "accessor": "auth_oidc_7959f31f",
+          "config": {
+            "default_lease_ttl": 0,
+            "force_no_cache": false,
+            "max_lease_ttl": 0,
+            "token_type": "default-service"
+          },
+          "deprecation_status": "supported",
+          "description": "Dex sign-in",
+          "external_entropy_access": false,
+          "local": false,
+          "options": {},
+          "plugin_version": "",
+          "running_plugin_version": "v2.7.3+builtin.bao",
+          "running_sha256": "",
+          "seal_wrap": false,
+          "type": "oidc",
+          "uuid": "b7c46d04-9254-4d3a-2cf6-217d405293d3"
+        },
+        "github-actions/": {
+          "accessor": "auth_jwt_20ec03b3",
+          "config": {
+            "default_lease_ttl": 0,
+            "force_no_cache": false,
+            "max_lease_ttl": 0,
+            "token_type": "default-service"
+          },
+          "deprecation_status": "supported",
+          "description": "GitHub Actions deploy jobs",
+          "external_entropy_access": false,
+          "local": false,
+          "options": {},
+          "plugin_version": "",
+          "running_plugin_version": "v2.7.3+builtin.bao",
+          "running_sha256": "",
+          "seal_wrap": false,
+          "type": "jwt",
+          "uuid": "a4a3de15-9fd8-0dc8-8821-358173b58828"
+        },
+        "token/": {
+          "accessor": "auth_token_03b3e3e4",
+          "config": {
+            "default_lease_ttl": 0,
+            "force_no_cache": false,
+            "max_lease_ttl": 0,
+            "token_type": "default-service"
+          },
+          "description": "token based credentials",
+          "external_entropy_access": false,
+          "local": false,
+          "options": null,
+          "plugin_version": "",
+          "running_plugin_version": "v2.7.3+builtin.bao",
+          "running_sha256": "",
+          "seal_wrap": false,
+          "type": "token",
+          "uuid": "5251b55e-24dd-9463-153f-2588786517af"
+        },
+        "request_id": "7e9dc932-c2e4-018e-25a8-24450db102fb",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "github-actions/": {
+            "accessor": "auth_jwt_20ec03b3",
+            "config": {
+              "default_lease_ttl": 0,
+              "force_no_cache": false,
+              "max_lease_ttl": 0,
+              "token_type": "default-service"
+            },
+            "deprecation_status": "supported",
+            "description": "GitHub Actions deploy jobs",
+            "external_entropy_access": false,
+            "local": false,
+            "options": {},
+            "plugin_version": "",
+            "running_plugin_version": "v2.7.3+builtin.bao",
+            "running_sha256": "",
+            "seal_wrap": false,
+            "type": "jwt",
+            "uuid": "a4a3de15-9fd8-0dc8-8821-358173b58828"
+          },
+          "oidc/": {
+            "accessor": "auth_oidc_7959f31f",
+            "config": {
+              "default_lease_ttl": 0,
+              "force_no_cache": false,
+              "max_lease_ttl": 0,
+              "token_type": "default-service"
+            },
+            "deprecation_status": "supported",
+            "description": "Dex sign-in",
+            "external_entropy_access": false,
+            "local": false,
+            "options": {},
+            "plugin_version": "",
+            "running_plugin_version": "v2.7.3+builtin.bao",
+            "running_sha256": "",
+            "seal_wrap": false,
+            "type": "oidc",
+            "uuid": "b7c46d04-9254-4d3a-2cf6-217d405293d3"
+          },
+          "token/": {
+            "accessor": "auth_token_03b3e3e4",
+            "config": {
+              "default_lease_ttl": 0,
+              "force_no_cache": false,
+              "max_lease_ttl": 0,
+              "token_type": "default-service"
+            },
+            "description": "token based credentials",
+            "external_entropy_access": false,
+            "local": false,
+            "options": null,
+            "plugin_version": "",
+            "running_plugin_version": "v2.7.3+builtin.bao",
+            "running_sha256": "",
+            "seal_wrap": false,
+            "type": "token",
+            "uuid": "5251b55e-24dd-9463-153f-2588786517af"
+          }
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "sys/mounts",
+      "status": 200,
+      "body": {
+        "ssh/": {
+          "accessor": "ssh_809ad0b8",
+          "config": {
+            "default_lease_ttl": 0,
+            "force_no_cache": false,
+            "max_lease_ttl": 0
+          },
+          "deprecation_status": "supported",
+          "description": "",
+          "external_entropy_access": false,
+          "local": false,
+          "options": {},
+          "plugin_version": "",
+          "running_plugin_version": "v2.7.3+builtin.bao",
+          "running_sha256": "",
+          "seal_wrap": false,
+          "type": "ssh",
+          "uuid": "a6992a9b-daf0-1206-fd13-5a11ea3eb2d3"
+        },
+        "kv/": {
+          "accessor": "kv_f2572aee",
+          "config": {
+            "default_lease_ttl": 0,
+            "force_no_cache": false,
+            "max_lease_ttl": 0
+          },
+          "deprecation_status": "supported",
+          "description": "",
+          "external_entropy_access": false,
+          "local": false,
+          "options": {
+            "version": "2"
+          },
+          "plugin_version": "",
+          "running_plugin_version": "v2.7.3+builtin.bao",
+          "running_sha256": "",
+          "seal_wrap": false,
+          "type": "kv",
+          "uuid": "6e5dd304-cc83-63c7-b071-68d3f35fffeb"
+        },
+        "identity/": {
+          "accessor": "identity_83358812",
+          "config": {
+            "default_lease_ttl": 0,
+            "force_no_cache": false,
+            "max_lease_ttl": 0,
+            "passthrough_request_headers": ["Authorization"]
+          },
+          "description": "identity store",
+          "external_entropy_access": false,
+          "local": false,
+          "options": null,
+          "plugin_version": "",
+          "running_plugin_version": "v2.7.3+builtin.bao",
+          "running_sha256": "",
+          "seal_wrap": false,
+          "type": "identity",
+          "uuid": "b3fcedd0-97be-326a-1d42-97aeb813626c"
+        },
+        "sys/": {
+          "accessor": "system_d411e99f",
+          "config": {
+            "default_lease_ttl": 0,
+            "force_no_cache": false,
+            "max_lease_ttl": 0,
+            "passthrough_request_headers": ["Accept"]
+          },
+          "description": "system endpoints used for control, policy and debugging",
+          "external_entropy_access": false,
+          "local": false,
+          "options": null,
+          "plugin_version": "",
+          "running_plugin_version": "v2.7.3+builtin.bao",
+          "running_sha256": "",
+          "seal_wrap": true,
+          "type": "system",
+          "uuid": "e58095ce-aee4-54a2-eb7a-5f9620c8e0a6"
+        },
+        "cubbyhole/": {
+          "accessor": "cubbyhole_8c815004",
+          "config": {
+            "default_lease_ttl": 0,
+            "force_no_cache": false,
+            "max_lease_ttl": 0
+          },
+          "description": "per-token private secret storage",
+          "external_entropy_access": false,
+          "local": true,
+          "options": null,
+          "plugin_version": "",
+          "running_plugin_version": "v2.7.3+builtin.bao",
+          "running_sha256": "",
+          "seal_wrap": false,
+          "type": "cubbyhole",
+          "uuid": "94c20701-bef5-53ad-7d14-1809003b229d"
+        },
+        "request_id": "390c2532-66b1-cc96-12ef-8a6f9344104b",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "cubbyhole/": {
+            "accessor": "cubbyhole_8c815004",
+            "config": {
+              "default_lease_ttl": 0,
+              "force_no_cache": false,
+              "max_lease_ttl": 0
+            },
+            "description": "per-token private secret storage",
+            "external_entropy_access": false,
+            "local": true,
+            "options": null,
+            "plugin_version": "",
+            "running_plugin_version": "v2.7.3+builtin.bao",
+            "running_sha256": "",
+            "seal_wrap": false,
+            "type": "cubbyhole",
+            "uuid": "94c20701-bef5-53ad-7d14-1809003b229d"
+          },
+          "identity/": {
+            "accessor": "identity_83358812",
+            "config": {
+              "default_lease_ttl": 0,
+              "force_no_cache": false,
+              "max_lease_ttl": 0,
+              "passthrough_request_headers": ["Authorization"]
+            },
+            "description": "identity store",
+            "external_entropy_access": false,
+            "local": false,
+            "options": null,
+            "plugin_version": "",
+            "running_plugin_version": "v2.7.3+builtin.bao",
+            "running_sha256": "",
+            "seal_wrap": false,
+            "type": "identity",
+            "uuid": "b3fcedd0-97be-326a-1d42-97aeb813626c"
+          },
+          "kv/": {
+            "accessor": "kv_f2572aee",
+            "config": {
+              "default_lease_ttl": 0,
+              "force_no_cache": false,
+              "max_lease_ttl": 0
+            },
+            "deprecation_status": "supported",
+            "description": "",
+            "external_entropy_access": false,
+            "local": false,
+            "options": {
+              "version": "2"
+            },
+            "plugin_version": "",
+            "running_plugin_version": "v2.7.3+builtin.bao",
+            "running_sha256": "",
+            "seal_wrap": false,
+            "type": "kv",
+            "uuid": "6e5dd304-cc83-63c7-b071-68d3f35fffeb"
+          },
+          "ssh/": {
+            "accessor": "ssh_809ad0b8",
+            "config": {
+              "default_lease_ttl": 0,
+              "force_no_cache": false,
+              "max_lease_ttl": 0
+            },
+            "deprecation_status": "supported",
+            "description": "",
+            "external_entropy_access": false,
+            "local": false,
+            "options": {},
+            "plugin_version": "",
+            "running_plugin_version": "v2.7.3+builtin.bao",
+            "running_sha256": "",
+            "seal_wrap": false,
+            "type": "ssh",
+            "uuid": "a6992a9b-daf0-1206-fd13-5a11ea3eb2d3"
+          },
+          "sys/": {
+            "accessor": "system_d411e99f",
+            "config": {
+              "default_lease_ttl": 0,
+              "force_no_cache": false,
+              "max_lease_ttl": 0,
+              "passthrough_request_headers": ["Accept"]
+            },
+            "description": "system endpoints used for control, policy and debugging",
+            "external_entropy_access": false,
+            "local": false,
+            "options": null,
+            "plugin_version": "",
+            "running_plugin_version": "v2.7.3+builtin.bao",
+            "running_sha256": "",
+            "seal_wrap": true,
+            "type": "system",
+            "uuid": "e58095ce-aee4-54a2-eb7a-5f9620c8e0a6"
+          }
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "sys/policies/acl/operator",
+      "status": 200,
+      "body": {
+        "request_id": "91548d84-fbfc-fcbb-f445-67380fa1df1e",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "allow_slashes_in_identity_templates": false,
+          "allow_wildcards_in_identity_templates": false,
+          "cas_required": false,
+          "modified": "2026-12-14T17:19:23.106714806Z",
+          "name": "operator",
+          "policy": "# Operator tier. A token carries this policy only after the OIDC login and the TOTP code both succeed.\n#\n# What it leaves out on purpose:\n#   - TOTP enrolment and destruction (admin-generate, admin-destroy). The first run enrols with the init root token, and\n#     a recovered root token re-enrols.\n#   - mount creation and the SSH CA key. Both are written once, by the first run, and later runs only read them.\n#   - the root token, raw storage, init, seal, rekey and generate-root.\n#   - deleting secrets, and any write outside the records `inputs.json` declares. A record is created or updated, never\n#     deleted, and every update is a version-checked write (check-and-set).\n#\n# Known limit: this policy can rewrite itself (`sys/policies/acl/operator` below), because a later `infra vault\n# configure` run has to be able to change it. So the omissions above are a barrier against a mistake and a record in the\n# audit log, not against a holder of a live operator token who rewrites the policy first. Making that one path root-only\n# is the stricter choice, and it costs a root recovery for every change to this file.\n\n# ─── Declared secret reads: one block per app, never a wildcard over the mount ───\n\npath \"kv/data/broker/*\" {\n  capabilities = [\"read\"]\n}\n\npath \"kv/data/cliproxy/*\" {\n  capabilities = [\"read\"]\n}\n\npath \"kv/data/dashboard/*\" {\n  capabilities = [\"read\"]\n}\n\npath \"kv/data/gateway/*\" {\n  capabilities = [\"read\"]\n}\n\npath \"kv/data/keeweb/*\" {\n  capabilities = [\"read\"]\n}\n\npath \"kv/data/traces/*\" {\n  capabilities = [\"read\"]\n}\n\npath \"kv/data/umami/*\" {\n  capabilities = [\"read\"]\n}\n\npath \"kv/data/vault/*\" {\n  capabilities = [\"read\"]\n}\n\npath \"kv/data/vpn/*\" {\n  capabilities = [\"read\"]\n}\n\n# ─── Declared records: the exact paths `apps/vault/config/inputs.json` lists, and no others ───\n#\n# Each block repeats `read`. An exact path takes precedence over the glob above and does not add to it, so a block that\n# granted only create and update would take the read away. configuration.test.ts and `vault configure` both check that\n# these blocks and the manifest agree, in both directions.\n\npath \"kv/data/agent/provision\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"kv/data/broker/deploy\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"kv/data/broker/provision\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"kv/data/cliproxy/deploy\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"kv/data/cliproxy/provision\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"kv/data/dashboard/deploy\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"kv/data/dashboard/provision\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"kv/data/gateway/deploy\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"kv/data/gateway/provision\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\n# The dedicated Discord MCP credential, read by the launcher's own service token (policy `mcp-discord`). Not the gateway\n# bot's token.\npath \"kv/data/mcp/discord\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"kv/data/shared/cliproxy-management\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"kv/data/shared/digitalocean\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"kv/data/shared/gateway-vpc\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"kv/data/traces/deploy\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"kv/data/traces/provision\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"kv/data/umami/deploy\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"kv/data/umami/provision\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\n# The VPN box's address: its own record, also readable by the status tier. Never part of config/hosts.\npath \"kv/data/vpn/address\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"kv/data/vpn/deploy\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"kv/data/vpn/provision\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\n# Names and versions only, never values.\npath \"kv/metadata/*\" {\n  capabilities = [\"list\", \"read\"]\n}\n\n# Non-secret host names. The configure command keeps them in step with apps/vault/config/hosts.json.\npath \"kv/data/config/hosts\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\n# ─── Short-lived operator certificates ───\n\npath \"ssh/sign/operator\" {\n  capabilities = [\"update\"]\n}\n\n# ─── Audit: hash an accessor to search the log (infra auth reads), and read the device list ───\n\npath \"sys/audit-hash/*\" {\n  capabilities = [\"update\"]\n}\n\npath \"sys/audit\" {\n  capabilities = [\"read\", \"sudo\"]\n}\n\n# ─── Status, snapshot and Discord launcher tokens: issued through their roles only ───\n\npath \"auth/token/create/status\" {\n  capabilities = [\"update\"]\n}\n\npath \"auth/token/create/mcp-discord\" {\n  capabilities = [\"update\"]\n}\n\npath \"auth/token/create/snapshot\" {\n  capabilities = [\"update\"]\n}\n\npath \"auth/token/lookup-accessor\" {\n  capabilities = [\"update\"]\n}\n\npath \"auth/token/revoke-accessor\" {\n  capabilities = [\"update\"]\n}\n\npath \"auth/token/accessors\" {\n  capabilities = [\"list\", \"sudo\"]\n}\n\n# ─── Revoke-all: every CI token first, then every token the OIDC mount ever issued ───\n#\n# The GitHub Actions prefix goes before the OIDC one: the OIDC prefix revokes the caller too, so it is the last step.\n\npath \"sys/leases/revoke-prefix/auth/github-actions\" {\n  capabilities = [\"update\", \"sudo\"]\n}\n\npath \"sys/leases/revoke-prefix/auth/github-actions/*\" {\n  capabilities = [\"update\", \"sudo\"]\n}\n\npath \"sys/leases/revoke-prefix/auth/oidc\" {\n  capabilities = [\"update\", \"sudo\"]\n}\n\npath \"sys/leases/revoke-prefix/auth/oidc/*\" {\n  capabilities = [\"update\", \"sudo\"]\n}\n\n# ─── Admin paths `infra vault configure` needs to converge the store on a later run ───\n\npath \"sys/auth\" {\n  capabilities = [\"read\"]\n}\n\npath \"sys/mounts\" {\n  capabilities = [\"read\"]\n}\n\npath \"sys/policies/acl/operator\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"sys/policies/acl/status\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"sys/policies/acl/snapshot\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"sys/policies/acl/mcp-discord\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"auth/oidc/config\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"auth/oidc/role/operator\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\n# ─── GitHub Actions sign-in: the mount's config, the CI roles and their policies ───\n#\n# The mount itself is created by a root apply only (`sys/auth/*` is not here). A role is created, updated and, for the\n# kill switch, deleted; the roles' own tokens read declared records through the `ci-<app>` policies, never through this one.\n\npath \"auth/github-actions/config\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"auth/github-actions/role\" {\n  capabilities = [\"list\"]\n}\n\n# The CEL role inventory of the same mount: listed (names only, never read or written) so the kill switch and every\n# apply can prove there is none. A CEL role logs in through the same endpoint and no operator command deletes it.\npath \"auth/github-actions/cel/role\" {\n  capabilities = [\"list\"]\n}\n\npath \"auth/github-actions/role/*\" {\n  capabilities = [\"create\", \"read\", \"update\", \"delete\"]\n}\n\n# `delete` here is for the CI policies only: a removed role takes its policy with it (the apply and the kill switch), so a\n# role made again starts from none. The operator, status and snapshot policies above have no delete.\npath \"sys/policies/acl/ci-*\" {\n  capabilities = [\"create\", \"delete\", \"read\", \"update\"]\n}\n\n# The list of policy names, to find a `ci-*` policy that no role file names. Names only: reading a policy is per path.\npath \"sys/policies/acl\" {\n  capabilities = [\"list\"]\n}\n\n# Break-glass: disabling the mount revokes its tokens and deletes its config. Putting it back needs a root apply.\npath \"sys/auth/github-actions\" {\n  capabilities = [\"delete\", \"sudo\"]\n}\n\npath \"identity/mfa/method/totp\" {\n  capabilities = [\"create\", \"list\", \"update\"]\n}\n\npath \"identity/mfa/method/totp/*\" {\n  capabilities = [\"read\", \"update\"]\n}\n\n# `identity/mfa/method/totp/*` also matches these two. The more specific path wins, so they are denied outright.\npath \"identity/mfa/method/totp/admin-generate\" {\n  capabilities = [\"deny\"]\n}\n\npath \"identity/mfa/method/totp/admin-destroy\" {\n  capabilities = [\"deny\"]\n}\n\npath \"identity/mfa/login-enforcement/oidc-operator\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"identity/entity/name/operator\" {\n  capabilities = [\"read\"]\n}\n\npath \"identity/lookup/entity\" {\n  capabilities = [\"update\"]\n}\n\npath \"ssh/config/ca\" {\n  capabilities = [\"read\"]\n}\n\npath \"ssh/roles/operator\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"ssh/roles/status\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"auth/token/roles/status\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"auth/token/roles/snapshot\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n\npath \"auth/token/roles/mcp-discord\" {\n  capabilities = [\"create\", \"read\", \"update\"]\n}\n",
+          "version": 1
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "sys/policies/acl/status",
+      "status": 200,
+      "body": {
+        "request_id": "732abc24-8c07-5202-085c-71093667fb92",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "allow_slashes_in_identity_templates": false,
+          "allow_wildcards_in_identity_templates": false,
+          "cas_required": false,
+          "modified": "2026-12-14T17:19:23.112615556Z",
+          "name": "status",
+          "policy": "# Status tier. Tokens are issued through the `status` token role with no default policy, so this is everything one can\n# do. An empty list in denied_parameters denies the parameter whatever its value (a populated list, even `{}`, would\n# only deny those values). The sshd account on each host restricts what a certificate can do as well; this policy\n# keeps the certificate itself minimal.\n\npath \"ssh/sign/status\" {\n  capabilities = [\"update\"]\n  denied_parameters = {\n    \"critical_options\" = []\n    \"extensions\"       = []\n    \"valid_principals\" = []\n    \"ttl\"              = []\n    \"key_id\"           = []\n  }\n}\n\n# Host names, not secrets.\npath \"kv/data/config/hosts\" {\n  capabilities = [\"read\"]\n}\n\n# The VPN box's address: `vpn status` and `infra status` SSH to it. It is in its own record, never in config/hosts and\n# never in a tracked file. The status tier reads it and nothing else under kv.\npath \"kv/data/vpn/address\" {\n  capabilities = [\"read\"]\n}\n",
+          "version": 1
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "sys/policies/acl/snapshot",
+      "status": 200,
+      "body": {
+        "request_id": "4a1f4e2e-9829-ff53-1fc0-978fc58bafbc",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "allow_slashes_in_identity_templates": false,
+          "allow_wildcards_in_identity_templates": false,
+          "cas_required": false,
+          "modified": "2026-12-14T17:19:23.120708723Z",
+          "name": "snapshot",
+          "policy": "# Host-local snapshot timer. Nothing else.\npath \"sys/storage/raft/snapshot\" {\n  capabilities = [\"read\"]\n}\n",
+          "version": 1
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "sys/policies/acl/mcp-discord",
+      "status": 200,
+      "body": {
+        "request_id": "84674031-ba7d-2547-5438-eda7a09689bb",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "allow_slashes_in_identity_templates": false,
+          "allow_wildcards_in_identity_templates": false,
+          "cas_required": false,
+          "modified": "2026-12-14T17:19:23.124105765Z",
+          "name": "mcp-discord",
+          "policy": "# Discord MCP launcher. Tokens are issued through the `mcp-discord` token role with no default policy, so this is\n# everything one can do: read the one record that holds the dedicated Discord MCP credential. It cannot read any other\n# record (the gateway bot's token included), sign a certificate, or issue or look up a token.\n#\n# The launcher (`infra mcp-launch discord`) reads this record with its own token and hands the container only the two\n# Discord names. Revoking the token blocks the next launch, not a bot that is already running: containment is stopping\n# the container and revoking the Discord credential itself.\n\npath \"kv/data/mcp/discord\" {\n  capabilities = [\"read\"]\n}\n",
+          "version": 1
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "LIST",
+      "path": "identity/mfa/method/totp",
+      "status": 200,
+      "body": {
+        "request_id": "e9cfe4f2-4cb2-7d13-3679-2189717834ea",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "key_info": {
+            "c81e2b0f-0692-ee8a-7cc9-3336404ee019": {
+              "algorithm": "SHA1",
+              "digits": 6,
+              "id": "c81e2b0f-0692-ee8a-7cc9-3336404ee019",
+              "issuer": "infra",
+              "key_size": 20,
+              "max_validation_attempts": 5,
+              "name": "operator-totp",
+              "namespace_id": "root",
+              "namespace_path": "",
+              "period": 30,
+              "qr_size": 200,
+              "skew": 1,
+              "type": "totp"
+            }
+          },
+          "keys": ["c81e2b0f-0692-ee8a-7cc9-3336404ee019"]
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "identity/mfa/method/totp/c81e2b0f-0692-ee8a-7cc9-3336404ee019",
+      "status": 200,
+      "body": {
+        "request_id": "1f6d38e9-19a7-5630-bd9a-6c623792f382",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "algorithm": "SHA1",
+          "digits": 6,
+          "id": "c81e2b0f-0692-ee8a-7cc9-3336404ee019",
+          "issuer": "infra",
+          "key_size": 20,
+          "max_validation_attempts": 5,
+          "name": "operator-totp",
+          "namespace_id": "root",
+          "namespace_path": "",
+          "period": 30,
+          "qr_size": 200,
+          "skew": 1,
+          "type": "totp"
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "identity/mfa/login-enforcement/oidc-operator",
+      "status": 200,
+      "body": {
+        "request_id": "bc303689-779e-1e74-1aba-dabc78fd2fb8",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "auth_method_accessors": ["auth_oidc_7959f31f"],
+          "auth_method_types": [],
+          "id": "2b3db108-8700-424f-9145-3ddf9f47a46e",
+          "identity_entity_ids": [],
+          "identity_group_ids": [],
+          "mfa_method_ids": ["c81e2b0f-0692-ee8a-7cc9-3336404ee019"],
+          "name": "oidc-operator",
+          "namespace_id": "root",
+          "namespace_path": ""
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "identity/mfa/login-enforcement/oidc-operator",
+      "status": 200,
+      "body": {
+        "request_id": "b3b188a2-dfa8-a0b5-f977-4111d4f699f0",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "auth_method_accessors": ["auth_oidc_7959f31f"],
+          "auth_method_types": [],
+          "id": "2b3db108-8700-424f-9145-3ddf9f47a46e",
+          "identity_entity_ids": [],
+          "identity_group_ids": [],
+          "mfa_method_ids": ["c81e2b0f-0692-ee8a-7cc9-3336404ee019"],
+          "name": "oidc-operator",
+          "namespace_id": "root",
+          "namespace_path": ""
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "auth/oidc/config",
+      "status": 200,
+      "body": {
+        "request_id": "6fe6349d-f73a-e359-2b70-668f438f0fa2",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "bound_issuer": "",
+          "default_role": "operator",
+          "jwks_ca_pem": "",
+          "jwks_url": "",
+          "jwt_supported_algs": [],
+          "jwt_validation_pubkeys": [],
+          "namespace_in_state": true,
+          "oidc_client_id": "openbao",
+          "oidc_discovery_ca_pem": "",
+          "oidc_discovery_url": "https://vault.localtest.example/dex",
+          "oidc_response_mode": "",
+          "oidc_response_types": [],
+          "override_allowed_server_names": [],
+          "provider_config": {},
+          "status": "valid"
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "auth/oidc/role/operator",
+      "status": 200,
+      "body": {
+        "request_id": "7d04425e-253b-c02d-7b48-c041190373cc",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "allowed_redirect_uris": ["http://localhost:8250/oidc/callback"],
+          "bound_audiences": [],
+          "bound_claims": {
+            "/federated_claims/connector_id": "github",
+            "/federated_claims/user_id": "831617"
+          },
+          "bound_claims_type": "string",
+          "bound_subject": "",
+          "callback_mode": "client",
+          "claim_mappings": {},
+          "clock_skew_leeway": 0,
+          "expiration_leeway": 0,
+          "groups_claim": "",
+          "max_age": 0,
+          "not_before_leeway": 0,
+          "oauth2_metadata": [],
+          "oidc_disable_confirmation": false,
+          "oidc_scopes": ["federated:id"],
+          "role_type": "oidc",
+          "token_bound_cidrs": [],
+          "token_explicit_max_ttl": 0,
+          "token_max_ttl": 28800,
+          "token_no_default_policy": false,
+          "token_num_uses": 0,
+          "token_period": 0,
+          "token_policies": ["operator"],
+          "token_policies_template_claims": false,
+          "token_strictly_bind_ip": false,
+          "token_ttl": 3600,
+          "token_type": "service",
+          "user_claim": "/federated_claims/user_id",
+          "user_claim_json_pointer": true,
+          "verbose_oidc_logging": false
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "ssh/config/ca",
+      "status": 200,
+      "body": {
+        "request_id": "4be74840-583d-e072-6f03-c7c52dc5fb51",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "issuer_id": "e44d35cf-eb21-1a87-3d62-25389962c7f8",
+          "issuer_name": "",
+          "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEqVgF6YClz2IW11M2yKgy+JnJc4u+4gKqLPm5CilaaH\n"
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "ssh/roles/operator",
+      "status": 200,
+      "body": {
+        "request_id": "de87661d-d3d8-9028-7f0e-88ba8e81d039",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "algorithm_signer": "default",
+          "allow_bare_domains": false,
+          "allow_commas_in_identity_templates": false,
+          "allow_empty_principals": false,
+          "allow_host_certificates": false,
+          "allow_subdomains": false,
+          "allow_user_certificates": true,
+          "allow_user_key_ids": false,
+          "allow_wildcards_in_identity_templates": false,
+          "allowed_critical_options": "source-address",
+          "allowed_domains": "",
+          "allowed_domains_template": false,
+          "allowed_extensions": "permit-pty,permit-port-forwarding",
+          "allowed_user_key_lengths": {},
+          "allowed_users": "root",
+          "allowed_users_template": false,
+          "default_critical_options": {},
+          "default_extensions": {
+            "permit-port-forwarding": "",
+            "permit-pty": ""
+          },
+          "default_extensions_template": false,
+          "default_user": "root",
+          "default_user_template": false,
+          "issuer_ref": "default",
+          "key_id_format": "infra-{{role_name}}-{{token_display_name}}",
+          "key_type": "ca",
+          "max_ttl": 300,
+          "not_before_duration": 30,
+          "ttl": 300
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "ssh/roles/status",
+      "status": 200,
+      "body": {
+        "request_id": "85975d7f-3989-668c-4650-8caa11fa4db1",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "algorithm_signer": "default",
+          "allow_bare_domains": false,
+          "allow_commas_in_identity_templates": false,
+          "allow_empty_principals": false,
+          "allow_host_certificates": false,
+          "allow_subdomains": false,
+          "allow_user_certificates": true,
+          "allow_user_key_ids": false,
+          "allow_wildcards_in_identity_templates": false,
+          "allowed_critical_options": "source-address",
+          "allowed_domains": "",
+          "allowed_domains_template": false,
+          "allowed_extensions": "",
+          "allowed_user_key_lengths": {},
+          "allowed_users": "infra-status",
+          "allowed_users_template": false,
+          "default_critical_options": {},
+          "default_extensions": {},
+          "default_extensions_template": false,
+          "default_user": "infra-status",
+          "default_user_template": false,
+          "issuer_ref": "default",
+          "key_id_format": "infra-{{role_name}}-{{token_display_name}}",
+          "key_type": "ca",
+          "max_ttl": 300,
+          "not_before_duration": 30,
+          "ttl": 300
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "auth/token/roles/status",
+      "status": 200,
+      "body": {
+        "request_id": "359c8219-ed55-32da-6498-ccc30d44373c",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "allowed_entity_aliases": [],
+          "allowed_policies": ["status"],
+          "allowed_policies_glob": [],
+          "disallowed_policies": [],
+          "disallowed_policies_glob": [],
+          "explicit_max_ttl": 0,
+          "name": "status",
+          "orphan": true,
+          "path_suffix": "",
+          "period": 0,
+          "renewable": false,
+          "token_explicit_max_ttl": 7776000,
+          "token_no_default_policy": true,
+          "token_period": 0,
+          "token_type": "service"
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "auth/token/roles/snapshot",
+      "status": 200,
+      "body": {
+        "request_id": "25d8d1f6-c0f7-8002-8e9e-b475b86e715e",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "allowed_entity_aliases": [],
+          "allowed_policies": ["snapshot"],
+          "allowed_policies_glob": [],
+          "disallowed_policies": [],
+          "disallowed_policies_glob": [],
+          "explicit_max_ttl": 0,
+          "name": "snapshot",
+          "orphan": true,
+          "path_suffix": "",
+          "period": 0,
+          "renewable": false,
+          "token_explicit_max_ttl": 31536000,
+          "token_no_default_policy": true,
+          "token_period": 0,
+          "token_type": "service"
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "auth/token/roles/mcp-discord",
+      "status": 200,
+      "body": {
+        "request_id": "93bb6bbf-e56c-b6fc-e457-5d0a46f1b582",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "allowed_entity_aliases": [],
+          "allowed_policies": ["mcp-discord"],
+          "allowed_policies_glob": [],
+          "disallowed_policies": [],
+          "disallowed_policies_glob": [],
+          "explicit_max_ttl": 0,
+          "name": "mcp-discord",
+          "orphan": true,
+          "path_suffix": "",
+          "period": 0,
+          "renewable": false,
+          "token_explicit_max_ttl": 7776000,
+          "token_no_default_policy": true,
+          "token_period": 0,
+          "token_type": "service"
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "LIST",
+      "path": "auth/github-actions/cel/role",
+      "status": 404,
+      "body": {
+        "errors": []
+      }
+    },
+    {
+      "method": "GET",
+      "path": "auth/github-actions/config",
+      "status": 200,
+      "body": {
+        "request_id": "f04a55ca-cca2-43dd-a132-6ea309eb222c",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "bound_issuer": "https://token.actions.githubusercontent.com",
+          "default_role": "",
+          "jwks_ca_pem": "",
+          "jwks_url": "",
+          "jwt_supported_algs": ["RS256"],
+          "jwt_validation_pubkeys": [],
+          "namespace_in_state": true,
+          "oidc_client_id": "",
+          "oidc_discovery_ca_pem": "",
+          "oidc_discovery_url": "https://token.actions.githubusercontent.com",
+          "oidc_response_mode": "",
+          "oidc_response_types": [],
+          "override_allowed_server_names": [],
+          "provider_config": {},
+          "status": "valid"
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "LIST",
+      "path": "auth/github-actions/role",
+      "status": 200,
+      "body": {
+        "request_id": "b2430bee-6738-ffc1-bbb2-76ba276dddd7",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "keys": ["umami"]
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "auth/github-actions/role/umami",
+      "status": 204,
+      "body": null
+    },
+    {
+      "method": "LIST",
+      "path": "sys/policies/acl",
+      "status": 200,
+      "body": {
+        "request_id": "bcb1178f-92f3-910a-611c-d003e58c0cc2",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "keys": ["ci-umami", "default", "mcp-discord", "operator", "snapshot", "status", "root"]
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "sys/policies/acl/ci-umami",
+      "status": 204,
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "kv/data/config/hosts",
+      "status": 200,
+      "body": {
+        "request_id": "95cd596c-fad6-1676-9539-1967ba8b1cd1",
+        "lease_id": "",
+        "renewable": false,
+        "lease_duration": 0,
+        "data": {
+          "data": {
+            "BROKER_DOMAIN": "broker.fro.bot",
+            "CLIPROXY_DOMAIN": "cliproxy.fro.bot",
+            "DASHBOARD_DOMAIN": "dashboard.fro.bot",
+            "GATEWAY_HOST": "gateway.fro.bot",
+            "TRACES_DOMAIN": "traces.fro.bot",
+            "TRACES_HOST": "traces.fro.bot",
+            "UMAMI_DOMAIN": "metrics.fro.bot",
+            "VAULT_HOST": "vault.fro.bot"
+          },
+          "metadata": {
+            "created_time": "2026-12-14T17:19:23.195380098Z",
+            "custom_metadata": null,
+            "deletion_time": "",
+            "destroyed": false,
+            "version": 1
+          }
+        },
+        "wrap_info": null,
+        "warnings": null,
+        "auth": null
+      }
+    }
+  ]
+}

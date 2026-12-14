@@ -1,9 +1,10 @@
-import type {Exchange} from './record-openbao'
+import type {CiSet, Exchange} from './record-openbao'
 
 import {describe, expect, it} from 'bun:test'
 
 import {applyConfiguration, loadConfiguration, revokeRootToken} from '../configure'
 import {FakeOpenBao} from './fake-openbao'
+import {withCiSet} from './record-openbao'
 
 // The stand-in must answer the apply's questions the way the real OpenBao 2.7.3 did when it was recorded
 // (`openbao/*.json`): the same sequence of requests with the same statuses, and, for the answers whose shape the apply
@@ -25,6 +26,8 @@ const config = loadConfiguration()
 const SHAPED = [
   /^auth\/oidc\/config$/,
   /^auth\/oidc\/role\/operator$/,
+  /^auth\/github-actions\/config$/,
+  /^auth\/github-actions\/role\/:name$/,
   /^identity\/mfa\/method\/totp(?:\/:id)?$/,
   /^identity\/mfa\/login-enforcement\/oidc-operator$/,
   /^identity\/entity(?:\/name\/operator)?$/,
@@ -38,7 +41,10 @@ const SHAPED = [
   /^kv\/data\/config\/hosts$/,
 ]
 
-const normalise = (path: string): string => path.replace(/^(identity\/mfa\/method\/totp)\/[\da-f-]{36}$/, '$1/:id')
+const normalise = (path: string): string =>
+  path
+    .replace(/^(identity\/mfa\/method\/totp)\/[\da-f-]{36}$/, '$1/:id')
+    .replace(/^(auth\/github-actions\/role)\/[^/]+$/, '$1/:name')
 
 const fieldsOf = (body: unknown): string[] | null => {
   const data = (body as {data?: unknown} | null)?.data
@@ -67,15 +73,25 @@ function watched(fake: FakeOpenBao): {api: FakeOpenBao['api']; seen: Seen[]} {
   return {api, seen}
 }
 
-async function applyOn(fake: FakeOpenBao, kind: 'root' | 'operator', reenrol = false): Promise<Seen[]> {
+async function applyOn(
+  fake: FakeOpenBao,
+  kind: 'root' | 'operator',
+  reenrol = false,
+  ci: CiSet = 'none',
+): Promise<Seen[]> {
   const {api, seen} = watched(fake)
   fake.issue(kind)
-  await applyConfiguration(config, {host: 'vault.localtest.example', oidcClientSecret: 'x'.repeat(40), reenrol}, kind, {
-    api,
-    log: () => {},
-    showEnrolment: () => {},
-    enrolmentTerminal: true,
-  })
+  await applyConfiguration(
+    withCiSet(config, ci),
+    {host: 'vault.localtest.example', oidcClientSecret: 'x'.repeat(40), reenrol},
+    kind,
+    {
+      api,
+      log: () => {},
+      showEnrolment: () => {},
+      enrolmentTerminal: true,
+    },
+  )
   return seen
 }
 
@@ -113,6 +129,14 @@ describe('the stand-in answers like the recorded OpenBao 2.7.3', () => {
     const fake = new FakeOpenBao()
     await applyOn(fake, 'root')
     expectSameAnswers(await applyOn(fake, 'root', true), (await recording('reenrol-run')).exchanges)
+  })
+
+  it('on an operator run that brings a CI role, reads it back unchanged, and then deletes it', async () => {
+    const fake = new FakeOpenBao()
+    await applyOn(fake, 'root')
+    expectSameAnswers(await applyOn(fake, 'operator', false, 'sample'), (await recording('ci-role-run')).exchanges)
+    expectSameAnswers(await applyOn(fake, 'operator', false, 'sample'), (await recording('ci-role-rerun')).exchanges)
+    expectSameAnswers(await applyOn(fake, 'operator'), (await recording('ci-role-removed-run')).exchanges)
   })
 
   it('on a rerun of the root revocation with the same token, which the store now answers 403 for', async () => {

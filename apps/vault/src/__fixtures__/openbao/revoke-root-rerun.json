@@ -2,6 +2,7 @@
   "kind": "root",
   "action": "revoke-root",
   "reenrol": false,
+  "ci": "none",
   "host": "vault.localtest.example",
   "writes": [],
   "exchanges": [

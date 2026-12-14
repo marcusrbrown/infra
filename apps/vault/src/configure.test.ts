@@ -2,7 +2,10 @@ import type {Configuration, ConfigureDeps, ConfigureInputs, TokenKind} from './c
 
 import {describe, expect, it} from 'bun:test'
 
+import {sampleCiRole} from './__fixtures__/ci-sample'
 import {FakeOpenBao, SECRET_SEED} from './__fixtures__/fake-openbao'
+import {withCiSet} from './__fixtures__/record-openbao'
+import {renderCiPolicy} from './ci-auth'
 import {
   applyConfiguration,
   createBaoApi,
@@ -1502,5 +1505,485 @@ describe('runConfigure: the entry point the CLI spawns', () => {
     })
     expect(await h.run).toBe(0)
     expect(fake.writes).toEqual(['POST auth/oidc/config'])
+  })
+})
+
+describe('applyConfiguration: GitHub Actions sign-in (the JWT mount and the CI roles)', () => {
+  const withSample = (): Configuration => withCiSet(config(), 'sample')
+  /** The sample role and its generated policy, with `dashboard/deploy` added to what `ci:umami` may read. */
+  const widened = (): Configuration => {
+    const base = config()
+    const inputs = {
+      ...base.inputs,
+      records: {
+        ...base.inputs.records,
+        'dashboard/deploy': {readers: ['operator', 'ci:dashboard', 'ci:umami']},
+      },
+    }
+    return {...base, inputs, ci: {...base.ci, roles: {umami: sampleCiRole('umami', base.ci.audience, inputs)}}}
+  }
+
+  it('a role step that fails leaves every stored ci-* policy as it was, even when the manifest widens it', async () => {
+    const h = await configured()
+    await apply(h, 'operator', {}, withSample())
+    const narrow = h.fake.policies.get('ci-umami')
+    expect(narrow).not.toContain('dashboard/deploy')
+    expect(renderCiPolicy(widened().inputs, 'umami')).toContain('dashboard/deploy')
+    for (const refused of [
+      'POST auth/github-actions/role/umami',
+      'POST auth/github-actions/config',
+      'DELETE auth/github-actions/role/handmade',
+    ]) {
+      h.fake.ciRoles.set('handmade', {...h.fake.ciRoles.get('umami')})
+      h.fake.ciConfig = {...h.fake.ciConfig, jwks_url: 'https://x.test'}
+      h.fake.fail.set(refused, 500)
+      await expect(apply(h, 'operator', {}, widened()), refused).rejects.toThrow('HTTP 500')
+      expect(h.fake.policies.get('ci-umami'), refused).toBe(narrow)
+      h.fake.fail.delete(refused)
+    }
+    // The earlier runs got as far as writing the config and the role, and no further: only the delete and the wider
+    // policy are left, and the policy comes last.
+    const result = await apply(h, 'operator', {}, widened())
+    expect(result.writes).toEqual(['ci role handmade removed', 'policy ci-umami'])
+    expect(h.fake.policies.get('ci-umami')).toContain('dashboard/deploy')
+    expect((await apply(h, 'operator', {}, widened())).writes).toEqual([])
+  })
+
+  it('every CI write goes in the order config, role, role deletes, policy', async () => {
+    const h = await configured()
+    await apply(h, 'operator', {}, withSample())
+    h.fake.ciRoles.set('handmade', {...h.fake.ciRoles.get('umami')})
+    h.fake.ciConfig = {...h.fake.ciConfig, jwks_url: 'https://x.test'}
+    h.fake.ciRoles.set('umami', {...h.fake.ciRoles.get('umami'), token_ttl: 3600})
+    h.fake.policies.set('ci-umami', 'path "kv/data/umami/deploy" {\n  capabilities = ["read", "update"]\n}\n')
+    h.fake.requests.length = 0
+    const result = await apply(h, 'operator', {}, withSample())
+    expect(result.writes).toEqual([
+      'github-actions config',
+      'ci role umami',
+      'ci role handmade removed',
+      'policy ci-umami',
+    ])
+  })
+
+  it('a role may name a policy that is not stored yet: it is written, and is read back unchanged', async () => {
+    const h = await configured()
+    expect(h.fake.policies.has('ci-umami')).toBe(false)
+    await apply(h, 'operator', {}, withSample())
+    expect(h.fake.ciRoles.get('umami')?.token_policies).toEqual(['ci-umami'])
+  })
+
+  it('stops, with nothing written, on a stored CEL role: the files never declare one and the kill switch cannot delete it', async () => {
+    const h = await configured()
+    h.fake.ciCelRoles.set('sneaky', {})
+    h.fake.requests.length = 0
+    const error = await apply(h, 'operator', {}, withSample()).catch((error_: unknown) => error_ as Error)
+    expect((error as Error).message).toContain('1 CEL role exist')
+    expect((error as Error).message).toContain('sneaky')
+    expect((error as Error).message).toContain('disable the auth/github-actions mount as root')
+    expect(h.fake.writes).toEqual([])
+    expect(h.fake.ciRoles.size).toBe(0)
+    expect(h.fake.policies.has('ci-umami')).toBe(false)
+  })
+
+  it.each([
+    ['refuses the list', (h: Harness) => h.fake.fail.set('LIST auth/github-actions/cel/role', 403)],
+    ['fails the list', (h: Harness) => h.fake.fail.set('LIST auth/github-actions/cel/role', 500)],
+    ['loses the answer', (h: Harness) => h.fake.loseResponse.add('LIST auth/github-actions/cel/role')],
+    [
+      'answers 200 with no keys',
+      (h: Harness) => {
+        h.fake.ciCelListReply = {status: 200, body: {data: {}}}
+      },
+    ],
+    [
+      'answers keys that are not names',
+      (h: Harness) => {
+        h.fake.ciCelListReply = {status: 200, body: {data: {keys: [1]}}}
+      },
+    ],
+  ])('stops, with nothing written, when the store %s for the CEL inventory', async (_name, break_) => {
+    const h = await configured()
+    break_(h)
+    h.fake.requests.length = 0
+    await expect(apply(h, 'operator', {}, withSample())).rejects.toThrow(
+      'disable the auth/github-actions mount as root',
+    )
+    expect(h.fake.writes).toEqual([])
+  })
+
+  it('a root run mounts auth/github-actions and writes its config, and a second run writes nothing', async () => {
+    const h = harness()
+    const first = await apply(h, 'root')
+    expect(first.writes).toContain('mount auth/github-actions')
+    expect(first.writes).toContain('github-actions config')
+    expect(h.fake.authMounts.get('github-actions/')?.type).toBe('jwt')
+    expect(h.fake.ciConfig?.oidc_discovery_url).toBe('https://token.actions.githubusercontent.com')
+    expect(h.fake.ciConfig?.bound_issuer).toBe('https://token.actions.githubusercontent.com')
+    expect(h.fake.ciRoles.size).toBe(0)
+    h.fake.requests.length = 0
+    expect((await apply(h, 'root')).writes).toEqual([])
+    expect((await apply(h, 'operator')).writes).toEqual([])
+    expect(h.fake.writes).toEqual([])
+  })
+
+  it('an operator run on a store without the mount says it needs a root apply, and changes nothing', async () => {
+    const h = await configured()
+    h.fake.authMounts.delete('github-actions/')
+    h.fake.requests.length = 0
+    await expect(apply(h, 'operator')).rejects.toThrow(/Mounting the GitHub Actions auth method needs the root token/)
+    expect(h.fake.writes).toEqual([])
+    expect(h.fake.authMounts.has('github-actions/')).toBe(false)
+    // A root run puts it back.
+    expect((await apply(h, 'root')).writes).toEqual(['mount auth/github-actions'])
+  })
+
+  it('an existing mount of another type stops the run', async () => {
+    const h = await configured()
+    h.fake.authMounts.set('github-actions/', {type: 'oidc', accessor: 'auth_oidc_99999999'})
+    h.fake.requests.length = 0
+    await expect(apply(h, 'operator')).rejects.toThrow('mounted as a different type')
+    expect(h.fake.writes).toEqual([])
+  })
+
+  it('repairs a mount config changed by hand (a pinned key, a JWKS URL) and then writes nothing', async () => {
+    const h = await configured()
+    h.fake.ciConfig = {
+      ...h.fake.ciConfig,
+      jwt_validation_pubkeys: ['-----BEGIN PUBLIC KEY-----'],
+      jwks_url: 'https://x.test',
+    }
+    const result = await apply(h, 'operator')
+    expect(result.writes).toEqual(['github-actions config'])
+    expect(h.fake.ciConfig?.jwks_url).toBe('')
+    expect((await apply(h, 'operator')).writes).toEqual([])
+  })
+
+  it('writes the role, then the policy, and a second run writes nothing', async () => {
+    const h = await configured()
+    const result = await apply(h, 'operator', {}, withSample())
+    expect(result.writes).toEqual(['ci role umami', 'policy ci-umami'])
+    expect(h.fake.policies.get('ci-umami')).toContain('kv/data/umami/deploy')
+    expect(h.fake.ciRoles.get('umami')?.token_policies).toEqual(['ci-umami'])
+    h.fake.requests.length = 0
+    expect((await apply(h, 'operator', {}, withSample())).writes).toEqual([])
+  })
+
+  it('refuses a mount config that reads back a field nobody declared, and writes nothing: only `status`, which the store derives, is let through', async () => {
+    const h = await configured()
+    expect(h.fake.ciConfig?.status).toBeUndefined()
+    h.fake.ciConfig = {...h.fake.ciConfig, jwks_url: ''}
+    expect((await apply(h, 'operator')).writes).toEqual([])
+    h.fake.ciConfig = {...h.fake.ciConfig, bound_claims_aliases: {x: 'y'}}
+    h.fake.requests.length = 0
+    await expect(apply(h, 'operator')).rejects.toThrow(/github-actions config reads back a field.*bound_claims_aliases/)
+    expect(h.fake.writes).toEqual([])
+  })
+
+  it('compares every declared mount config field exactly, empty ones included', async () => {
+    for (const change of [
+      {oidc_discovery_url: 'https://token.example.test'},
+      {bound_issuer: 'https://token.example.test'},
+      {jwt_supported_algs: ['RS256', 'ES256']},
+      {jwt_supported_algs: []},
+      {jwt_validation_pubkeys: ['-----BEGIN PUBLIC KEY-----']},
+      {jwks_ca_pem: 'pem'},
+      {default_role: 'umami'},
+      {namespace_in_state: false},
+    ]) {
+      const h = await configured()
+      h.fake.ciConfig = {...h.fake.ciConfig, ...change}
+      expect((await apply(h, 'operator')).writes, JSON.stringify(change)).toEqual(['github-actions config'])
+      expect((await apply(h, 'operator')).writes).toEqual([])
+    }
+  })
+
+  it('writes the policy it generates from the manifest, and rewrites one changed or widened by hand', async () => {
+    const h = await configured()
+    await apply(h, 'operator', {}, withSample())
+    const generated = h.fake.policies.get('ci-umami') ?? ''
+    expect(generated).toBe(renderCiPolicy(config().inputs, 'umami'))
+    for (const handmade of [
+      `${generated}\npath "kv/data/dashboard/deploy" {\n  capabilities = ["read"]\n}\n`,
+      generated.replace('["read"]', '["read", "update"]'),
+      'path "kv/data/*" {\n  capabilities = ["read"]\n}\n',
+    ]) {
+      h.fake.policies.set('ci-umami', handmade)
+      expect((await apply(h, 'operator', {}, withSample())).writes, handmade).toEqual(['policy ci-umami'])
+      expect(h.fake.policies.get('ci-umami')).toBe(generated)
+    }
+    expect((await apply(h, 'operator', {}, withSample())).writes).toEqual([])
+  })
+
+  it('deletes a ci-* policy no role file names: the apply converges to exactly the declared set, and then writes nothing', async () => {
+    const h = await configured()
+    h.fake.policies.set('ci-traces', 'path "kv/data/traces/deploy" {\n  capabilities = ["read"]\n}\n')
+    h.fake.policies.set('ci-', 'path "kv/data/*" {\n  capabilities = ["read"]\n}\n')
+    expect((await apply(h, 'operator')).writes).toEqual(['policy ci-traces removed', 'policy ci- removed'])
+    expect([...h.fake.policies.keys()].toSorted()).toEqual(['mcp-discord', 'operator', 'snapshot', 'status'])
+    expect((await apply(h, 'operator')).writes).toEqual([])
+  })
+
+  it('never deletes a policy that is not a ci-* one, and keeps the declared role’s policy', async () => {
+    const h = await configured()
+    await apply(h, 'operator', {}, withSample())
+    h.fake.policies.set('cinema', 'path "kv/data/x" {\n  capabilities = ["read"]\n}\n')
+    expect((await apply(h, 'operator', {}, withSample())).writes).toEqual([])
+    expect([...h.fake.policies.keys()].toSorted()).toEqual([
+      'ci-umami',
+      'cinema',
+      'mcp-discord',
+      'operator',
+      'snapshot',
+      'status',
+    ])
+  })
+
+  it('a role removed takes its policy with it, after the role; re-creating it starts from no policy and the current text', async () => {
+    const h = await configured()
+    await apply(h, 'operator', {}, withSample())
+    // A widened policy, as if it had been changed by hand or by an older manifest, must not outlive the role.
+    h.fake.policies.set('ci-umami', 'path "kv/data/*" {\n  capabilities = ["read"]\n}\n')
+    const removed = await apply(h, 'operator')
+    expect(removed.writes).toEqual(['ci role umami removed', 'policy ci-umami removed'])
+    expect(h.fake.ciRoles.size).toBe(0)
+    expect(h.fake.policies.has('ci-umami')).toBe(false)
+    // Back again: the role is written first (naming a policy that does not exist), and the policy is the generated one.
+    const again = await apply(h, 'operator', {}, withSample())
+    expect(again.writes).toEqual(['ci role umami', 'policy ci-umami'])
+    expect(h.fake.policies.get('ci-umami')).toBe(renderCiPolicy(config().inputs, 'umami'))
+  })
+
+  it('fails closed, naming the policy, when its delete is refused, and the next run finishes it', async () => {
+    const h = await configured()
+    await apply(h, 'operator', {}, withSample())
+    h.fake.fail.set('DELETE sys/policies/acl/ci-umami', 500)
+    await expect(apply(h, 'operator')).rejects.toThrow('sys/policies/acl/ci-umami')
+    expect(h.fake.ciRoles.size).toBe(0)
+    expect(h.fake.policies.has('ci-umami')).toBe(true)
+    h.fake.fail.delete('DELETE sys/policies/acl/ci-umami')
+    expect((await apply(h, 'operator')).writes).toEqual(['policy ci-umami removed'])
+  })
+
+  it('a role made again deletes the stale broader policy first: if the final write fails, no broader ACL is active', async () => {
+    const h = await configured()
+    await apply(h, 'operator', {}, withSample())
+    // The role goes, and its policy delete is refused: the broader policy is still stored.
+    h.fake.policies.set('ci-umami', 'path "kv/data/*" {\n  capabilities = ["read"]\n}\n')
+    h.fake.fail.set('DELETE sys/policies/acl/ci-umami', 500)
+    await expect(apply(h, 'operator')).rejects.toThrow('sys/policies/acl/ci-umami')
+    expect(h.fake.ciRoles.size).toBe(0)
+    expect(h.fake.policies.get('ci-umami')).toContain('kv/data/*')
+    h.fake.fail.delete('DELETE sys/policies/acl/ci-umami')
+    // The role comes back, and the final policy write fails: the stale policy was deleted before the role existed.
+    h.fake.fail.set('PUT sys/policies/acl/ci-umami', 500)
+    await expect(apply(h, 'operator', {}, withSample())).rejects.toThrow('sys/policies/acl/ci-umami')
+    expect(h.fake.ciRoles.has('umami')).toBe(true)
+    expect(h.fake.policies.has('ci-umami')).toBe(false)
+    // The next run writes the declared policy, and only that.
+    h.fake.fail.delete('PUT sys/policies/acl/ci-umami')
+    expect((await apply(h, 'operator', {}, withSample())).writes).toEqual(['policy ci-umami'])
+    expect(h.fake.policies.get('ci-umami')).toBe(renderCiPolicy(config().inputs, 'umami'))
+  })
+
+  it('a refused pre-create delete leaves no role created, and says which policy', async () => {
+    const h = await configured()
+    h.fake.policies.set('ci-umami', 'path "kv/data/*" {\n  capabilities = ["read"]\n}\n')
+    h.fake.fail.set('DELETE sys/policies/acl/ci-umami', 500)
+    await expect(apply(h, 'operator', {}, withSample())).rejects.toThrow('sys/policies/acl/ci-umami')
+    expect(h.fake.ciRoles.size).toBe(0)
+    expect(h.fake.policies.get('ci-umami')).toContain('kv/data/*')
+  })
+
+  it('writes the deletion of a stale policy before the role it was for, in the writes list', async () => {
+    const h = await configured()
+    h.fake.policies.set('ci-umami', 'path "kv/data/*" {\n  capabilities = ["read"]\n}\n')
+    expect((await apply(h, 'operator', {}, withSample())).writes).toEqual([
+      'policy ci-umami removed',
+      'ci role umami',
+      'policy ci-umami',
+    ])
+  })
+
+  it('does not touch a policy when the role delete is refused', async () => {
+    const h = await configured()
+    await apply(h, 'operator', {}, withSample())
+    h.fake.fail.set('DELETE auth/github-actions/role/umami', 500)
+    await expect(apply(h, 'operator')).rejects.toThrow('auth/github-actions/role/umami')
+    expect(h.fake.policies.has('ci-umami')).toBe(true)
+  })
+
+  it('repairs a role loosened by hand in any compared field: the uses, a TTL, the type, a bound claim', async () => {
+    for (const change of [
+      {token_num_uses: 0},
+      {token_ttl: 3600},
+      {token_type: 'batch'},
+      {token_no_default_policy: false},
+      {token_policies: ['ci-umami', 'operator']},
+      {bound_claims: {environment: 'umami'}},
+      {bound_audiences: ['https://vault.fro.bot']},
+    ]) {
+      const h = await configured()
+      await apply(h, 'operator', {}, withSample())
+      h.fake.ciRoles.set('umami', {...h.fake.ciRoles.get('umami'), ...change})
+      expect((await apply(h, 'operator', {}, withSample())).writes, JSON.stringify(change)).toEqual(['ci role umami'])
+    }
+  })
+
+  it('refuses a role that reads back a field nobody declared, and writes nothing more', async () => {
+    const h = await configured()
+    await apply(h, 'operator', {}, withSample())
+    h.fake.ciRoles.set('umami', {...h.fake.ciRoles.get('umami'), allowed_domains: ['*']})
+    h.fake.requests.length = 0
+    await expect(apply(h, 'operator', {}, withSample())).rejects.toThrow('allowed_domains')
+    expect(h.fake.writes).toEqual([])
+  })
+
+  it('deletes a role the files do not declare: a grant nobody reviewed', async () => {
+    const h = await configured()
+    await apply(h, 'operator', {}, withSample())
+    h.fake.ciRoles.set('handmade', {...h.fake.ciRoles.get('umami')})
+    const result = await apply(h, 'operator', {}, withSample())
+    expect(result.writes).toEqual(['ci role handmade removed'])
+    expect([...h.fake.ciRoles.keys()]).toEqual(['umami'])
+    // And with no role in the files at all, the declared one goes too, and its policy with it.
+    expect((await apply(h, 'operator')).writes).toEqual(['ci role umami removed', 'policy ci-umami removed'])
+    expect(h.fake.ciRoles.size).toBe(0)
+  })
+
+  it('refuses a role that breaks a rule before any request: a missing claim, a glob, a missing limit', async () => {
+    const h = harness()
+    const base = withSample()
+    const role = base.ci.roles.umami as Record<string, unknown>
+    const claims = role.bound_claims as Record<string, unknown>
+    const {repository_id: _id, ...withoutId} = claims
+    const broken: Record<string, unknown>[] = [
+      {...role, bound_claims: withoutId},
+      {...role, bound_claims: {...claims, environment: 'um*'}},
+      {...role, token_num_uses: undefined},
+      {...role, token_no_default_policy: false},
+    ]
+    for (const candidate of broken) {
+      await expect(
+        apply(h, 'root', {}, {...base, ci: {...base.ci, roles: {umami: candidate}}}),
+        JSON.stringify(candidate).slice(0, 40),
+      ).rejects.toThrow('break the rules')
+    }
+    expect(h.fake.requests).toEqual([])
+  })
+})
+
+async function withRoles(): Promise<FakeOpenBao> {
+  const h = await configured()
+  await apply(h, 'operator', {}, withCiSet(config(), 'sample'))
+  h.fake.requests.length = 0
+  return h.fake
+}
+
+describe('runConfigure --disable-ci-roles: the kill switch', () => {
+  const OPERATOR = 'operator-token-placeholder-0000'
+
+  function run(fake: FakeOpenBao, argv: string[], env: Record<string, string> = {VAULT_HOST: 'vault.example.test'}) {
+    const out: string[] = []
+    const done = runConfigure({
+      argv,
+      env,
+      readStdin: async () => `${OPERATOR}\n`,
+      stderrIsTty: false,
+      write: line => out.push(line),
+      writeSecret: () => {},
+      createApi: () => {
+        fake.issue('operator')
+        return fake.api
+      },
+    })
+    return {done, out}
+  }
+
+  it('fails closed on a CEL role, after deleting the standard ones, and never says no new login can succeed', async () => {
+    const fake = await withRoles()
+    fake.ciCelRoles.set('sneaky', {})
+    const h = run(fake, ['--token-kind', 'operator', '--disable-ci-roles'])
+    expect(await h.done).toBe(1)
+    expect(fake.ciRoles.size).toBe(0)
+    const text = h.out.join('\n')
+    expect(text).toContain('Deleted 1 standard role and 1 ci-* policy')
+    expect(text).toContain('sneaky')
+    expect(text).toContain('disable the auth/github-actions mount as root')
+    expect(text).not.toContain('no new CI login')
+    expect(text).not.toContain('revoke-all')
+  })
+
+  it.each([
+    ['403', (fake: FakeOpenBao) => fake.fail.set('LIST auth/github-actions/cel/role', 403)],
+    ['500', (fake: FakeOpenBao) => fake.fail.set('LIST auth/github-actions/cel/role', 500)],
+    [
+      'a 200 with no keys',
+      (fake: FakeOpenBao) => {
+        fake.ciCelListReply = {status: 200, body: {data: {}}}
+      },
+    ],
+  ])('fails closed when the CEL inventory answers %s', async (_name, break_) => {
+    const fake = await withRoles()
+    break_(fake)
+    const h = run(fake, ['--token-kind', 'operator', '--disable-ci-roles'])
+    expect(await h.done).toBe(1)
+    const text = h.out.join('\n')
+    expect(text).toContain('disable the auth/github-actions mount as root')
+    expect(text).not.toContain('no new CI login')
+  })
+
+  it('deletes every CI role, needs no OIDC client secret, writes nothing else, and says what comes next', async () => {
+    const fake = await withRoles()
+    const h = run(fake, ['--token-kind', 'operator', '--disable-ci-roles'])
+    expect(await h.done).toBe(0)
+    expect(fake.ciRoles.size).toBe(0)
+    expect(fake.writes).toEqual(['DELETE auth/github-actions/role/umami', 'DELETE sys/policies/acl/ci-umami'])
+    expect(fake.policies.has('ci-umami')).toBe(false)
+    expect(fake.authMounts.has('github-actions/')).toBe(true)
+    const text = h.out.join('\n')
+    expect(text).toContain('no new CI login can succeed')
+    expect(text).toContain('auth revoke-all')
+  })
+
+  it('says what it deleted: the roles and their policies, and a stale policy with no role', async () => {
+    const fake = await withRoles()
+    fake.policies.set('ci-stale', 'path "kv/data/x" {\n  capabilities = ["read"]\n}\n')
+    const h = run(fake, ['--token-kind', 'operator', '--disable-ci-roles'])
+    expect(await h.done).toBe(0)
+    expect([...fake.policies.keys()].toSorted()).toEqual(['mcp-discord', 'operator', 'snapshot', 'status'])
+    expect(h.out.join('\n')).toContain('Deleted 1 CI role and 2 ci-* policies')
+  })
+
+  it('fails with exit 1, naming the policy, when a policy delete is refused, and a rerun finishes', async () => {
+    const fake = await withRoles()
+    fake.fail.set('DELETE sys/policies/acl/ci-umami', 500)
+    const h = run(fake, ['--token-kind', 'operator', '--disable-ci-roles'])
+    expect(await h.done).toBe(1)
+    expect(fake.ciRoles.size).toBe(0)
+    expect(h.out.join('\n')).toContain('ci-umami')
+    expect(h.out.join('\n')).not.toContain('no new CI login')
+    fake.fail.delete('DELETE sys/policies/acl/ci-umami')
+    const again = run(fake, ['--token-kind', 'operator', '--disable-ci-roles'])
+    expect(await again.done).toBe(0)
+    expect(fake.policies.has('ci-umami')).toBe(false)
+  })
+
+  it('is safe to run again, and says when there was nothing to delete', async () => {
+    const fake = await withRoles()
+    await run(fake, ['--token-kind', 'operator', '--disable-ci-roles']).done
+    const again = run(fake, ['--token-kind', 'operator', '--disable-ci-roles'])
+    expect(await again.done).toBe(0)
+    expect(again.out.join('\n')).toContain('No CI role exists')
+  })
+
+  it('cannot be combined with another action', async () => {
+    const fake = await withRoles()
+    for (const extra of ['--revoke-root', '--rotate-oidc-secret']) {
+      const h = run(fake, ['--token-kind', 'root', '--disable-ci-roles', extra])
+      expect(await h.done, extra).toBe(1)
+      expect(h.out.join('\n')).toContain('does nothing else')
+    }
+    expect(fake.requests).toEqual([])
   })
 })

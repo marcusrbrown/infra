@@ -20,6 +20,14 @@ const DIR = join(APP_DIR, '..', '..', '.context', 'vault-it')
 const PROJECT = 'vaultit4'
 const HOST = 'vault.localtest.example'
 const PORT = process.env.VAULT_LOCAL_PORT ?? '18200'
+/**
+ * The name GitHub signs Actions tokens as. On the local network Caddy answers to it, with discovery and a JWKS for a key
+ * this script makes, so the real mount config (`auth/github-actions`) can be written and a test can sign its own
+ * "GitHub" tokens. The compose alias overrides DNS inside the network: nothing here reaches GitHub.
+ */
+export const GITHUB_ISSUER_HOST = 'token.actions.githubusercontent.com'
+/** Where `up` leaves the private JWK the tests sign with, beside `init.json` and `env`. */
+export const GITHUB_KEY_FILE = 'github-oidc-private.jwk.json'
 
 async function run(argv: string[], options: {cwd?: string; stdin?: string} = {}): Promise<{code: number; out: string}> {
   const proc = Bun.spawn(argv, {
@@ -85,7 +93,7 @@ services:
       - ./certs:/certs:ro
     networks:
       default:
-        aliases: [${HOST}]
+        aliases: [${HOST}, ${GITHUB_ISSUER_HOST}]
 volumes:
   bao_file:
   bao_logs:
@@ -93,20 +101,60 @@ volumes:
 `
 }
 
-const CADDYFILE = `{
-	auto_https disable_redirects
+/** The discovery document and JWKS of the stand-in for GitHub's issuer. `jwks` is the public key set, as JSON text. */
+export function githubIssuerSite(jwks: string): string {
+  const discovery = JSON.stringify({
+    issuer: `https://${GITHUB_ISSUER_HOST}`,
+    jwks_uri: `https://${GITHUB_ISSUER_HOST}/.well-known/jwks`,
+    subject_types_supported: ['public', 'pairwise'],
+    response_types_supported: ['id_token'],
+    id_token_signing_alg_values_supported: ['RS256'],
+    scopes_supported: ['openid'],
+  })
+  return `${GITHUB_ISSUER_HOST} {
+\ttls /certs/server.crt /certs/server.key
+\theader Content-Type application/json
+\thandle /.well-known/openid-configuration {
+\t\trespond \`${discovery}\` 200
+\t}
+\thandle /.well-known/jwks {
+\t\trespond \`${jwks}\` 200
+\t}
+\thandle {
+\t\trespond "not found" 404
+\t}
+}
+`
+}
+
+const caddyfile = (jwks: string): string => `{
+\tauto_https disable_redirects
 }
 
 ${HOST} {
-	tls /certs/server.crt /certs/server.key
-	handle /dex/* {
-		reverse_proxy dex:5556
-	}
-	handle {
-		respond "not found" 404
-	}
+\ttls /certs/server.crt /certs/server.key
+\thandle /dex/* {
+\t\treverse_proxy dex:5556
+\t}
+\thandle {
+\t\trespond "not found" 404
+\t}
 }
-`
+
+${githubIssuerSite(jwks)}`
+
+/** A throwaway RS256 key for the stand-in issuer: the public JWKS to serve, and the private JWK the tests sign with. */
+async function makeGithubKey(): Promise<{jwks: string; privateJwk: string}> {
+  const pair = await crypto.subtle.generateKey(
+    {name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256'},
+    true,
+    ['sign', 'verify'],
+  )
+  const kid = 'vault-it-github-key'
+  const publicJwk = {...(await crypto.subtle.exportKey('jwk', pair.publicKey)), kid, alg: 'RS256', use: 'sig'}
+  const privateJwk = {...(await crypto.subtle.exportKey('jwk', pair.privateKey)), kid, alg: 'RS256'}
+  return {jwks: JSON.stringify({keys: [publicJwk]}), privateJwk: JSON.stringify(privateJwk)}
+}
 
 async function must(step: string, result: Promise<{code: number; out: string}>): Promise<string> {
   const {code, out} = await result
@@ -146,7 +194,9 @@ async function up(): Promise<void> {
       caddy: pinnedImage(real, 'caddy'),
     }),
   )
-  writeFileSync(join(DIR, 'Caddyfile'), CADDYFILE)
+  const githubKey = await makeGithubKey()
+  writeFileSync(join(DIR, 'Caddyfile'), caddyfile(githubKey.jwks))
+  writeFileSync(join(DIR, GITHUB_KEY_FILE), githubKey.privateJwk, {mode: 0o600})
   writeFileSync(join(DIR, 'openbao.hcl'), readFileSync(join(APP_DIR, 'config', 'openbao.hcl')))
   writeFileSync(join(DIR, 'dex.yaml'), readFileSync(join(APP_DIR, 'config', 'dex.yaml')))
 
@@ -192,7 +242,7 @@ async function up(): Promise<void> {
       {cwd: certs},
     ),
   )
-  writeFileSync(join(certs, 'san.cnf'), `subjectAltName=DNS:${HOST}\n`)
+  writeFileSync(join(certs, 'san.cnf'), `subjectAltName=DNS:${HOST},DNS:${GITHUB_ISSUER_HOST}\n`)
   await must(
     'server certificate',
     run(

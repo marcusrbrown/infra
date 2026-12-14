@@ -239,9 +239,124 @@ describe('policies/operator.hcl', () => {
     expect(sudo).toEqual([
       'auth/token/accessors',
       'sys/audit',
+      'sys/auth/github-actions',
+      'sys/leases/revoke-prefix/auth/github-actions',
+      'sys/leases/revoke-prefix/auth/github-actions/*',
       'sys/leases/revoke-prefix/auth/oidc',
       'sys/leases/revoke-prefix/auth/oidc/*',
     ])
+  })
+
+  it('manages the GitHub Actions mount config, its roles and the ci-* policies, and cannot create the mount', async () => {
+    const paths = policyPaths(await read('policies/operator.hcl'))
+    expect(find(paths, 'auth/github-actions/config')?.capabilities.toSorted()).toEqual(['create', 'read', 'update'])
+    expect(find(paths, 'auth/github-actions/role')?.capabilities).toEqual(['list'])
+    // The CEL inventory is listed, to prove there is none, and never read, written or deleted by the operator.
+    expect(find(paths, 'auth/github-actions/cel/role')?.capabilities).toEqual(['list'])
+    expect(find(paths, 'auth/github-actions/cel/role/*')).toBeUndefined()
+    expect(find(paths, 'auth/github-actions/cel/*')).toBeUndefined()
+    // delete is the kill switch: a role is removed here, and the next `vault configure` puts it back from the files.
+    expect(find(paths, 'auth/github-actions/role/*')?.capabilities.toSorted()).toEqual([
+      'create',
+      'delete',
+      'read',
+      'update',
+    ])
+    // delete: a role's policy goes with the role (the apply and the kill switch), and only a `ci-*` one can.
+    expect(find(paths, 'sys/policies/acl/ci-*')?.capabilities.toSorted()).toEqual([
+      'create',
+      'delete',
+      'read',
+      'update',
+    ])
+    // The list is how the apply and the kill switch find a `ci-*` policy no role file names.
+    expect(find(paths, 'sys/policies/acl')?.capabilities).toEqual(['list'])
+    for (const name of ['operator', 'status', 'snapshot']) {
+      expect(find(paths, `sys/policies/acl/${name}`)?.capabilities, name).not.toContain('delete')
+    }
+    expect(find(paths, 'sys/policies/acl/*')).toBeUndefined()
+    // Mounting an auth method is a root apply: the only grant on the mount's own path is break-glass disable.
+    expect(find(paths, 'sys/auth/github-actions')?.capabilities.toSorted()).toEqual(['delete', 'sudo'])
+    expect(find(paths, 'sys/auth')?.capabilities).toEqual(['read'])
+    expect(find(paths, 'sys/auth/*')).toBeUndefined()
+  })
+
+  it('revokes the GitHub Actions prefix as well as the OIDC one, and gives the CI policies no path through it', async () => {
+    const paths = policyPaths(await read('policies/operator.hcl'))
+    for (const path of [
+      'sys/leases/revoke-prefix/auth/github-actions',
+      'sys/leases/revoke-prefix/auth/github-actions/*',
+    ]) {
+      expect(find(paths, path)?.capabilities.toSorted(), path).toEqual(['sudo', 'update'])
+    }
+    // A CI token never carries the operator policy, and the operator policy never names a ci-<app> role as its own.
+    expect(find(paths, 'auth/github-actions/login')).toBeUndefined()
+  })
+})
+
+describe('auth/github-actions.json', () => {
+  const file = async () => readJson('auth/github-actions.json')
+
+  it('is the JWT mount for GitHub’s own issuer, found by discovery, with one dedicated audience', async () => {
+    const {mount, config, audience} = await file()
+    expect(mount).toEqual({type: 'jwt', description: 'GitHub Actions deploy jobs'})
+    expect(record(config, 'config').oidc_discovery_url).toBe('https://token.actions.githubusercontent.com')
+    expect(record(config, 'config').bound_issuer).toBe('https://token.actions.githubusercontent.com')
+    expect(record(config, 'config').jwt_supported_algs).toEqual(['RS256'])
+    // Not the human sign-in's audience, and not a bare host: a JWT minted for it is good for this store's CI mount only.
+    expect(audience).toBe('https://vault.fro.bot/github-actions')
+  })
+
+  it('declares every field the store reads back, empty where nothing may be set, and no secret', async () => {
+    const {config} = await file()
+    expect(Object.keys(record(config, 'config')).toSorted()).toEqual([
+      'bound_issuer',
+      'default_role',
+      'jwks_ca_pem',
+      'jwks_url',
+      'jwt_supported_algs',
+      'jwt_validation_pubkeys',
+      'namespace_in_state',
+      'oidc_client_id',
+      'oidc_discovery_ca_pem',
+      'oidc_discovery_url',
+      'oidc_response_mode',
+      'oidc_response_types',
+      'override_allowed_server_names',
+      'provider_config',
+    ])
+    expect(JSON.stringify(config)).not.toMatch(/secret/)
+  })
+
+  it('ships no CI role yet, and never a CI policy file: a role comes only from claims captured on a protected run, its policy is generated', async () => {
+    const {readdirSync} = await import('node:fs')
+    const dir = (name: string): string[] => readdirSync(new URL(name, import.meta.url).pathname)
+    expect(dir('roles').filter(name => name.startsWith('ci-'))).toEqual([])
+    expect(dir('policies').filter(name => name.startsWith('ci-'))).toEqual([])
+  })
+
+  it('names the CI readers the manifest gives each record, and no app a role could not read', async () => {
+    const manifest = parseInputManifest(await readJson('inputs.json'))
+    const ciReaders = new Set(
+      Object.values(manifest.records).flatMap(entry => entry.readers.filter(reader => reader.startsWith('ci:'))),
+    )
+    expect([...ciReaders].toSorted()).toEqual([
+      'ci:broker',
+      'ci:cliproxy',
+      'ci:dashboard',
+      'ci:gateway',
+      'ci:traces',
+      'ci:umami',
+      'ci:vpn',
+    ])
+    // Provisioning records stay operator-only, so no CI policy can ever name one.
+    for (const [path, entry] of Object.entries(manifest.records)) {
+      if (path.endsWith('/provision'))
+        expect(
+          entry.readers.some(reader => reader.startsWith('ci:')),
+          path,
+        ).toBe(false)
+    }
   })
 })
 

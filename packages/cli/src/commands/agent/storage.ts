@@ -6,6 +6,7 @@ import {lstat, readFile, rm} from 'node:fs/promises'
 
 import {log} from '@clack/prompts'
 import {buildAgentStoragePolicy, storagePolicyMatches} from '@marcusrbrown/infra-shared/agent/storage-policy'
+import {workflowNameProblem} from '@marcusrbrown/infra-shared/agent/workflow-name'
 import {z} from 'zod'
 
 import {loadInputManifest} from '../../lib/vault/input-manifest'
@@ -74,6 +75,8 @@ export interface StorageManifest {
   policy_name: string
   action_ref_verified: true
   key_layout_version: string
+  /** The workflow's display name, when a handoff records one. The provisioner's current handoff does not. */
+  workflow_name?: string
 }
 
 /** Single-workflow profile manifest: a per-repo IAM user instead of a role. Never carries key material. */
@@ -141,6 +144,11 @@ export interface StorageTeardownOptions extends StorageOptions {
    */
   identityOnly?: boolean
   plan?: boolean
+  /**
+   * The workflow's display name (its `name:`), which the `fro-bot-storage` provisioner needs: its OIDC trust policy matches
+   * it. Wins over the manifest's `workflow_name` and the store's `AGENT_WORKFLOW_NAME`. Not used by `single-workflow`.
+   */
+  workflowName?: string
 }
 
 export interface StorageSetupDeps {
@@ -230,6 +238,42 @@ export interface ProvisionerTeardownOptions {
   manifest?: AnyStorageManifest
   /** The `AGENT_*` inputs the child reads, resolved from the store before any change. Defaults to `process.env`. */
   sourceEnv?: Record<string, string | undefined>
+  /** Forwarded to the child as `--workflow-name`; settled and validated before any change (`fro-bot-storage` only). */
+  workflowName?: string
+}
+
+/**
+ * The workflow name the `fro-bot-storage` provisioner is given, settled BEFORE any GitHub or AWS change: the flag, then the
+ * handoff manifest's `workflow_name` if it records one, then the store's `AGENT_WORKFLOW_NAME`. The provisioner needs it
+ * (the OIDC trust policy matches the display name) and fails without it, which on a teardown would be after the variables
+ * were already unwired. The shared rule judges it, the same one the provisioner applies.
+ */
+function settleWorkflowName(
+  flag: string | undefined,
+  manifest: StorageManifest,
+  sourceEnv: Record<string, string | undefined> | undefined,
+): string {
+  const fromManifest = manifest.workflow_name
+  const candidates = [
+    {where: '--workflow-name', value: flag},
+    {where: "the handoff manifest's workflow_name", value: fromManifest},
+    {where: "the store's AGENT_WORKFLOW_NAME", value: sourceEnv?.AGENT_WORKFLOW_NAME},
+  ]
+  // An empty value is a value that fails the rule, not an absent one: it is never skipped for a later source.
+  const chosen = candidates.find(candidate => candidate.value !== undefined)
+  if (chosen === undefined) {
+    throw new Error(
+      `The fro-bot-storage teardown needs the workflow's display name (its \`name:\`, e.g. "Fro Bot"): pass --workflow-name "NAME", or store it with \`infra vault inputs set AGENT_WORKFLOW_NAME\`. Nothing was changed.`,
+    )
+  }
+  const value = chosen.value ?? ''
+  const problem = workflowNameProblem(value)
+  if (problem !== undefined) {
+    throw new Error(
+      `--workflow-name ${problem} (from ${chosen.where}); it is the workflow's display name (its \`name:\`). Nothing was changed.`,
+    )
+  }
+  return value
 }
 
 interface PreparedBase {
@@ -279,6 +323,8 @@ const oidcManifestSchema = z.object({
   profile: z.literal('fro-bot-storage').optional(),
   role_name: z.string().min(1),
   role_arn: z.string().min(1),
+  /** The workflow's display name, when a handoff records one. The provisioner's current handoff does not. */
+  workflow_name: z.string().optional(),
 })
 
 const singleWorkflowManifestSchema = z.object({
@@ -589,8 +635,10 @@ export function buildProvisionerSpawnArgs(options: {
   purgeState?: boolean
   identityOnly?: boolean
   plan?: boolean
+  workflowName?: string
 }): string[] {
   const args = ['bun', '--env-file=/dev/null', 'run', PROVISIONER_ENTRY, '--teardown', '--manifest', '-']
+  if (options.workflowName !== undefined) args.push('--workflow-name', options.workflowName)
   if (options.purgeState) args.push('--purge-state')
   if (options.identityOnly) args.push('--identity-only')
   if (options.plan) args.push('--plan')
@@ -1447,6 +1495,9 @@ export async function runStorageTeardown(
     deps.runProvisioner === undefined
       ? (deps.sourceEnv ?? (await resolveStorageSourceEnv('teardown', deps)))
       : undefined
+  // The OIDC provisioner needs the workflow's name; settle it now, with the same rule it applies, before any gh call.
+  const workflowName =
+    manifest.profile === 'single-workflow' ? undefined : settleWorkflowName(options.workflowName, manifest, sourceEnv)
   const gh = deps.runGh ?? runGh
   await verifyRepoIdentity(repo, manifest, gh)
 
@@ -1472,6 +1523,7 @@ export async function runStorageTeardown(
       identityOnly,
       plan: options.plan ?? false,
       manifest,
+      ...(workflowName === undefined ? {} : {workflowName}),
     })
     return
   }
@@ -1610,7 +1662,17 @@ export function registerAgentStorageCommand(cli: ReturnType<typeof goke>): void 
         ),
     )
     .option('--plan', z.boolean().optional().describe('Read back and report teardown actions without mutating.'))
+    .option(
+      '--workflow-name <name>',
+      z
+        .string()
+        .optional()
+        .describe(
+          "The workflow's display name (its `name:`, e.g. \"Fro Bot\"), which the fro-bot-storage provisioner needs. Wins over the manifest's workflow_name and the store's AGENT_WORKFLOW_NAME. Not used by single-workflow.",
+        ),
+    )
     .example('infra agent storage teardown --repo owner/repo --manifest handoff.json')
+    .example('infra agent storage teardown --repo owner/repo --manifest handoff.json --workflow-name "Fro Bot"')
     .example('infra agent storage teardown --repo owner/repo --manifest handoff.json --identity-only')
     .example('infra agent storage teardown --repo owner/repo --purge-state --manifest handoff.json')
     .action(async options => {
@@ -1623,6 +1685,7 @@ export function registerAgentStorageCommand(cli: ReturnType<typeof goke>): void 
         purgeState: options.purgeState,
         identityOnly: options.identityOnly,
         plan: options.plan,
+        ...(options.workflowName === undefined ? {} : {workflowName: options.workflowName}),
       })
       log.success(`S3 storage teardown completed for ${options.repo}.`)
     })

@@ -235,7 +235,7 @@ describe('agent storage teardown: the provisioner child gets its inputs from the
     const runProvisioner = mock(async () => {})
     await runStorageTeardown(
       'owner/repo',
-      {manifest: '-'},
+      {manifest: '-', workflowName: 'Fro Bot'},
       {runGh: ghStub([]), readManifest: async () => JSON.stringify(manifest), runProvisioner},
     )
     expect(runProvisioner).toHaveBeenCalledTimes(1)
@@ -296,5 +296,115 @@ describe('agent storage wiring: the AWS readback credentials come from the store
     await expect(runStorageSetup('owner/repo', {manifest: '-'}, w.deps)).rejects.toThrow()
     expect(t.kv.reads).toEqual([])
     expect(w.awsEnvs[0]?.AWS_ACCESS_KEY_ID).toBe(STORE.AGENT_AWS_ACCESS_KEY_ID)
+  })
+})
+
+describe('agent storage teardown: the workflow name is settled before any change (fro-bot-storage)', () => {
+  const FULL_STORE = {...STORE}
+  delete (FULL_STORE as Record<string, string>).AGENT_WORKFLOW_NAME
+  const oidc = (extra: Record<string, unknown> = {}) => JSON.stringify({...manifest, ...extra})
+  const single = JSON.stringify({
+    ...manifest,
+    profile: 'single-workflow',
+    user_name: 'fro-bot-agent-storage-owner-repo',
+    user_arn: 'arn:aws:iam::111122223333:user/fro-bot-agent-storage-owner-repo',
+  })
+  const deletions = (events: string[]) => events.filter(event => event.includes(' delete'))
+
+  async function run(
+    raw: string,
+    options: {workflowName?: string; storeRecord?: Record<string, string>; plan?: boolean} = {},
+  ) {
+    const events: string[] = []
+    const t = storeDeps({'agent/provision': options.storeRecord ?? FULL_STORE})
+    const rec = spawnRecorder()
+    const outcome = await runStorageTeardown(
+      'owner/repo',
+      {
+        manifest: '-',
+        ...(options.workflowName === undefined ? {} : {workflowName: options.workflowName}),
+        ...(options.plan ? {plan: true} : {}),
+      },
+      {
+        runGh: ghStub(events),
+        readManifest: async () => raw,
+        inputs: t.inputs,
+        spawn: rec.spawn,
+        log: () => {},
+      },
+    ).then(
+      () => ({ok: true as const}),
+      (error: unknown) => ({ok: false as const, message: error instanceof Error ? error.message : String(error)}),
+    )
+    return {events, rec, outcome, t}
+  }
+
+  it('every required store input present but no workflow name: no gh call at all, no provisioner, and it says what to pass', async () => {
+    const r = await run(oidc())
+    expect(r.outcome.ok).toBe(false)
+    const message = r.outcome.ok ? '' : r.outcome.message
+    expect(message).toContain('--workflow-name')
+    expect(message).toContain('Nothing was changed')
+    expect(r.events).toEqual([])
+    expect(deletions(r.events)).toEqual([])
+    expect(r.rec.spawned).toEqual([])
+  })
+
+  it('the same refusal for --plan, which the provisioner also needs the name for', async () => {
+    const r = await run(oidc(), {plan: true})
+    expect(r.outcome.ok).toBe(false)
+    expect(r.rec.spawned).toEqual([])
+    expect(r.events).toEqual([])
+  })
+
+  it('an invalid name is refused by the shared rule before anything, with the reason', async () => {
+    for (const bad of ['Fro*', '-x', ' padded ', '']) {
+      const r = await run(oidc(), {workflowName: bad})
+      expect(r.outcome.ok, bad).toBe(false)
+      expect(r.outcome.ok ? '' : r.outcome.message).toMatch(/--workflow-name .*(must|empty)/)
+      expect(r.events, bad).toEqual([])
+      expect(r.rec.spawned, bad).toEqual([])
+    }
+  })
+
+  it('--workflow-name is forwarded to the child as --workflow-name, after the verified identity', async () => {
+    const r = await run(oidc(), {workflowName: 'Fro Bot'})
+    expect(r.outcome.ok, r.outcome.ok ? '' : r.outcome.message).toBe(true)
+    const [child] = r.rec.spawned
+    const at = child?.argv.indexOf('--workflow-name') ?? -1
+    expect(at).toBeGreaterThan(-1)
+    expect(child?.argv[at + 1]).toBe('Fro Bot')
+    expect(deletions(r.events).length).toBeGreaterThan(0)
+  })
+
+  it('order: the flag, then the manifest’s workflow_name, then the store', async () => {
+    const forwarded = (r: Awaited<ReturnType<typeof run>>) => {
+      const argv = r.rec.spawned[0]?.argv ?? []
+      return argv[argv.indexOf('--workflow-name') + 1]
+    }
+    const all = await run(oidc({workflow_name: 'Manifest Name'}), {
+      workflowName: 'Flag Name',
+      storeRecord: {...FULL_STORE, AGENT_WORKFLOW_NAME: 'Store Name'},
+    })
+    expect(forwarded(all)).toBe('Flag Name')
+    const noFlag = await run(oidc({workflow_name: 'Manifest Name'}), {
+      storeRecord: {...FULL_STORE, AGENT_WORKFLOW_NAME: 'Store Name'},
+    })
+    expect(forwarded(noFlag)).toBe('Manifest Name')
+    const storeOnly = await run(oidc(), {storeRecord: {...FULL_STORE, AGENT_WORKFLOW_NAME: 'Store Name'}})
+    expect(forwarded(storeOnly)).toBe('Store Name')
+  })
+
+  it('a stored name that breaks the rule stops it before any change too', async () => {
+    const r = await run(oidc(), {storeRecord: {...FULL_STORE, AGENT_WORKFLOW_NAME: 'bad*name'}})
+    expect(r.outcome.ok).toBe(false)
+    expect(r.events).toEqual([])
+    expect(r.rec.spawned).toEqual([])
+  })
+
+  it('a single-workflow teardown needs no name and forwards none', async () => {
+    const r = await run(single)
+    expect(r.outcome.ok, r.outcome.ok ? '' : r.outcome.message).toBe(true)
+    expect(r.rec.spawned[0]?.argv).not.toContain('--workflow-name')
   })
 })

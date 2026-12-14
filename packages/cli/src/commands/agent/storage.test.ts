@@ -714,7 +714,7 @@ describe('agent S3 durable storage unwire', () => {
       }),
     }
 
-    await runStorageTeardown('owner/repo', {manifest: '-', purgeState: true}, deps)
+    await runStorageTeardown('owner/repo', {manifest: '-', purgeState: true, workflowName: 'Fro Bot'}, deps)
 
     expect(events).toEqual([`delete:${STORAGE_VARIABLE_NAMES.bucket}`, 'provisioner:true:false'])
   })
@@ -765,14 +765,18 @@ describe('agent S3 durable storage unwire', () => {
         variables: [...Object.values(STORAGE_VARIABLE_NAMES)],
         secrets: ['FRO_BOT_S3_ACCESS_KEY_ID', 'FRO_BOT_S3_SECRET_ACCESS_KEY'],
       })
-      await runStorageTeardown('owner/repo', {manifest: '-', identityOnly: true}, deps)
+      await runStorageTeardown('owner/repo', {manifest: '-', identityOnly: true, workflowName: 'Fro Bot'}, deps)
       expect(deletes(calls)).toEqual([`variable:${STORAGE_VARIABLE_NAMES.roleToAssume}`])
       expect(provisioner).toEqual([expect.objectContaining({identityOnly: true})])
     })
 
     it('identity-only --plan lists only the profile-owned variable', async () => {
       const {calls, deps, logs} = oidcTeardownDeps({variables: [...Object.values(STORAGE_VARIABLE_NAMES)], secrets: []})
-      await runStorageTeardown('owner/repo', {manifest: '-', identityOnly: true, plan: true}, deps)
+      await runStorageTeardown(
+        'owner/repo',
+        {manifest: '-', identityOnly: true, plan: true, workflowName: 'Fro Bot'},
+        deps,
+      )
       expect(logs.join('\n')).toContain(`Would delete GitHub variable ${STORAGE_VARIABLE_NAMES.roleToAssume}`)
       expect(logs.join('\n')).not.toContain(STORAGE_VARIABLE_NAMES.bucket)
       expect(deletes(calls)).toEqual([])
@@ -783,7 +787,7 @@ describe('agent S3 durable storage unwire', () => {
         variables: [...Object.values(STORAGE_VARIABLE_NAMES)],
         secrets: ['FRO_BOT_S3_ACCESS_KEY_ID', 'FRO_BOT_S3_SECRET_ACCESS_KEY'],
       })
-      await expect(runStorageTeardown('owner/repo', {manifest: '-'}, deps)).rejects.toThrow(
+      await expect(runStorageTeardown('owner/repo', {manifest: '-', workflowName: 'Fro Bot'}, deps)).rejects.toThrow(
         /FRO_BOT_S3_ACCESS_KEY_ID.*FRO_BOT_S3_SECRET_ACCESS_KEY.*--identity-only|--identity-only.*FRO_BOT_S3_ACCESS_KEY_ID/s,
       )
       expect(deletes(calls)).toEqual([])
@@ -792,9 +796,9 @@ describe('agent S3 durable storage unwire', () => {
 
     it('full teardown --plan refuses the same way', async () => {
       const {deps} = oidcTeardownDeps({variables: [], secrets: ['FRO_BOT_S3_SECRET_ACCESS_KEY']})
-      await expect(runStorageTeardown('owner/repo', {manifest: '-', plan: true}, deps)).rejects.toThrow(
-        /FRO_BOT_S3_SECRET_ACCESS_KEY/,
-      )
+      await expect(
+        runStorageTeardown('owner/repo', {manifest: '-', plan: true, workflowName: 'Fro Bot'}, deps),
+      ).rejects.toThrow(/FRO_BOT_S3_SECRET_ACCESS_KEY/)
     })
 
     it('rejects --identity-only with --purge-state before reading anything', async () => {

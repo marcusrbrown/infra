@@ -44,6 +44,7 @@ Commands:
     --purge-state                                Delete versioned session-prefix objects instead of retaining them.
     --identity-only                              Remove only the manifest profile's IAM identity and its own GitHub values; keep the shared variables, locks and sessions. Incompatible with --purge-state.
     --plan                                       Read back and report teardown actions without mutating.
+    --workflow-name <name>                       The workflow's display name (its \`name:\`, e.g. "Fro Bot"), which the fro-bot-storage provisioner needs. Wins over the manifest's workflow_name and the store's AGENT_WORKFLOW_NAME. Not used by single-workflow.
 
   agent plugin systematic                        Publish a Systematic routing profile from your user config as each named repository's FRO_BOT_SYSTEMATIC_CONFIG variable. Requires --repo and --profile. Validates every payload before the first write, reports whether each fro-bot/agent step passes the variable, and checks the profile against the Systematic version each step's pinned agent loads (a plan warns; an apply fails the repository before its write). Run one at a time.
     --repo <repo>                                OWNER/REPO to publish to (repeatable, or a comma list). Required, with --profile.

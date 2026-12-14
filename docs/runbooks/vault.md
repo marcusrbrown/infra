@@ -244,7 +244,7 @@ Every operator command that needs an input takes it from the store: one Touch ID
 | `bun run deploy:<app>` = `infra <app> deploy --local` (broker, cliproxy, dashboard, gateway, traces, umami, vpn) | the app's `deploy` record and shared records. The same Touch ID signs the operator certificate when the host's certificate flag is on, and the certificate preflight reads the host from the same source. `gateway` takes `--gateway-image-digest` and `--workspace-image-digest`, `traces` takes `--collector-image`: a workflow builds those images, so the store never holds them |
 | `infra cliproxy keys\|config\|reset-quota\|models\|status`, `infra agent setup`, `infra vpn client add` | one declared name each (the management key, the API key, the VPN endpoint and server key) |
 | `infra agent storage` (wiring) | `AGENT_AWS_ACCESS_KEY_ID`, `AGENT_AWS_SECRET_ACCESS_KEY`, `AGENT_AWS_SESSION_TOKEN`, `AGENT_AWS_REGION` from `agent/provision`, for the AWS readback. Resolved before any GitHub or AWS call; a missing credential stops it by name |
-| `infra agent storage teardown` | the `provision:agent` declared set (`agent/provision`) except `AGENT_REPOSITORY_*` (the repository identity is never a stored input: it is the command's `--repo OWNER/REPO`, checked live and against the manifest, and that verified identity is what the child gets), handed to the provisioner child under `--env-file=/dev/null`. Resolved before the variables are unwired, so a missing input stops it with nothing removed |
+| `infra agent storage teardown` | for `fro-bot-storage`, the workflow's display name too: `--workflow-name "NAME"`, else the handoff manifest's `workflow_name`, else the stored `AGENT_WORKFLOW_NAME`, checked with the provisioner's own rule before anything is unwired (`single-workflow` needs none). The `provision:agent` declared set (`agent/provision`) except `AGENT_REPOSITORY_*` (the repository identity is never a stored input: it is the command's `--repo OWNER/REPO`, checked live and against the manifest, and that verified identity is what the child gets), handed to the provisioner child under `--env-file=/dev/null`. Resolved before the variables are unwired, so a missing input stops it with nothing removed |
 
 A key held in the store is sent only to `https://cliproxy.fro.bot`. With `--url` or `CLIPROXY_URL` pointing anywhere else, `cliproxy keys|config|reset-quota|models|status` and `agent setup` refuse to read the store, and say to pass `--key` (or `--api-key`). `--gateway-image-digest`, `--workspace-image-digest`, `--collector-image`, `--kit-file` and `--kit-prompt` apply to a local deploy only; without `--local` the command stops naming the flag, before it dispatches anything.
 
@@ -315,11 +315,28 @@ Do these in order. Do not delete anything first.
 3. **Create the dedicated Discord bot** in the Discord developer portal (not the gateway bot), invite it with only the permissions the MCP tools need, then `infra login` and `inputs set MCP_DISCORD_TOKEN` and `inputs set MCP_DISCORD_GUILD_ID`. Now `inputs status` must show no required input missing, the two Discord fields included: the launcher token is proven against that record, so a gap here stops step 4.
 4. **Issue the launcher token**: `infra auth status-token issue --role mcp-discord`. Check `auth status-token list` shows it.
 5. **Start both MCP servers with no `.env` present to them.** Set `"enabled": true` for `discord` in `opencode.jsonc` if it is off, restart OpenCode, and call one Discord tool and one `infra` tool. Both start from `--no-env-file`.
-6. **Run the gate** from the checkout: `bun --env-file=/dev/null test packages/cli/src/env-retirement.test.ts`.
-7. **Delete the copies**: `.env`, `.env.bak` and any other plaintext copy of the file (editor backups, a pasted copy in a notes app or a shell history). `rm -P` does not make a copy on an APFS snapshot or a Time Machine backup unrecoverable: treat anything the file held that is not in the store as lost, and rotate what a backup could expose when you retire it.
-8. **Afterwards**, `git status` shows no `.env`, the daily commands still pass (`infra status`, `infra vault status`), and the next local `deploy:<app>` runs from the store.
+6. **Prove the real Discord server answers, with the real image and the store's credential.** The tests use a fake `docker`; this is the one check that does not. From the checkout, with Docker running (`docker pull saseq/discord-mcp:1.0.0` first, so the pull is not mistaken for a hang), start the launcher and complete an MCP `initialize`, then list the tools:
 
-Rolling back before step 7 is deleting the launcher token (`auth status-token revoke --role mcp-discord`) and restoring the previous `discord` entry in `opencode.jsonc`; the `.env` is untouched until then.
+   ```bash
+   INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"env-retirement-check","version":"0"}}}'
+   READY='{"jsonrpc":"2.0","method":"notifications/initialized"}'
+   { printf '%s\n' "$INIT" "$READY" '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'; sleep 20; } \
+     | bun --env-file=/dev/null packages/cli/src/cli.ts mcp-launch discord
+   ```
+
+   The `id` 1 reply must carry `serverInfo`, and the `id` 2 reply must list the server's tools. Pick one read-only tool from that list (a `get_`, `list_` or `read_` tool; nothing that sends or edits), then call it once, with the arguments its schema asks for:
+
+   ```bash
+   { printf '%s\n' "$INIT" "$READY" '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"<read-only tool>","arguments":{}}}'; sleep 20; } \
+     | bun --env-file=/dev/null packages/cli/src/cli.ts mcp-launch discord
+   ```
+
+   The `id` 3 reply must have a `result` and no `isError: true`. Equivalent through OpenCode: enable `discord`, restart, and ask it to call that same read-only tool. If any reply is an error (a bad token, a bot not in the guild, a refused permission), fix the credential with `inputs set` and repeat; do not go on. The `.env` is the only other copy of the old credential, so this step is what shows the store's copy works. Stop the leftover container if one is still running (`docker ps --filter ancestor=saseq/discord-mcp:1.0.0`, then `docker stop`).
+7. **Run the gate** from the checkout: `bun --env-file=/dev/null test packages/cli/src/env-retirement.test.ts`.
+8. **Delete the copies**: `.env`, `.env.bak` and any other plaintext copy of the file (editor backups, a pasted copy in a notes app or a shell history). `rm -P` does not make a copy on an APFS snapshot or a Time Machine backup unrecoverable: treat anything the file held that is not in the store as lost, and rotate what a backup could expose when you retire it.
+9. **Afterwards**, `git status` shows no `.env`, the daily commands still pass (`infra status`, `infra vault status`), and the next local `deploy:<app>` runs from the store.
+
+Rolling back before step 8 is deleting the launcher token (`auth status-token revoke --role mcp-discord`) and restoring the previous `discord` entry in `opencode.jsonc`; the `.env` is untouched until then.
 
 ---
 

@@ -8,7 +8,9 @@ import {withCiSet} from './__fixtures__/record-openbao'
 import {renderCiPolicy} from './ci-auth'
 import {
   applyConfiguration,
+  CiMountPendingError,
   createBaoApi,
+  EXIT_CI_MOUNT_PENDING,
   EXIT_TOKEN_REJECTED,
   loadConfiguration,
   RevokeOutcomeUnknownError,
@@ -1355,6 +1357,21 @@ describe('runConfigure: the entry point the CLI spawns', () => {
     expect(h.out.join('\n')).toMatch(/terminal/)
   })
 
+  it('an operator run that applied everything but the GitHub Actions mount exits with its own code, not 1', async () => {
+    const fake = new FakeOpenBao()
+    await main({fake}).run
+    fake.authMounts.delete('github-actions/')
+    const h = main({
+      fake,
+      argv: ['--token-kind', 'operator'],
+      stdin: 'operator-token-placeholder-0000',
+      stderrIsTty: false,
+    })
+    expect(await h.run).toBe(EXIT_CI_MOUNT_PENDING)
+    expect(EXIT_CI_MOUNT_PENDING).toBe(5)
+    expect(h.out.some(line => line.includes('Mounting the GitHub Actions auth method needs the root token'))).toBe(true)
+  })
+
   it('does not need a terminal for an operator run, and never enrols or revokes', async () => {
     const fake = new FakeOpenBao()
     const first = main({fake})
@@ -1637,7 +1654,7 @@ describe('applyConfiguration: GitHub Actions sign-in (the JWT mount and the CI r
     })
     h.fake.requests.length = 0
     const error = await apply(h, 'operator', {}, withSample()).catch((error_: unknown) => error_ as Error)
-    expect(error).toBeInstanceOf(Error)
+    expect(error).toBeInstanceOf(CiMountPendingError)
     const {message} = error as Error
     expect(message).toContain('Mounting the GitHub Actions auth method needs the root token')
     expect(message).toContain('Everything else was applied')

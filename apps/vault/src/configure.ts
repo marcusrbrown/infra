@@ -454,6 +454,9 @@ function desiredOidcConfig(host: string): Rec {
   }
 }
 
+/** An operator run applied everything except the GitHub Actions mount, which only a root run can create. */
+export class CiMountPendingError extends Error {}
+
 const oidcNeedsSecret = new Error(
   'The OIDC client config in the store differs from the checked-in one (it is missing, or a field such as the issuer, client ID, role or a trust setting changed). Repairing it means writing it whole, secret included, and OpenBao cannot read the secret back. Rerun with VAULT_OIDC_CLIENT_SECRET set. Nothing was changed.',
 )
@@ -842,7 +845,7 @@ export async function applyConfiguration(
 
   // The one root-only step an operator run left undone, reported last so everything else is already applied.
   if (ciMountPending) {
-    throw new Error(
+    throw new CiMountPendingError(
       `Mounting the GitHub Actions auth method needs the root token: it is written once, by the first run. Everything else was applied (${writes.length} change(s)), except the GitHub Actions sign-in step, which needs that mount. Run \`${CONFIGURE_COMMAND} --root\` with a root token (the init token, or one recovered from the unseal share).`,
     )
   }
@@ -1015,6 +1018,9 @@ function parseArgs(argv: readonly string[]): ParsedArgs | string {
 /** Exit code for a revoke whose outcome is unknown: the CLI must not say the token is still valid. */
 export const EXIT_REVOKE_UNKNOWN = 3
 
+/** Exit code for an operator run that applied everything and left only the root-only GitHub Actions mount. */
+export const EXIT_CI_MOUNT_PENDING = 5
+
 export function formatEnrolment(enrolment: {seed: string; uri: string}): string {
   return [
     '',
@@ -1092,6 +1098,7 @@ export async function runConfigure(deps: RunDeps): Promise<number> {
   } catch (error) {
     deps.write(error instanceof Error ? error.message : String(error))
     if (error instanceof RevokeTokenRejectedError) return EXIT_TOKEN_REJECTED
+    if (error instanceof CiMountPendingError) return EXIT_CI_MOUNT_PENDING
     return error instanceof RevokeOutcomeUnknownError ? EXIT_REVOKE_UNKNOWN : 1
   }
 }

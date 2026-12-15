@@ -47,6 +47,7 @@ import {
   ciPolicies,
   disableCiRoles,
   ensureCiMount,
+  GITHUB_ACTIONS_MOUNT,
   loadCiConfiguration,
   validateCiConfiguration,
   type CiConfiguration,
@@ -460,7 +461,8 @@ const oidcNeedsSecret = new Error(
 /**
  * Applies `config` to the store behind `deps.api`. `kind` says what token the caller holds. A root run also enrols the
  * operator's TOTP and revokes the root token at the end. An operator run converges what it can and fails, naming the
- * step, where only the root token may act.
+ * step, where only the root token may act. A missing GitHub Actions mount is the one such step that fails last, after
+ * every other step is applied, so that a policy or token-role change never waits for a root token.
  */
 export async function applyConfiguration(
   config: Configuration,
@@ -591,14 +593,19 @@ export async function applyConfiguration(
   } else if (authMounts['oidc/']?.type !== 'oidc') {
     throw new Error('auth/oidc/ is mounted as a different type of auth method. Nothing was changed.')
   }
-  // The GitHub Actions JWT mount: root only, like every auth mount. Before any write below on an operator run.
-  await ensureCiMount(
-    config.ci,
-    authMounts,
-    kind,
-    (label, method, path, body) => write(label, method, path, body),
-    needRoot,
-  )
+  // The GitHub Actions JWT mount: root only, like every auth mount. A missing mount does not stop an operator run: every
+  // other step still applies, the CI step is skipped (its roles and `ci-*` policies need the mount), and the run ends
+  // with the needRoot error. An existing mount of another type still stops here, before any write.
+  const ciMountPending = kind !== 'root' && authMounts[`${GITHUB_ACTIONS_MOUNT}/`] === undefined
+  if (!ciMountPending) {
+    await ensureCiMount(
+      config.ci,
+      authMounts,
+      kind,
+      (label, method, path, body) => write(label, method, path, body),
+      needRoot,
+    )
+  }
   const oidcAccessor = authMounts['oidc/']?.accessor
   if (typeof oidcAccessor !== 'string' || oidcAccessor === '')
     throw new Error('Could not read the OIDC mount accessor.')
@@ -725,13 +732,17 @@ export async function applyConfiguration(
   // GitHub Actions sign-in: the CEL inventory, the mount's config, the CI roles, and only then their generated
   // policies. A refusal before the policies leaves every `ci-*` policy as it was.
   step('GitHub Actions sign-in (CI roles, then their policies)')
-  await applyCiAuth(config.ci, ciPolicies(config.ci, config.inputs), {
-    read,
-    write: (label, method, path, body) => write(label, method, path, body),
-    reconcile: (label, desired, current, ignored) => reconcile(label, desired, current, ignored),
-    samePolicy: (stored, wanted) => typeof stored === 'string' && sameText(stored, wanted),
-    log,
-  })
+  if (ciMountPending) {
+    log(`  skipped: auth/${GITHUB_ACTIONS_MOUNT} is not mounted yet, and only a root run can mount it`)
+  } else {
+    await applyCiAuth(config.ci, ciPolicies(config.ci, config.inputs), {
+      read,
+      write: (label, method, path, body) => write(label, method, path, body),
+      reconcile: (label, desired, current, ignored) => reconcile(label, desired, current, ignored),
+      samePolicy: (stored, wanted) => typeof stored === 'string' && sameText(stored, wanted),
+      log,
+    })
+  }
 
   // Host names: the declared keys are authoritative, keys the operator added are kept.
   step('host names')
@@ -827,6 +838,13 @@ export async function applyConfiguration(
   } else {
     log('  skipped: the operator entity and the TOTP enrolment belong to a root run')
     log(writes.length === 0 ? 'No changes: the store already matches.' : `Done: ${writes.length} change(s) applied.`)
+  }
+
+  // The one root-only step an operator run left undone, reported last so everything else is already applied.
+  if (ciMountPending) {
+    throw new Error(
+      `Mounting the GitHub Actions auth method needs the root token: it is written once, by the first run. Everything else was applied (${writes.length} change(s)), except the GitHub Actions sign-in step, which needs that mount. Run \`${CONFIGURE_COMMAND} --root\` with a root token (the init token, or one recovered from the unseal share).`,
+    )
   }
 
   return {writes, enrolled}

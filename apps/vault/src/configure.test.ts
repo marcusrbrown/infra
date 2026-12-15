@@ -1627,15 +1627,49 @@ describe('applyConfiguration: GitHub Actions sign-in (the JWT mount and the CI r
     expect(h.fake.writes).toEqual([])
   })
 
-  it('an operator run on a store without the mount says it needs a root apply, and changes nothing', async () => {
+  it('an operator run on a store without the mount applies everything else, makes no CI write, and then fails naming the mount', async () => {
     const h = await configured()
     h.fake.authMounts.delete('github-actions/')
+    h.fake.policies.set('status', 'path "kv/data/*" { capabilities = ["read"] }')
+    h.fake.tokenRoles.set('status', {
+      ...(h.fake.tokenRoles.get('status') as Record<string, unknown>),
+      allowed_policies_glob: ['*'],
+    })
     h.fake.requests.length = 0
-    await expect(apply(h, 'operator')).rejects.toThrow(/Mounting the GitHub Actions auth method needs the root token/)
-    expect(h.fake.writes).toEqual([])
+    const error = await apply(h, 'operator', {}, withSample()).catch((error_: unknown) => error_ as Error)
+    expect(error).toBeInstanceOf(Error)
+    const {message} = error as Error
+    expect(message).toContain('Mounting the GitHub Actions auth method needs the root token')
+    expect(message).toContain('Everything else was applied')
+    expect(message).toContain('--root')
+    // The policy and the token role were converged; nothing touched the CI mount, its roles or `ci-*` policies.
+    expect(h.fake.policies.get('status')).toBe(config().policies.status)
+    expect((h.fake.tokenRoles.get('status') as {allowed_policies_glob: unknown[]}).allowed_policies_glob).toEqual([])
+    expect(h.fake.writes.some(write => write.includes('policies/acl/status'))).toBe(true)
+    expect(h.fake.writes.some(write => write.includes('token/roles/status'))).toBe(true)
+    expect(h.fake.writes.some(write => write.includes('github-actions') || write.includes('ci-'))).toBe(false)
+    expect(h.fake.requests.some(request => request.path.includes('github-actions/'))).toBe(false)
     expect(h.fake.authMounts.has('github-actions/')).toBe(false)
-    // A root run puts it back.
+    expect(h.fake.ciRoles.size).toBe(0)
+    // A root run puts the mount back.
     expect((await apply(h, 'root')).writes).toEqual(['mount auth/github-actions'])
+  })
+
+  it('an operator run with the mount present converges and succeeds, as before', async () => {
+    const h = await configured()
+    h.fake.policies.set('status', 'path "kv/data/*" { capabilities = ["read"] }')
+    const result = await apply(h, 'operator')
+    expect(result.writes).toEqual(['policy status'])
+  })
+
+  it('a root run with the mount missing mounts it and applies the CI step', async () => {
+    const h = await configured()
+    h.fake.authMounts.delete('github-actions/')
+    h.fake.ciConfig = undefined
+    const result = await apply(h, 'root')
+    expect(result.writes).toContain('mount auth/github-actions')
+    expect(result.writes).toContain('github-actions config')
+    expect(h.fake.authMounts.get('github-actions/')?.type).toBe('jwt')
   })
 
   it('an existing mount of another type stops the run', async () => {

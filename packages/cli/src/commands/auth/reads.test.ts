@@ -524,6 +524,58 @@ describe('runReads: a partial search', () => {
     expect(text).toContain('kv/data/gateway/*')
   })
 
+  // N6 of docs/plans/2026-12-11-001: a CI run's token ends itself in the same step, so its accessor is gone from the store
+  // long before anyone looks. The accessor `infra ci exec` printed in the run log is enough to find what it read.
+  it('finds the reads of a CI token from the accessor in the run log after the token is gone, and reports PARTIAL', async () => {
+    const logAccessor = 'kT7sM0v3pJ8dQ1xYwZ2aB4cD'
+    const ciPolicy = [
+      'path "kv/data/config/hosts" {\n  capabilities = ["read"]\n}',
+      'path "kv/data/umami/deploy" {\n  capabilities = ["read"]\n}',
+      'path "auth/token/revoke-self" {\n  capabilities = ["update"]\n}',
+    ].join('\n')
+    const h = harness({
+      routes: {
+        'POST auth/token/lookup-accessor': {status: 400, body: {errors: ['invalid accessor']}},
+        'GET sys/policies/acl/ci-umami': {status: 200, body: {data: {policy: ciPolicy}}},
+      },
+      remote: {
+        files: [
+          {
+            name: 'audit.log',
+            first: '2026-12-15T00:00:05Z',
+            lines: [
+              line(HASH, 'request', '2026-12-15T16:01:00Z', 'read', 'kv/data/config/hosts'),
+              line(HASH, 'response', '2026-12-15T16:01:00Z', 'read', 'kv/data/config/hosts'),
+              line(HASH, 'request', '2026-12-15T16:01:01Z', 'read', 'kv/data/umami/deploy'),
+              line(HASH, 'request', '2026-12-15T16:01:01Z', 'update', 'auth/token/revoke-self'),
+              line(OTHER_HASH, 'request', '2026-12-15T16:02:00Z', 'read', 'kv/data/umami/deploy'),
+            ],
+          },
+        ],
+      },
+    })
+    const result = await runReads({accessor: logAccessor, policies: ['ci-umami']}, h.deps)
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    // Hashed in the store, so the raw accessor from the log is never sent to the host: only the hash is.
+    expect(h.store.calls.find(call => call.path === 'sys/audit-hash/file')?.body).toEqual({input: logAccessor})
+    expect(h.runs).toHaveLength(1)
+    expect(h.runs[0]?.stdin).toBe(`${HASH}\n`)
+    expect(h.runs[0]?.stdin).not.toContain(logAccessor)
+    expect(result.entries.map(entry => `${entry.operation} ${entry.path}`)).toEqual([
+      'read kv/data/config/hosts',
+      'read kv/data/umami/deploy',
+      'update auth/token/revoke-self',
+    ])
+    // The token is gone, so its creation time is unknown and the search cannot be shown whole: PARTIAL, never "none".
+    expect(result.complete).toBe(false)
+    const text = result.lines.join('\n')
+    expect(text).toContain('PARTIAL')
+    expect(text).toContain('no longer resolves')
+    expect(text).toContain('Policies: ci-umami.')
+    expect(text).toContain('kv/data/config/hosts, kv/data/umami/deploy')
+  })
+
   it('asks for --policy when the token is gone and none was given', async () => {
     const h = harness({
       routes: {'POST auth/token/lookup-accessor': {status: 400}},

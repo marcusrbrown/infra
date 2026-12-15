@@ -3505,6 +3505,15 @@ describe('deploy-umami.yaml: the deploy reads its inputs from the store', () => 
     expect(steps[deploy]?.env).toBeUndefined()
   })
 
+  it('checks out without persisting the job token: the deploy job and its notify job both', async () => {
+    const {parsed} = await loadUmami()
+    const steps = parsed.jobs?.['deploy-umami']?.steps ?? []
+    const checkout = steps.find(step => step.uses?.startsWith('actions/checkout@'))
+    expect(checkout?.with?.['persist-credentials']).toBe(false)
+    const notify = parsed.jobs?.notify?.steps?.find(step => step.uses?.startsWith('actions/checkout@'))
+    expect(notify?.with?.['persist-credentials']).toBe(false)
+  })
+
   it('never pins a Bun that ignores --no-env-file (before 1.3.3); with no pin, setup-bun installs the latest', async () => {
     const {parsed} = await loadUmami()
     const steps = parsed.jobs?.['deploy-umami']?.steps ?? []

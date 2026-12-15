@@ -35,7 +35,8 @@
  *                      once it is more than 15 minutes old, when its rotation can no longer publish. The private key is in no
  *                      argv and is never printed; the directory is removed on exit.
  *                      `--to-store` also writes the new private key to the store, field <APP>_SSH_KEY of the app's deploy record
- *                      (the one `apps/vault/config/inputs.json` names), version-checked and byte for byte, under the operator
+ *                      (the one `apps/vault/config/inputs.json` names), byte for byte and check-and-set on the version read before
+ *                      any host change (a record another rotation wrote since is a conflict, never overwritten), under the operator
  *                      session the cutover already opens (one Touch ID). It is accepted only for an app whose deploy declares that
  *                      field. The session and the record are checked before the host is touched; the write comes after the host's
  *                      ownership check and before `gh secret set`, inside the same deadline. A write the store refuses, or whose
@@ -959,7 +960,7 @@ export async function rotateDeployKey(
   // `--to-store`, before the key is made or the host touched: the app must declare the field, the operator session must
   // open (the one Touch ID the cutover's certificate sessions share), and the record must be readable. A rotation that
   // could not finish its store write is not started.
-  let store: {api: VaultApi; name: string; record: string} | undefined
+  let store: {api: VaultApi; name: string; record: string; version: number} | undefined
   if (options.toStore === true) {
     const target = storeKeyTarget(app)
     if (target === undefined) {
@@ -983,7 +984,9 @@ export async function rotateDeployKey(
       )
       return false
     }
-    store = {api: opened.api, ...target}
+    // The version read here, before any host change, is the one the write is made to: 0 when the record is not there. A
+    // rotation that waits past its window and then finds another writer in between must not land over it.
+    store = {api: opened.api, ...target, version: readable.ok ? readable.version : 0}
   }
 
   const directory = mkdtempSync(join(deps.tempRoot ?? '/tmp', 'infra-ck-'))
@@ -1143,16 +1146,18 @@ export async function rotateDeployKey(
     const privateKey = readFileSync(keyPath, 'utf8')
     let storeNote = ''
     if (store !== undefined) {
-      // The store first: if it takes the key and `gh` then fails, a deploy from the store works and the marker keeps
+      // The store first, to the version the preflight read (`expectVersion`): if it takes the key and `gh` then fails, a deploy from the store works and the marker keeps
       // `keys retire` out; the other order would leave a GitHub secret the store knows nothing about. The value is the
       // file's exact text, the PEM's trailing newline included, and goes nowhere but the request body.
-      const written = await setSecretField(store.api, store.record, store.name, privateKey)
+      const written = await setSecretField(store.api, store.record, store.name, privateKey, {
+        expectVersion: store.version,
+      })
       if (!written.ok) {
         const where = `${store.name} in ${store.record}`
         const kept = `The GitHub secret was not changed; the new public key (${fingerprint}) is authorized beside the old one and the rotation marker stays. ${supersedeHint}`
         if (written.reason === 'conflict') {
           print(
-            `FAIL ${store.record} changed while ${store.name} was being set (another write moved the record), so the new key was not written over it. The store was not changed. ${kept}`,
+            `FAIL ${store.record} changed while ${store.name} was being set (another write moved the record), so the new key was not written over it: another rotation may have written it. The store was not changed. ${kept}`,
           )
         } else if (written.reason === 'unknown-outcome' || written.reason === 'unexpected') {
           print(

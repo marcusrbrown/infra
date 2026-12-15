@@ -1786,6 +1786,58 @@ describe('rotate-deploy-key', () => {
       expect(kv.get(RECORD)?.data.UMAMI_SSH_KEY).toBe(OLD_KEY)
     })
 
+    // A rotation suspended past its window (a closed laptop) can wake after a superseding rotation has written the store and
+    // cleared the marker. The write is made to the version the preflight read, so it cannot land over the newer key.
+    it('a record that moved after the preflight is a conflict: nothing is written over it, gh is not run', async () => {
+      const kv = fakeKv({records: {[RECORD]: seedRecord}})
+      const NEWER = 'key-from-the-superseding-rotation-0002\n'
+      const h = harness({
+        mode: 'static',
+        answers: answers(argv => {
+          // The superseding rotation lands while this one waits for the host's ownership check.
+          if (isCheck(argv)) kv.put(RECORD, {UMAMI_SSH_KEY: NEWER})
+          return undefined
+        }),
+      })
+      withStore(h, kv)
+      expect(await rotateToStore(h)).toBe(false)
+      expect(steps(h.calls)).toEqual(['begin', 'login', 'check'])
+      expect(kv.writes).toEqual([])
+      expect(kv.get(RECORD)?.data.UMAMI_SSH_KEY).toBe(NEWER)
+      const text = h.printed.join('\n')
+      expect(text).toContain('changed')
+      expect(text).toContain('another rotation may have written it')
+      expect(text).toContain('GitHub secret was not changed')
+      expect(text).toContain('--supersede-pending')
+      noKeyMaterial(text)
+      expect(text).not.toContain(NEWER.trim())
+    })
+
+    it('a record created after the preflight found none is a conflict too: cas 0 is never assumed', async () => {
+      const kv = fakeKv()
+      const h = harness({
+        mode: 'static',
+        answers: answers(argv => {
+          if (isCheck(argv)) kv.put(RECORD, {UMAMI_SSH_KEY: 'someone-elses-key\n'})
+          return undefined
+        }),
+      })
+      withStore(h, kv)
+      expect(await rotateToStore(h)).toBe(false)
+      expect(steps(h.calls)).toEqual(['begin', 'login', 'check'])
+      expect(kv.writes).toEqual([])
+      expect(h.printed.join('\n')).toContain('another rotation may have written it')
+    })
+
+    it('writes with cas set to the version the preflight read, not the one read at the write', async () => {
+      const h = harness({mode: 'static', answers: answers()})
+      const kv = fakeKv({records: {[RECORD]: seedRecord}})
+      kv.put(RECORD, {UMAMI_APP_SECRET: 'second-version'}) // the record is at version 2 when the preflight reads it
+      withStore(h, kv)
+      expect(await rotateToStore(h)).toBe(true)
+      expect(kv.writes.map(write => write.cas)).toEqual([2])
+    })
+
     it('a write whose outcome is not known stops before gh and says unknown, naming neither value', async () => {
       const h = harness({mode: 'static', answers: answers()})
       const kv = fakeKv({records: {[RECORD]: seedRecord}})

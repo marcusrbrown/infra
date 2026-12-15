@@ -31,7 +31,8 @@ declare const process: {
  * derived values, such as an image digest, which the step passes in). Nothing is written to `$GITHUB_ENV`, a step output
  * or a summary, and no credential (the ID token request, the ID token, the service token) is given to the command.
  *
- * Any failure stops the run before the command starts: the message names the cause and never a value, and a revoke the
+ * `<APP>_SSH_KEY` is required here when the deploy declares it, though the manifest keeps it optional: the job has no
+ * agent and no certificate. Any failure stops the run before the command starts: the message names the cause and never a value, and a revoke the
  * store does not confirm (refused or unreachable) is one: a token that may be alive is not carried through a deploy. There
  * is no fallback to a GitHub secret.
  *
@@ -297,6 +298,15 @@ export async function runCiExec(request: CiExecRequest, deps: CiExecDeps = {}): 
   if (resolved.missing.required.length > 0) {
     return fail(
       `The store holds no value for ${missingSentence(resolved.missing.required, manifest)}, which ${command} declares as required. Set it with \`infra vault inputs set <NAME>\`, then run the deploy again. ${NO_FALLBACK}${revokeFailure}`,
+    )
+  }
+  // The manifest keeps `<APP>_SSH_KEY` optional because a workstation can use an ssh-agent or a store certificate. The
+  // CI child has neither, so here a deploy that declares the key cannot go on without it.
+  const sshKey = `${app.toUpperCase().replaceAll('-', '_')}_SSH_KEY`
+  const keyRecord = declared.find(input => input.name === sshKey)?.record
+  if (keyRecord !== undefined && keyRecord !== null && resolved.values[sshKey] === undefined) {
+    return fail(
+      `${command} needs ${sshKey} in ${keyRecord} on the CI path (the job has no ssh-agent and no certificate), and the store holds none. Put it there with \`C rotate-deploy-key --app ${app} --to-store\` (docs/runbooks/vault.md), then run the deploy again. ${NO_FALLBACK}${revokeFailure}`,
     )
   }
   if (revokeText !== undefined) {

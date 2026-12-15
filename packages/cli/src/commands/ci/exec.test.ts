@@ -173,12 +173,61 @@ describe('infra ci exec: a missing declared name stops the command before the ch
     expect(h.spawned).toEqual([])
   })
 
-  it('goes on without an optional input the store lacks, and says so by name', async () => {
+  // The manifest keeps the SSH key optional for a workstation (an ssh-agent or a store certificate stands in for it); the
+  // CI child has neither, so on this path a deploy that declares `<APP>_SSH_KEY` cannot go on without it.
+  it('stops before the child when the store holds no <APP>_SSH_KEY: the CI child has no agent and no certificate', async () => {
     const {UMAMI_SSH_KEY: _key, ...rest} = DEPLOY_RECORD
     const h = harness({'GET kv/data/umami/deploy': kvReply(rest)})
+    const message = await stopped(h)
+    expect(message).toContain('UMAMI_SSH_KEY')
+    expect(message).toContain('umami/deploy')
+    expect(message).toContain('rotate-deploy-key')
+    expect(message).toContain('--to-store')
+    expectNoSecret(message)
+    expect(h.spawned).toEqual([])
+    // The values that were read are still masked, and the token is still ended.
+    expect(h.out.filter(line => line.startsWith('::add-mask::')).length).toBeGreaterThan(0)
+    expect(h.store.calls.map(call => call.path)).toContain('auth/token/revoke-self')
+  })
+
+  it('treats a blank <APP>_SSH_KEY as missing', async () => {
+    const h = harness({'GET kv/data/umami/deploy': kvReply({...DEPLOY_RECORD, UMAMI_SSH_KEY: '  \n'})})
+    expect(await stopped(h)).toContain('UMAMI_SSH_KEY')
+    expect(h.spawned).toEqual([])
+  })
+
+  it('still goes on without any other optional input the store lacks, and says so by name', async () => {
+    const manifest = parseInputManifest({
+      version: 1,
+      records: {'umami/deploy': {readers: ['operator', 'ci:umami']}},
+      inputs: {
+        UMAMI_APP_SECRET: {
+          record: 'umami/deploy',
+          requirement: 'required',
+          recovery: 'env-import',
+          uses: ['deploy:umami'],
+        },
+        UMAMI_SSH_KEY: {
+          record: 'umami/deploy',
+          requirement: 'required',
+          recovery: 'env-import',
+          uses: ['deploy:umami'],
+        },
+        UMAMI_RETENTION_DAYS: {
+          record: 'umami/deploy',
+          requirement: 'optional',
+          recovery: 'env-import',
+          uses: ['deploy:umami'],
+        },
+      },
+    })
+    const h = harness(
+      {'GET kv/data/umami/deploy': kvReply({UMAMI_APP_SECRET: 'a-secret-for-tests-0009', UMAMI_SSH_KEY: SSH_KEY})},
+      {manifest},
+    )
     expect((await umami(h)).ok).toBe(true)
-    expect(Object.keys(h.spawned[0]?.env ?? {})).not.toContain('UMAMI_SSH_KEY')
-    expect(h.out.join('\n')).toContain('UMAMI_SSH_KEY')
+    expect(Object.keys(h.spawned[0]?.env ?? {})).not.toContain('UMAMI_RETENTION_DAYS')
+    expect(h.out.join('\n')).toContain('UMAMI_RETENTION_DAYS')
   })
 })
 

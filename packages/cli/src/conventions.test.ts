@@ -3427,6 +3427,106 @@ describe('deploy.yaml: reusable workflow permission parity', () => {
   })
 })
 
+// ─── deploy-umami.yaml: OIDC claim capture (temporary role-binding step) ─────
+//
+// The step prints the claims GitHub sends so the store's CI role can be bound to
+// them. It must never print the token, must not block the deploy, and the router
+// caller must grant `id-token: write` (the callee cannot request a scope the
+// caller does not grant).
+
+describe('deploy-umami.yaml: OIDC claim capture step', () => {
+  const UMAMI_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy-umami.yaml')
+  const DEPLOY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy.yaml')
+  const STEP_NAME = 'Print OIDC claims (role binding capture)'
+  const CLAIMS = [
+    'iss',
+    'aud',
+    'repository',
+    'repository_id',
+    'repository_owner_id',
+    'environment',
+    'ref',
+    'ref_type',
+    'event_name',
+    'workflow_ref',
+    'job_workflow_ref',
+    'sub',
+    'runner_environment',
+  ]
+
+  interface CaptureStep {
+    name?: string
+    run?: string
+    'continue-on-error'?: boolean
+  }
+
+  async function loadDeployJob(): Promise<{
+    permissions?: Record<string, string>
+    steps: CaptureStep[]
+  }> {
+    const parsed = parseYaml(await Bun.file(UMAMI_WORKFLOW).text()) as {
+      jobs?: Record<string, {permissions?: Record<string, string>; steps?: CaptureStep[]}>
+    }
+    const job = parsed.jobs?.['deploy-umami']
+    expect(job).toBeDefined()
+    return {permissions: job?.permissions, steps: job?.steps ?? []}
+  }
+
+  it('deploy-umami job grants contents: read and id-token: write', async () => {
+    const job = await loadDeployJob()
+    expect(job.permissions).toEqual({contents: 'read', 'id-token': 'write'})
+  })
+
+  it('the router caller grants the callee id-token: write and nothing wider', async () => {
+    const parsed = parseYaml(await Bun.file(DEPLOY_WORKFLOW).text()) as {
+      jobs?: Record<string, {permissions?: Record<string, string>}>
+    }
+    expect(parsed.jobs?.['deploy-umami']?.permissions).toEqual({contents: 'read', 'id-token': 'write'})
+  })
+
+  it('is non-fatal and runs before the deploy step', async () => {
+    const {steps} = await loadDeployJob()
+    const captureIndex = steps.findIndex(step => step.name === STEP_NAME)
+    const deployIndex = steps.findIndex(step => step.name === 'Deploy umami')
+    expect(captureIndex).toBeGreaterThanOrEqual(0)
+    expect(captureIndex).toBeLessThan(deployIndex)
+    expect(steps[captureIndex]?.['continue-on-error']).toBe(true)
+  })
+
+  it('requests the vault audience and prints exactly the listed claims', async () => {
+    const {steps} = await loadDeployJob()
+    const run = steps.find(step => step.name === STEP_NAME)?.run ?? ''
+    expect(run).toContain('audience=https://vault.fro.bot/github-actions')
+    const selector = /jq -S '\{([^}]*)\}'/.exec(run)?.[1]
+    expect(selector?.split(',').map(claim => claim.trim())).toEqual(CLAIMS)
+  })
+
+  it('masks the raw token before decoding it and never prints, stores or exports it', async () => {
+    const {steps} = await loadDeployJob()
+    const run = steps.find(step => step.name === STEP_NAME)?.run ?? ''
+    const lines = run.split('\n')
+
+    const maskIndex = lines.findIndex(line => line.includes('::add-mask::') && line.includes('oidc_token'))
+    const decodeIndex = lines.findIndex(line => line.includes('cut -d.'))
+    expect(maskIndex).toBeGreaterThanOrEqual(0)
+    expect(decodeIndex).toBeGreaterThan(maskIndex)
+
+    const tokenLines = lines.map((line, index) => ({line, index})).filter(({line}) => line.includes('oidc_token'))
+    for (const {line, index} of tokenLines) {
+      if (index === maskIndex) continue
+      expect(line, `line ${index} must not print or export the token`).not.toMatch(
+        /\becho\b|\bprintf\b|\bcat\b|\btee\b|GITHUB_ENV|GITHUB_OUTPUT|GITHUB_STEP_SUMMARY|::set-output|::notice|::error|::warning/,
+      )
+    }
+    for (const line of lines) {
+      if (line.includes('ACTIONS_ID_TOKEN_REQUEST_TOKEN')) {
+        expect(line).toMatch(/--header "Authorization: bearer \$\{ACTIONS_ID_TOKEN_REQUEST_TOKEN\}"/)
+      }
+    }
+    expect(run).not.toMatch(/set -x|set -o xtrace|curl .*--verbose/)
+  })
+})
+
 // ─── deploy-dashboard.yaml: pre-gate digest validation step ──────────────────
 //
 // A `Validate digest format` step must exist in the `validate-inputs` job,

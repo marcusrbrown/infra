@@ -52,6 +52,9 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     environment: umami
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -83,6 +86,21 @@ jobs:
 
       - name: Configure SSH known_hosts
         run: mkdir -p ~/.ssh && cp .github/known_hosts ~/.ssh/known_hosts
+
+      # Temporary capture (removed in the follow-up PR): prints the OIDC claims GitHub sends for
+      # this job so the store's CI role can be bound to them exactly. Never prints, stores or
+      # exports the token itself, and never blocks the deploy.
+      - name: Print OIDC claims (role binding capture)
+        continue-on-error: true
+        run: |
+          response="$(curl -sSfG --data-urlencode 'audience=https://vault.fro.bot/github-actions' \
+            --header "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}")"
+          oidc_token="$(jq -r '.value' <<<"${response}")"
+          printf '::add-mask::%s\n' "${oidc_token}"
+          payload="$(cut -d. -f2 <<<"${oidc_token}" | tr '_-' '/+')"
+          while (( ${#payload} % 4 )); do payload+='='; done
+          base64 -d <<<"${payload}" | jq -S '{iss, aud, repository, repository_id, repository_owner_id, environment, ref, ref_type, event_name, workflow_ref, job_workflow_ref, sub, runner_environment}'
 
       - name: Deploy umami
         run: bun run --cwd apps/umami deploy

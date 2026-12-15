@@ -1,5 +1,0 @@
----
-'@marcusrbrown/infra': minor
----
-
-Add the CI kill switch and the GitHub Actions mount to the secret store tooling. `infra auth revoke-all` now also revokes the `auth/github-actions` prefix, before the `auth/oidc` prefix that ends the operator session. `vault configure --disable-ci-roles` deletes every CI role on the mount, so no new CI login succeeds; run `infra auth revoke-all` after it to end the CI tokens already issued. `infra auth revoke-all` first asks the store whether the operator token may revoke that prefix, and stops with nothing revoked and an upgrade message if it may not (an operator policy older than the mount); it skips the prefix only when `sys/auth` shows no `github-actions` mount. `vault configure --disable-ci-roles` also lists the mount's CEL roles and fails closed, without saying that no new CI login can succeed, if any exists or the list cannot be read; `vault configure` applies the same check, and writes the CI policies only after the mount config and roles. Removing a CI role, in `vault configure` or with `--disable-ci-roles`, also deletes its `ci-*` policy, and `vault configure` deletes any stored `ci-*` policy no role file names.

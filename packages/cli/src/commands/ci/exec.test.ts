@@ -60,7 +60,6 @@ interface Harness {
   store: ReturnType<typeof fakeStore>
   /** Everything the command printed to stdout, in order. */
   out: string[]
-  warnings: string[]
   /** The order of the events that matter: requests to the store, the masks, the spawn. */
   events: string[]
   spawned: {argv: string[]; env: Record<string, string>}[]
@@ -81,7 +80,6 @@ function harness(
     ...routes,
   })
   const out: string[] = []
-  const warnings: string[] = []
   const events: string[] = []
   const spawned: Harness['spawned'] = []
   const oidcRequests: Harness['oidcRequests'] = []
@@ -107,14 +105,13 @@ function harness(
       out.push(line)
       events.push(line.startsWith('::add-mask::') ? 'mask' : 'out')
     },
-    warn: line => warnings.push(line),
     spawn: (argv, spawnOptions) => {
       spawned.push({argv, env: spawnOptions.env})
       events.push('spawn')
       return {exited: Promise.resolve(options.exitCode ?? 0)}
     },
   }
-  return {deps, store, out, warnings, events, spawned, origins, oidcRequests}
+  return {deps, store, out, events, spawned, origins, oidcRequests}
 }
 
 const DEPLOY = ['bun', 'run', '--cwd', 'apps/umami', 'deploy']
@@ -127,7 +124,7 @@ async function stopped(h: Harness, argv: readonly string[] = DEPLOY): Promise<st
   return result.message
 }
 
-/** Every secret and credential this suite plants: none may be in anything printed, said or warned. */
+/** Every secret and credential this suite plants: none may be in anything printed or said. */
 const FORBIDDEN = [
   JWT,
   OIDC_BEARER,
@@ -319,12 +316,62 @@ describe('infra ci exec: the run', () => {
     expect(h.events).toContain('POST auth/token/revoke-self')
   })
 
-  it('warns, and goes on, when the token could not be revoked: its minute-long life ends it', async () => {
+  // A token that may still be alive is a credential nobody ended: the run stops before the deploy rather than carry it
+  // through a deploy. The reads were made, so their masks are printed first, and the accessor names the token.
+  it('stops before the child when the store refuses the revoke, naming the accessor, with the masks printed first', async () => {
     const h = harness({'POST auth/token/revoke-self': {status: 403}})
-    expect((await umami(h)).ok).toBe(true)
-    expect(h.warnings.join('\n')).toContain('revoke')
-    expect(h.warnings.join('\n')).toContain(ACCESSOR)
-    expectNoSecret(h.warnings.join('\n'))
+    const message = await stopped(h)
+    expect(message).toContain('revoke')
+    expect(message).toContain('HTTP 403')
+    expect(message).toContain(ACCESSOR)
+    expectNoSecret(message)
+    expect(h.spawned).toEqual([])
+    expect(h.events).not.toContain('spawn')
+    expect(h.out.filter(line => line.startsWith('::add-mask::')).length).toBeGreaterThan(0)
+    expect(h.events.indexOf('mask')).toBeLessThan(h.events.indexOf('out'))
+    expectNoSecret(h.out.filter(line => !line.startsWith('::add-mask::')).join('\n'))
+    expect(h.out.join('\n')).toContain(ACCESSOR)
+  })
+
+  it('stops before the child when the revoke cannot reach the store, with the accessor and no value', async () => {
+    const h = harness()
+    const inner = h.deps.fetch
+    h.deps.fetch = (url, init) =>
+      String(url).endsWith('/auth/token/revoke-self')
+        ? unreachableFetch(url, init)
+        : (inner?.(url, init) as Promise<Response>)
+    const message = await stopped(h)
+    expect(message).toContain('revoke')
+    expect(message).toContain('could not be reached')
+    expect(message).toContain(ACCESSOR)
+    expectNoSecret(message)
+    expect(h.spawned).toEqual([])
+    expect(h.out.filter(line => line.startsWith('::add-mask::')).length).toBeGreaterThan(0)
+  })
+
+  it('goes on after a revoke answered 200 or 204, and on no other answer', async () => {
+    for (const status of [200, 204]) {
+      const h = harness({'POST auth/token/revoke-self': {status}})
+      expect((await umami(h)).ok, String(status)).toBe(true)
+      expect(h.spawned).toHaveLength(1)
+    }
+    for (const status of [202, 400, 500, 503]) {
+      const h = harness({'POST auth/token/revoke-self': {status}})
+      expect((await umami(h)).ok, String(status)).toBe(false)
+      expect(h.spawned, String(status)).toEqual([])
+    }
+  })
+
+  it('names the failed revoke along with a failed read, and starts nothing', async () => {
+    const h = harness({
+      'GET kv/data/umami/deploy': {status: 403, body: {errors: ['permission denied']}},
+      'POST auth/token/revoke-self': {status: 403},
+    })
+    const message = await stopped(h)
+    expect(message).toContain('umami/deploy')
+    expect(message).toContain(ACCESSOR)
+    expect(message).toContain('revoke')
+    expect(h.spawned).toEqual([])
   })
 
   it('writes nothing for a later step: no GITHUB_ENV, no outputs, no summary', async () => {
@@ -545,7 +592,7 @@ describe('infra ci exec: every failure stops before the child, names the cause, 
     ]
     for (const h of scenarios) {
       const message = await stopped(h)
-      expectNoSecret(`${message}\n${h.warnings.join('\n')}`)
+      expectNoSecret(message)
       // Masks are the one place a value is named, and only on a run that went on.
       expectNoSecret(h.out.filter(line => !line.startsWith('::add-mask::')).join('\n'))
     }

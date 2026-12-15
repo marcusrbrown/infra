@@ -31,8 +31,9 @@ declare const process: {
  * derived values, such as an image digest, which the step passes in). Nothing is written to `$GITHUB_ENV`, a step output
  * or a summary, and no credential (the ID token request, the ID token, the service token) is given to the command.
  *
- * Any failure stops the run before the command starts: the message names the cause and never a value. There is no
- * fallback to a GitHub secret.
+ * Any failure stops the run before the command starts: the message names the cause and never a value, and a revoke the
+ * store does not confirm (refused or unreachable) is one: a token that may be alive is not carried through a deploy. There
+ * is no fallback to a GitHub secret.
  *
  * CLI-only: it reads secrets. It is not an MCP tool.
  */
@@ -64,8 +65,6 @@ export interface CiExecDeps {
   spawn?: ((argv: string[], options: {env: Record<string, string>}) => SpawnedChild) | undefined
   /** One line to the run log (stdout): workflow commands and the accessor line. */
   out?: ((line: string) => void) | undefined
-  /** One line to stderr. */
-  warn?: ((line: string) => void) | undefined
   /** The bound on each request, to GitHub and to the store. Default 15 seconds. */
   timeoutMs?: number | undefined
 }
@@ -197,7 +196,6 @@ function runtimeEnv(env: Record<string, string | undefined>): Record<string, str
 export async function runCiExec(request: CiExecRequest, deps: CiExecDeps = {}): Promise<CiExecResult> {
   const env = deps.env ?? process.env
   const out = deps.out ?? ((line: string) => process.stdout.write(`${line}\n`))
-  const warn = deps.warn ?? ((line: string) => process.stderr.write(`${line}\n`))
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const fetchFn: FetchFn = deps.fetch ?? ((url, init) => globalThis.fetch(url, init))
   const {app, argv} = request
@@ -266,17 +264,19 @@ export async function runCiExec(request: CiExecRequest, deps: CiExecDeps = {}): 
     resolved = undefined
   }
   const revoked = await transport('POST', REVOKE_SELF_PATH, {token: serviceToken})
+  // A token that may still be alive is a credential nobody ended. Its minute-long life would end it, but a deploy
+  // outlives that and the plan does not rely on it: when the revoke is not confirmed the run stops before the command
+  // (after the masks, which the values already read still need), and the accessor lets an operator end it.
   const revokeText =
     revoked.kind === 'unreachable'
       ? 'the store could not be reached'
       : revoked.status === 200 || revoked.status === 204
         ? undefined
         : `HTTP ${revoked.status}`
-  if (revokeText !== undefined) {
-    warn(
-      `ci exec: the service token (accessor ${accessor}) was not revoked (${revokeText}); it ends on its own within the role's token lifetime.`,
-    )
-  }
+  const revokeFailure =
+    revokeText === undefined
+      ? ''
+      : ` The service token (accessor ${accessor}) was not confirmed revoked (${revokeText}): it ends on its own within the role's token lifetime, or revoke it by accessor.`
 
   // Masks first, for the values that are there, before anything else is printed or started.
   if (resolved?.ok === true) for (const line of maskLines(Object.values(resolved.values))) out(line)
@@ -286,18 +286,21 @@ export async function runCiExec(request: CiExecRequest, deps: CiExecDeps = {}): 
 
   if (resolved === undefined) {
     return fail(
-      `The manifest names a record that is not a valid store path, so ${command} read nothing. ${NO_FALLBACK}`,
+      `The manifest names a record that is not a valid store path, so ${command} read nothing. ${NO_FALLBACK}${revokeFailure}`,
     )
   }
   if (!resolved.ok) {
     return fail(
-      `The store could not give ${resolved.record} to ${command}: ${READ_FAILURE[resolved.reason]}. ${NO_FALLBACK}`,
+      `The store could not give ${resolved.record} to ${command}: ${READ_FAILURE[resolved.reason]}. ${NO_FALLBACK}${revokeFailure}`,
     )
   }
   if (resolved.missing.required.length > 0) {
     return fail(
-      `The store holds no value for ${missingSentence(resolved.missing.required, manifest)}, which ${command} declares as required. Set it with \`infra vault inputs set <NAME>\`, then run the deploy again. ${NO_FALLBACK}`,
+      `The store holds no value for ${missingSentence(resolved.missing.required, manifest)}, which ${command} declares as required. Set it with \`infra vault inputs set <NAME>\`, then run the deploy again. ${NO_FALLBACK}${revokeFailure}`,
     )
+  }
+  if (revokeText !== undefined) {
+    return fail(`The deploy was not started.${revokeFailure} ${NO_FALLBACK}`)
   }
   const names = Object.keys(resolved.values).toSorted()
   out(`ci exec: ${command}: ${names.length} input(s) from the store, by name: ${names.join(', ')}`)
@@ -343,7 +346,7 @@ export function registerCiExec(cli: ReturnType<typeof goke>): void {
   cli
     .command(
       'ci exec',
-      "Run an app's deploy command inside a GitHub Actions job with the inputs the store holds for it. The job logs in to the store with its own GitHub ID token (role = the app), reads the records the input manifest declares for `deploy:<app>`, revokes its token, masks every line of every value in the run log, and starts the command after `--` with exactly those names, PATH and HOME. Any failure (not in Actions, the store sealed, unreachable or refusing, a missing input) stops before the command starts, names the cause, and never prints a value. There is no fallback to GitHub secrets. CLI-only: not an MCP tool.",
+      "Run an app's deploy command inside a GitHub Actions job with the inputs the store holds for it. The job logs in to the store with its own GitHub ID token (role = the app), reads the records the input manifest declares for `deploy:<app>`, revokes its token, masks every line of every value in the run log, and starts the command after `--` with exactly those names, PATH and HOME. Any failure (not in Actions, the store sealed, unreachable or refusing, a missing input, a revoke the store does not confirm) stops before the command starts, names the cause, and never prints a value. There is no fallback to GitHub secrets. CLI-only: not an MCP tool.",
     )
     .option(
       '--app [app]',

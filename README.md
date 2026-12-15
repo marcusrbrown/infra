@@ -79,14 +79,14 @@ bunx @marcusrbrown/infra mcp             # stdio MCP server for coding agents
 | **Deploy KeeWeb** | Push to `main`, `workflow_dispatch` | Build and deploy KeeWeb (path-filtered) |
 | **Deploy CLIProxy** | Push to `main`, `workflow_dispatch` | Deploy CLIProxyAPI (path-filtered) |
 | **Deploy Gateway** | Push to `main`, `workflow_dispatch` | Deploy gateway stack (path-filtered) |
-| **Deploy Umami** | Push to `main`, `workflow_dispatch` | Deploy Umami analytics stack (path-filtered) |
+| **Deploy Umami** | Called by **Deploy** only | Deploy Umami analytics stack; reads its inputs from the secret store with the job's own GitHub ID token (`infra ci exec`) |
 | **Deploy Dashboard** | Push to `main`, `workflow_dispatch` | Build dashboard image to GHCR and deploy (path-filtered) |
 | **Deploy VPN** | Push to `main`, `workflow_dispatch` | Deploy WireGuard VPN box (path-filtered) |
 | **Deploy Broker** | Push to `main`, `workflow_dispatch` | Deploy the credential broker stack (path-filtered) |
 | **Deploy Traces** | Push to `main`, `workflow_dispatch` | Build the collector image to GHCR and deploy the trace collection stack (path-filtered) |
 | **Traces Monitor** | Nominal 15-minute schedule, `workflow_dispatch` | Probe the trace stack's health path and certificate, and reconcile a GitHub issue/Discord alert |
 | **Traces Backup** | Daily schedule, `workflow_dispatch` | Snapshot the trace stack's data volume, prune snapshots by age, and reconcile an alert |
-| **Deploy** | Push to `main`, `workflow_dispatch` | Router that path-filters changes and dispatches the per-app deploy workflows |
+| **Deploy** | Push to `main`, `workflow_dispatch` (optional `app` input) | Router that path-filters changes and dispatches the per-app deploy workflows; `app` deploys one app |
 | **Release** | Push to `main` | Version and publish `@marcusrbrown/infra` via Changesets |
 | **Release Alert** | `Release` workflow completion, `workflow_dispatch` | Open a GitHub issue when `Release` fails |
 | **Renovate** | Schedule, issue/PR edits, post-deploy | Automated dependency updates |

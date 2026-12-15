@@ -3,7 +3,12 @@ import {resolve} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
 import {RELEASE_INPUT_NAME, runStubDeploy, SENTINEL_NAME} from '../../lib/local-deploy-fixture'
-import {getUmamiDeployEnv, getUmamiLocalDeployCommand, validateUmamiRemotePreconditions} from './deploy'
+import {
+  getUmamiDeployEnv,
+  getUmamiLocalDeployCommand,
+  getUmamiRemoteDispatchCommand,
+  validateUmamiRemotePreconditions,
+} from './deploy'
 
 const repoRoot = resolve(import.meta.dir, '../../../../..')
 
@@ -180,7 +185,9 @@ describe('deploy command', () => {
 
     expect(exitCode).toBe(0)
     expect(stdout).toContain('Dry run')
-    expect(stdout).toContain('Deploy Umami')
+    expect(stdout).toContain('gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=umami')
+    // The callee has no trigger of its own: it is never named as the workflow to run.
+    expect(stdout).not.toContain('deploy-umami.yaml')
   })
 
   it('dry-run local mode prints planned bun command without executing', async () => {
@@ -202,6 +209,21 @@ describe('deploy command', () => {
     expect(stdout).toContain('apps/umami')
     expect(stdout).toContain('--env-file=/dev/null')
     expect(stdout).not.toContain('--no-env-file')
+  })
+})
+
+describe('getUmamiRemoteDispatchCommand', () => {
+  it('dispatches the router with the umami target, never the callee workflow', () => {
+    expect(getUmamiRemoteDispatchCommand()).toEqual([
+      'gh',
+      'workflow',
+      'run',
+      'deploy.yaml',
+      '--repo',
+      'marcusrbrown/infra',
+      '-f',
+      'app=umami',
+    ])
   })
 })
 

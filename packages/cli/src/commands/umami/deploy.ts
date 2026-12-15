@@ -6,8 +6,10 @@ import {getAppLocalDeployCommand, type LocalDeployCommand} from '../../lib/local
 import {runLocalDeploy, type LocalDeployPlan} from '../../lib/local-deploy-run'
 
 const REPO = 'marcusrbrown/infra'
-const WORKFLOW_NAME = 'Deploy Umami'
-const WORKFLOW_URL = 'https://github.com/marcusrbrown/infra/actions/workflows/deploy-umami.yaml'
+// The router is the only way into the umami deploy: the store's role for umami accepts a run of `deploy-umami.yaml`
+// through `deploy.yaml` as its caller, and the callee has no trigger of its own. A dispatch with `app=umami` runs only it.
+const ROUTER_WORKFLOW = 'deploy.yaml'
+const WORKFLOW_URL = 'https://github.com/marcusrbrown/infra/actions/workflows/deploy.yaml'
 
 type CliInstance = ReturnType<typeof goke>
 
@@ -65,6 +67,11 @@ export function getUmamiLocalDeployPlan(appDir = 'apps/umami'): LocalDeployPlan 
   }
 }
 
+/** The remote deploy: dispatch the router with the umami target, so only the umami job runs. */
+export function getUmamiRemoteDispatchCommand(): string[] {
+  return ['gh', 'workflow', 'run', ROUTER_WORKFLOW, '--repo', REPO, '-f', 'app=umami']
+}
+
 export function validateUmamiRemotePreconditions(): void {
   if (!Bun.which('gh')) {
     throw new Error('gh CLI is required for remote deploy. Install gh and run `gh auth login`.')
@@ -77,7 +84,7 @@ export function registerUmamiDeploy(cli: CliInstance): void {
   cli
     .command(
       'umami deploy',
-      'Deploy Umami analytics. Default mode triggers the GitHub Deploy Umami workflow, while --local runs apps/umami deploy directly with Bun.',
+      'Deploy Umami analytics. Default mode dispatches the GitHub Deploy router for umami only (the job reads its inputs from the store), while --local runs apps/umami deploy directly with Bun, its inputs read from the store with your session.',
     )
     .option(
       '--local',
@@ -95,7 +102,7 @@ export function registerUmamiDeploy(cli: CliInstance): void {
           'Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow.',
         ),
     )
-    .example('# Trigger remote GitHub Actions deploy (default mode)')
+    .example('# Dispatch the Deploy router for umami (default mode); the store must be unsealed')
     .example('infra umami deploy')
     .example('# Validate local deploy preconditions and planned command')
     .example('infra umami deploy --local --dry-run')
@@ -122,22 +129,23 @@ export function registerUmamiDeploy(cli: CliInstance): void {
 
       if (options.dryRun) {
         console.log('Dry run: remote umami deploy')
-        console.log(`- command: gh workflow run "${WORKFLOW_NAME}" --repo ${REPO}`)
+        console.log(`- command: ${getUmamiRemoteDispatchCommand().join(' ')}`)
         console.log(`- workflow URL: ${WORKFLOW_URL}`)
         return
       }
 
-      const child = Bun.spawn(['gh', 'workflow', 'run', WORKFLOW_NAME, '--repo', REPO], {
+      const child = Bun.spawn(getUmamiRemoteDispatchCommand(), {
         stdout: 'inherit',
         stderr: 'inherit',
       })
 
       const exitCode = await child.exited
       if (exitCode !== 0) {
-        throw new Error(`Failed to trigger "${WORKFLOW_NAME}" workflow (exit code ${exitCode})`)
+        throw new Error(`Failed to dispatch the Deploy router for umami (exit code ${exitCode})`)
       }
 
       console.log(`Workflow triggered: ${WORKFLOW_URL}`)
       console.log('Approve the umami environment deployment in GitHub Actions to continue.')
+      console.log('The deploy reads its inputs from the store: it stops before any host change if the store is sealed.')
     })
 }

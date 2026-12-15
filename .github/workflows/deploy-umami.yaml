@@ -3,20 +3,10 @@ name: Deploy Umami
 permissions:
   contents: read
 
+# Called by the router (deploy.yaml) only: the store's role for umami accepts a run of this file through that caller.
 on:
-  workflow_dispatch:
   workflow_call:
     secrets:
-      UMAMI_SSH_KEY:
-        required: true
-      UMAMI_DOMAIN:
-        required: true
-      UMAMI_APP_SECRET:
-        required: true
-      UMAMI_DB_PASSWORD:
-        required: true
-      UMAMI_ADMIN_PASSWORD:
-        required: true
       DEPLOY_GATE_DISCORD_WEBHOOK:
         required: false
 
@@ -65,49 +55,10 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile --ignore-scripts
 
-      - name: Validate required secrets
-        env:
-          UMAMI_SSH_KEY: ${{ secrets.UMAMI_SSH_KEY }}
-          UMAMI_DOMAIN: ${{ secrets.UMAMI_DOMAIN }}
-          UMAMI_APP_SECRET: ${{ secrets.UMAMI_APP_SECRET }}
-          UMAMI_DB_PASSWORD: ${{ secrets.UMAMI_DB_PASSWORD }}
-          UMAMI_ADMIN_PASSWORD: ${{ secrets.UMAMI_ADMIN_PASSWORD }}
-        run: |
-          missing=()
-          [[ -n "${UMAMI_SSH_KEY}" ]] || missing+=("UMAMI_SSH_KEY")
-          [[ -n "${UMAMI_DOMAIN}" ]] || missing+=("UMAMI_DOMAIN")
-          [[ -n "${UMAMI_APP_SECRET}" ]] || missing+=("UMAMI_APP_SECRET")
-          [[ -n "${UMAMI_DB_PASSWORD}" ]] || missing+=("UMAMI_DB_PASSWORD")
-          [[ -n "${UMAMI_ADMIN_PASSWORD}" ]] || missing+=("UMAMI_ADMIN_PASSWORD")
-          if (( ${#missing[@]} > 0 )); then
-            echo "Missing required secret(s): ${missing[*]}"
-            exit 1
-          fi
-
       - name: Configure SSH known_hosts
         run: mkdir -p ~/.ssh && cp .github/known_hosts ~/.ssh/known_hosts
 
-      # Temporary capture (removed in the follow-up PR): prints the OIDC claims GitHub sends for
-      # this job so the store's CI role can be bound to them exactly. Never prints, stores or
-      # exports the token itself, and never blocks the deploy.
-      - name: Print OIDC claims (role binding capture)
-        continue-on-error: true
-        timeout-minutes: 1
-        run: |
-          response="$(curl -sSfG --connect-timeout 5 --max-time 15 --data-urlencode 'audience=https://vault.fro.bot/github-actions' \
-            --header "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}")"
-          oidc_token="$(jq -r '.value' <<<"${response}")"
-          printf '::add-mask::%s\n' "${oidc_token}"
-          payload="$(cut -d. -f2 <<<"${oidc_token}" | tr '_-' '/+')"
-          while (( ${#payload} % 4 )); do payload+='='; done
-          base64 -d <<<"${payload}" | jq -S '{iss, aud, repository, repository_id, repository_owner_id, environment, ref, ref_type, ref_protected, event_name, workflow_ref, job_workflow_ref, sub, runner_environment}'
-
+      # The deploy inputs come from the store: the job logs in with its own GitHub ID token and `ci exec` hands the
+      # deploy exactly the names the manifest declares for it. No UMAMI_* secret is passed.
       - name: Deploy umami
-        run: bun run --cwd apps/umami deploy
-        env:
-          UMAMI_SSH_KEY: ${{ secrets.UMAMI_SSH_KEY }}
-          UMAMI_DOMAIN: ${{ secrets.UMAMI_DOMAIN }}
-          UMAMI_APP_SECRET: ${{ secrets.UMAMI_APP_SECRET }}
-          UMAMI_DB_PASSWORD: ${{ secrets.UMAMI_DB_PASSWORD }}
-          UMAMI_ADMIN_PASSWORD: ${{ secrets.UMAMI_ADMIN_PASSWORD }}
+        run: bun packages/cli/src/cli.ts ci exec --app umami -- bun run --cwd apps/umami deploy

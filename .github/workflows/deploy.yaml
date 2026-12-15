@@ -7,6 +7,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      app:
+        description: Deploy only this app (keeweb, cliproxy, gateway, umami, vpn, dashboard, broker, traces or vault). Empty deploys every app.
+        type: string
+        required: false
+        default: ''
 
 jobs:
   detect-changes:
@@ -27,6 +33,17 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+
+      # A typo would skip every app and still go green: refuse a target no job below is named for.
+      - name: Validate the deploy target
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.app != '' }}
+        env:
+          DEPLOY_APP: ${{ inputs.app }}
+        run: |
+          case "${DEPLOY_APP}" in
+            keeweb|cliproxy|gateway|umami|vpn|dashboard|broker|traces|vault) ;;
+            *) echo "::error::Unknown deploy target; use one of keeweb, cliproxy, gateway, umami, vpn, dashboard, broker, traces, vault, or leave it empty."; exit 1 ;;
+          esac
 
       - name: Detect changed paths
         id: filter
@@ -95,8 +112,8 @@ jobs:
   deploy-keeweb:
     needs: detect-changes
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      needs.detect-changes.outputs.keeweb == 'true'
+      (github.event_name == 'workflow_dispatch' && (inputs.app == '' || inputs.app == 'keeweb')) ||
+      (github.event_name == 'push' && needs.detect-changes.outputs.keeweb == 'true')
     uses: ./.github/workflows/deploy-keeweb.yaml
     with:
       deploy_nginx: ${{ github.event_name == 'workflow_dispatch' || needs.detect-changes.outputs.keeweb_nginx == 'true' }}
@@ -108,8 +125,8 @@ jobs:
   deploy-cliproxy:
     needs: detect-changes
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      needs.detect-changes.outputs.cliproxy == 'true'
+      (github.event_name == 'workflow_dispatch' && (inputs.app == '' || inputs.app == 'cliproxy')) ||
+      (github.event_name == 'push' && needs.detect-changes.outputs.cliproxy == 'true')
     uses: ./.github/workflows/deploy-cliproxy.yaml
     secrets:
       CLIPROXY_SSH_KEY: ${{ secrets.CLIPROXY_SSH_KEY }}
@@ -122,8 +139,8 @@ jobs:
   deploy-gateway:
     needs: detect-changes
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      needs.detect-changes.outputs.gateway == 'true'
+      (github.event_name == 'workflow_dispatch' && (inputs.app == '' || inputs.app == 'gateway')) ||
+      (github.event_name == 'push' && needs.detect-changes.outputs.gateway == 'true')
     permissions:
       contents: read
       packages: write
@@ -170,25 +187,21 @@ jobs:
   deploy-umami:
     needs: detect-changes
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      needs.detect-changes.outputs.umami == 'true'
+      (github.event_name == 'workflow_dispatch' && (inputs.app == '' || inputs.app == 'umami')) ||
+      (github.event_name == 'push' && needs.detect-changes.outputs.umami == 'true')
     permissions:
       contents: read
       id-token: write
     uses: ./.github/workflows/deploy-umami.yaml
+    # The deploy inputs come from the store (`infra ci exec`), not from GitHub secrets.
     secrets:
-      UMAMI_SSH_KEY: ${{ secrets.UMAMI_SSH_KEY }}
-      UMAMI_DOMAIN: ${{ secrets.UMAMI_DOMAIN }}
-      UMAMI_APP_SECRET: ${{ secrets.UMAMI_APP_SECRET }}
-      UMAMI_DB_PASSWORD: ${{ secrets.UMAMI_DB_PASSWORD }}
-      UMAMI_ADMIN_PASSWORD: ${{ secrets.UMAMI_ADMIN_PASSWORD }}
       DEPLOY_GATE_DISCORD_WEBHOOK: ${{ secrets.DEPLOY_GATE_DISCORD_WEBHOOK }}
 
   deploy-vpn:
     needs: detect-changes
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      needs.detect-changes.outputs.vpn == 'true'
+      (github.event_name == 'workflow_dispatch' && (inputs.app == '' || inputs.app == 'vpn')) ||
+      (github.event_name == 'push' && needs.detect-changes.outputs.vpn == 'true')
     uses: ./.github/workflows/deploy-vpn.yaml
     secrets:
       VPN_SSH_KEY: ${{ secrets.VPN_SSH_KEY }}
@@ -199,8 +212,9 @@ jobs:
   deploy-dashboard:
     needs: detect-changes
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (needs.detect-changes.outputs.dashboard == 'true' &&
+      (github.event_name == 'workflow_dispatch' && (inputs.app == '' || inputs.app == 'dashboard')) ||
+      (github.event_name == 'push' &&
+       needs.detect-changes.outputs.dashboard == 'true' &&
        !startsWith(github.event.head_commit.message, 'chore(dashboard): pin image to '))
     permissions:
       contents: read
@@ -225,8 +239,8 @@ jobs:
   deploy-broker:
     needs: detect-changes
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      needs.detect-changes.outputs.broker == 'true'
+      (github.event_name == 'workflow_dispatch' && (inputs.app == '' || inputs.app == 'broker')) ||
+      (github.event_name == 'push' && needs.detect-changes.outputs.broker == 'true')
     uses: ./.github/workflows/deploy-broker.yaml
     with:
       broker_aud: ${{ vars.BROKER_AUD }}
@@ -239,8 +253,8 @@ jobs:
   deploy-traces:
     needs: detect-changes
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      needs.detect-changes.outputs.traces == 'true'
+      (github.event_name == 'workflow_dispatch' && (inputs.app == '' || inputs.app == 'traces')) ||
+      (github.event_name == 'push' && needs.detect-changes.outputs.traces == 'true')
     # The callee's build-collector job pushes the collector image to GHCR.
     permissions:
       contents: read
@@ -274,8 +288,8 @@ jobs:
     needs: detect-changes
     if: >-
       vars.VAULT_DEPLOY_ENABLED == 'true' &&
-      (github.event_name == 'workflow_dispatch' ||
-      needs.detect-changes.outputs.vault == 'true')
+      ((github.event_name == 'workflow_dispatch' && (inputs.app == '' || inputs.app == 'vault')) ||
+      (github.event_name == 'push' && needs.detect-changes.outputs.vault == 'true'))
     uses: ./.github/workflows/deploy-vault.yaml
     secrets:
       VAULT_SSH_KEY: ${{ secrets.VAULT_SSH_KEY }}

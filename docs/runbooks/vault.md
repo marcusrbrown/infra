@@ -1121,22 +1121,38 @@ bun packages/cli/src/cli.ts vault configure     # writes `ci role umami` and `po
 2. No stored value is in the log. After a deploy, download its log to a private temporary file and search it for a fragment of each stored value. No command prints a stored value (`infra vault inputs status` shows only that a field is present), so you type a fragment of each at a hidden prompt, and the check never echoes it. The fragment goes to `grep` through a pattern file that the shell's builtin `printf` feeds (`-f <(printf ...)`), so it is never in the argument list of any process that `ps` can show; `printf` is a builtin in zsh and bash. A fragment is at least 12 characters you know from the value's middle (the app secret and the database password from where you keep them; the admin password likewise):
 
    ```bash
-   RUN=<the deploy's run id>            # the number in the run's URL
-   umask 077; LOG=$(mktemp)
-   gh run view "$RUN" --repo marcusrbrown/infra --log > "$LOG"
-   for NAME in UMAMI_APP_SECRET UMAMI_DB_PASSWORD UMAMI_ADMIN_PASSWORD; do
-     printf "A fragment of $NAME (12 characters or more, hidden): "; read -rs FRAG; echo
-     if [ ${#FRAG} -lt 12 ]; then echo "skipped: $NAME (the fragment was too short to mean anything)"
-     elif grep -qF -f <(printf '%s\n' "$FRAG") -- "$LOG"; then echo "LEAK: $NAME is in the log"
-     else echo "ok: $NAME is not in the log"; fi
-     unset FRAG
-   done
-   printf 'masked lines in the log: '; grep -c '\*\*\*' "$LOG"
-   printf 'private key lines in the log (must be 0): '; grep -c 'BEGIN OPENSSH PRIVATE KEY' "$LOG"
-   rm -f "$LOG"
+   (
+     RUN=<the deploy's run id>          # the number in the run's URL
+     umask 077; LOG=$(mktemp) || { echo "ERROR: no temporary file; the check was not performed"; exit 1; }
+     trap 'rm -f "$LOG"' EXIT
+     gh run view "$RUN" --repo marcusrbrown/infra --log > "$LOG" \
+       || { echo "ERROR: gh run view failed; the check was not performed"; exit 1; }
+     [ -s "$LOG" ] || { echo "ERROR: the log is empty; the check was not performed"; exit 1; }
+     BAD=0
+     for NAME in UMAMI_APP_SECRET UMAMI_DB_PASSWORD UMAMI_ADMIN_PASSWORD; do
+       printf "A fragment of $NAME (12 characters or more, hidden): "; read -rs FRAG; echo
+       if [ ${#FRAG} -lt 12 ]; then
+         echo "ERROR: $NAME (the fragment is too short; the check was not performed)"; BAD=1
+       else
+         grep -qF -f <(printf '%s\n' "$FRAG") -- "$LOG"; RC=$?
+         case $RC in
+           0) echo "LEAK: $NAME is in the log"; BAD=1 ;;
+           1) echo "ok: $NAME is not in the log" ;;
+           *) echo "ERROR: grep failed for $NAME (exit $RC; the check was not performed)"; BAD=1 ;;
+         esac
+       fi
+       unset FRAG
+     done
+     MASKED=$(grep -c '\*\*\*' "$LOG"); KEYS=$(grep -c 'BEGIN OPENSSH PRIVATE KEY' "$LOG")
+     echo "masked lines in the log: $MASKED (must be above 0); private key lines: $KEYS (must be 0)"
+     [ "$MASKED" -gt 0 ] || { echo "ERROR: nothing is masked in the log"; BAD=1; }
+     [ "$KEYS" -eq 0 ] || { echo "LEAK: a private key is in the log"; BAD=1; }
+     if [ "$BAD" -eq 0 ]; then echo "PASS: no stored value is in the log"; else echo "FAIL: at least one LEAK or ERROR above"; exit 1; fi
+   )
    ```
 
-   Every name must print `ok:`, the key count must be 0 and the masked count above 0. A `LEAK:` line means a value was not masked: revoke what leaked (rotate the input, `infra vault inputs set <NAME>`), run the [kill switch](#kill-switch) until the cause is fixed, and treat the log as exposed (delete the run's logs in GitHub). The SSH key has no fragment you can type, since the rotation never printed it, so the zero count stands in for it.
+   The check passes only when every name prints `ok:` and the last line is `PASS`. **It fails on any `ERROR` or any `LEAK`**, and an `ERROR` means the check was not performed (gh failed, the log was empty, a fragment was too short, grep failed), so do not read it as clean: fix the cause and run it again. A `LEAK:` line means a value was not masked: revoke what leaked (rotate the input, `infra vault inputs set <NAME>`), run the [kill switch](#kill-switch) until the cause is fixed, and treat the log as exposed (delete the run's logs in GitHub). The SSH key has no fragment you can type, since the rotation never printed it, so the private-key line count stands in for it. The subshell removes the temporary file on every exit.
+
 3. With the store sealed, the deploy fails at `ci exec` before any SSH, and `vault status` and the status snapshot still report. Restarting OpenBao leaves it sealed ([Unseal](#unseal)): `vault_ssh 'cd /opt/vault && docker compose restart openbao'`, then run the deploy, then `infra vault unseal` at once.
 4. `bunx @marcusrbrown/infra auth reads <accessor from the log> --policy ci-umami` lists `read kv/data/config/hosts`, `read kv/data/umami/deploy` and `update auth/token/revoke-self`. The result is PARTIAL by design (the token has ended, so its creation time is unknown); the accessor line in the run log is how a CI read is traced, and it is gone when GitHub expires the log.
 5. The revert rehearsal: revert the workflow PR (restores the direct trigger and the GitHub secrets), then dispatch the callee directly, `gh workflow run deploy-umami.yaml --repo marcusrbrown/infra` (after a revert it has its `workflow_dispatch` again), and see it deploy from the GitHub copies, then land the PR again.

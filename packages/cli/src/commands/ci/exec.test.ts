@@ -1,13 +1,16 @@
 import type {FetchFn} from '../../lib/vault/client'
 import type {CiExecDeps} from './exec'
 
+import {join} from 'node:path'
+
 import {parseInputManifest} from '@marcusrbrown/infra-shared/vault/input-manifest'
 import {describe, expect, it} from 'bun:test'
+import {goke, GokeProcessExit} from 'goke'
 
 import {createCapturedCtx, MockProcessExit} from '../../lib/mcp-ctx-fixture'
 import {fakeStore, unreachableFetch, type RouteHandler} from '../../lib/vault/__fixtures__/fakes'
 import {loadInputManifest} from '../../lib/vault/input-manifest'
-import {CI_AUDIENCE, CI_RUNTIME_ENV, ciExecAction, escapeData, runCiExec} from './exec'
+import {CI_AUDIENCE, CI_RUNTIME_ENV, ciExecAction, escapeData, registerCiExec, runCiExec} from './exec'
 
 const OIDC_URL = 'https://pipelines.actions.test/oidc/token?api-version=2.0'
 const OIDC_BEARER = 'oidc-request-bearer-for-tests-0001'
@@ -685,5 +688,64 @@ describe('infra ci exec: the checked-in manifest', () => {
       'UMAMI_DOMAIN',
       'UMAMI_SSH_KEY',
     ])
+  })
+})
+
+// The workflow's exact argv, through the registered goke command. The unit tests above call `runCiExec` directly, so
+// a flag the parser swallowed (`--cwd` after `--`, `--app` before it) would pass them and break the deploy.
+const WORKFLOW_ARGV = ['ci', 'exec', '--app', 'umami', '--', 'bun', 'run', '--cwd', 'apps/umami', 'deploy']
+
+async function parsed(argv: string[]) {
+  const seen: {app: string | undefined; argv: readonly string[]}[] = []
+  const cli = goke('infra', {stdout: {write: () => {}}, stderr: {write: () => {}}, exit: () => {}})
+  registerCiExec(cli, async request => {
+    seen.push({app: request.app, argv: [...request.argv]})
+  })
+  cli.parse(['bun', 'infra', ...argv], {run: false})
+  try {
+    await cli.runMatchedCommand()
+  } catch (error) {
+    if (!(error instanceof GokeProcessExit)) throw error
+  }
+  return seen
+}
+
+describe('infra ci exec: the registered command, with the workflow argv', () => {
+  it('hands the app and the child argv to the action intact, flags after -- included', async () => {
+    expect(await parsed(WORKFLOW_ARGV)).toEqual([{app: 'umami', argv: ['bun', 'run', '--cwd', 'apps/umami', 'deploy']}])
+  })
+
+  it('keeps a child flag that looks like ours: --app after -- belongs to the child', async () => {
+    expect(await parsed(['ci', 'exec', '--app', 'umami', '--', 'sh', '-c', 'echo hi', '--app', 'other'])).toEqual([
+      {app: 'umami', argv: ['sh', '-c', 'echo hi', '--app', 'other']},
+    ])
+  })
+
+  it('runs through the real entry point, with no network: a step with no ID token request stops on the id-token message, after the manifest accepted app and argv', async () => {
+    const proc = Bun.spawn(
+      [process.execPath, '--env-file=/dev/null', join(import.meta.dir, '..', '..', 'cli.ts'), ...WORKFLOW_ARGV],
+      {
+        // No ACTIONS_ID_TOKEN_REQUEST_*: the run stops before any request, so nothing here can reach a network.
+        env: {
+          PATH: process.env.PATH ?? '/usr/bin:/bin',
+          HOME: process.env.HOME ?? '/tmp',
+          GITHUB_ACTIONS: 'true',
+          NO_COLOR: '1',
+        },
+        stdout: 'pipe',
+        stderr: 'pipe',
+      },
+    )
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ])
+    expect(exitCode).toBe(1)
+    expect(stderr).toContain('id-token: write')
+    expect(stderr).not.toContain('--app <app> is required')
+    expect(stderr).not.toContain('Give the command to run')
+    expect(stderr).not.toContain('declares no inputs')
+    expect(stdout).toBe('')
   })
 })

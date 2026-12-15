@@ -352,7 +352,10 @@ export async function ciExecAction(
   if (result.exitCode !== 0) ctx.process.exit(result.exitCode)
 }
 
-export function registerCiExec(cli: ReturnType<typeof goke>): void {
+/** What the registered command calls. The test registers a recorder in its place, to see what the parser hands over. */
+type CiExecAction = (request: {app: string | undefined; argv: readonly string[]}, ctx: ActionCtx) => Promise<void>
+
+export function registerCiExec(cli: ReturnType<typeof goke>, action: CiExecAction = ciExecAction): void {
   cli
     .command(
       'ci exec',
@@ -363,5 +366,5 @@ export function registerCiExec(cli: ReturnType<typeof goke>): void {
       z.string().describe('The app whose deploy inputs are read (the role of the same name logs in).'),
     )
     .example('infra ci exec --app umami -- bun run --cwd apps/umami deploy')
-    .action((options, ctx) => ciExecAction({app: options.app, argv: options['--'] ?? []}, ctx))
+    .action((options, ctx) => action({app: options.app, argv: options['--'] ?? []}, ctx))
 }

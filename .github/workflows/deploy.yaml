@@ -34,14 +34,22 @@ jobs:
         with:
           fetch-depth: 0
 
-      # A typo would skip every app and still go green: refuse a target no job below is named for.
+      # A typo would skip every app and still go green: refuse a target no job below is named for. The same goes for
+      # `vault` while the store deploy is switched off (VAULT_DEPLOY_ENABLED), which would also skip it and go green.
       - name: Validate the deploy target
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.app != '' }}
         env:
           DEPLOY_APP: ${{ inputs.app }}
+          VAULT_DEPLOY_ENABLED: ${{ vars.VAULT_DEPLOY_ENABLED }}
         run: |
           case "${DEPLOY_APP}" in
-            keeweb|cliproxy|gateway|umami|vpn|dashboard|broker|traces|vault) ;;
+            keeweb|cliproxy|gateway|umami|vpn|dashboard|broker|traces) ;;
+            vault)
+              if [[ "${VAULT_DEPLOY_ENABLED}" != 'true' ]]; then
+                echo "::error::The store deploy is disabled: the repository variable VAULT_DEPLOY_ENABLED is not 'true', so the router would skip the vault job and go green. Set the variable, or run the vault deploy with 'infra vault deploy'."
+                exit 1
+              fi
+              ;;
             *) echo "::error::Unknown deploy target; use one of keeweb, cliproxy, gateway, umami, vpn, dashboard, broker, traces, vault, or leave it empty."; exit 1 ;;
           esac
 

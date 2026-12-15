@@ -3672,13 +3672,59 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
     ).toEqual([...APPS].toSorted())
     const check = jobs['detect-changes']?.steps?.find(step => step.name === 'Validate the deploy target')
     expect(check?.if).toContain("github.event_name == 'workflow_dispatch'")
-    expect(check?.env).toEqual({DEPLOY_APP: ghaExpression('inputs.app')})
-    expect(
-      /^\s*([\w|]+)\) ;;/m
-        .exec(check?.run ?? '')?.[1]
-        ?.split('|')
-        .toSorted(),
-    ).toEqual([...APPS].toSorted())
+    expect(check?.env).toEqual({
+      DEPLOY_APP: ghaExpression('inputs.app'),
+      VAULT_DEPLOY_ENABLED: ghaExpression('vars.VAULT_DEPLOY_ENABLED'),
+    })
+    // Eight apps in one pattern, and `vault` apart: it is let through only while VAULT_DEPLOY_ENABLED is true.
+    const plain = /^\s*([\w|]+)\) ;;/m.exec(check?.run ?? '')?.[1]?.split('|') ?? []
+    const vault = /^\s*vault\)$/m.test(check?.run ?? '') ? ['vault'] : []
+    expect([...plain, ...vault].toSorted()).toEqual([...APPS].toSorted())
+  })
+
+  /** Runs the validate step's script under bash, as the runner does, with the step's env. */
+  async function validate(app: string, vaultEnabled: string): Promise<{exitCode: number; output: string}> {
+    const {jobs} = await loadRouter()
+    const step = jobs['detect-changes']?.steps?.find(entry => entry.name === 'Validate the deploy target')
+    const proc = Bun.spawn(['bash', '-e', '-c', step?.run ?? 'exit 99'], {
+      env: {PATH: process.env.PATH ?? '/usr/bin:/bin', DEPLOY_APP: app, VAULT_DEPLOY_ENABLED: vaultEnabled},
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    const [out, err, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ])
+    return {exitCode, output: `${out}${err}`}
+  }
+
+  it('hands the validate step the VAULT_DEPLOY_ENABLED variable, so an explicit vault target can be refused', async () => {
+    const {jobs} = await loadRouter()
+    const step = jobs['detect-changes']?.steps?.find(entry => entry.name === 'Validate the deploy target')
+    expect(step?.env).toEqual({
+      DEPLOY_APP: ghaExpression('inputs.app'),
+      VAULT_DEPLOY_ENABLED: ghaExpression('vars.VAULT_DEPLOY_ENABLED'),
+    })
+  })
+
+  it('refuses app=vault while VAULT_DEPLOY_ENABLED is not exactly true, naming the variable, and lets it through when it is', async () => {
+    for (const disabled of ['', 'false', 'TRUE', 'yes', '1']) {
+      const result = await validate('vault', disabled)
+      expect(result.exitCode, `[${disabled}]`).toBe(1)
+      expect(result.output).toContain('VAULT_DEPLOY_ENABLED')
+      expect(result.output).toContain('disabled')
+    }
+    expect((await validate('vault', 'true')).exitCode).toBe(0)
+  })
+
+  it('does not tie any other target, or an empty one, to VAULT_DEPLOY_ENABLED, and still refuses an unknown one', async () => {
+    for (const app of APPS.filter(name => name !== 'vault')) {
+      expect((await validate(app, '')).exitCode, app).toBe(0)
+    }
+    const unknown = await validate('umamii', 'true')
+    expect(unknown.exitCode).toBe(1)
+    expect(unknown.output).toContain('Unknown deploy target')
   })
 
   for (const app of APPS) {

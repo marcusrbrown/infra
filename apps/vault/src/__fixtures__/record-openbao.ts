@@ -33,12 +33,18 @@ export interface Exchange {
   body: unknown
 }
 
-/** Which CI roles a run's configuration carries: none (what the repository ships), or the made-up `umami` sample. */
+/**
+ * Which CI roles a run's configuration carries: none, or the made-up `umami` sample. The recordings were made against these
+ * two sets, never against the real role files the repository ships (`config/roles/ci-*.json`).
+ */
 export type CiSet = 'none' | 'sample'
 
-/** `config` with the sample CI role added (its policy is generated), or as it is. The sample's claim values are invented. */
+/**
+ * `config` with exactly the CI roles of `ci`: none, or the sample (its policy is generated). The sample's claim values are
+ * invented, and any role file the repository ships is dropped, so a recording does not change when a real role is added.
+ */
 export function withCiSet(config: Configuration, ci: CiSet): Configuration {
-  if (ci === 'none') return config
+  if (ci === 'none') return {...config, ci: {...config.ci, roles: {}}}
   return {
     ...config,
     ci: {

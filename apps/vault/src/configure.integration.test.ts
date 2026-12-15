@@ -6,6 +6,7 @@ import {join} from 'node:path'
 
 import {describe, expect, it} from 'bun:test'
 
+import {withCiSet} from './__fixtures__/record-openbao'
 import {applyConfiguration, createBaoApi, loadConfiguration, revokeRootToken} from './configure'
 
 // Integration tests against a REAL, local OpenBao 2.7.3. They check what the replay test only reads from a recording: that
@@ -104,7 +105,9 @@ if (reason === undefined) {
   }
 
   describe('against a local store', () => {
-    const config = loadConfiguration()
+    // No CI role here: the shipped role files are applied and tried in github-actions.integration.test.ts, and a role
+    // left on this store would change what that file sees first.
+    const config = withCiSet(loadConfiguration(), 'none')
     const shown: string[] = []
 
     it('applies from a fresh store and enrols once, and leaves the root token it was given valid', async () => {

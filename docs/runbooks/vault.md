@@ -1118,7 +1118,7 @@ bun packages/cli/src/cli.ts vault configure     # writes `ci role umami` and `po
 **Live checks (the pilot).** Each deploy needs the `umami` Environment approved.
 
 1. A push run and a manual dispatch (`gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=umami`; not `umami deploy`, see above) both deploy. Each log shows the `ci exec:` lines, the accessor and `5 input(s) from the store`, and no value.
-2. No stored value is in the log. After a deploy, download its log to a private temporary file and search it for a fragment of each stored value. No command prints a stored value (`infra vault inputs status` shows only that a field is present), so you type a fragment of each at a hidden prompt, and the check never echoes it. A fragment is at least 12 characters you know from the value's middle (the app secret and the database password from where you keep them; the admin password likewise):
+2. No stored value is in the log. After a deploy, download its log to a private temporary file and search it for a fragment of each stored value. No command prints a stored value (`infra vault inputs status` shows only that a field is present), so you type a fragment of each at a hidden prompt, and the check never echoes it. The fragment goes to `grep` through a pattern file that the shell's builtin `printf` feeds (`-f <(printf ...)`), so it is never in the argument list of any process that `ps` can show; `printf` is a builtin in zsh and bash. A fragment is at least 12 characters you know from the value's middle (the app secret and the database password from where you keep them; the admin password likewise):
 
    ```bash
    RUN=<the deploy's run id>            # the number in the run's URL
@@ -1127,7 +1127,7 @@ bun packages/cli/src/cli.ts vault configure     # writes `ci role umami` and `po
    for NAME in UMAMI_APP_SECRET UMAMI_DB_PASSWORD UMAMI_ADMIN_PASSWORD; do
      printf "A fragment of $NAME (12 characters or more, hidden): "; read -rs FRAG; echo
      if [ ${#FRAG} -lt 12 ]; then echo "skipped: $NAME (the fragment was too short to mean anything)"
-     elif grep -qF -- "$FRAG" "$LOG"; then echo "LEAK: $NAME is in the log"
+     elif grep -qF -f <(printf '%s\n' "$FRAG") -- "$LOG"; then echo "LEAK: $NAME is in the log"
      else echo "ok: $NAME is not in the log"; fi
      unset FRAG
    done

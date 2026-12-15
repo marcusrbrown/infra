@@ -185,7 +185,9 @@ describe('infra ci exec: a missing declared name stops the command before the ch
     expect(message).toContain('UMAMI_SSH_KEY')
     expect(message).toContain('umami/deploy')
     expect(message).toContain('rotate-deploy-key')
-    expect(message).toContain('--to-store')
+    expect(message).toContain('rotate-deploy-key --app umami')
+    expect(message).toContain('--github-copy')
+    expect(message).not.toContain('--to-store')
     expectNoSecret(message)
     expect(h.spawned).toEqual([])
     // The values that were read are still masked, and the token is still ended.

@@ -306,7 +306,7 @@ export async function runCiExec(request: CiExecRequest, deps: CiExecDeps = {}): 
   const keyRecord = declared.find(input => input.name === sshKey)?.record
   if (keyRecord !== undefined && keyRecord !== null && resolved.values[sshKey] === undefined) {
     return fail(
-      `${command} needs ${sshKey} in ${keyRecord} on the CI path (the job has no ssh-agent and no certificate), and the store holds none. Put it there with \`C rotate-deploy-key --app ${app} --to-store\` (docs/runbooks/vault.md), then run the deploy again. ${NO_FALLBACK}${revokeFailure}`,
+      `${command} needs ${sshKey} in ${keyRecord} on the CI path (the job has no ssh-agent and no certificate), and the store holds none. Put it there with \`C rotate-deploy-key --app ${app}\` (add \`--github-copy\` while the GitHub copy still exists; docs/runbooks/vault.md), then run the deploy again. ${NO_FALLBACK}${revokeFailure}`,
     )
   }
   if (revokeText !== undefined) {

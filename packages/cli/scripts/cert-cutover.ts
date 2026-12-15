@@ -34,14 +34,15 @@
  *                      refuses. A rotation that dies leaves it; `--supersede-pending` starts a fresh rotation over it, but only
  *                      once it is more than 15 minutes old, when its rotation can no longer publish. The private key is in no
  *                      argv and is never printed; the directory is removed on exit.
- *                      `--to-store` also writes the new private key to the store, field <APP>_SSH_KEY of the app's deploy record
- *                      (the one `apps/vault/config/inputs.json` names), byte for byte and check-and-set on the version read before
- *                      any host change (a record another rotation wrote since is a conflict, never overwritten), under the operator
- *                      session the cutover already opens (one Touch ID). It is accepted only for an app whose deploy declares that
- *                      field. The session and the record are checked before the host is touched; the write comes after the host's
- *                      ownership check and before `gh secret set`, inside the same deadline. A write the store refuses, or whose
- *                      outcome is not known, stops before `gh`, with the marker left. The CI deploy (`infra ci exec`) reads this key
- *                      from the store: it has no ssh-agent and no certificate.
+ *                      For a store-fed app (`STORE_FED_APPS`: its CI deploy reads the key from the store, `infra ci exec`) the new
+ *                      private key is written to the store, field <APP>_SSH_KEY of the app's deploy record (the one
+ *                      `apps/vault/config/inputs.json` names), byte for byte and check-and-set on the version read before any host
+ *                      change (a record another rotation wrote since is a conflict, never overwritten), under the operator
+ *                      session the cutover already opens (one Touch ID). The session and the record are checked before the host is
+ *                      touched; the write comes after the host's ownership check, inside the same deadline. A write the store
+ *                      refuses, or whose outcome is not known, stops with the marker left. `gh secret set` runs for such an app only
+ *                      with `--github-copy` (the rollback window, while the GitHub copy exists), after the store write; without it
+ *                      GitHub is not touched. `--github-copy` is refused for any other app, which sets the GitHub secret as always.
  *   keys list          Step 5, before. Lists the login user's authorized_keys fingerprints.
  *   keys retire        Step 5. Keeps exactly the fingerprints named by --keep (repeat the option or comma-separate) and
  *                      removes every other key. It refuses unless the connection is a certificate, every kept fingerprint
@@ -76,6 +77,7 @@ import {
   CERT_APPS,
   CERT_HOSTS,
   HOST_ENV_VAR,
+  isStoreFedApp,
   loginUserFor,
   VAULT_DEFAULT_HOST,
   type CertApp,
@@ -146,7 +148,7 @@ export function secretNameFor(app: CertApp): string {
 }
 
 /**
- * Where `--to-store` puts the key: the app's deploy record (`<app>/deploy`), for an app whose manifest declares `<APP>_SSH_KEY` in it. The vault
+ * Where a store-fed rotation puts the key: the app's deploy record (`<app>/deploy`), for an app whose manifest declares `<APP>_SSH_KEY` in it. The vault
  * has none (its key comes from the offline kit, and its inputs never come from the store), so it is refused here.
  */
 export function storeKeyTarget(app: CertApp): {name: string; record: string} | undefined {
@@ -493,7 +495,7 @@ export interface CutoverDeps {
   fingerprint?: (publicKeyFile: string) => Promise<string>
   print?: (line: string) => void
   /**
-   * Opens the operator session the store write of `rotate-deploy-key --to-store` uses. Default: `openSession` with the
+   * Opens the operator session the store write of a store-fed `rotate-deploy-key` uses. Default: `openSession` with the
    * access client's environment and session store, so the Touch ID the certificate sessions use is the same one.
    */
   openStore?: (request: {command: string; target: string}) => Promise<StoreOpened>
@@ -944,8 +946,11 @@ export interface RotateOptions {
   repo: string
   /** Replace a pending marker that is old enough that its rotation can no longer publish, and run a normal rotation. */
   supersede?: boolean
-  /** Also write the new private key to the store (`<APP>_SSH_KEY` in the app's deploy record), before `gh secret set`. */
-  toStore?: boolean
+  /**
+   * Store-fed apps only (`STORE_FED_APPS`): also set the GitHub Environment secret, after the store write. The rollback
+   * window, while the GitHub copy exists. Refused for any other app.
+   */
+  githubCopy?: boolean
 }
 
 export async function rotateDeployKey(
@@ -957,15 +962,25 @@ export async function rotateDeployKey(
 ): Promise<boolean> {
   const exec = deps.exec ?? defaultExec
 
-  // `--to-store`, before the key is made or the host touched: the app must declare the field, the operator session must
+  // A store-fed app (`STORE_FED_APPS`) always writes the store, and sets the GitHub secret only with `--github-copy`; any
+  // other app sets the GitHub secret as always and refuses the flag. Both are settled before the key is made or the host
+  // touched: the app must declare the field, the operator session must
   // open (the one Touch ID the cutover's certificate sessions share), and the record must be readable. A rotation that
   // could not finish its store write is not started.
   let store: {api: VaultApi; name: string; record: string; version: number} | undefined
-  if (options.toStore === true) {
+  const storeFed = isStoreFedApp(app)
+  if (!storeFed && options.githubCopy === true) {
+    print(
+      `FAIL --github-copy is refused for ${app}: its deploy does not read ${secretNameFor(app)} from the store, so its rotation already sets the GitHub secret. Nothing was changed.`,
+    )
+    return false
+  }
+  const runGh = !storeFed || options.githubCopy === true
+  if (storeFed) {
     const target = storeKeyTarget(app)
     if (target === undefined) {
       print(
-        `FAIL --to-store needs a deploy record that declares ${secretNameFor(app)} in apps/vault/config/inputs.json, and ${app} has none. Nothing was changed.`,
+        `FAIL ${app} is store-fed but no deploy record declares ${secretNameFor(app)} in apps/vault/config/inputs.json. Nothing was changed.`,
       )
       return false
     }
@@ -974,13 +989,13 @@ export async function rotateDeployKey(
       target: app,
     })
     if (!opened.ok) {
-      print(`FAIL the store could not be opened for --to-store: ${opened.message} Nothing was changed.`)
+      print(`FAIL the store could not be opened for the ${app} rotation: ${opened.message} Nothing was changed.`)
       return false
     }
     const readable = await readSecretRecord(opened.api, target.record)
     if (!readable.ok && readable.reason !== 'not-found') {
       print(
-        `FAIL ${target.record} could not be read for --to-store (${readable.reason}): run \`infra login\`, check \`infra vault status\`, and apply the policies with \`vault configure\` if the operator policy does not cover it. Nothing was changed.`,
+        `FAIL ${target.record} could not be read for the ${app} rotation (${readable.reason}): run \`infra login\`, check \`infra vault status\`, and apply the policies with \`vault configure\` if the operator policy does not cover it. Nothing was changed.`,
       )
       return false
     }
@@ -1171,28 +1186,30 @@ export async function rotateDeployKey(
       storeNote = `${written.created ? `Created ${store.record} with` : 'Set'} ${store.name}${written.created ? '' : ` in ${store.record}`}${written.confirmedByReadBack ? ' (the answer was lost; a read back confirmed it)' : ''}. The value was not shown.`
       print(storeNote)
     }
-    const remaining = deadline - now()
-    if (remaining <= GH_MIN_WINDOW_MS) {
-      if (store === undefined) return abortPastDeadline()
-      print(
-        `FAIL this rotation ran past its ${budgetMinutes} minutes after the store was written, so the store holds the new key (${fingerprint}). The GitHub secret was not changed; the marker for ${fingerprint} stays. ${supersedeHint}`,
-      )
-      return false
-    }
-    const set = await exec(['gh', 'secret', 'set', secret, '--env', app, '--repo', options.repo], {
-      stdin: privateKey,
-      timeoutMs: Math.min(GH_TIMEOUT_MS, remaining),
-      env: {
-        PATH: process.env.PATH ?? '/usr/bin:/bin',
-        HOME: process.env.HOME ?? '/tmp',
-        ...(process.env.GH_TOKEN === undefined ? {} : {GH_TOKEN: process.env.GH_TOKEN}),
-      },
-    })
-    if (set.exitCode !== 0) {
-      print(
-        `FAIL gh could not set ${secret} (${set.exitCode === 124 ? 'it timed out' : `exit ${set.exitCode}`}), so GitHub may hold the new key (${fingerprint}) or the old one.${store === undefined ? '' : ` --to-store ran first, so the store holds the new key.`} Both are authorized on the host and the rotation marker stays so \`keys retire\` refuses. ${supersedeHint}`,
-      )
-      return false
+    if (runGh) {
+      const remaining = deadline - now()
+      if (remaining <= GH_MIN_WINDOW_MS) {
+        if (store === undefined) return abortPastDeadline()
+        print(
+          `FAIL this rotation ran past its ${budgetMinutes} minutes after the store was written, so the store holds the new key (${fingerprint}). The GitHub secret was not changed; the marker for ${fingerprint} stays. ${supersedeHint}`,
+        )
+        return false
+      }
+      const set = await exec(['gh', 'secret', 'set', secret, '--env', app, '--repo', options.repo], {
+        stdin: privateKey,
+        timeoutMs: Math.min(GH_TIMEOUT_MS, remaining),
+        env: {
+          PATH: process.env.PATH ?? '/usr/bin:/bin',
+          HOME: process.env.HOME ?? '/tmp',
+          ...(process.env.GH_TOKEN === undefined ? {} : {GH_TOKEN: process.env.GH_TOKEN}),
+        },
+      })
+      if (set.exitCode !== 0) {
+        print(
+          `FAIL gh could not set ${secret} (${set.exitCode === 124 ? 'it timed out' : `exit ${set.exitCode}`}), so GitHub may hold the new key (${fingerprint}) or the old one.${store === undefined ? '' : ' The store was written first, so the store holds the new key.'} Both are authorized on the host and the rotation marker stays so \`keys retire\` refuses. ${supersedeHint}`,
+        )
+        return false
+      }
     }
 
     // Step 5: the secret is set, so the marker goes, under the lock again, only if it is still this rotation's.
@@ -1208,13 +1225,24 @@ export async function rotateDeployKey(
     )
     if (!cleared) {
       print(
-        `FAIL the ${app} secret was set, but the rotation marker for ${fingerprint} is gone, belongs to another rotation, or could not be confirmed (superseded or cleared), so GitHub may hold this key or another. \`keys retire\` is not safe until a rotation settles it. ${supersedeHint}`,
+        store === undefined
+          ? `FAIL the ${app} secret was set, but the rotation marker for ${fingerprint} is gone, belongs to another rotation, or could not be confirmed (superseded or cleared), so GitHub may hold this key or another. \`keys retire\` is not safe until a rotation settles it. ${supersedeHint}`
+          : `FAIL the ${app} key was written (${runGh ? 'the store and the GitHub secret' : 'the store'}), but the rotation marker for ${fingerprint} is gone, belongs to another rotation, or could not be confirmed (superseded or cleared), so the key that is live may be this one or another. \`keys retire\` is not safe until a rotation settles it. ${supersedeHint}`,
       )
       return false
     }
-    print(
-      `Set the ${app} Environment secret ${secret} on ${options.repo}: GitHub holds ${fingerprint}. Keep ${fingerprint} in the keep set for \`keys retire\` (on the vault host, with the kit key); that removes every other key, including any unproven one a failed rotation left.`,
-    )
+    const keep = `Keep ${fingerprint} in the keep set for \`keys retire\` (on the vault host, with the kit key); that removes every other key, including any unproven one a failed rotation left.`
+    if (store === undefined) {
+      print(`Set the ${app} Environment secret ${secret} on ${options.repo}: GitHub holds ${fingerprint}. ${keep}`)
+    } else if (runGh) {
+      print(
+        `Set the ${app} Environment secret ${secret} on ${options.repo} after the store write: the store holds ${fingerprint}, and GitHub holds ${fingerprint} (the rollback copy). ${keep}`,
+      )
+    } else {
+      print(
+        `Done: the store holds ${fingerprint} (${store.name} in ${store.record}). GitHub was not touched: pass --github-copy to set its rollback copy too, while that copy exists. ${keep}`,
+      )
+    }
     print('PASS')
     return true
   } finally {
@@ -1903,8 +1931,8 @@ export async function main(
   if (!(COMMANDS as readonly string[]).includes(first))
     throw new Error(`Commands: ${COMMANDS.join(', ')}. See the header of this file.`)
 
-  if (flags.includes('to-store') && first !== 'rotate-deploy-key') {
-    throw new Error('--to-store applies to rotate-deploy-key only.')
+  if (flags.includes('github-copy') && first !== 'rotate-deploy-key') {
+    throw new Error('--github-copy applies to rotate-deploy-key only.')
   }
 
   if (flags.includes('static') && first !== 'install-trust') {
@@ -1951,17 +1979,28 @@ export async function main(
         `  remote: sh -c '<fixed script>'  (stdin: fingerprint and start; the marker is still ours and under ${ROTATION_BUDGET_SECONDS / 60} minutes old)`,
       )
       print('  remote: echo INFRA_DEPLOYKEY_LOGIN_OK  (logging in with the new key alone)')
-      if (flags.includes('to-store')) {
+      const githubCopy = flags.includes('github-copy')
+      const ghLine = `  local:  gh secret set ${secretNameFor(app)} --env ${app} --repo ${options.repo ?? 'marcusrbrown/infra'}  (stdin: the private key)`
+      if (isStoreFedApp(app)) {
         const target = storeKeyTarget(app)
         print(
           target === undefined
-            ? `  note:   --to-store is refused for ${app}: no deploy record declares ${secretNameFor(app)}`
-            : `  store:  set ${target.name} in ${target.record}  (version-checked, the private key as written, never printed), after the host's ownership check and before gh secret set; the operator session is opened first, before the host is touched`,
+            ? `  note:   ${app} is store-fed but no deploy record declares ${secretNameFor(app)}`
+            : `  store:  set ${target.name} in ${target.record}  (check-and-set on the version read first, the private key as written, never printed), after the host's ownership check; the operator session is opened first, before the host is touched`,
         )
+        print(
+          githubCopy
+            ? ghLine
+            : '  note:   GitHub is not touched; --github-copy would set its rollback copy after the store write',
+        )
+      } else if (githubCopy) {
+        print(
+          `  note:   --github-copy is refused for ${app}: its deploy does not read ${secretNameFor(app)} from the store`,
+        )
+        print(ghLine)
+      } else {
+        print(ghLine)
       }
-      print(
-        `  local:  gh secret set ${secretNameFor(app)} --env ${app} --repo ${options.repo ?? 'marcusrbrown/infra'}  (stdin: the private key)`,
-      )
       print(
         "  remote: sh -c '<fixed script>'  (stdin: fingerprint and start; clears the marker only if it is still ours)",
       )
@@ -1989,7 +2028,7 @@ export async function main(
         {
           repo: options.repo ?? 'marcusrbrown/infra',
           supersede: flags.includes('supersede-pending'),
-          toStore: flags.includes('to-store'),
+          githubCopy: flags.includes('github-copy'),
         },
         deps,
         print,

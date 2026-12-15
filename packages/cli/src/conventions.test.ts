@@ -5,6 +5,7 @@ import {describe, expect, it} from 'bun:test'
 import {goke} from 'goke'
 import {parse as parseYaml} from 'yaml'
 import {changesetFileName, runIdentityFromEnv} from '../../../apps/cliproxy/scripts/refresh-go-privacy'
+import {storeKeyTarget} from '../scripts/cert-cutover'
 import {ALERT_LABEL} from '../scripts/go-privacy-alert'
 import {MANAGED_MARKER, REQUIRED_HEADINGS, runMarker} from '../scripts/reconcile-autoheal-reports'
 import {ALERT_LABEL as TRACES_BACKUP_LABEL} from '../scripts/traces-backup'
@@ -12,6 +13,7 @@ import {PROBE_JOB_NAME, ALERT_LABEL as TRACES_MONITOR_LABEL, WORKFLOW_FILE} from
 import {ALERT_LABEL as VAULT_BACKUP_LABEL} from '../scripts/vault-backup'
 import {registerAgentCommands} from './commands/agent'
 import {MCP_ALLOWLIST} from './commands/mcp'
+import {isStoreFedApp, STORE_FED_APPS} from './lib/cert-hosts'
 
 const REPO_ROOT = resolve(import.meta.dir, '../../..')
 const INTERNAL_ORGS = new Set(['marcusrbrown'])
@@ -3526,6 +3528,34 @@ describe('deploy-umami.yaml: the deploy reads its inputs from the store', () => 
     expect([...Object.keys(router.on ?? {})].toSorted()).toEqual(
       [...(role.bound_claims.event_name as string[])].toSorted(),
     )
+  })
+})
+
+describe('STORE_FED_APPS: the apps whose deploy runs `ci exec`', () => {
+  it('is exactly the set of deploy-<app>.yaml workflows whose deploy step runs `infra ci exec --app <app>`', async () => {
+    const dir = resolve(REPO_ROOT, '.github/workflows')
+    const found: string[] = []
+    for (const file of readdirSync(dir).filter(name => /^deploy-[a-z]+\.yaml$/.test(name))) {
+      const app = /^deploy-([a-z]+)\.yaml$/.exec(file)?.[1] ?? ''
+      const workflow = parseYaml(await Bun.file(resolve(dir, file)).text()) as {
+        jobs?: Record<string, {steps?: {run?: string}[]}>
+      }
+      const runs = Object.values(workflow.jobs ?? {}).flatMap(job => (job.steps ?? []).map(step => step.run ?? ''))
+      const execs = runs.filter(run => /\bci exec\b/.test(run))
+      if (execs.length === 0) continue
+      // A workflow that runs `ci exec` runs it for its own app, and nothing else.
+      for (const run of execs) expect(run, file).toMatch(new RegExp(String.raw`ci exec --app ${app}(\s|$)`))
+      found.push(app)
+    }
+    expect(found.toSorted()).toEqual([...STORE_FED_APPS].toSorted())
+  })
+
+  it('names, for every app on it, a deploy record that declares the key: rotate-deploy-key writes there', () => {
+    for (const app of STORE_FED_APPS) {
+      expect(isStoreFedApp(app)).toBe(true)
+      expect(storeKeyTarget(app)).toEqual({name: `${app.toUpperCase()}_SSH_KEY`, record: `${app}/deploy`})
+    }
+    expect(isStoreFedApp('gateway')).toBe(false)
   })
 })
 

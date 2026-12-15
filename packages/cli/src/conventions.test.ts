@@ -3514,7 +3514,7 @@ describe('deploy-umami.yaml: the deploy reads its inputs from the store', () => 
   it('matches the role the store holds for it: the Environment, the called file, the router file, the app name', async () => {
     const role = JSON.parse(await Bun.file(ROLE_FILE).text()) as {bound_claims: Record<string, unknown>}
     const {parsed} = await loadUmami()
-    expect(parsed.jobs?.['deploy-umami']?.environment).toBe(role.bound_claims.environment)
+    expect(parsed.jobs?.['deploy-umami']?.environment).toEqual(role.bound_claims.environment as string)
     expect(role.bound_claims.job_workflow_ref).toBe(
       `marcusrbrown/infra/.github/workflows/deploy-umami.yaml@${role.bound_claims.ref}`,
     )

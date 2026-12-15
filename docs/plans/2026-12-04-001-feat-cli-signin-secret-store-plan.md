@@ -758,7 +758,9 @@ All eight hosts were cut over by 2026-12-11. The per-host evidence is in the rec
 - Every operator command and wrapper in the manifest runs from a clean checkout with a decoy `.env`, and none reads it.
 - The store holds every manifest input, or the coverage report names it with its recovery source.
 
-- [ ] **Unit 10b: Local MCP servers and `.env` retirement**
+- [x] **Unit 10b: Local MCP servers and `.env` retirement**
+
+Done live on 2026-12-15. An operator `vault configure` applied the `operator` and `mcp-discord` policies and the `mcp-discord` token role; the GitHub Actions mount waits for a root run. `mcp/discord` was set with `vault inputs set`, and a launcher token was issued with `auth status-token issue --role mcp-discord`. The real Discord image answered `initialize` and `tools/list`, and read-only `get_server_info` and `list_channels` worked through OpenCode. `.env` and `.env.bak` were deleted, and `infra status` passed on all apps with no `.env`.
 
 **Goal:** Both MCP servers start with no `.env` and no operator session, and the repo `.env` is deleted.
 

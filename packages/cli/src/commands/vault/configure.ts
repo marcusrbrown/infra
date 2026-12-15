@@ -89,6 +89,9 @@ const EXIT_REVOKE_UNKNOWN = 3
 /** The child exits with this when the store answered 403 to the supplied token: it was rejected, nothing was sent. */
 const EXIT_TOKEN_REJECTED = 4
 
+/** The child exits with this when an operator run applied everything and only the root-only GitHub Actions mount is left. */
+const EXIT_CI_MOUNT_PENDING = 5
+
 /**
  * A failure that carries the process exit code to return. Every failure is exit 1 except the two outcomes of
  * `--revoke-root` that an operator's shell has to tell apart: 3 (the root token's state is unknown) and 4 (the supplied
@@ -307,6 +310,12 @@ export async function vaultConfigureAction(options: ConfigureOptions, deps: Conf
       )
     }
   }
+  if (!options.revokeRoot && exitCode === EXIT_CI_MOUNT_PENDING) {
+    // Still a failing run (exit 1), but the configuration was applied: say so, and what is left.
+    throw new ConfigureExitError(
+      `vault configure: the configuration was applied. The GitHub Actions mount still needs a root run: \`${CONFIGURE_COMMAND} --root\`.`,
+    )
+  }
   throw new Error(
     `vault configure${options.revokeRoot ? ' --revoke-root' : ''} failed (exit code ${exitCode}): see the message above, fix the cause and run it again.`,
   )
@@ -320,7 +329,7 @@ export function registerVaultConfigure(
   cli
     .command(
       'vault configure',
-      "Apply the secret store's configuration from apps/vault/config: auth, policies, SSH roles, host names and login MFA. Runs from a marcusrbrown/infra checkout only (`bun packages/cli/src/cli.ts vault configure ...`): the published package does not ship apps/vault. The first run (--root) also enrols the operator's TOTP and leaves the root token valid; revoking it is a separate step (--revoke-root). Exit codes: 0 success; 1 failure (any other, including a token that is valid but not root); 3 --revoke-root: the root token's state is unknown (also a signal or an unexpected exit of the script); 4 --revoke-root: the supplied token was rejected (HTTP 403), which proves nothing about the real root token.",
+      "Apply the secret store's configuration from apps/vault/config: auth, policies, SSH roles, host names and login MFA. Runs from a marcusrbrown/infra checkout only (`bun packages/cli/src/cli.ts vault configure ...`): the published package does not ship apps/vault. The first run (--root) also enrols the operator's TOTP and leaves the root token valid; revoking it is a separate step (--revoke-root). Exit codes: 0 success; 1 failure (any other, including a token that is valid but not root); 3 --revoke-root: the root token's state is unknown (also a signal or an unexpected exit of the script); 4 --revoke-root: the supplied token was rejected (HTTP 403), which proves nothing about the real root token. An operator run that applied everything and left only the root-only GitHub Actions mount also exits 1, with its own message.",
     )
     .option(
       '--root',

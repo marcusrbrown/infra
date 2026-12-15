@@ -470,6 +470,36 @@ describe('vaultConfigureAction --revoke-root', () => {
     expect(message).not.toMatch(/already revoked|still valid|unknown|curl|X-Vault-Token/i)
   })
 
+  it('on exit 5 (applied, only the root-only GitHub Actions mount is left) says so, names --root, and stays nonzero', async () => {
+    const {deps} = makeDeps(
+      {tokenSources: {operator: async () => ({ok: true, token: 'operator-token-placeholder-0000'})}},
+      5,
+    )
+    const error = await vaultConfigureAction(options(), deps).catch((error_: unknown) => error_)
+    const message = (error as Error).message
+    expect(message).toContain('was applied')
+    expect(message).toContain('GitHub Actions mount')
+    expect(message).toContain('`bun packages/cli/src/cli.ts vault configure --root`')
+    expect(message).not.toContain('failed')
+    expect(message).not.toContain('fix the cause')
+    expect((error as {exitCode?: number}).exitCode).toBe(1)
+  })
+
+  it('exit 5 is not special for --revoke-root, and every other code keeps the generic message', async () => {
+    const revoking = await vaultConfigureAction(options({revokeRoot: true}), makeDeps({}, 5).deps).catch(
+      (error_: unknown) => error_,
+    )
+    expect((revoking as Error).message).toContain('ended unexpectedly')
+    for (const code of [1, 2, 6, 137]) {
+      const error = await vaultConfigureAction(options({root: true}), makeDeps({}, code).deps).catch(
+        (error_: unknown) => error_,
+      )
+      expect((error as Error).message).toBe(
+        `vault configure failed (exit code ${code}): see the message above, fix the cause and run it again.`,
+      )
+    }
+  })
+
   it('every hint in a CLI message names the checkout command, never `infra vault configure`', async () => {
     const messages: string[] = []
     for (const code of [1, 3, 4, 137]) {

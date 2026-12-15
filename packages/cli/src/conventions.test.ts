@@ -3529,6 +3529,19 @@ describe('deploy-umami.yaml: the deploy reads its inputs from the store', () => 
   })
 })
 
+describe('fro-bot.yaml: the daily report checks that the last umami deploy ran from the store', () => {
+  it('names the two log lines `ci exec` prints, and no longer asks for UMAMI_* environment secrets', async () => {
+    const text = await Bun.file(resolve(REPO_ROOT, '.github/workflows/fro-bot.yaml')).text()
+    const section = text.slice(text.indexOf('       Umami:\n'), text.indexOf('       Dashboard:\n'))
+    expect(section).toContain('ran from the store')
+    expect(section).toContain('ci exec: logged in to the store as role umami')
+    expect(section).toContain('ci exec: deploy:umami:')
+    expect(section).not.toMatch(/environment exists with UMAMI_/)
+    expect(text).toContain('| umami | Last deploy ran from the store |')
+    expect(text).not.toContain('| umami | Env secrets |')
+  })
+})
+
 // ─── deploy.yaml: the router's `app` target ───────────────────────────────────
 //
 // A dispatch with no `app` deploys every app, as before. With an app it deploys that one (`infra <app> deploy` dispatches

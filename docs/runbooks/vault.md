@@ -1077,7 +1077,7 @@ What the mount is:
 
 ### Mounting it: a root apply
 
-The operator policy cannot mount an auth method, so the first apply of this mount is a root apply, explicit and separate from every later change. An operator apply that finds the mount missing stops with "Mounting the GitHub Actions auth method needs the root token" before it writes anything.
+The operator policy cannot mount an auth method, so the first apply of this mount is a root apply, explicit and separate from every later change. An operator apply that finds the mount missing does not stop there: it applies everything else (the policies, login MFA, OIDC, SSH, the token roles and the host names), skips the GitHub Actions sign-in step (the CI roles and `ci-*` policies need the mount), and then exits nonzero with "Mounting the GitHub Actions auth method needs the root token. Everything else was applied". A change to a policy or a token role therefore never waits for a root token; only the mount does.
 
 1. Recover a root token from the unseal share: [Root recovery from the unseal share](#root-recovery-from-the-unseal-share).
 2. In a terminal, from the checkout, with `VAULT_OIDC_CLIENT_SECRET` set from the offline kit (the apply writes it only when the OIDC config differs):

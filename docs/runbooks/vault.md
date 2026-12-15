@@ -1095,7 +1095,7 @@ A role is created only from claims a protected run printed (decoded names and va
 
 ### The umami deploy from the store
 
-`.github/workflows/deploy-umami.yaml` is called by the router (`deploy.yaml`) only, and runs `bun packages/cli/src/cli.ts ci exec --app umami -- bun run --cwd apps/umami deploy` from the checked-out source. No `UMAMI_*` secret reaches the workflow. `infra ci exec`:
+`.github/workflows/deploy-umami.yaml` is called by the router (`deploy.yaml`) only, and runs `bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app umami -- bun --no-env-file src/deploy.ts` from `apps/umami` of the checked-out source. No `UMAMI_*` secret reaches the workflow, and no `.env` is read anywhere in the chain: both Bun processes get `--no-env-file` (Bun before 1.3.3 ignores it silently; the job's `setup-bun` installs the latest, and `exec.test.ts` runs a real child beside a sentinel `.env` to see it hold). The checkout does not keep the job token (`persist-credentials: false`). `infra ci exec`:
 
 1. refuses outside GitHub Actions, then asks GitHub (in-process, a bounded 15 seconds) for an ID token for the audience above, and logs in to `auth/github-actions/login` as role `umami`;
 2. reads the records the manifest declares for `deploy:umami` (`config/hosts` and `umami/deploy`, one read each), then ends its token with `revoke-self` before the deploy starts (the token lives about a minute, so it cannot be left to the end of a deploy). A revoke the store refuses or cannot answer stops the run before the command: the masks are printed first, and the message names the token's accessor so you can revoke it by hand (`infra auth revoke-all` ends every CI token);

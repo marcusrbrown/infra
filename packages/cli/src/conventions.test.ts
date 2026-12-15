@@ -3449,6 +3449,8 @@ describe('deploy-umami.yaml: the deploy reads its inputs from the store', () => 
     run?: string
     env?: Record<string, string>
     uses?: string
+    with?: Record<string, unknown>
+    'working-directory'?: string
   }
   interface Workflow {
     on?: Record<string, {secrets?: Record<string, unknown>} | null>
@@ -3493,11 +3495,24 @@ describe('deploy-umami.yaml: the deploy reads its inputs from the store', () => 
     const deploy = steps.findIndex(step => step.name === 'Deploy umami')
     expect(steps[install]?.run).toBe('bun install --frozen-lockfile --ignore-scripts')
     expect(deploy).toBeGreaterThan(install)
+    // No `.env` anywhere in the chain: `ci exec` runs from the app's directory with `--no-env-file`, and so does the child
+    // (`bun --no-env-file`, a real flag on the pinned Bun, 1.4.5; Bun before 1.3.3 ignored it silently).
     expect(steps[deploy]?.run).toBe(
-      'bun packages/cli/src/cli.ts ci exec --app umami -- bun run --cwd apps/umami deploy',
+      'bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app umami -- bun --no-env-file src/deploy.ts',
     )
+    expect(steps[deploy]?.['working-directory']).toBe('apps/umami')
     // The step holds no value: no env block, so no secret and no input rides in on it.
     expect(steps[deploy]?.env).toBeUndefined()
+  })
+
+  it('never pins a Bun that ignores --no-env-file (before 1.3.3); with no pin, setup-bun installs the latest', async () => {
+    const {parsed} = await loadUmami()
+    const steps = parsed.jobs?.['deploy-umami']?.steps ?? []
+    const setup = steps.find(step => step.uses?.startsWith('oven-sh/setup-bun@'))
+    const pinned = setup?.with?.['bun-version']
+    if (pinned === undefined) return
+    const [major = 0, minor = 0, patch = 0] = String(pinned).split('.').map(Number)
+    expect(major > 1 || (major === 1 && (minor > 3 || (minor === 3 && patch >= 3)))).toBe(true)
   })
 
   it('has no preflight on secrets and no capture step left: the deploy validates its own inputs', async () => {

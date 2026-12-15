@@ -60,5 +60,8 @@ jobs:
 
       # The deploy inputs come from the store: the job logs in with its own GitHub ID token and `ci exec` hands the
       # deploy exactly the names the manifest declares for it. No UMAMI_* secret is passed.
+      # No `.env` anywhere in the chain: it runs from the app's directory, and both the CLI and the deploy it starts are told
+      # not to read one (`--no-env-file`; Bun before 1.3.3 ignores it silently, and setup-bun installs the latest).
       - name: Deploy umami
-        run: bun packages/cli/src/cli.ts ci exec --app umami -- bun run --cwd apps/umami deploy
+        working-directory: apps/umami
+        run: bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app umami -- bun --no-env-file src/deploy.ts

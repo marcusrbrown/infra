@@ -365,6 +365,6 @@ export function registerCiExec(cli: ReturnType<typeof goke>, action: CiExecActio
       '--app [app]',
       z.string().describe('The app whose deploy inputs are read (the role of the same name logs in).'),
     )
-    .example('infra ci exec --app umami -- bun run --cwd apps/umami deploy')
+    .example('infra ci exec --app umami -- bun --no-env-file src/deploy.ts')
     .action((options, ctx) => action({app: options.app, argv: options['--'] ?? []}, ctx))
 }

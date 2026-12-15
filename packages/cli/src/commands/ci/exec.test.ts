@@ -1,6 +1,8 @@
 import type {FetchFn} from '../../lib/vault/client'
 import type {CiExecDeps} from './exec'
 
+import {mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
 import {parseInputManifest} from '@marcusrbrown/infra-shared/vault/input-manifest'
@@ -749,5 +751,66 @@ describe('infra ci exec: the registered command, with the workflow argv', () => 
     expect(stderr).not.toContain('Give the command to run')
     expect(stderr).not.toContain('declares no inputs')
     expect(stdout).toBe('')
+  })
+})
+
+// The deploy chain reads no `.env`. `ci exec` hands the child an explicit environment, but Bun still loads a `.env` from the
+// child's working directory into it unless the child command says not to, and a file there would add names the store
+// never declared. The workflow's command carries `--no-env-file`; this runs the real spawn path to see that it holds.
+const REPORT = 'report.json'
+
+/** A temp working directory with a sentinel `.env` and a child script that writes what it can see into REPORT. */
+function sandbox() {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'ci-exec-env-')))
+  mkdirSync(dir, {recursive: true})
+  writeFileSync(join(dir, '.env'), 'ENV_SENTINEL=leaked\nUMAMI_DB_PASSWORD=from-the-dotenv\n')
+  writeFileSync(
+    join(dir, 'child.ts'),
+    [
+      "import {writeFileSync} from 'node:fs'",
+      'writeFileSync(process.argv[2] ?? "", JSON.stringify({',
+      '  sentinel: process.env.ENV_SENTINEL ?? null,',
+      '  dbPassword: process.env.UMAMI_DB_PASSWORD ?? null,',
+      '  appSecret: process.env.UMAMI_APP_SECRET ?? null,',
+      '}))',
+      '',
+    ].join('\n'),
+  )
+  return dir
+}
+
+async function runChild(bunArgs: string[]) {
+  const dir = sandbox()
+  const before = process.cwd()
+  try {
+    process.chdir(dir)
+    const h = harness()
+    // The real spawn: no injected `spawn`, so `Bun.spawn` runs the child in this directory.
+    delete h.deps.spawn
+    const result = await runCiExec(
+      {app: 'umami', argv: [process.execPath, ...bunArgs, join(dir, 'child.ts'), join(dir, REPORT)]},
+      h.deps,
+    )
+    const report = JSON.parse(readFileSync(join(dir, REPORT), 'utf8')) as Record<string, string | null>
+    return {result, report}
+  } finally {
+    process.chdir(before)
+    rmSync(dir, {recursive: true, force: true})
+  }
+}
+
+describe('infra ci exec: a .env beside the child never reaches it', () => {
+  it('is absent from a child run with --no-env-file: only the declared names are there', async () => {
+    const {result, report} = await runChild(['--no-env-file'])
+    expect(result).toEqual({ok: true, exitCode: 0})
+    expect(report.sentinel).toBeNull()
+    // The declared value, not the one the .env would have overwritten it with.
+    expect(report.dbPassword).toBe(DEPLOY_RECORD.UMAMI_DB_PASSWORD)
+    expect(report.appSecret).toBe(DEPLOY_RECORD.UMAMI_APP_SECRET)
+  })
+
+  it('is present without it, so the check above can fail: Bun loads a .env beside the child', async () => {
+    const {report} = await runChild([])
+    expect(report.sentinel).toBe('leaked')
   })
 })

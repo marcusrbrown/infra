@@ -92,15 +92,16 @@ jobs:
       # exports the token itself, and never blocks the deploy.
       - name: Print OIDC claims (role binding capture)
         continue-on-error: true
+        timeout-minutes: 1
         run: |
-          response="$(curl -sSfG --data-urlencode 'audience=https://vault.fro.bot/github-actions' \
+          response="$(curl -sSfG --connect-timeout 5 --max-time 15 --data-urlencode 'audience=https://vault.fro.bot/github-actions' \
             --header "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
             "${ACTIONS_ID_TOKEN_REQUEST_URL}")"
           oidc_token="$(jq -r '.value' <<<"${response}")"
           printf '::add-mask::%s\n' "${oidc_token}"
           payload="$(cut -d. -f2 <<<"${oidc_token}" | tr '_-' '/+')"
           while (( ${#payload} % 4 )); do payload+='='; done
-          base64 -d <<<"${payload}" | jq -S '{iss, aud, repository, repository_id, repository_owner_id, environment, ref, ref_type, event_name, workflow_ref, job_workflow_ref, sub, runner_environment}'
+          base64 -d <<<"${payload}" | jq -S '{iss, aud, repository, repository_id, repository_owner_id, environment, ref, ref_type, ref_protected, event_name, workflow_ref, job_workflow_ref, sub, runner_environment}'
 
       - name: Deploy umami
         run: bun run --cwd apps/umami deploy

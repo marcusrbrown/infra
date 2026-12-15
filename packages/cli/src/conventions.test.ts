@@ -3447,6 +3447,7 @@ describe('deploy-umami.yaml: OIDC claim capture step', () => {
     'environment',
     'ref',
     'ref_type',
+    'ref_protected',
     'event_name',
     'workflow_ref',
     'job_workflow_ref',
@@ -3458,6 +3459,7 @@ describe('deploy-umami.yaml: OIDC claim capture step', () => {
     name?: string
     run?: string
     'continue-on-error'?: boolean
+    'timeout-minutes'?: number
   }
 
   async function loadDeployJob(): Promise<{
@@ -3484,13 +3486,15 @@ describe('deploy-umami.yaml: OIDC claim capture step', () => {
     expect(parsed.jobs?.['deploy-umami']?.permissions).toEqual({contents: 'read', 'id-token': 'write'})
   })
 
-  it('is non-fatal and runs before the deploy step', async () => {
+  it('is non-fatal, bounded and runs before the deploy step', async () => {
     const {steps} = await loadDeployJob()
     const captureIndex = steps.findIndex(step => step.name === STEP_NAME)
     const deployIndex = steps.findIndex(step => step.name === 'Deploy umami')
     expect(captureIndex).toBeGreaterThanOrEqual(0)
     expect(captureIndex).toBeLessThan(deployIndex)
     expect(steps[captureIndex]?.['continue-on-error']).toBe(true)
+    expect(steps[captureIndex]?.['timeout-minutes']).toBe(1)
+    expect(steps[captureIndex]?.run).toContain('--max-time 15')
   })
 
   it('requests the vault audience and prints exactly the listed claims', async () => {

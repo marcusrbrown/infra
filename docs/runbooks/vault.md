@@ -1113,6 +1113,8 @@ Two ways in, both through the router: a push to `main` that changes `apps/umami/
 bun packages/cli/src/cli.ts vault configure     # writes `ci role umami` and `policy ci-umami`; the second run must write nothing
 ```
 
+**Before the first CI deploy: put the SSH key in the store.** The CI child has no ssh-agent and no certificate, so `ci exec` requires `UMAMI_SSH_KEY` in `umami/deploy`, and the live store very likely has none (the static key left `.env` before the import, and the current CI key exists only as the GitHub Environment secret). Rotate with the store write: `C rotate-deploy-key --app umami --to-store` (`C` is the function in [cert-ssh-cutover.md](cert-ssh-cutover.md#the-tool); run it with `--plan` first). It opens the operator session first (one Touch ID for the whole run), makes a new key, proves it on the host, writes it to `umami/deploy` and then sets the GitHub secret, so both hold the same key. Then confirm with `bunx @marcusrbrown/infra vault inputs status`: `UMAMI_SSH_KEY` must be present. A store write that is refused or whose outcome is not known stops before `gh` with the marker left (both keys authorized); follow the supersede procedure in [cert-ssh-cutover.md](cert-ssh-cutover.md). After the deploy, `keys retire` with the new fingerprint in the keep set, as for any rotation.
+
 **Live checks (the pilot).** Each deploy needs the `umami` Environment approved.
 
 1. A push run and a manual dispatch (`gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=umami`; not `umami deploy`, see above) both deploy. Each log shows the `ci exec:` lines, the accessor and `5 input(s) from the store`, and no value.

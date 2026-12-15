@@ -9,6 +9,8 @@ import {createSessionStore} from '../src/lib/auth/session-store'
 import {certHostsOn, NO_CERT_HOSTS} from '../src/lib/cert-hosts-fixture'
 import {renderCursorScript} from '../src/lib/host-journal-cursor'
 import {fakeStore, fakeTouchIdHelper} from '../src/lib/vault/__fixtures__/fakes'
+import {fakeKv} from '../src/lib/vault/__fixtures__/kv'
+import {createTransport} from '../src/lib/vault/client'
 import {
   checkExpired,
   checkLogins,
@@ -1662,6 +1664,279 @@ describe('rotate-deploy-key', () => {
     const h = harness({mode: 'static', answers: answers()})
     await rotate(h)
     expect(h.calls.find(call => call.argv[0] === 'gh')?.timeoutMs).toBe(GH_TIMEOUT_MS)
+  })
+
+  describe('--to-store: the new private key also goes to the store', () => {
+    const RECORD = 'umami/deploy'
+    const OLD_KEY = 'old-key-from-a-previous-rotation-0001\n'
+    const seedRecord = {UMAMI_APP_SECRET: 'app-secret-for-tests-0001', UMAMI_SSH_KEY: OLD_KEY}
+
+    /** A store that records its requests in the run's own event list, so the order against host and gh steps is visible. */
+    function withStore(h: ReturnType<typeof harness>, kv = fakeKv({records: {[RECORD]: seedRecord}})) {
+      const transport = createTransport({
+        origin: 'https://vault.example.test',
+        fetch: async (url, init) => {
+          const path = new URL(String(url)).pathname.replace(/^\/v1\//, '')
+          h.events.push(`store:${init?.method ?? 'GET'} ${path}`)
+          return kv.fetch(url, init)
+        },
+      })
+      const opened: {command: string; target: string}[] = []
+      h.deps.openStore = async request => {
+        opened.push(request)
+        h.events.push('store:open')
+        return {
+          ok: true,
+          api: (method, path, body) => transport(method, path, {token: 'operator-token-for-tests', body}),
+        }
+      }
+      return {kv, opened}
+    }
+    const rotateToStore = (h: ReturnType<typeof harness>, options: {supersede?: boolean} = {}) =>
+      rotateDeployKey('umami', 'h.example.test', {repo: REPO, toStore: true, ...options}, h.deps, h.print)
+    const order = (h: ReturnType<typeof harness>): string[] =>
+      h.events.filter(event => event.startsWith('store:') || (event.startsWith('exec:') && event !== 'exec:ssh-keygen'))
+    const noKeyMaterial = (text: string): void => {
+      expect(text).not.toContain('PRIVATE KEY')
+      expect(text).not.toContain(OLD_KEY.trim())
+    }
+
+    it("opens the store session first, writes after the host check and before gh, and keeps the record's other fields", async () => {
+      const h = harness({mode: 'static', answers: answers()})
+      const {kv, opened} = withStore(h)
+      expect(await rotateToStore(h)).toBe(true)
+      expect(opened).toEqual([{command: 'cert-cutover rotate-deploy-key', target: 'umami'}])
+      expect(order(h)).toEqual([
+        'store:open',
+        'store:GET kv/data/umami/deploy', // the preflight: the record is readable before the host changes
+        'exec:ssh', // begin
+        'exec:ssh', // the new key's login
+        'exec:ssh', // the check
+        'store:GET kv/data/umami/deploy',
+        'store:PUT kv/data/umami/deploy',
+        'exec:gh',
+        'exec:ssh', // complete
+      ])
+      const gh = h.calls.find(call => call.argv[0] === 'gh')
+      const held = kv.get(RECORD)
+      // Byte for byte what gh got: the PEM with its trailing newline.
+      expect(held?.data.UMAMI_SSH_KEY).toBe(gh?.stdin)
+      expect(String(held?.data.UMAMI_SSH_KEY).endsWith('-----END OPENSSH PRIVATE KEY-----\n')).toBe(true)
+      expect(held?.data.UMAMI_APP_SECRET).toBe(seedRecord.UMAMI_APP_SECRET)
+      expect(held?.version).toBe(2)
+      expect(kv.writes).toHaveLength(1)
+      expect(kv.writes[0]?.fields.toSorted()).toEqual(['UMAMI_APP_SECRET', 'UMAMI_SSH_KEY'])
+      const text = h.printed.join('\n')
+      expect(text).toContain('PASS')
+      expect(text).toContain(`${RECORD}`)
+      expect(text).not.toContain('PRIVATE KEY')
+    })
+
+    it('without the flag, the store is never opened', async () => {
+      const h = harness({mode: 'static', answers: answers()})
+      const {opened, kv} = withStore(h)
+      expect(await rotate(h)).toBe(true)
+      expect(opened).toEqual([])
+      expect(kv.writes).toEqual([])
+    })
+
+    it('creates the field in a record that is not there yet, version-checked from zero', async () => {
+      const h = harness({mode: 'static', answers: answers()})
+      const kv = fakeKv()
+      withStore(h, kv)
+      expect(await rotateToStore(h)).toBe(true)
+      expect(Object.keys(kv.get(RECORD)?.data ?? {})).toEqual(['UMAMI_SSH_KEY'])
+    })
+
+    it('refuses before anything changes when the store cannot be opened: no key, no host step, no marker', async () => {
+      const h = harness({mode: 'static', answers: answers()})
+      h.deps.openStore = async () => ({ok: false, message: 'Run `infra login`.'})
+      expect(await rotateToStore(h)).toBe(false)
+      expect(steps(h.calls)).toEqual([])
+      const text = h.printed.join('\n')
+      expect(text).toContain('FAIL')
+      expect(text).toContain('infra login')
+      expect(text).toContain('Nothing was changed')
+    })
+
+    it('refuses before anything changes when the record cannot be read, naming it and no value', async () => {
+      const h = harness({mode: 'static', answers: answers()})
+      withStore(h, fakeKv({records: {[RECORD]: seedRecord}, denied: [RECORD]}))
+      expect(await rotateToStore(h)).toBe(false)
+      expect(steps(h.calls)).toEqual([])
+      expect(h.printed.join('\n')).toContain(RECORD)
+      noKeyMaterial(h.printed.join('\n'))
+    })
+
+    it('a write the store refuses (the record moved) stops before gh, the marker stays, and no value is printed', async () => {
+      const h = harness({mode: 'static', answers: answers()})
+      const kv = fakeKv({records: {[RECORD]: seedRecord}})
+      kv.state.beforeWrite = path => kv.put(path, {UMAMI_DB_PASSWORD: 'moved-by-another-writer'})
+      withStore(h, kv)
+      expect(await rotateToStore(h)).toBe(false)
+      expect(steps(h.calls)).toEqual(['begin', 'login', 'check'])
+      const text = h.printed.join('\n')
+      expect(text).toContain('FAIL')
+      expect(text).toContain(RECORD)
+      expect(text).toContain('UMAMI_SSH_KEY')
+      expect(text).toContain('changed')
+      expect(text).toContain('GitHub secret was not changed')
+      expect(text).toContain('--supersede-pending')
+      noKeyMaterial(text)
+      expect(kv.get(RECORD)?.data.UMAMI_SSH_KEY).toBe(OLD_KEY)
+    })
+
+    it('a write whose outcome is not known stops before gh and says unknown, naming neither value', async () => {
+      const h = harness({mode: 'static', answers: answers()})
+      const kv = fakeKv({records: {[RECORD]: seedRecord}})
+      withStore(h, kv)
+      // The two sends of the write never arrive, and the store can still be read: the write is not known to have landed.
+      kv.state.loseRequests = 2
+      expect(await rotateToStore(h)).toBe(false)
+      expect(steps(h.calls)).toEqual(['begin', 'login', 'check'])
+      const text = h.printed.join('\n')
+      expect(text).toContain('not known')
+      expect(text).toContain('may or may not hold')
+      expect(text).toContain('GitHub secret was not changed')
+      expect(text).toContain('--supersede-pending')
+      noKeyMaterial(text)
+    })
+
+    it('a lost answer that a read back confirms goes on to gh, and says so', async () => {
+      const h = harness({mode: 'static', answers: answers()})
+      const kv = fakeKv({records: {[RECORD]: seedRecord}})
+      withStore(h, kv)
+      kv.state.loseResponses = 1
+      expect(await rotateToStore(h)).toBe(true)
+      expect(steps(h.calls)).toEqual(['begin', 'login', 'check', 'gh', 'complete'])
+      expect(h.printed.join('\n')).toContain('a read back confirmed it')
+      expect(kv.get(RECORD)?.data.UMAMI_SSH_KEY).toBe(h.calls.find(call => call.argv[0] === 'gh')?.stdin)
+    })
+
+    it('a gh failure after the store write says the store holds the new key and GitHub may not, with the marker kept', async () => {
+      const h = harness({mode: 'static', answers: answers(argv => (argv[0] === 'gh' ? {exitCode: 1} : undefined))})
+      const {kv} = withStore(h)
+      expect(await rotateToStore(h)).toBe(false)
+      expect(steps(h.calls)).toEqual(['begin', 'login', 'check', 'gh'])
+      const text = h.printed.join('\n')
+      expect(text).toContain('the store holds the new key')
+      expect(text).toContain('--supersede-pending')
+      noKeyMaterial(text)
+      expect(String(kv.get(RECORD)?.data.UMAMI_SSH_KEY)).toContain('BEGIN OPENSSH PRIVATE KEY')
+    })
+
+    it('a window that closes during the store write starts no gh, and says the store was written', async () => {
+      const h = harness({mode: 'static', answers: answers()})
+      const {kv} = withStore(h)
+      // Readings: the deadline, the two checks before the host answers and after, then the one gh waits on.
+      let index = 0
+      const readings = [0, 0, 0, (ROTATION_BUDGET_SECONDS + 1) * 1000]
+      h.deps.now = () => readings[Math.min(index++, readings.length - 1)] ?? 0
+      expect(await rotateToStore(h)).toBe(false)
+      expect(steps(h.calls)).toEqual(['begin', 'login', 'check'])
+      const text = h.printed.join('\n')
+      expect(text).toContain('the store was written')
+      expect(text).toContain('GitHub secret was not changed')
+      expect(kv.writes).toHaveLength(1)
+    })
+
+    it('is refused, before anything else, for an app whose deploy record declares no <APP>_SSH_KEY', async () => {
+      const h = harness({mode: 'static', answers: answers()})
+      const {opened} = withStore(h)
+      expect(await rotateDeployKey('vault', 'h.example.test', {repo: REPO, toStore: true}, h.deps, h.print)).toBe(false)
+      expect(h.calls).toEqual([])
+      expect(opened).toEqual([])
+      const text = h.printed.join('\n')
+      expect(text).toContain('VAULT_SSH_KEY')
+      expect(text).toContain('--to-store')
+    })
+
+    it('is accepted for every app whose deploy record declares <APP>_SSH_KEY in the checked-in manifest', async () => {
+      for (const app of ['umami', 'broker', 'cliproxy', 'dashboard', 'gateway', 'traces', 'vpn'] as const) {
+        const h = harness({mode: 'static', answers: answers()})
+        const {opened} = withStore(h)
+        // Stop right after the preflight: the host answers nothing, so the run ends at its first step.
+        h.deps.exec = async argv =>
+          argv[0] === 'ssh-keygen'
+            ? defaultExec(argv, {env: {PATH: process.env.PATH ?? ''}})
+            : {exitCode: 255, stdout: '', stderr: ''}
+        await rotateDeployKey(app, 'h.example.test', {repo: REPO, toStore: true}, h.deps, h.print)
+        expect(opened, app).toEqual([{command: 'cert-cutover rotate-deploy-key', target: app}])
+      }
+    })
+
+    it('asks for Touch ID once for the whole rotation, the store session included', async () => {
+      const h = harness({mode: 'static', realOpen: true, answers: answers()})
+      const kv = fakeKv({records: {[RECORD]: seedRecord}})
+      const store = fakeStore({
+        'POST ssh/sign/operator': {status: 200, body: {data: {signed_key: 'ssh-ed25519-cert-v01@openssh.com AAAA'}}},
+      })
+      const {helper, releases} = fakeTouchIdHelper()
+      const keygen: KeygenFn = async path => {
+        writeFileSync(path, 'fake private key\n', {mode: 0o600})
+        writeFileSync(
+          `${path}.pub`,
+          'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl infra-operator\n',
+        )
+        return {ok: true}
+      }
+      const env = {PATH: '/usr/bin:/bin', HOME: '/tmp', VAULT_HOST: 'vault.example.test'}
+      const deps: CutoverDeps = {
+        ...h.deps,
+        env,
+        flags: certHostsOn('umami'),
+        access: {
+          root: sandbox,
+          keygen,
+          client: {
+            env,
+            fetch: (url, init) =>
+              new URL(String(url)).pathname.includes('/kv/') ? kv.fetch(url, init) : store.fetch(url, init),
+            session: createSessionStore(helper),
+          },
+        },
+      }
+      expect(await rotateDeployKey('umami', 'h.example.test', {repo: REPO, toStore: true}, deps, h.print)).toBe(true)
+      expect(store.calls.filter(call => call.path === 'ssh/sign/operator')).toHaveLength(3)
+      expect(kv.writes).toHaveLength(1)
+      expect(releases).toEqual(['run infra cert-cutover rotate-deploy-key on umami'])
+    })
+
+    it('is a flag of the command: --plan names the store step, and the plan touches nothing', async () => {
+      const h = harness()
+      const {opened} = withStore(h)
+      expect(
+        await main(
+          ['rotate-deploy-key', '--app', 'umami', '--host', 'h.example.test', '--to-store', '--plan'],
+          h.deps,
+          h.print,
+        ),
+      ).toBe(true)
+      const text = h.printed.join('\n')
+      expect(text).toContain('umami/deploy')
+      expect(text).toContain('UMAMI_SSH_KEY')
+      expect(text).toContain('before gh secret set')
+      expect(h.calls).toEqual([])
+      expect(opened).toEqual([])
+    })
+
+    it('main passes --to-store through, and refuses it for the vault', async () => {
+      const h = harness({mode: 'static', answers: answers()})
+      withStore(h)
+      expect(
+        await main(['rotate-deploy-key', '--app', 'umami', '--host', 'h.example.test', '--to-store'], h.deps, h.print),
+      ).toBe(true)
+      expect(steps(h.calls)).toEqual(['begin', 'login', 'check', 'gh', 'complete'])
+      const refused = harness()
+      expect(
+        await main(
+          ['rotate-deploy-key', '--app', 'vault', '--host', 'h.example.test', '--to-store'],
+          refused.deps,
+          refused.print,
+        ),
+      ).toBe(false)
+      expect(refused.calls).toEqual([])
+    })
   })
 
   it('a rotation past its deadline aborts before gh secret set, with the marker left in place', async () => {

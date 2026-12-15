@@ -34,6 +34,13 @@
  *                      refuses. A rotation that dies leaves it; `--supersede-pending` starts a fresh rotation over it, but only
  *                      once it is more than 15 minutes old, when its rotation can no longer publish. The private key is in no
  *                      argv and is never printed; the directory is removed on exit.
+ *                      `--to-store` also writes the new private key to the store, field <APP>_SSH_KEY of the app's deploy record
+ *                      (the one `apps/vault/config/inputs.json` names), version-checked and byte for byte, under the operator
+ *                      session the cutover already opens (one Touch ID). It is accepted only for an app whose deploy declares that
+ *                      field. The session and the record are checked before the host is touched; the write comes after the host's
+ *                      ownership check and before `gh secret set`, inside the same deadline. A write the store refuses, or whose
+ *                      outcome is not known, stops before `gh`, with the marker left. The CI deploy (`infra ci exec`) reads this key
+ *                      from the store: it has no ssh-agent and no certificate.
  *   keys list          Step 5, before. Lists the login user's authorized_keys fingerprints.
  *   keys retire        Step 5. Keeps exactly the fingerprints named by --keep (repeat the option or comma-separate) and
  *                      removes every other key. It refuses unless the connection is a certificate, every kept fingerprint
@@ -83,6 +90,9 @@ import {
   type SshAccessDeps,
   type SshAccessOutcome,
 } from '../src/lib/ssh-identity'
+import {openSession, type VaultApi} from '../src/lib/vault/client'
+import {loadInputManifest} from '../src/lib/vault/input-manifest'
+import {readSecretRecord, setSecretField} from '../src/lib/vault/secrets'
 import {
   certIdentity,
   parseArgs,
@@ -132,6 +142,17 @@ export function resolveHost(
 
 export function secretNameFor(app: CertApp): string {
   return `${app.toUpperCase()}_SSH_KEY`
+}
+
+/**
+ * Where `--to-store` puts the key: the app's deploy record (`<app>/deploy`), for an app whose manifest declares `<APP>_SSH_KEY` in it. The vault
+ * has none (its key comes from the offline kit, and its inputs never come from the store), so it is refused here.
+ */
+export function storeKeyTarget(app: CertApp): {name: string; record: string} | undefined {
+  const name = secretNameFor(app)
+  const input = loadInputManifest().inputs[name]
+  if (input === undefined || input.record !== `${app}/deploy`) return undefined
+  return {name, record: input.record}
 }
 
 // ─── Remote scripts ───────────────────────────────────────────────────────────
@@ -470,6 +491,26 @@ export interface CutoverDeps {
   /** The SHA256 fingerprint of a public key file. Default: `ssh-keygen -lf`. */
   fingerprint?: (publicKeyFile: string) => Promise<string>
   print?: (line: string) => void
+  /**
+   * Opens the operator session the store write of `rotate-deploy-key --to-store` uses. Default: `openSession` with the
+   * access client's environment and session store, so the Touch ID the certificate sessions use is the same one.
+   */
+  openStore?: (request: {command: string; target: string}) => Promise<StoreOpened>
+}
+
+export type StoreOpened = {ok: true; api: VaultApi} | {ok: false; message: string}
+
+async function defaultOpenStore(request: {command: string; target: string}, deps: CutoverDeps): Promise<StoreOpened> {
+  const client = deps.access?.client
+  const opened = await openSession(
+    {tier: 'operator', command: request.command, target: request.target},
+    {...client, env: client?.env ?? deps.env ?? process.env},
+  )
+  if (!opened.ok) return {ok: false, message: opened.message}
+  if (opened.session.kind !== 'store') {
+    return {ok: false, message: 'This is an operator command and does not run in GitHub Actions.'}
+  }
+  return {ok: true, api: opened.session.api}
 }
 
 export const defaultExec: Exec = async (argv, request) => {
@@ -902,6 +943,8 @@ export interface RotateOptions {
   repo: string
   /** Replace a pending marker that is old enough that its rotation can no longer publish, and run a normal rotation. */
   supersede?: boolean
+  /** Also write the new private key to the store (`<APP>_SSH_KEY` in the app's deploy record), before `gh secret set`. */
+  toStore?: boolean
 }
 
 export async function rotateDeployKey(
@@ -912,6 +955,37 @@ export async function rotateDeployKey(
   print: (line: string) => void,
 ): Promise<boolean> {
   const exec = deps.exec ?? defaultExec
+
+  // `--to-store`, before the key is made or the host touched: the app must declare the field, the operator session must
+  // open (the one Touch ID the cutover's certificate sessions share), and the record must be readable. A rotation that
+  // could not finish its store write is not started.
+  let store: {api: VaultApi; name: string; record: string} | undefined
+  if (options.toStore === true) {
+    const target = storeKeyTarget(app)
+    if (target === undefined) {
+      print(
+        `FAIL --to-store needs a deploy record that declares ${secretNameFor(app)} in apps/vault/config/inputs.json, and ${app} has none. Nothing was changed.`,
+      )
+      return false
+    }
+    const opened = await (deps.openStore ?? (request => defaultOpenStore(request, deps)))({
+      command: 'cert-cutover rotate-deploy-key',
+      target: app,
+    })
+    if (!opened.ok) {
+      print(`FAIL the store could not be opened for --to-store: ${opened.message} Nothing was changed.`)
+      return false
+    }
+    const readable = await readSecretRecord(opened.api, target.record)
+    if (!readable.ok && readable.reason !== 'not-found') {
+      print(
+        `FAIL ${target.record} could not be read for --to-store (${readable.reason}): run \`infra login\`, check \`infra vault status\`, and apply the policies with \`vault configure\` if the operator policy does not cover it. Nothing was changed.`,
+      )
+      return false
+    }
+    store = {api: opened.api, ...target}
+  }
+
   const directory = mkdtempSync(join(deps.tempRoot ?? '/tmp', 'infra-ck-'))
   try {
     chmodSync(directory, 0o700)
@@ -1067,8 +1141,39 @@ export async function rotateDeployKey(
     // which a superseding rotation is allowed to start.
     const secret = secretNameFor(app)
     const privateKey = readFileSync(keyPath, 'utf8')
+    let storeNote = ''
+    if (store !== undefined) {
+      // The store first: if it takes the key and `gh` then fails, a deploy from the store works and the marker keeps
+      // `keys retire` out; the other order would leave a GitHub secret the store knows nothing about. The value is the
+      // file's exact text, the PEM's trailing newline included, and goes nowhere but the request body.
+      const written = await setSecretField(store.api, store.record, store.name, privateKey)
+      if (!written.ok) {
+        const where = `${store.name} in ${store.record}`
+        const kept = `The GitHub secret was not changed; the new public key (${fingerprint}) is authorized beside the old one and the rotation marker stays. ${supersedeHint}`
+        if (written.reason === 'conflict') {
+          print(
+            `FAIL ${store.record} changed while ${store.name} was being set (another write moved the record), so the new key was not written over it. The store was not changed. ${kept}`,
+          )
+        } else if (written.reason === 'unknown-outcome' || written.reason === 'unexpected') {
+          print(
+            `FAIL the write of ${where} was sent and its outcome is not known: the store may or may not hold the new key (${fingerprint}), and its answer cannot be read back. Check with \`infra vault inputs status\` (it shows only that the field is present, not which key). The GitHub secret was not changed; both keys stay authorized and the rotation marker stays. ${supersedeHint}`,
+          )
+        } else {
+          print(`FAIL ${where} could not be written (${written.reason}). The store was not changed. ${kept}`)
+        }
+        return false
+      }
+      storeNote = `${written.created ? `Created ${store.record} with` : 'Set'} ${store.name}${written.created ? '' : ` in ${store.record}`}${written.confirmedByReadBack ? ' (the answer was lost; a read back confirmed it)' : ''}. The value was not shown.`
+      print(storeNote)
+    }
     const remaining = deadline - now()
-    if (remaining <= GH_MIN_WINDOW_MS) return abortPastDeadline()
+    if (remaining <= GH_MIN_WINDOW_MS) {
+      if (store === undefined) return abortPastDeadline()
+      print(
+        `FAIL this rotation ran past its ${budgetMinutes} minutes after the store was written, so the store holds the new key (${fingerprint}). The GitHub secret was not changed; the marker for ${fingerprint} stays. ${supersedeHint}`,
+      )
+      return false
+    }
     const set = await exec(['gh', 'secret', 'set', secret, '--env', app, '--repo', options.repo], {
       stdin: privateKey,
       timeoutMs: Math.min(GH_TIMEOUT_MS, remaining),
@@ -1080,7 +1185,7 @@ export async function rotateDeployKey(
     })
     if (set.exitCode !== 0) {
       print(
-        `FAIL gh could not set ${secret} (${set.exitCode === 124 ? 'it timed out' : `exit ${set.exitCode}`}), so GitHub may hold the new key (${fingerprint}) or the old one. Both are authorized on the host and the rotation marker stays so \`keys retire\` refuses. ${supersedeHint}`,
+        `FAIL gh could not set ${secret} (${set.exitCode === 124 ? 'it timed out' : `exit ${set.exitCode}`}), so GitHub may hold the new key (${fingerprint}) or the old one.${store === undefined ? '' : ` --to-store ran first, so the store holds the new key.`} Both are authorized on the host and the rotation marker stays so \`keys retire\` refuses. ${supersedeHint}`,
       )
       return false
     }
@@ -1793,6 +1898,10 @@ export async function main(
   if (!(COMMANDS as readonly string[]).includes(first))
     throw new Error(`Commands: ${COMMANDS.join(', ')}. See the header of this file.`)
 
+  if (flags.includes('to-store') && first !== 'rotate-deploy-key') {
+    throw new Error('--to-store applies to rotate-deploy-key only.')
+  }
+
   if (flags.includes('static') && first !== 'install-trust') {
     throw new Error('--static applies to install-trust only: every other command needs a certificate or the repo flag.')
   }
@@ -1837,6 +1946,14 @@ export async function main(
         `  remote: sh -c '<fixed script>'  (stdin: fingerprint and start; the marker is still ours and under ${ROTATION_BUDGET_SECONDS / 60} minutes old)`,
       )
       print('  remote: echo INFRA_DEPLOYKEY_LOGIN_OK  (logging in with the new key alone)')
+      if (flags.includes('to-store')) {
+        const target = storeKeyTarget(app)
+        print(
+          target === undefined
+            ? `  note:   --to-store is refused for ${app}: no deploy record declares ${secretNameFor(app)}`
+            : `  store:  set ${target.name} in ${target.record}  (version-checked, the private key as written, never printed), after the host's ownership check and before gh secret set; the operator session is opened first, before the host is touched`,
+        )
+      }
       print(
         `  local:  gh secret set ${secretNameFor(app)} --env ${app} --repo ${options.repo ?? 'marcusrbrown/infra'}  (stdin: the private key)`,
       )
@@ -1864,7 +1981,11 @@ export async function main(
       return rotateDeployKey(
         app,
         host,
-        {repo: options.repo ?? 'marcusrbrown/infra', supersede: flags.includes('supersede-pending')},
+        {
+          repo: options.repo ?? 'marcusrbrown/infra',
+          supersede: flags.includes('supersede-pending'),
+          toStore: flags.includes('to-store'),
+        },
         deps,
         print,
       )

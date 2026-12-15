@@ -1118,12 +1118,31 @@ bun packages/cli/src/cli.ts vault configure     # writes `ci role umami` and `po
 **Live checks (the pilot).** Each deploy needs the `umami` Environment approved.
 
 1. A push run and a manual dispatch (`gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=umami`; not `umami deploy`, see above) both deploy. Each log shows the `ci exec:` lines, the accessor and `5 input(s) from the store`, and no value.
-2. A forced echo shows `***`: in a one-commit PR change the command after `--` to `sh -c 'echo "$UMAMI_APP_SECRET"'` (it deploys nothing), merge it, run the router for umami, read the log, then revert the commit. It must be on `main`: the role accepts no other ref.
+2. No stored value is in the log. After a deploy, download its log to a private temporary file and search it for a fragment of each stored value. No command prints a stored value (`infra vault inputs status` shows only that a field is present), so you type a fragment of each at a hidden prompt, and the check never echoes it. A fragment is at least 12 characters you know from the value's middle (the app secret and the database password from where you keep them; the admin password likewise):
+
+   ```bash
+   RUN=<the deploy's run id>            # the number in the run's URL
+   umask 077; LOG=$(mktemp)
+   gh run view "$RUN" --repo marcusrbrown/infra --log > "$LOG"
+   for NAME in UMAMI_APP_SECRET UMAMI_DB_PASSWORD UMAMI_ADMIN_PASSWORD; do
+     printf "A fragment of $NAME (12 characters or more, hidden): "; read -rs FRAG; echo
+     if [ ${#FRAG} -lt 12 ]; then echo "skipped: $NAME (the fragment was too short to mean anything)"
+     elif grep -qF -- "$FRAG" "$LOG"; then echo "LEAK: $NAME is in the log"
+     else echo "ok: $NAME is not in the log"; fi
+     unset FRAG
+   done
+   printf 'masked lines in the log: '; grep -c '\*\*\*' "$LOG"
+   printf 'private key lines in the log (must be 0): '; grep -c 'BEGIN OPENSSH PRIVATE KEY' "$LOG"
+   rm -f "$LOG"
+   ```
+
+   Every name must print `ok:`, the key count must be 0 and the masked count above 0. A `LEAK:` line means a value was not masked: revoke what leaked (rotate the input, `infra vault inputs set <NAME>`), run the [kill switch](#kill-switch) until the cause is fixed, and treat the log as exposed (delete the run's logs in GitHub). The SSH key has no fragment you can type, since the rotation never printed it, so the zero count stands in for it.
 3. With the store sealed, the deploy fails at `ci exec` before any SSH, and `vault status` and the status snapshot still report. Restarting OpenBao leaves it sealed ([Unseal](#unseal)): `vault_ssh 'cd /opt/vault && docker compose restart openbao'`, then run the deploy, then `infra vault unseal` at once.
 4. `bunx @marcusrbrown/infra auth reads <accessor from the log> --policy ci-umami` lists `read kv/data/config/hosts`, `read kv/data/umami/deploy` and `update auth/token/revoke-self`. The result is PARTIAL by design (the token has ended, so its creation time is unknown); the accessor line in the run log is how a CI read is traced, and it is gone when GitHub expires the log.
-5. Three denials live, each a one-commit change on `main` that you revert afterwards: the deploy step asking for another audience (set `ACTIONS_ID_TOKEN_REQUEST_URL`'s `audience` by hand in a throwaway `curl` step), the job in another Environment, and the job called from another workflow file. Each must end at `refused the login`. Every other denial (another repository or owner, a ref that is not `main`, an unprotected ref, an event the router does not have) cannot be produced from this repository: `apps/vault/src/github-actions.integration.test.ts` tries all of them against a local OpenBao 2.7.3 with crafted claims, and `apps/vault/config/configuration.test.ts` pins the shipped role to the captured values.
-6. The revert rehearsal: revert the workflow PR (restores the direct trigger and the GitHub secrets), then dispatch the callee directly, `gh workflow run deploy-umami.yaml --repo marcusrbrown/infra` (after a revert it has its `workflow_dispatch` again), and see it deploy from the GitHub copies, then land the PR again.
-7. After the CLI release that carries this change: `bunx @marcusrbrown/infra umami deploy` dispatches the router with `app=umami` and deploys from the store.
+5. The revert rehearsal: revert the workflow PR (restores the direct trigger and the GitHub secrets), then dispatch the callee directly, `gh workflow run deploy-umami.yaml --repo marcusrbrown/infra` (after a revert it has its `workflow_dispatch` again), and see it deploy from the GitHub copies, then land the PR again.
+6. After the CLI release that carries this change: `bunx @marcusrbrown/infra umami deploy` dispatches the router with `app=umami` and deploys from the store.
+
+The denials (a wrong audience, another Environment, another called workflow, another repository or owner, a ref that is not `main`, an unprotected ref, an event the router does not have) are not tried live: `apps/vault/src/github-actions.integration.test.ts` tries each against a local OpenBao 2.7.3 with crafted claims, and `apps/vault/config/configuration.test.ts` pins the shipped role to the captured values.
 
 **Rollback while the GitHub copies exist** is a revert of the workflow PR, nothing else: the five `UMAMI_*` Environment secrets stay in the `umami` Environment until the checks above have passed. A rotation made before the copies are deleted is written to the store (`infra vault inputs set <NAME>`) **and** to the GitHub secret. After the checks, delete the copies (`gh secret delete <NAME> --env umami` for each of the five), and from then on a deploy depends on the store: its recovery is unsealing it, restoring it from a snapshot ([Restore](#restore)), and last of all re-entering the values from the host or upstream.
 

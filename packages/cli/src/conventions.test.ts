@@ -53,6 +53,7 @@ const AGENT_MUTATING_COMMANDS = [
 //   vault configure      — secret-bearing: takes the init root token and shows the operator's TOTP seed
 //   vault snapshot-token — secret-bearing: issues a snapshot token and installs it on the vault host
 //   run                  — secret-bearing and mutating: starts an app's provision script with the inputs the store holds for it, or for the vault the offline kit's
+//   ci exec              — secret-bearing and mutating: runs an app's deploy command in GitHub Actions with the inputs its CI role reads from the store
 //   vault inputs *       — secret-bearing: import reads the repo .env, set takes a value at a hidden prompt or from stdin, unset removes fields, and all four open the operator session
 //   agent plugin systematic — mutating: writes FRO_BOT_SYSTEMATIC_CONFIG repository variables across repositories
 //
@@ -108,6 +109,8 @@ const SENSITIVE_MCP_COMMANDS: readonly string[] = [
   'vault inputs status',
   // Run: starts a provision script with the store's inputs for it (the vault's from the offline kit) — CLI-only.
   'run',
+  // Ci exec: reads an app's deploy inputs with the job's own GitHub ID token and starts the deploy; Actions-only — CLI-only.
+  'ci exec',
   // Mcp-launch: starts the Discord MCP container with the credential read from the store — CLI-only, run by OpenCode.
   'mcp-launch',
   'cliproxy monitor',

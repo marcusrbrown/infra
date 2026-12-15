@@ -248,7 +248,7 @@ Every operator command that needs an input takes it from the store: one Touch ID
 
 A key held in the store is sent only to `https://cliproxy.fro.bot`. With `--url` or `CLIPROXY_URL` pointing anywhere else, `cliproxy keys|config|reset-quota|models|status` and `agent setup` refuse to read the store, and say to pass `--key` (or `--api-key`). `--gateway-image-digest`, `--workspace-image-digest`, `--collector-image`, `--kit-file` and `--kit-prompt` apply to a local deploy only; without `--local` the command stops naming the flag, before it dispatches anything.
 
-If the store cannot answer, the command stops before any remote action and says what to do: a sealed store says `infra vault unseal`, an unreachable one `infra vault status`, a refused session `infra login`. A missing required input is named with its recovery (`infra vault inputs import`, `infra vault inputs recover` or `infra vault inputs set <NAME>`), never its value. Under GitHub Actions the injected environment is used as before and the store is never contacted. Inside `infra mcp` the tools read the environment OpenCode gives the server, which is no `.env` (`--no-env-file`) and no key: `cliproxy models` and `cliproxy status` report "No API key" there for their key-bearing parts, by design, and the public checks still run. The Discord MCP server has its own launcher and token ([below](#the-discord-mcp-server)).
+If the store cannot answer, the command stops before any remote action and says what to do: a sealed store says `infra vault unseal`, an unreachable one `infra vault status`, a refused session `infra login`. A missing required input is named with its recovery (`infra vault inputs import`, `infra vault inputs recover` or `infra vault inputs set <NAME>`), never its value. Under GitHub Actions the operator commands use the injected environment as before and never contact the store; a deploy job reads the store through `infra ci exec` instead ([below](#the-umami-deploy-from-the-store)). Inside `infra mcp` the tools read the environment OpenCode gives the server, which is no `.env` (`--no-env-file`) and no key: `cliproxy models` and `cliproxy status` report "No API key" there for their key-bearing parts, by design, and the public checks still run. The Discord MCP server has its own launcher and token ([below](#the-discord-mcp-server)).
 
 The vault's own inputs never come from the store. `provision:vault` and the recovery form of the deploy take them from the offline kit: `bun run provision:vault -- --kit-file <path>` or `bun run deploy:vault -- --kit-file <path>` (a regular file you own, mode 0600, one `NAME=value` per line), or `--kit-prompt` to type each value at a hidden prompt. With neither the command refuses and nothing runs; it does not fall back to the store, `.env` or the shell.
 
@@ -481,7 +481,7 @@ Setup: write the kit's inputs to one file only you can read (`( umask 077; cat >
    Unseal with the kit share. The TOTP seed travels in Raft, so the existing authenticator entry works. `infra login` takes Touch ID, then GitHub through Dex (the approval screen shows), then the authenticator code. With the restored OpenBao-to-Dex secret in `VAULT_OIDC_CLIENT_SECRET`, Dex accepts the login. If no authenticator entry is left, recover a root token instead ([Root recovery](#root-recovery-from-the-unseal-share)), then re-enrol. Re-enrolling applies the configuration, which writes the OIDC client secret into the store, so it needs `VAULT_OIDC_CLIENT_SECRET` from the kit. The checkout CLI runs with `--env-file=/dev/null`, so no `.env` is read: give the secret to that one command, from a hidden prompt, and clear it afterwards. The CLI passes it to the configure script through the script's environment (the root token is asked for at its own hidden prompt), and neither goes into argv:
 
    ```bash
-   read -rs -p 'OIDC client secret (from the kit): ' VAULT_OIDC_CLIENT_SECRET; echo
+   printf 'OIDC client secret (from the kit): '; read -rs VAULT_OIDC_CLIENT_SECRET; echo
    VAULT_OIDC_CLIENT_SECRET="$VAULT_OIDC_CLIENT_SECRET" bun --env-file=/dev/null packages/cli/src/cli.ts vault configure --root --reenrol
    unset VAULT_OIDC_CLIENT_SECRET
    ```
@@ -669,7 +669,7 @@ save_state() { ( umask 077; mkdir -p "$(dirname "$STATE")"; for v in "$@"; do pr
    for k in sys.argv[1].split("."): d=d[k]
    print(d)' "$1"; }
 
-   read -rs -p 'Unseal share (from the kit): ' SHARE; echo
+   printf 'Unseal share (from the kit): '; read -rs SHARE; echo
    [ -n "$SHARE" ] || { echo "FAIL: empty share"; exit 1; }
 
    unseal() {
@@ -742,7 +742,7 @@ save_state() { ( umask 077; mkdir -p "$(dirname "$STATE")"; for v in "$@"; do pr
      while :; do
        verify_revoked; rc=$?
        [ "$rc" = 2 ] || return "$rc"
-       read -r -p 'Enter reruns verify_revoked only (never a second revoke), q gives up: ' a || return 2
+       { printf 'Enter reruns verify_revoked only (never a second revoke), q gives up: '; read -r a; } || return 2
        [ "$a" = q ] && return 2
      done
    }
@@ -750,7 +750,7 @@ save_state() { ( umask 077; mkdir -p "$(dirname "$STATE")"; for v in "$@"; do pr
      local a
      until bao token revoke -self >/dev/null; do
        echo "FAIL: revoke -self failed, so the token may be alive."
-       read -r -p 'Enter reruns the revoke, q gives up: ' a || return 1
+       { printf 'Enter reruns the revoke, q gives up: '; read -r a; } || return 1
        [ "$a" = q ] && return 1
      done
      verify_loop
@@ -925,7 +925,7 @@ Run it in one SSH session with a terminal (`vault_ssh -t`), with the store reach
 
    attempt=$(bao_api -X POST http://127.0.0.1:8210/v1/sys/generate-root/attempt)
    nonce=$(printf '%s' "$attempt" | json nonce); otp=$(printf '%s' "$attempt" | json otp)
-   read -rs -p 'Unseal share: ' share; echo
+   printf 'Unseal share: '; read -rs share; echo
    result=$(printf '{"key":"%s","nonce":"%s"}' "$share" "$nonce" | bao_api -X POST -d @- http://127.0.0.1:8210/v1/sys/generate-root/update)
    unset share
    encoded=$(printf '%s' "$result" | json encoded_token)
@@ -1011,7 +1011,7 @@ The store signs host SSH certificates with one CA key. Rotate it when the CA key
 2. Delete the CA, then let the configuration apply generate the new one. The root token is entered at a hidden prompt and goes to curl on stdin, never argv:
 
    ```bash
-   read -rs -p 'Root token: ' T; echo
+   printf 'Root token: '; read -rs T; echo
    printf 'X-Vault-Token: %s\n' "$T" | curl -fsS -X DELETE -H @- https://vault.fro.bot/v1/ssh/config/ca; unset T
    bun packages/cli/src/cli.ts vault configure --root     # recreates the CA; every other item is already converged
    curl -fsS https://vault.fro.bot/v1/ssh/public_key
@@ -1058,7 +1058,7 @@ Hosts that still accept a static key keep working throughout; that is the rollba
 
 ## GitHub Actions sign-in (CI roles)
 
-A CI deploy job signs in to the store with its own GitHub OIDC token, at `auth/github-actions`, separate from the operator's Dex sign-in. This section is the store side: the mount, the rules every CI role must meet, the kill switch and what a restore changes. The workflows that use it come later (`docs/plans/2026-12-11-001-feat-vault-ci-gateway-oidc-plan.md`, Unit 2 onward). The vault's own deploy, backup and status workflows never use it, and recovery and bootstrap never depend on it.
+A CI deploy job signs in to the store with its own GitHub OIDC token, at `auth/github-actions`, separate from the operator's Dex sign-in. This section is the store side: the mount, the rules every CI role must meet, the kill switch and what a restore changes. The umami deploy is the first workflow to use it ([below](#the-umami-deploy-from-the-store)); the other apps follow (`docs/plans/2026-12-11-001-feat-vault-ci-gateway-oidc-plan.md`). The vault's own deploy, backup and status workflows never use it, and recovery and bootstrap never depend on it.
 
 What the mount is:
 
@@ -1069,7 +1069,7 @@ What the mount is:
 - The policy is not a file. `vault configure` generates `ci-<app>` from `apps/vault/config/inputs.json`: `read` on exactly the records the manifest names for `ci:<app>`, `update` on `auth/token/revoke-self`, nothing else. It writes that text and compares it on every run, so a policy widened by hand is rewritten. A `policies/ci-<app>.hcl` file is refused. To change what an app reads, change the manifest, never a policy.
 - The apply runs the CI part in a fixed order: the CEL inventory, then the mount config, then the roles (declared ones created or repaired, undeclared ones deleted), then the `ci-*` policies no role file names (deleted: the apply converges to exactly the declared set, and a role removed never leaves its policy behind), and only then the `ci-<app>` policies. A refusal in an earlier step leaves every stored `ci-*` policy as it was; a refused policy delete stops the apply and names the policy. A role made again under a removed name therefore starts from no policy, and its token reads nothing until the new one is written. The same holds when a role is not live yet and a stored `ci-<app>` policy is found (a removed role whose policy delete was refused): the apply deletes that policy before it creates the role, and stops there, naming the policy, if the delete is refused. A role that is already live keeps the order above: its policy is rewritten last. A role whose policy is not stored yet only has fewer rights: OpenBao 2.7.3 accepts a role naming a policy that does not exist, and its token matches nothing until the policy is written (recorded on a real store).
 - `vault configure` checks all of that before any request. A role with a missing claim, a glob, a missing token limit, a leeway outside 1 to 60, another app's Environment or workflow, or the same identity as another role is refused, naming the file.
-- No role exists yet. A role is added only from the claims a protected run printed (Unit 2), so the live store has the mount and no CI role.
+- One role exists: `ci-umami`, bound to the claims a router run of the umami deploy job carried (2026-12-15). A role is added only from the claims a protected run printed, so the other apps have none yet. `ci:umami` also reads `config/hosts`, because `UMAMI_DOMAIN` is a host name the deploy takes from it (the status tier reads the same record): its token therefore has three uses, the two reads and `revoke-self`.
 
 **A refused request spends a use** (recorded on OpenBao 2.7.3): the count drops before the policy check. A CI token that makes one request its policy refuses cannot also read its record and call `revoke-self`; the minute-long TTL then ends it. The deploy step must make only the requests its policy grants.
 
@@ -1091,7 +1091,39 @@ The operator policy cannot mount an auth method, so the first apply of this moun
 
 ### Capturing claims before a role exists
 
-A role is created only from claims a protected run printed (decoded names and values, never the token). Capture them from a run of that app's deploy job through the router, once for a push and once for a manual dispatch, and check the values against the rules above (the `job_workflow_ref` must be the called workflow, the `workflow_ref` the router, `event_name` the event of the run). Write the role file from those values (the policy is generated, so there is no second file), and apply with `vault configure`. The workflow steps that print them arrive with Unit 2.
+A role is created only from claims a protected run printed (decoded names and values, never the token). Capture them from a run of that app's deploy job through the router, once for a push and once for a manual dispatch, and check the values against the rules above (the `job_workflow_ref` must be the called workflow, the `workflow_ref` the router, `event_name` the event of the run). Write the role file from those values (the policy is generated, so there is no second file), and apply with `vault configure`. For the next app, add a temporary step to its callee that requests an ID token for the audience with `curl` (`$ACTIONS_ID_TOKEN_REQUEST_URL` and `$ACTIONS_ID_TOKEN_REQUEST_TOKEN`), prints `::add-mask::` for the token, then prints only the decoded claim names the role binds (`git show 113b1dff` is the step used for umami); remove it in the PR that adds the role.
+
+### The umami deploy from the store
+
+`.github/workflows/deploy-umami.yaml` is called by the router (`deploy.yaml`) only, and runs `bun packages/cli/src/cli.ts ci exec --app umami -- bun run --cwd apps/umami deploy` from the checked-out source. No `UMAMI_*` secret reaches the workflow. `infra ci exec`:
+
+1. refuses outside GitHub Actions, then asks GitHub (in-process, a bounded 15 seconds) for an ID token for the audience above, and logs in to `auth/github-actions/login` as role `umami`;
+2. reads the records the manifest declares for `deploy:umami` (`config/hosts` and `umami/deploy`, one read each), then ends its token with `revoke-self` before the deploy starts (the token lives about a minute, so it cannot be left to the end of a deploy);
+3. emits `::add-mask::` for every line of every value read, then prints `ci exec: logged in to the store as role umami: token accessor <accessor>, run <id> attempt <n>` and the input names it read (never a value);
+4. starts the command with exactly `PATH`, `HOME` and the five declared names (`UMAMI_ADMIN_PASSWORD`, `UMAMI_APP_SECRET`, `UMAMI_DB_PASSWORD`, `UMAMI_DOMAIN`, `UMAMI_SSH_KEY`). Nothing goes to `$GITHUB_ENV`, a step output or an artifact, and the child holds no credential for the store or for GitHub.
+
+A sealed, unreachable or refusing store, a missing required input or a missing `id-token: write` stops it before the command starts, with the cause named and no value. **There is no fallback to the GitHub secrets.** A sealed store: `infra vault unseal`, then run the deploy again.
+
+Two ways in, both through the router: a push to `main` that changes `apps/umami/**`, and `bunx @marcusrbrown/infra umami deploy` (or `gh workflow run deploy.yaml -f app=umami`), which runs the umami job only. The router's `app` input is empty for every app, as before. Do not run a local and a CI deploy of umami at the same time during the pilot; there is no lock.
+
+**Applying the role.** The role file and the generated `ci-umami` policy reach the store with an operator `vault configure` (no root token: the mount exists):
+
+```bash
+bun packages/cli/src/cli.ts vault configure     # writes `ci role umami` and `policy ci-umami`; the second run must write nothing
+```
+
+**Live checks (the pilot).** Each deploy needs the `umami` Environment approved.
+
+1. A push run and a manual dispatch (`bunx @marcusrbrown/infra umami deploy`) both deploy. Each log shows the `ci exec:` lines, the accessor and `5 input(s) from the store`, and no value.
+2. A forced echo shows `***`: in a one-commit PR change the command after `--` to `sh -c 'echo "$UMAMI_APP_SECRET"'` (it deploys nothing), merge it, run the router for umami, read the log, then revert the commit. It must be on `main`: the role accepts no other ref.
+3. With the store sealed, the deploy fails at `ci exec` before any SSH, and `vault status` and the status snapshot still report. Restarting OpenBao leaves it sealed ([Unseal](#unseal)): `vault_ssh 'cd /opt/vault && docker compose restart openbao'`, then run the deploy, then `infra vault unseal` at once.
+4. `bunx @marcusrbrown/infra auth reads <accessor from the log> --policy ci-umami` lists `read kv/data/config/hosts`, `read kv/data/umami/deploy` and `update auth/token/revoke-self`. The result is PARTIAL by design (the token has ended, so its creation time is unknown); the accessor line in the run log is how a CI read is traced, and it is gone when GitHub expires the log.
+5. Three denials live, each a one-commit change on `main` that you revert afterwards: the deploy step asking for another audience (set `ACTIONS_ID_TOKEN_REQUEST_URL`'s `audience` by hand in a throwaway `curl` step), the job in another Environment, and the job called from another workflow file. Each must end at `refused the login`. Every other denial (another repository or owner, a ref that is not `main`, an unprotected ref, an event the router does not have) cannot be produced from this repository: `apps/vault/src/github-actions.integration.test.ts` tries all of them against a local OpenBao 2.7.3 with crafted claims, and `apps/vault/config/configuration.test.ts` pins the shipped role to the captured values.
+6. The revert rehearsal: revert the workflow PR (restores the direct trigger and the GitHub secrets), run the deploy and see it deploy from the GitHub copies, then land the PR again.
+
+**Rollback while the GitHub copies exist** is a revert of the workflow PR, nothing else: the five `UMAMI_*` Environment secrets stay in the `umami` Environment until the checks above have passed. A rotation made before the copies are deleted is written to the store (`infra vault inputs set <NAME>`) **and** to the GitHub secret. After the checks, delete the copies (`gh secret delete <NAME> --env umami` for each of the five), and from then on a deploy depends on the store: its recovery is unsealing it, restoring it from a snapshot ([Restore](#restore)), and last of all re-entering the values from the host or upstream.
+
+**Stopping it.** The [kill switch](#kill-switch) applies as written: after `--disable-ci-roles` the umami deploy stops at the login (`refused the login ... for role umami`) until `vault configure` puts the role back.
 
 ### Operator constraints
 
@@ -1135,7 +1167,7 @@ To clear it, break-glass: disable the mount as root. This revokes every token th
    cd /opt/vault
    (
      set -u
-     read -rs -p 'Root token: ' BAO_TOKEN; echo
+     printf 'Root token: '; read -rs BAO_TOKEN; echo
      export BAO_TOKEN
      docker compose exec -T -e BAO_TOKEN openbao bao auth disable github-actions \
        || { echo 'FAIL: bao auth disable failed, so github-actions/ may still be mounted'; exit 1; }

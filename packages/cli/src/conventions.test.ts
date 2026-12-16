@@ -3257,6 +3257,8 @@ interface StoreFedSpec {
   inputs: string[]
   /** The names the deploy step's `env` carries: manifest inputs with no record (`ci-only`), set by the workflow itself. */
   stepEnv: string[]
+  /** Arguments after the deploy script's name (`src/deploy.ts`). Default: none. */
+  deployArgs?: string
 }
 
 const STORE_FED_SPECS: Record<
@@ -3274,7 +3276,14 @@ const STORE_FED_SPECS: Record<
   broker: {secrets: [], inputs: [], stepEnv: []},
   cliproxy: {secrets: [], inputs: [], stepEnv: []},
   // The two image digests are this run's build outputs: the store never holds them.
-  gateway: {secrets: [], inputs: [], stepEnv: ['GATEWAY_IMAGE_DIGEST', 'WORKSPACE_IMAGE_DIGEST']},
+  // `--store-backed` turns on the deploy's host push-file guard: an empty VAPID quartet in the store must not quietly remove
+  // push from a host that has it.
+  gateway: {
+    secrets: [],
+    inputs: [],
+    stepEnv: ['GATEWAY_IMAGE_DIGEST', 'WORKSPACE_IMAGE_DIGEST'],
+    deployArgs: '--store-backed',
+  },
 }
 
 describe('store-fed deploy workflows: the deploy reads its inputs from the store', () => {
@@ -3363,7 +3372,9 @@ describe('store-fed deploy workflows: the deploy reads its inputs from the store
       // No `.env` anywhere in the chain: `ci exec` runs from the app's directory with `--no-env-file`, and so does the child
       // (`bun --no-env-file`, a real flag on the pinned Bun, 1.4.5; Bun before 1.3.3 ignored it silently).
       expect(steps[deploy]?.run).toBe(
-        `bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app ${app} -- bun --no-env-file src/deploy.ts`,
+        `bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app ${app} -- bun --no-env-file src/deploy.ts${
+          spec.deployArgs === undefined ? '' : ` ${spec.deployArgs}`
+        }`,
       )
       expect(steps[deploy]?.['working-directory']).toBe(`apps/${app}`)
       // The step holds no store value: its env is the ci-only names the manifest lists for this deploy, and nothing else.

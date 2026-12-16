@@ -96,7 +96,9 @@ const stream = (text: string): ReadableStream<Uint8Array> =>
   })
 
 /** A spawn double: records argv, env and stdin, and answers the docker readbacks the deploy checks. */
-function recorder(options: {exit?: (argv: string[]) => number; observe?: (argv: string[]) => void} = {}): {
+function recorder(
+  options: {exit?: (argv: string[]) => number; observe?: (argv: string[]) => void; pushProbe?: string} = {},
+): {
   spawn: SpawnFn
   calls: Call[]
 } {
@@ -119,7 +121,7 @@ function recorder(options: {exit?: (argv: string[]) => number; observe?: (argv: 
     } else if (text.includes('ps -q workspace'))
       stdout = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2\n'
     else if (last.includes('ip route get')) stdout = '10.116.0.5 via 10.116.0.1 dev eth1 src 10.116.0.3 uid 0\n cache'
-    else if (text.includes('PUSH_FILES_PROBE')) stdout = 'PUSH_ABSENT'
+    else if (text.includes('PUSH_FILES_PROBE')) stdout = options.pushProbe ?? 'PUSH_ABSENT'
     else if (text.includes('test -d') && text.includes('.git')) stdout = 'EXISTS'
     else if (last.includes('iptables') && last.includes('-nvL') && last.includes('DOCKER-USER')) {
       stdout = [
@@ -250,6 +252,32 @@ describe('gateway deploy: a CI run with the key from the store (no CI variable, 
       expect(call.argv).not.toContain('IdentitiesOnly=yes')
       expect(call.env?.SSH_AUTH_SOCK).toBe('/tmp/ssh-agent.sock')
     }
+  })
+
+  // The workflow step passes `--store-backed`: a store that lacks the four push inputs must not quietly turn push off.
+  test('with --store-backed, an empty push quartet and push files on the host stop the deploy before the first command that changes the host', async () => {
+    const env = ciEnv()
+    for (const spec of OPERATOR_PUSH_VAPID_SECRET_SPECS) delete env[spec.envKey]
+    const {spawn, calls} = recorder({pushProbe: 'PUSH_PRESENT'})
+    await expect(run(env, spawn, {args: ['--store-backed']})).rejects.toThrow(/already holds the operator push files/)
+
+    // The `-O exit` that closes the shared connection is the only call after the probe.
+    const commands = calls.map(call => call.argv.join(' ')).filter(command => !command.includes('-O exit'))
+    expect(commands.filter(command => command.includes('PUSH_FILES_PROBE'))).toHaveLength(1)
+    // Nothing ran after the probe, and nothing before it wrote: no mkdir, no file write, no docker, no git.
+    expect(commands.at(-1)).toContain('PUSH_FILES_PROBE')
+    for (const command of commands) {
+      expect(command).not.toMatch(/mkdir|cat >|docker compose|git |rm |mv /)
+    }
+    expect(calls.every(call => call.stdin === '')).toBe(true)
+  })
+
+  test("without --store-backed the same empty quartet is not stopped (the guard is the flag's)", async () => {
+    const env = ciEnv()
+    for (const spec of OPERATOR_PUSH_VAPID_SECRET_SPECS) delete env[spec.envKey]
+    const {spawn, calls} = recorder({pushProbe: 'PUSH_PRESENT'})
+    await run(env, spawn)
+    expect(calls.some(call => call.argv.join(' ').includes('PUSH_FILES_PROBE'))).toBe(false)
   })
 
   test('says both ways in when there is no agent, no certificate and no key, and starts nothing', async () => {

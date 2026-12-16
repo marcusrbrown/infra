@@ -280,6 +280,9 @@ jobs:
       # The deploy takes the SSH key from the store and writes it to a file for the run. The workspace gets no store
       # credential: the deploy hands its children only the basics, and the host's files hold the stored values, not the
       # runner's.
+      # `--store-backed` makes the deploy read the host's push files first and stop, before it changes anything, if the store
+      # holds no VAPID quartet and the host still has push: an input never stored must not turn push off. It changes nothing
+      # else (the deploy reads it in one place). To turn push off on purpose, run `infra gateway deploy --local --disable-push`.
       # No `.env` anywhere in the chain: it runs from the app's directory, and both the CLI and the deploy it starts are told
       # not to read one (`--no-env-file`; Bun before 1.3.3 ignores it silently, and setup-bun installs the latest).
       - name: Deploy gateway
@@ -287,4 +290,4 @@ jobs:
         env:
           GATEWAY_IMAGE_DIGEST: ${{ needs.build-images.outputs.gateway_digest }}
           WORKSPACE_IMAGE_DIGEST: ${{ needs.build-images.outputs.workspace_digest }}
-        run: bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app gateway -- bun --no-env-file src/deploy.ts
+        run: bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app gateway -- bun --no-env-file src/deploy.ts --store-backed

@@ -106,7 +106,7 @@ export function getGatewayLocalDeployCommand(
   return getAppLocalDeployCommand(appDir, [
     ...(options.forceRecreate ? ['--force-recreate'] : []),
     // Marks a run whose inputs came from the store, so the script stops before it removes push files that were simply never
-    // stored. A workflow never passes it.
+    // stored. The workflow step passes it too; `--disable-push` is local only.
     ...(options.storeBacked === true ? ['--store-backed'] : []),
     ...(options.disablePush === true ? ['--disable-push'] : []),
   ])

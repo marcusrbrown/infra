@@ -3070,10 +3070,10 @@ async function runMain(opts: MainOpts): Promise<void> {
     closePath = controlPath
 
     // Phase 3j: the push inputs are empty, so this deploy would remove the push files. For a deploy whose inputs came from
-    // the store (`--store-backed`, passed by `infra ... deploy --local`; never by a workflow), read the host first, before
-    // any command that changes it, and stop if it still has them: an input that was simply never stored must not turn push
-    // off. A workflow, and a deliberate rollback (`--disable-push`), are not stopped: unsetting the four values and
-    // deploying is the documented rollback (docs/runbooks/operator-push-enablement.md).
+    // the store (`--store-backed`, passed by `infra ... deploy --local` and by deploy-gateway.yaml's step), read the host
+    // first, before any command that changes it, and stop if it still has them: an input that was simply never stored must
+    // not turn push off. A deliberate rollback (`--disable-push`) is not stopped: the way to turn push off is to unset the
+    // four values and run `infra gateway deploy --local --disable-push` (docs/runbooks/operator-push-enablement.md).
     if (
       storeBacked &&
       !disablePush &&

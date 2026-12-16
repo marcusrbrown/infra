@@ -202,9 +202,11 @@ function readRows(table: Table): Map<string, Row> {
  */
 const LABEL_GROUPS: ReadonlyMap<string, readonly string[]> = new Map([
   // "- **DeepSeek:** ZDR agreement is renewed monthly. The current agreement is valid through ..." covers the family.
-  ['deepseek', ['deepseek v4.1 flash', 'deepseek v4 pro']],
-  // "- **DeepSeek V4.1 Flash and V4 Pro:** select **Global** ..." abbreviates the second model to "V4 Pro".
-  ['deepseek v4.1 flash and v4 pro', ['deepseek v4.1 flash', 'deepseek v4 pro']],
+  ['deepseek', ['deepseek v4.1 flash 1214', 'deepseek v4 pro']],
+  // "- **DeepSeek V4.1 Flash 1214 and V4 Pro:** select **Global** ..." abbreviates the second model to "V4 Pro".
+  // The page named the first model "DeepSeek V4.1 Flash" until anomalyco/opencode 9898e5b2 (2026-12-15). That label
+  // is deliberately no longer mapped, so a page that goes back to it fails the refresh.
+  ['deepseek v4.1 flash 1214 and v4 pro', ['deepseek v4.1 flash 1214', 'deepseek v4 pro']],
 ])
 
 /** One name or group label: an exact row, a reviewed group, or nothing. A name that is both is ambiguous. */
@@ -379,7 +381,8 @@ const RETAINED_ABUSE_SENTENCE =
 const RETAINED_REQUESTS_SENTENCE = new RegExp(
   String.raw`^(?:Requests are|Data is) retained for (?:up to )?(\d+) days(?: for abuse monitoring)?(?: in accordance with ${NAME_WITH_OF})?\.$`,
 )
-const AVAILABILITY_SENTENCE = new RegExp(String.raw`^Availability is limited to regions permitted by ${NAME}\.$`)
+const LICENSOR_SENTENCE_START = 'Availability is limited to regions permitted by '
+const AVAILABILITY_SENTENCE = new RegExp(String.raw`^${LICENSOR_SENTENCE_START}${NAME}\.$`)
 const HOSTED_SENTENCE = new RegExp(String.raw`^Hosted in ${NAME}(?: and ${NAME})?\.$`)
 const EXPIRY_SENTENCE = /^The current agreement is valid through ([A-Z]+ \d{1,2}, \d{4})\.$/i
 
@@ -513,11 +516,25 @@ const isPlaceList = (list: string): boolean =>
  */
 function isRecognisedAvailability(sentence: string): boolean {
   if (isTemporaryNotice(sentence)) return true
-  if (AVAILABILITY_SENTENCE.test(sentence)) return true
+  if (isLicensorNotice(sentence)) return true
   const at = sentence.indexOf('Not available in ')
   if (at === -1 || AVAILABILITY_WORDS.test(sentence.slice(0, at))) return false
   const places = NOT_AVAILABLE_SENTENCE.exec(sentence.slice(at))?.[1]
   return places !== undefined && isPlaceList(places)
+}
+
+/**
+ * True when the sentence is `AVAILABILITY_SENTENCE`, exactly, bare or with at most a bold label in front of it
+ * (`**Muse Ember 1.1:** Availability is limited to regions permitted by Meta's Geographic Use Policy.`). The label
+ * must hold no availability word, as for the other forms. It is a restricting form: the paragraph's one named model
+ * is limited, so the caller still attributes it.
+ */
+function isLicensorNotice(sentence: string): boolean {
+  if (AVAILABILITY_SENTENCE.test(sentence)) return true
+  const at = sentence.indexOf(LICENSOR_SENTENCE_START)
+  if (at === -1) return false
+  const label = NOTICE_LABEL.exec(sentence.slice(0, at))?.[1]
+  return label !== undefined && !AVAILABILITY_WORDS.test(label) && AVAILABILITY_SENTENCE.test(sentence.slice(at))
 }
 
 /**

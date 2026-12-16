@@ -28,7 +28,7 @@ describe('parseLiveModels', () => {
     })
     expect(models.find(model => model.id === 'deepseek-v4.1-flash')).toEqual({
       id: 'deepseek-v4.1-flash',
-      name: 'DeepSeek V4.1 Flash 1017',
+      name: 'DeepSeek V4.1 Flash 1214',
       training: false,
       zdr: true,
       limitedRegions: false,
@@ -163,7 +163,7 @@ describe('parseLiveModels on entries with no go object', () => {
     const {models, noPrivacy} = parseLiveModels(without(0))
     expect(models).toHaveLength(30)
     expect(models.some(model => model.id === 'deepseek-v4.1-flash')).toBe(false)
-    expect(noPrivacy).toEqual([{id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash 1017'}])
+    expect(noPrivacy).toEqual([{id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash 1214'}])
   })
 
   test('go: null is the same as an absent go object', () => {

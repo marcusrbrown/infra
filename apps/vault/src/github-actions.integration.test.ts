@@ -786,6 +786,7 @@ if (reason === undefined) {
         'broker',
         'cliproxy',
         'dashboard',
+        'gateway',
         'traces',
         'umami',
         'vpn',
@@ -793,7 +794,7 @@ if (reason === undefined) {
       for (const app of Object.keys(shipped.ci.roles)) {
         expect((await parent('GET', `auth/github-actions/role/${app}`)).status, app).toBe(200)
       }
-      expect((await parent('GET', 'auth/github-actions/role/gateway')).status).toBe(404)
+      expect((await parent('GET', 'auth/github-actions/role/keeweb')).status).toBe(404)
     })
 
     it('lets a router push run and a router dispatch run in, and spends exactly the three uses ci exec does', async () => {

@@ -18,7 +18,16 @@
       "readers": ["operator"]
     },
     "config/hosts": {
-      "readers": ["operator", "status", "ci:broker", "ci:cliproxy", "ci:dashboard", "ci:traces", "ci:umami"]
+      "readers": [
+        "operator",
+        "status",
+        "ci:broker",
+        "ci:cliproxy",
+        "ci:dashboard",
+        "ci:gateway",
+        "ci:traces",
+        "ci:umami"
+      ]
     },
     "dashboard/deploy": {
       "readers": ["operator", "ci:dashboard"]

@@ -36,8 +36,8 @@ describe('parsePrivacyDocs on the pinned go.mdx', () => {
 
   test('maps each footnote and marker to the fact it qualifies', () => {
     // Marker + "valid through" footnote -> expiry; the restricted-models Global bullet changes no field.
-    expect(rows.get('DeepSeek V4.1 Flash')).toEqual({
-      name: 'DeepSeek V4.1 Flash',
+    expect(rows.get('DeepSeek V4.1 Flash 1214')).toEqual({
+      name: 'DeepSeek V4.1 Flash 1214',
       retentionDays: 0,
       ...plain,
       agreementExpiry: '2026-11-30',
@@ -194,19 +194,22 @@ describe('parsePrivacyDocs fails closed', () => {
     expect(() =>
       parsePrivacyDocs(
         mutate(
-          '- **DeepSeek V4.1 Flash and V4 Pro:** select **Global** under **Regions**.',
-          '- **DeepSeek V4.1 Flash and V4 Pro:** phone the support desk.',
+          '- **DeepSeek V4.1 Flash 1214 and V4 Pro:** select **Global** under **Regions**.',
+          '- **DeepSeek V4.1 Flash 1214 and V4 Pro:** phone the support desk.',
         ),
       ),
     ).toThrow(PrivacyTableError)
   })
 
   test.each([
-    ['the colon outside the bold text', '- **DeepSeek V4.1 Flash and V4 Pro**: select **Global** under **Regions**.'],
-    ['an asterisk list marker', '* **DeepSeek V4.1 Flash and V4 Pro:** select **Global** under **Regions**.'],
-    ['no bold label', '- DeepSeek V4.1 Flash and V4 Pro: select **Global** under **Regions**.'],
+    [
+      'the colon outside the bold text',
+      '- **DeepSeek V4.1 Flash 1214 and V4 Pro**: select **Global** under **Regions**.',
+    ],
+    ['an asterisk list marker', '* **DeepSeek V4.1 Flash 1214 and V4 Pro:** select **Global** under **Regions**.'],
+    ['no bold label', '- DeepSeek V4.1 Flash 1214 and V4 Pro: select **Global** under **Regions**.'],
   ])('on a reformatted restricted-models bullet with %s, which would drop a rule', (_label, bullet) => {
-    const original = '- **DeepSeek V4.1 Flash and V4 Pro:** select **Global** under **Regions**.'
+    const original = '- **DeepSeek V4.1 Flash 1214 and V4 Pro:** select **Global** under **Regions**.'
     expect(() => parsePrivacyDocs(mutate(original, bullet))).toThrow(PrivacyTableError)
   })
 
@@ -665,6 +668,39 @@ describe('parsePrivacyDocs on the Muse Ember 1.1 Free footnote', () => {
       expect(() => parsePrivacyDocs(notice(`**Mystery Model:** ${AVAILABILITY}`))).toThrow(/usage notice/)
     })
 
+    // anomalyco/opencode bd7edc7f (2026-12-16) dropped "Free for a limited time." from this paragraph, so the sentence
+    // follows the bold label directly.
+    test('the sentence straight after its label limits the one model it names and no other', () => {
+      const rows = rowsByName(notice(`**Muse Ember 1.1 Free:** ${AVAILABILITY}`))
+      expect(rows.get('Muse Ember 1.1 Free')?.availabilityLimited).toBe(true)
+      expect(rows.get('Gemini 4 Argon')?.availabilityLimited).toBe(false)
+      expect(rows.get('Hy4 flash Free')?.availabilityLimited).toBe(false)
+    })
+
+    test('a labelled sentence that names no model throws instead of limiting nothing', () => {
+      expect(() => parsePrivacyDocs(notice(`**Mystery Model:** ${AVAILABILITY}`))).toThrow(/not attributed/)
+    })
+
+    test.each([
+      ['an availability word in the label', `**Only available here:** ${AVAILABILITY}`],
+      [
+        'words between the label and the sentence, in one sentence',
+        `**Muse Ember 1.1 Free:** Free for now, ${AVAILABILITY}`,
+      ],
+      ['a label with no bold markup', `Muse Ember 1.1 Free: ${AVAILABILITY}`],
+      ['the colon outside the bold label', `**Muse Ember 1.1 Free**: ${AVAILABILITY}`],
+      [
+        'a reworded sentence after the label',
+        "**Muse Ember 1.1 Free:** Availability is restricted to regions permitted by Meta's Geographic Use Policy.",
+      ],
+      [
+        'a clause added after the label',
+        "**Muse Ember 1.1 Free:** Availability is limited to regions permitted by Meta's Geographic Use Policy and more.",
+      ],
+    ])('a near miss on the label form (%s) still throws', (_label, text) => {
+      expect(() => parsePrivacyDocs(notice(text))).toThrow(/usage notice/)
+    })
+
     test.each([
       ['a reworded sentence', "Availability is restricted to regions permitted by Meta's Geographic Use Policy."],
       [
@@ -683,7 +719,7 @@ describe('parsePrivacyDocs on the Muse Ember 1.1 Free footnote', () => {
 })
 
 describe('parsePrivacyDocs on the DeepSeek V4.1 Flash Fast usage notice', () => {
-  const FLASH_ROW = String.raw`| DeepSeek V4.1 Flash        | 0 days\*       |`
+  const FLASH_ROW = String.raw`| DeepSeek V4.1 Flash 1214   | 0 days\*       |`
   const FAST_ROW = '| DeepSeek V4.1 Flash Fast   | 0 days         |'
   const TEMPORARY = 'This fast version is temporary and only available for a limited time.'
   const ARGON_NOTICE = '**Gemini 4 Argon:** The 50% discount applies through November 30, 2026.'
@@ -693,7 +729,7 @@ describe('parsePrivacyDocs on the DeepSeek V4.1 Flash Fast usage notice', () => 
   test('the real paragraph parses and leaves the row and its neighbours unchanged', () => {
     const rows = rowsByName(notice(`**DeepSeek V4.1 Flash Fast:** ${TEMPORARY}`))
     expect(rows.get('DeepSeek V4.1 Flash Fast')).toEqual({name: 'DeepSeek V4.1 Flash Fast', retentionDays: 0, ...plain})
-    expect(rows.get('DeepSeek V4.1 Flash')?.availabilityLimited).toBe(false)
+    expect(rows.get('DeepSeek V4.1 Flash 1214')?.availabilityLimited).toBe(false)
     expect(rows.get('Gemini 4 Argon')?.availabilityLimited).toBe(false)
   })
 
@@ -709,7 +745,7 @@ describe('parsePrivacyDocs on the DeepSeek V4.1 Flash Fast usage notice', () => 
   test('it does not stop a region limit stated beside it from applying', () => {
     const rows = rowsByName(notice(`**DeepSeek V4.1 Flash Fast:** ${TEMPORARY} Not available in Angola.`))
     expect(rows.get('DeepSeek V4.1 Flash Fast')?.availabilityLimited).toBe(true)
-    expect(rows.get('DeepSeek V4.1 Flash')?.availabilityLimited).toBe(false)
+    expect(rows.get('DeepSeek V4.1 Flash 1214')?.availabilityLimited).toBe(false)
   })
 
   test.each([
@@ -768,7 +804,7 @@ describe('parsePrivacyDocs resolves labels by exact name or a reviewed mapping',
 
   test('the DeepSeek family label reaches both DeepSeek rows through the reviewed mapping', () => {
     const rows = rowsByName(mdx)
-    expect(rows.get('DeepSeek V4.1 Flash')?.agreementExpiry).toBe('2026-11-30')
+    expect(rows.get('DeepSeek V4.1 Flash 1214')?.agreementExpiry).toBe('2026-11-30')
     expect(rows.get('DeepSeek V4 Pro')?.agreementExpiry).toBe('2026-11-30')
   })
 
@@ -802,9 +838,35 @@ describe('parsePrivacyDocs resolves labels by exact name or a reviewed mapping',
   test('a shorthand in a restricted-models bullet outside the mapping throws', () => {
     expect(() =>
       parsePrivacyDocs(
-        mutate('- **DeepSeek V4.1 Flash and V4 Pro:** select', '- **DeepSeek V4.1 Flash and V4 Pro and V5:** select'),
+        mutate(
+          '- **DeepSeek V4.1 Flash 1214 and V4 Pro:** select',
+          '- **DeepSeek V4.1 Flash 1214 and V4 Pro and V5:** select',
+        ),
       ),
     ).toThrow(PrivacyTableError)
+  })
+
+  describe('the "DeepSeek V4.1 Flash 1214 and V4 Pro" bullet label (anomalyco/opencode 9898e5b2)', () => {
+    const BULLET = '- **DeepSeek V4.1 Flash 1214 and V4 Pro:** select'
+    const withLabel = (label: string): string => mutate(BULLET, `- **${label}:** select`)
+
+    test('the real label parses, and both rows it names are Privacy rows', () => {
+      const names = parsePrivacyDocs(mdx).map(row => row.name)
+      expect(names).toContain('DeepSeek V4.1 Flash 1214')
+      expect(names).toContain('DeepSeek V4 Pro')
+    })
+
+    test.each([
+      ['the name before the rename', 'DeepSeek V4.1 Flash and V4 Pro'],
+      ['another date', 'DeepSeek V4.1 Flash 1215 and V4 Pro'],
+      ['the old October date', 'DeepSeek V4.1 Flash 1017 and V4 Pro'],
+      ['the second name shortened further', 'DeepSeek V4.1 Flash 1214 and Pro'],
+      ['a third name', 'DeepSeek V4.1 Flash 1214 and V4 Pro and V5'],
+      ['the Fast variant', 'DeepSeek V4.1 Flash 1214 Fast and V4 Pro'],
+      ['another connector', 'DeepSeek V4.1 Flash 1214 plus V4 Pro'],
+    ])('a near miss (%s) still throws', (_name, label) => {
+      expect(() => parsePrivacyDocs(withLabel(label))).toThrow(`"${label}" does not name a model in the Privacy table`)
+    })
   })
 })
 
@@ -936,7 +998,7 @@ describe('parsePrivacyDocs on per-model usage notices', () => {
   test('a name is an exact row name or a reviewed family label: the DeepSeek family reaches both rows, a prefix reaches none', () => {
     const family = rowsByName(withNotice(`**DeepSeek:** Not available in ${PLACES}.`))
     expect(family.get('DeepSeek V4 Pro')?.availabilityLimited).toBe(true)
-    expect(family.get('DeepSeek V4.1 Flash')?.availabilityLimited).toBe(true)
+    expect(family.get('DeepSeek V4.1 Flash 1214')?.availabilityLimited).toBe(true)
     expect(() => parsePrivacyDocs(withNotice(`**Hy:** Not available in ${PLACES}.`))).toThrow(
       /not attributed to a model/,
     )
@@ -1117,16 +1179,23 @@ describe('parsePrivacyDocs on usage-notice attribution', () => {
 
     test('the family label attributes to both DeepSeek rows, and a DeepSeek row name inside it does not add a second name', () => {
       expect(limitedRows(withParagraph(`**DeepSeek:** ${PLACES_SENTENCE}`))).toEqual(
-        expect.arrayContaining(['DeepSeek V4 Pro', 'DeepSeek V4.1 Flash']),
+        expect.arrayContaining(['DeepSeek V4 Pro', 'DeepSeek V4.1 Flash 1214']),
       )
       expect(limitedRows(withParagraph(`**DeepSeek V4 Pro:** ${PLACES_SENTENCE}`))).toContain('DeepSeek V4 Pro')
-      expect(limitedRows(withParagraph(`**DeepSeek V4 Pro:** ${PLACES_SENTENCE}`))).not.toContain('DeepSeek V4.1 Flash')
+      expect(limitedRows(withParagraph(`**DeepSeek V4 Pro:** ${PLACES_SENTENCE}`))).not.toContain(
+        'DeepSeek V4.1 Flash 1214',
+      )
     })
 
-    test('the API’s longer display name still attributes to its row', () => {
-      expect(limitedRows(withParagraph(`**DeepSeek V4.1 Flash 1017:** ${PLACES_SENTENCE}`))).toContain(
-        'DeepSeek V4.1 Flash',
-      )
+    test('the row’s own name attributes to it; a name it had before reads only as the family label, which limits both rows', () => {
+      const own = limitedRows(withParagraph(`**DeepSeek V4.1 Flash 1214:** ${PLACES_SENTENCE}`))
+      expect(own).toContain('DeepSeek V4.1 Flash 1214')
+      expect(own).not.toContain('DeepSeek V4 Pro')
+      for (const stale of ['DeepSeek V4.1 Flash', 'DeepSeek V4.1 Flash 1017']) {
+        expect(limitedRows(withParagraph(`**${stale}:** ${PLACES_SENTENCE}`))).toEqual(
+          expect.arrayContaining(['DeepSeek V4 Pro', 'DeepSeek V4.1 Flash 1214']),
+        )
+      }
     })
   })
 
@@ -1224,9 +1293,9 @@ describe('parsePrivacyDocs on the other label readers, with the colon outside th
 describe('parsePrivacyDocs resolves a family mapping only where the page uses it', () => {
   const V4_PRO_ROW = '| DeepSeek V4 Pro            | 0 days\\*       |\n'
   const FAMILY_FOOTNOTE = '- **DeepSeek:** ZDR agreement'
-  const FAMILY_BULLET = '- **DeepSeek V4.1 Flash and V4 Pro:** select'
-  const FLASH_FOOTNOTE = '- **DeepSeek V4.1 Flash:** ZDR agreement'
-  const FLASH_BULLET = '- **DeepSeek V4.1 Flash:** select'
+  const FAMILY_BULLET = '- **DeepSeek V4.1 Flash 1214 and V4 Pro:** select'
+  const FLASH_FOOTNOTE = '- **DeepSeek V4.1 Flash 1214:** ZDR agreement'
+  const FLASH_BULLET = '- **DeepSeek V4.1 Flash 1214:** select'
 
   /** V4 Pro has retired and the page names only the surviving model, by its exact name. */
   const retiredAndRewritten = (): string =>
@@ -1235,7 +1304,7 @@ describe('parsePrivacyDocs resolves a family mapping only where the page uses it
       .replace(V4_PRO_ROW, () => '')
   const beamAndFlash = (source: string) => {
     const rows = rowsByName(source)
-    return {beam: rows.get('Beam Free'), flash: rows.get('DeepSeek V4.1 Flash'), pro: rows.get('DeepSeek V4 Pro')}
+    return {beam: rows.get('Beam Free'), flash: rows.get('DeepSeek V4.1 Flash 1214'), pro: rows.get('DeepSeek V4 Pro')}
   }
 
   test('the setup is what the reviewer described: V4 Pro gone, no family label left in a rule', () => {
@@ -1255,7 +1324,7 @@ describe('parsePrivacyDocs resolves a family mapping only where the page uses it
   test('an exact-name usage notice for the surviving member still works with the other member gone', () => {
     const source = retiredAndRewritten().replace(
       '**Gemini 4 Argon:**',
-      () => '**DeepSeek V4.1 Flash:** Not available in Angola.\n\n**Gemini 4 Argon:**',
+      () => '**DeepSeek V4.1 Flash 1214:** Not available in Angola.\n\n**Gemini 4 Argon:**',
     )
     expect(beamAndFlash(source).flash?.availabilityLimited).toBe(true)
   })
@@ -1283,14 +1352,14 @@ describe('parsePrivacyDocs resolves a family mapping only where the page uses it
 
   test('the family label still reaches every surviving member when all of them are present', () => {
     const rows = rowsByName(mdx)
-    expect(rows.get('DeepSeek V4.1 Flash')?.agreementExpiry).toBe('2026-11-30')
+    expect(rows.get('DeepSeek V4.1 Flash 1214')?.agreementExpiry).toBe('2026-11-30')
     expect(rows.get('DeepSeek V4 Pro')?.agreementExpiry).toBe('2026-11-30')
   })
 
   test('a family label that is also an exact row name is ambiguous only where it is used', () => {
     const renamed = mutate('| Hy3                        | 0 days         |', '| Deepseek | 0 days |').replace(
       FAMILY_FOOTNOTE,
-      () => '- **DeepSeek V4.1 Flash / DeepSeek V4 Pro:** ZDR agreement',
+      () => '- **DeepSeek V4.1 Flash 1214 / DeepSeek V4 Pro:** ZDR agreement',
     )
     expect(() => parsePrivacyDocs(renamed)).not.toThrow()
     const used = renamed.replace(
@@ -1382,7 +1451,11 @@ describe('parsePrivacyDocsWithOrphans reports a footnote whose whole label names
     ['a row name with a hyphen for a space', 'Kimi-K3 requests are retained for 30 days.', 'Kimi K3'],
     ['a row name inside markup', 'Requests for **Kimi K3** are retained for 30 days.', 'Kimi K3'],
     ['a family label', 'The current agreement for DeepSeek is valid through March 1, 2027.', 'deepseek'],
-    ['an API id that is a reviewed alias', 'deepseek-v4.1-flash is hosted in China.', 'DeepSeek V4.1 Flash'],
+    [
+      'an API id that is a reviewed alias (read as the family label)',
+      'deepseek-v4.1-flash is hosted in China.',
+      'deepseek',
+    ],
   ])('orphan text that names a Privacy model (%s) throws, so no restriction is dropped', (_name, sentence, shown) => {
     const source = withFootnote('HungerG Free', `${HUNGERG_TEXT} ${sentence}`)
     expect(() => parsePrivacyDocsWithOrphans(source)).toThrow(PrivacyTableError)

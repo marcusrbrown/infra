@@ -5,8 +5,10 @@
 
 /**
  * Docs display names that do not normalize to the API's `name`, mapped to the API id they mean. Reviewed by hand:
- * add an entry only after checking that the two names are the same model. The docs page calls the model
- * "DeepSeek V4.1 Flash"; the API names it "DeepSeek V4.1 Flash 1017".
+ * add an entry only after checking that the two names are the same model. The docs page called the model
+ * "DeepSeek V4.1 Flash" and the API "DeepSeek V4.1 Flash 1017"; since anomalyco/opencode 9898e5b2 (2026-12-15) both say
+ * "DeepSeek V4.1 Flash 1214" and the name join pairs them without this entry. It stays as the reviewed pairing of the
+ * earlier docs name.
  */
 export const DOCS_NAME_ALIASES: Readonly<Record<string, string>> = {
   'deepseek v4.1 flash': 'deepseek-v4.1-flash',

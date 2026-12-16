@@ -41,6 +41,14 @@ const patchLive = (id: string, patch: Partial<LiveModel>): LiveModel[] => {
 
 const entryOf = (id: string, result = build()) => result.snapshot.models[id]
 
+/**
+ * The page and the API both name the model "DeepSeek V4.1 Flash 1214" now, so no alias is needed to join them. The
+ * reviewed alias is still for the earlier pair, "DeepSeek V4.1 Flash" on the page and "... 1017" in the API: these
+ * rebuild that pair from the fixtures so the alias mechanism keeps a real case.
+ */
+const legacyDocs = (): DocsPrivacyRow[] => patchDocs('DeepSeek V4.1 Flash 1214', {name: 'DeepSeek V4.1 Flash'})
+const legacyLive = (): LiveModel[] => patchLive('deepseek-v4.1-flash', {name: 'DeepSeek V4.1 Flash 1017'})
+
 describe('buildSnapshot on the pinned page and API response', () => {
   test('builds exactly go.expected.json', () => {
     expect(build().snapshot).toEqual(JSON.parse(readFixture('go.expected.json')))
@@ -209,21 +217,30 @@ describe('buildSnapshot joins by normalized name and a reviewed alias', () => {
     expect(normalizeModelName('Qwen3.8 Max')).not.toBe(normalizeModelName('Qwen3 8 Max'))
   })
 
-  test('the one reviewed alias maps the docs name to the API id', () => {
-    expect(DOCS_NAME_ALIASES).toEqual({'deepseek v4.1 flash': 'deepseek-v4.1-flash'})
+  test('the page and the API both name the DeepSeek V4.1 Flash model "1214", so the name join pairs them without the alias', () => {
     const api = live().find(model => model.id === 'deepseek-v4.1-flash')
-    expect(api?.name).toBe('DeepSeek V4.1 Flash 1017')
+    expect(api?.name).toBe('DeepSeek V4.1 Flash 1214')
     expect(entryOf('deepseek-v4.1-flash')?.agreementExpiry).toBe('2026-11-30')
+    const bare = buildSnapshot(docs(), live(), FIXTURE_COMMIT, {aliases: {}})
+    expect(bare.unmatched).toEqual(full.unmatched)
+    expect(bare.snapshot).toEqual(full.snapshot)
+  })
+
+  test('the one reviewed alias still maps the earlier docs name to the API id', () => {
+    expect(DOCS_NAME_ALIASES).toEqual({'deepseek v4.1 flash': 'deepseek-v4.1-flash'})
+    const result = build(legacyDocs(), legacyLive())
+    expect(entryOf('deepseek-v4.1-flash', result)?.agreementExpiry).toBe('2026-11-30')
+    expect(result.unmatched).toEqual(full.unmatched)
   })
 
   test('the alias and the name join agreeing on one model is not ambiguous', () => {
     const models = patchLive('deepseek-v4.1-flash', {name: 'DeepSeek V4.1 Flash'})
-    expect(entryOf('deepseek-v4.1-flash', build(docs(), models))?.agreementExpiry).toBe('2026-11-30')
+    expect(entryOf('deepseek-v4.1-flash', build(legacyDocs(), models))?.agreementExpiry).toBe('2026-11-30')
   })
 
   test('an alias and a name join pointing at different models is ambiguous and throws', () => {
-    const models = [...live(), liveModel('deepseek-flash-clone', 'DeepSeek V4.1 Flash')]
-    expect(() => build(docs(), models)).toThrow(/more than one/)
+    const models = [...legacyLive(), liveModel('deepseek-flash-clone', 'DeepSeek V4.1 Flash')]
+    expect(() => build(legacyDocs(), models)).toThrow(/more than one/)
   })
 
   test('a live name that normalizes like another live name throws, so no docs row can match both', () => {
@@ -288,7 +305,7 @@ describe('buildSnapshot joins by normalized name and a reviewed alias', () => {
     })
 
     test('without the alias, the DeepSeek V4.1 Flash pair is left out on both sides and the rest is unchanged', () => {
-      const result = buildSnapshot(docs(), live(), FIXTURE_COMMIT, {aliases: {}})
+      const result = buildSnapshot(legacyDocs(), legacyLive(), FIXTURE_COMMIT, {aliases: {}})
       expect(result.snapshot.models['deepseek-v4.1-flash']).toBeUndefined()
       expect(result.unmatched).toEqual([
         {missing: 'api', id: null, name: 'DeepSeek V4.1 Flash'},
@@ -299,7 +316,7 @@ describe('buildSnapshot joins by normalized name and a reviewed alias', () => {
 
     test('an alias whose target is not live is ignored, and the row is left out', () => {
       const models = live().filter(model => model.id !== 'deepseek-v4.1-flash')
-      const result = build(docs(), models)
+      const result = build(legacyDocs(), models)
       expect(result.snapshot.models['deepseek-v4.1-flash']).toBeUndefined()
       expect(result.unmatched).toEqual([{missing: 'api', id: null, name: 'DeepSeek V4.1 Flash'}])
     })
@@ -547,7 +564,7 @@ describe('buildSnapshot on live models upstream published no privacy fields for'
 
   test('the alias still pairs a docs row with a model that has no privacy fields', () => {
     const {models} = noPrivacyFor('deepseek-v4.1-flash')
-    const result = buildSnapshot(docs(), models, FIXTURE_COMMIT, {
+    const result = buildSnapshot(legacyDocs(), models, FIXTURE_COMMIT, {
       noPrivacy: [{id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash 1017'}],
     })
     expect(result.unmatched).toEqual([

@@ -37,6 +37,50 @@ function defaultSpawn(cmd: string[], opts: Parameters<SshSpawnFn>[1]): ReturnTyp
   return Bun.spawn(cmd, opts)
 }
 
+/** The most of ssh's own stderr the VPN path keeps while it waits to redact it. */
+export const VPN_STDERR_CAP_BYTES = 1024 * 1024
+
+/**
+ * Reads `stream` to the end, keeping the first `cap` bytes. The rest is read and thrown away, so ssh never blocks on a full
+ * pipe. A capped read ends at the last newline: a line the cap cut in two is dropped whole, so no fragment of an address is
+ * left for the redaction to miss.
+ */
+async function readCapped(
+  stream: ReadableStream<Uint8Array>,
+  cap: number,
+): Promise<{text: string; truncated: boolean}> {
+  const reader = stream.getReader()
+  const kept: Uint8Array[] = []
+  let size = 0
+  let truncated = false
+  try {
+    for (;;) {
+      const {done, value} = await reader.read()
+      if (done) break
+      if (truncated) continue
+      const room = cap - size
+      if (value.length <= room) {
+        kept.push(value)
+        size += value.length
+      } else {
+        kept.push(value.slice(0, Math.max(room, 0)))
+        size = cap
+        truncated = true
+      }
+    }
+  } catch {
+    // A stream that fails part-way keeps what it gave.
+  }
+  const bytes = new Uint8Array(size)
+  let at = 0
+  for (const chunk of kept) {
+    bytes.set(chunk, at)
+    at += chunk.length
+  }
+  const text = new TextDecoder().decode(bytes)
+  return {text: truncated ? text.slice(0, text.lastIndexOf('\n') + 1) : text, truncated}
+}
+
 export interface SshCommandDeps {
   /** The environment, the store client, the host flags and the key generator. Default: the real ones. */
   access?: SshAccessDeps | undefined
@@ -153,8 +197,8 @@ export async function runSsh(app: string, remote: readonly string[], deps: SshCo
       // quotes as one argument.
       ...remote,
     ]
-    // The VPN address is a secret of its own: ssh's stderr can quote it (a refused connection), so it is read whole and
-    // written after the address is replaced.
+    // The VPN address is a secret of its own: ssh's stderr can quote it (a refused connection), so it is held (up to
+    // 1 MiB, the rest dropped with a notice) and written after the address is replaced.
     const redact = app === 'vpn'
     const child = (deps.spawn ?? defaultSpawn)(argv, {
       env: ssh.env,
@@ -163,19 +207,19 @@ export async function runSsh(app: string, remote: readonly string[], deps: SshCo
       stderr: redact ? 'pipe' : 'inherit',
     })
     let diagnostic = ''
+    let truncated = false
     const [, code] = await Promise.all([
       redact && child.stderr !== undefined
-        ? new Response(child.stderr).text().then(
-            text => {
-              diagnostic = text
-            },
-            () => undefined,
-          )
+        ? readCapped(child.stderr, VPN_STDERR_CAP_BYTES).then(result => {
+            diagnostic = result.text
+            truncated = result.truncated
+          })
         : undefined,
       child.exited,
     ])
     const safe = redactHost(diagnostic, host)
     if (safe !== '') err(safe)
+    if (truncated) err(redactHost('ssh: stderr is capped at 1 MiB; the rest was dropped.', host))
     return code
   } finally {
     ssh.cleanup()
@@ -186,7 +230,7 @@ export function registerSsh(cli: ReturnType<typeof goke>): void {
   cli
     .command(
       'ssh <app> [...command]',
-      "Run one command on an app host over an operator certificate. One Touch ID signs a short-lived key; the host comes from the store (config/hosts, or vpn/address for the VPN box); the pinned known_hosts file is the only host-key source; there is no static-key fallback, and the key and certificate are removed when the command ends. Put the command after `--`. stdin, stdout and stderr stream through (a terminal is allocated only when stdin is one), and the exit code is the remote command's. ssh joins the arguments with spaces and the remote shell parses them: quote a command with pipes, redirects or quotes as one argument. Needs an unsealed store and `infra login`; when the store is down, use the DigitalOcean Recovery Console. CLI-only: not an MCP tool.",
+      "Run one command on an app host over an operator certificate. One Touch ID signs a short-lived key; the host comes from the store (config/hosts, or vpn/address for the VPN box); the pinned known_hosts file is the only host-key source; there is no static-key fallback, and the key and certificate are removed when the command ends. Put the command after `--`. stdin, stdout and stderr stream through (a terminal is allocated only when stdin is one), and the exit code is the remote command's. For the VPN box ssh's own stderr is held, up to 1 MiB (the rest is dropped, with a one-line notice), and shown at exit with the address redacted, because it can quote the address. ssh joins the arguments with spaces and the remote shell parses them: quote a command with pipes, redirects or quotes as one argument. Needs an unsealed store and `infra login`; when the store is down, use the DigitalOcean Recovery Console. CLI-only: not an MCP tool.",
     )
     .example('infra ssh traces -- systemctl is-active docker containerd')
     .example("infra ssh traces -- 'docker compose --project-directory /mnt/traces/app ps'")

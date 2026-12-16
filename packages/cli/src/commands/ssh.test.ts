@@ -480,3 +480,91 @@ describe('infra ssh: the command line', () => {
     expect((await parse('ssh', 'traces')).join('\n')).toContain('infra ssh traces -- <command...>')
   })
 })
+
+/** A stderr stream of `text`, in 64 KiB chunks, that counts what was pulled out of it. */
+function chunked(text: string): {stream: ReadableStream<Uint8Array>; pulled: () => number} {
+  const bytes = new TextEncoder().encode(text)
+  let at = 0
+  return {
+    stream: new ReadableStream({
+      pull(controller) {
+        if (at >= bytes.length) {
+          controller.close()
+          return
+        }
+        controller.enqueue(bytes.slice(at, at + 65_536))
+        at += 65_536
+      },
+    }),
+    pulled: () => Math.min(at, bytes.length),
+  }
+}
+
+async function runWith(stderr: string) {
+  const {fixture, access} = setup('vpn')
+  try {
+    const source = chunked(stderr)
+    const spawn: SshSpawnFn = () => ({exited: Promise.resolve(255), stderr: source.stream})
+    const errors: string[] = []
+    const code = await runSsh('vpn', ['x'], {access, spawn, isTty: false, printErr: m => errors.push(m)})
+    return {
+      code,
+      errors,
+      text: errors.join('\n'),
+      pulled: source.pulled(),
+      total: new TextEncoder().encode(stderr).length,
+    }
+  } finally {
+    fixture.dispose()
+  }
+}
+
+describe('infra ssh: the VPN stderr buffer is capped', () => {
+  const MIB = 1024 * 1024
+  const LINE = 'debug1: filler line that is not interesting to anyone\n'
+
+  it('keeps at most 1 MiB, says what it dropped, and never prints the address from either side of the cut', async () => {
+    const head = `ssh: connect to host ${STORE_VPN_ADDRESS} port 22: Connection refused\n`
+    const filler = LINE.repeat(Math.ceil((3 * MIB) / LINE.length))
+    const tail = `ssh: last attempt to ${STORE_VPN_ADDRESS} failed\n`
+    const result = await runWith(head + filler + tail)
+
+    expect(result.code).toBe(255)
+    expect(result.text).toContain('Connection refused')
+    expect(result.text).not.toContain(STORE_VPN_ADDRESS)
+    expect(result.text).not.toContain('last attempt')
+    expect(result.text).toMatch(/stderr is capped at 1 MiB; the rest was dropped/)
+    // The kept text and the one-line notice, and nothing near the 3 MiB that came in.
+    expect(new TextEncoder().encode(result.text).length).toBeLessThanOrEqual(MIB + 200)
+    // The rest is still read to the end, so ssh never blocks on a full pipe.
+    expect(result.pulled).toBe(result.total)
+  })
+
+  it('drops a line the cap cuts in two, so no fragment of an address survives', async () => {
+    // One line that straddles the cap: its first half ends in a partial address.
+    const prefix = LINE.repeat(Math.floor((MIB - 40) / LINE.length))
+    const straddle = `ssh: connect to host ${STORE_VPN_ADDRESS} port 22: Connection refused\n`
+    const result = await runWith(prefix + straddle + LINE.repeat(100))
+    expect(result.text).not.toContain('203.0.')
+    expect(result.text).not.toContain('203.0.113')
+    expect(result.text).toMatch(/the rest was dropped/)
+  })
+
+  it('output under the cap is unchanged, with no notice', async () => {
+    const result = await runWith(`ssh: connect to host ${STORE_VPN_ADDRESS} port 22: Connection refused\n`)
+    expect(result.text).toContain('Connection refused')
+    expect(result.text).not.toContain(STORE_VPN_ADDRESS)
+    expect(result.text).not.toContain('dropped')
+  })
+
+  it('names the cap in the help text, and says the VPN stderr is shown at exit, redacted', async () => {
+    const {goke} = await import('goke')
+    const {registerSsh} = await import('./ssh')
+    const cli = goke('infra')
+    registerSsh(cli)
+    const help = cli.commands.find(command => command.name === 'ssh')?.description ?? ''
+    expect(help).toContain('VPN')
+    expect(help).toContain('1 MiB')
+    expect(help).toContain('at exit')
+  })
+})

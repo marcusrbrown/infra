@@ -50,27 +50,28 @@ Rotation is a linear, containment-first sequence. Do not skip steps or reorder t
 
 1. **Reset Token in the Developer Portal.** Go to [discord.com/developers/applications/1505811646956830781/bot](https://discord.com/developers/applications/1505811646956830781/bot) → Bot → Reset Token → confirm. The previous token is invalidated immediately. The gateway will start failing on its next WebSocket reconnect.
 
-2. **Update local Keychain BEFORE seeding GitHub.** Treat the old Keychain copy as revoked from this step forward:
+2. **Update local Keychain BEFORE seeding the store.** Treat the old Keychain copy as revoked from this step forward:
 
    ```bash
    security add-generic-password -s discord-bot-fro-bot-token -w '<new-token>' -U
    ```
 
-   This keeps the admin-agent's Keychain copy in sync. If you seed GitHub first and the deploy succeeds before you update Keychain, the admin-agent will use a stale token until you fix it manually.
+   This keeps the admin-agent's Keychain copy in sync. If you seed the store first and the deploy succeeds before you update Keychain, the admin-agent will use a stale token until you fix it manually.
 
-3. **Seed the new token via stdin pipe.** Never use shell substitution (`--body "$(cat ...)"`) — it corrupts secrets with trailing newlines and exposes the value in process argv. See [`docs/solutions/workflow-issues/gateway-first-deploy-cascade-2026-05-20.md`](../solutions/workflow-issues/gateway-first-deploy-cascade-2026-05-20.md) for why.
+3. **Seed the new token in the store.** The deploy reads `DISCORD_TOKEN` from the store's `gateway/deploy` record. The command takes the value at a hidden prompt (`infra login` first), so it never reaches argv, shell history or a file:
 
    ```bash
-   printf '%s' '<new-token>' | gh secret set --env gateway DISCORD_TOKEN
+   bunx @marcusrbrown/infra vault inputs set DISCORD_TOKEN
    ```
 
-   If an intermediate file is unavoidable: `chmod 600` it immediately and `rm -f` it as soon as the command completes.
+   Never use shell substitution for a secret (`--body "$(cat ...)"`): it corrupts values with trailing newlines and exposes them in process argv. See [`docs/solutions/workflow-issues/gateway-first-deploy-cascade-2026-05-20.md`](../solutions/workflow-issues/gateway-first-deploy-cascade-2026-05-20.md) for why. While the `gateway` Environment still holds a GitHub copy of `DISCORD_TOKEN` (kept as the rollback copy until the first store deploy has passed), write it there too, from stdin: `printf '%s' '<new-token>' | gh secret set --env gateway DISCORD_TOKEN`. After the copies are deleted, the store is the only place.
 
-4. **Trigger the deploy:**
+4. **Trigger the deploy** (it dispatches the router for gateway only):
 
    ```bash
    bunx @marcusrbrown/infra gateway deploy
-   # or: gh workflow run deploy-gateway.yaml
+   # until the CLI release that carries this change:
+   # gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=gateway
    ```
 
 5. **Approve the environment gate** in the GitHub Actions UI (the `gateway` environment requires a reviewer).
@@ -120,7 +121,7 @@ Rotation is a linear, containment-first sequence. Do not skip steps or reorder t
 
 3. **Audit the surfaces below.** Record findings with timestamps before proceeding to re-rotation — the audit window closes as soon as you deploy a new token and the gateway resumes normal operation.
 
-4. **Issue a new token and follow the [Rotation procedure](#rotation-procedure) above** from step 2 (Keychain update) onward. Step 1 (Reset Token) is already done.
+4. **Issue a new token and follow the [Rotation procedure](#rotation-procedure) above** from step 2 (Keychain update) onward: seed the new token with `vault inputs set DISCORD_TOKEN` (step 3), then `gateway deploy` (step 4). Step 1 (Reset Token) is already done.
 
 **Audit surfaces:**
 

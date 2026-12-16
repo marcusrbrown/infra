@@ -6,15 +6,14 @@ Web Push notifications for the Fro Bot operator dashboard at `https://dashboard.
 
 ## The Five Values
 
-Gateway GitHub Environment (`gateway`) — three **variables**:
+Gateway — four **store fields** (`gateway/deploy`), which the store-fed gateway deploy reads in CI and locally, all four or none:
 
 - `GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY`
 - `GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT`
 - `GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION`
-
-Gateway GitHub Environment (`gateway`) — one **secret**:
-
 - `GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY`
+
+The `gateway` Environment variables and secret of the same names are only rollback copies while they exist: the deploy no longer reads them.
 
 Dashboard — one **store field** (`dashboard/deploy`), which the store-fed dashboard deploy reads in CI and locally:
 
@@ -79,21 +78,16 @@ The validator round-trips the decoded bytes and compares — a padded value, a t
 
 ### Step 1: Seed the gateway values
 
-```bash
-gh variable set GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY --env gateway --body '<public-key>'
-gh variable set GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT --env gateway --body 'mailto:ops@example.invalid'
-gh variable set GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION --env gateway --body '1'
-```
-
-Seed the private key from a file, never as a command argument. `--body` puts it in argv, which is visible in process listings; a `printf '<key>' | ...` pipe fixes argv but writes the key verbatim into your shell history instead.
+After `infra login`, each value goes in at a hidden prompt, so none reaches argv or shell history:
 
 ```bash
-umask 077
-# paste the private key into the editor, save, exit
-${EDITOR:-vi} vapid-private-key
-gh secret set GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY --env gateway < vapid-private-key
-rm -P vapid-private-key
+bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY
+bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT      # e.g. mailto:ops@example.invalid
+bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION  # 1 for a first enablement
+bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY
 ```
+
+If the private key sits in a file instead, pipe it: `bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY --stdin < vapid-private-key` (`umask 077` first, and remove the file afterwards: `rm -P` on macOS, `shred -u` on Linux).
 
 `umask 077` makes the file `600` at creation rather than after the fact. `rm -P` overwrites before unlinking on macOS; use `shred -u` on Linux. If your shell records commands with a leading space excluded (`HISTCONTROL=ignorespace`), that is a convenience, not a substitute for keeping the value out of the command line entirely.
 

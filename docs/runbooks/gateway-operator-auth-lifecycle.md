@@ -6,9 +6,9 @@ The gateway operator auth gate uses GitHub OAuth to authenticate operators acces
 
 ## Prerequisites
 
-- The operator listener trio (`GATEWAY_OPERATOR_BIND_HOST`, `GATEWAY_OPERATOR_BIND_PORT`, `GATEWAY_OPERATOR_PUBLIC_ORIGIN`) is set in the `gateway` GitHub Environment.
-- `GATEWAY_VPC_IP` and `DASHBOARD_VPC_IP` are set in the `gateway` GitHub Environment (required whenever the listener is enabled; `DASHBOARD_VPC_IP` is the derived `GATEWAY_OPERATOR_TRUSTED_PROXIES` value).
-- The `gateway` GitHub Environment exists with a required reviewer set.
+- The operator listener trio (`GATEWAY_OPERATOR_BIND_HOST`, `GATEWAY_OPERATOR_BIND_PORT`, `GATEWAY_OPERATOR_PUBLIC_ORIGIN`) is set in the store (`gateway/deploy`).
+- `GATEWAY_VPC_IP` (`shared/gateway-vpc`) and `DASHBOARD_VPC_IP` (`gateway/deploy`) are set in the store (required whenever the listener is enabled; `DASHBOARD_VPC_IP` is the derived `GATEWAY_OPERATOR_TRUSTED_PROXIES` value).
+- The `gateway` GitHub Environment exists with a required reviewer set (the approval gate; it holds no deploy input).
 - You have admin access to the GitHub account that owns the OAuth App.
 
 ---
@@ -65,29 +65,30 @@ Blank lines and full-line `#` comments (after optional leading whitespace) are i
 
 ## Secret Seeding
 
-All four auth/config secrets must be seeded via stdin pipe — never via `--body` substitution or shell here-strings. See `docs/solutions/workflow-issues/gateway-first-deploy-cascade-2026-05-20.md` for the corruption risk.
+All four auth/config secrets live in the store's `gateway/deploy` record, and the CI and local deploys read them from there. Put each in with `infra vault inputs set` after `infra login`: the value goes in at a hidden prompt, never via `--body` substitution, argv or shell here-strings. See `docs/solutions/workflow-issues/gateway-first-deploy-cascade-2026-05-20.md` for the corruption risk.
 
 ```bash
-printf '%s' '<client-id>' | gh secret set --env gateway GATEWAY_OPERATOR_GITHUB_CLIENT_ID
-printf '%s' '<client-secret>' | gh secret set --env gateway GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET
-printf '%s' '<csrf-secret>' | gh secret set --env gateway GATEWAY_OPERATOR_CSRF_SECRET
-printf '%s' '<allowlist>' | gh secret set --env gateway GATEWAY_OPERATOR_ALLOWLIST
+bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_GITHUB_CLIENT_ID
+bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET
+bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_CSRF_SECRET
 ```
 
-Replace `<client-id>`, `<client-secret>`, `<csrf-secret>`, and `<allowlist>` with the actual values. For the allowlist, use `$'...'` quoting or a heredoc to include newlines:
+The allowlist has several lines, so pipe it with `--stdin`, which stores the bytes as they are:
 
 ```bash
-printf '%s\n%s\n' '12345678' '87654321' | gh secret set --env gateway GATEWAY_OPERATOR_ALLOWLIST
+printf '%s\n%s\n' '12345678' '87654321' | bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_ALLOWLIST --stdin
 ```
+
+While the `gateway` Environment still holds a GitHub copy of an input (kept as the rollback copy until the first store deploy has passed), write it there too: `printf '%s' '<value>' | gh secret set --env gateway <NAME>`. After the copies are deleted, the store is the only place.
 
 ### Optional tuning vars
 
-If you need to override the OAuth tuning defaults, seed them as secrets via the same stdin pipe pattern (they are transported as optional secrets in the workflow):
+If you need to override the OAuth tuning defaults, put them in the store the same way:
 
 ```bash
-printf '%s' '/operator,/operator/runs' | gh secret set --env gateway GATEWAY_OPERATOR_OAUTH_ALLOWED_RETURN_PATHS
-printf '%s' '300000' | gh secret set --env gateway GATEWAY_OPERATOR_OAUTH_STATE_TTL_MS
-printf '%s' '10' | gh secret set --env gateway GATEWAY_OPERATOR_OAUTH_MAX_OUTSTANDING_ATTEMPTS
+bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_OAUTH_ALLOWED_RETURN_PATHS   # e.g. /operator,/operator/runs
+bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_OAUTH_STATE_TTL_MS           # e.g. 300000
+bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_OAUTH_MAX_OUTSTANDING_ATTEMPTS  # e.g. 10
 ```
 
 Leave these unset to use upstream defaults (`/operator`, `600000`, `5`).
@@ -131,9 +132,9 @@ Leave these unset to use upstream defaults (`/operator`, `600000`, `5`).
 
 1. Go to the GitHub OAuth App settings → **Generate a new client secret**.
 2. Copy the new secret.
-3. Seed the new value:
+3. Put the new value in the store (hidden prompt):
    ```bash
-   printf '%s' '<new-client-secret>' | gh secret set --env gateway GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET
+   bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET
    ```
 4. Trigger a deploy: `bunx @marcusrbrown/infra gateway deploy`.
 5. Approve the environment gate.
@@ -145,9 +146,9 @@ Sessions are durable — the restart triggered by the checksum change does not e
 ### Rotating the CSRF secret
 
 1. Generate a new CSRF secret (see [CSRF Secret Generation](#csrf-secret-generation)).
-2. Seed the new value:
+2. Put the new value in the store (hidden prompt):
    ```bash
-   printf '%s' '<new-csrf-secret>' | gh secret set --env gateway GATEWAY_OPERATOR_CSRF_SECRET
+   bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_CSRF_SECRET
    ```
 3. Trigger a deploy: `bunx @marcusrbrown/infra gateway deploy`.
 4. Approve the environment gate.
@@ -158,9 +159,9 @@ Rotating this secret is also how to invalidate every stored operator session; op
 ### Updating the allowlist
 
 1. Prepare the new allowlist (one numeric GitHub user ID per line).
-2. Seed the new value:
+2. Put the new value in the store:
    ```bash
-   printf '%s\n%s\n' '12345678' '87654321' | gh secret set --env gateway GATEWAY_OPERATOR_ALLOWLIST
+   printf '%s\n%s\n' '12345678' '87654321' | bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_ALLOWLIST --stdin
    ```
 3. Trigger a deploy: `bunx @marcusrbrown/infra gateway deploy`.
 4. Approve the environment gate.
@@ -172,7 +173,7 @@ Rotating this secret is also how to invalidate every stored operator session; op
 
 To disable operator auth/config wiring entirely:
 
-1. Remove or clear **both** the listener trio **and** the four auth/config secrets from the `gateway` GitHub Environment:
+1. Remove **both** the listener trio **and** the four auth/config secrets from the store (`bunx @marcusrbrown/infra vault inputs unset <NAME>…`, all seven in one command; a GitHub copy that still exists is deleted too):
    - Listener trio: `GATEWAY_OPERATOR_BIND_HOST`, `GATEWAY_OPERATOR_BIND_PORT`, `GATEWAY_OPERATOR_PUBLIC_ORIGIN`
    - Auth/config secrets: `GATEWAY_OPERATOR_GITHUB_CLIENT_ID`, `GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET`, `GATEWAY_OPERATOR_CSRF_SECRET`, `GATEWAY_OPERATOR_ALLOWLIST`
 2. Trigger a deploy: `bunx @marcusrbrown/infra gateway deploy`.

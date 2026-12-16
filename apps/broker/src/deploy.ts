@@ -86,6 +86,8 @@ export interface DeployDeps {
    * Absent: the agent, or the certificate of a certificate run.
    */
   sshKeyPath?: string | undefined
+  /** Writes the CI key file. Default: `writeFileSync`. Tests only. */
+  writeFile?: typeof writeFileSync | undefined
 }
 
 // ---------------------------------------------------------------------------
@@ -456,27 +458,33 @@ async function runDeploy(callerDeps: DeployDeps, privateControlPath: string | un
   const sshUse = trackSshUse(rawSpawn)
   const files = validatePreconditions()
   const env = getDeployEnv()
-  // A CI run (no agent, no certificate) writes the key from the store to a 0600 file in a directory of its own, and removes
-  // it with the run. The key is in no argv and no child's environment.
-  const keyText = process.env.BROKER_SSH_KEY
-  const keyDir = !certModeActive() && keyText ? mkdtempSync(join(tmpdir(), 'broker-key-')) : undefined
-  const keyPath = keyDir === undefined ? undefined : join(keyDir, 'id')
-  if (keyPath !== undefined && keyText) {
-    writeFileSync(keyPath, keyText.endsWith('\n') ? keyText : `${keyText}\n`, {mode: 0o600})
-    // In case a umask narrowed the mode it was created with.
-    chmodSync(keyPath, 0o600)
-  }
-  const deps: DeployDeps = {...callerDeps, spawn: sshUse.spawn, sshKeyPath: keyPath}
   const host = env.BROKER_HOST
   const appRoot = resolve(import.meta.dir, '..')
 
-  // Validate host before any SSH argv construction.
+  // Validate host before any SSH argv construction, and before a key file exists: a refused host leaves nothing on disk.
   validateBrokerHost(host)
 
   // Generate a single ControlPath for all SSH/SCP calls in this deploy.
   const controlPath = privateControlPath ?? makeControlPath(host)
 
+  let keyDir: string | undefined
+  let keyPath: string | undefined
   try {
+    // A CI run (no agent, no certificate) writes the key from the store to a 0600 file in a directory of its own. It is made
+    // and written inside this try, so the finally below removes it whatever fails, the write included. The key is in no argv
+    // and no child's environment.
+    const keyText = process.env.BROKER_SSH_KEY
+    if (!certModeActive() && keyText) {
+      keyDir = mkdtempSync(join(tmpdir(), 'broker-key-'))
+      keyPath = join(keyDir, 'id')
+      ;(callerDeps.writeFile ?? writeFileSync)(keyPath, keyText.endsWith('\n') ? keyText : `${keyText}\n`, {
+        mode: 0o600,
+      })
+      // In case a umask narrowed the mode it was created with.
+      chmodSync(keyPath, 0o600)
+    }
+    const deps: DeployDeps = {...callerDeps, spawn: sshUse.spawn, sshKeyPath: keyPath}
+
     // Preflight: verify management keys and cliproxy reachability BEFORE any compose change.
     await preflightChecks(env, deps)
 
@@ -568,17 +576,20 @@ async function runDeploy(callerDeps: DeployDeps, privateControlPath: string | un
     }
   } finally {
     // End the shared master before the caller removes its directory: removing the socket would leave it logged in until it idles out.
-    await closeControlMaster({
-      controlPath: sshUse.used() ? controlPath : undefined,
-      user: DEFAULT_REMOTE_USER,
-      host,
-      identityArgs: sshIdentityArgs(keyPath),
-      run: async argv => {
-        const proc = rawSpawn(argv, {env, stdout: 'pipe', stderr: 'pipe'})
-        await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
-      },
-    })
-    if (keyDir !== undefined) rmSync(keyDir, {recursive: true, force: true})
+    try {
+      await closeControlMaster({
+        controlPath: sshUse.used() ? controlPath : undefined,
+        user: DEFAULT_REMOTE_USER,
+        host,
+        identityArgs: sshIdentityArgs(keyPath),
+        run: async argv => {
+          const proc = rawSpawn(argv, {env, stdout: 'pipe', stderr: 'pipe'})
+          await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
+        },
+      })
+    } finally {
+      if (keyDir !== undefined) rmSync(keyDir, {recursive: true, force: true})
+    }
   }
 }
 

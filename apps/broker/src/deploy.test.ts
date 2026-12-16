@@ -1,6 +1,6 @@
 import type {FetchFn} from './deploy'
 
-import {existsSync, readFileSync, statSync} from 'node:fs'
+import {existsSync, readdirSync, readFileSync, statSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
@@ -134,6 +134,18 @@ async function runCertDeploy(sshCertDir?: string, options: {withoutAgent?: boole
 
 const CI_KEY = '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAAbm9uZQ\n-----END OPENSSH PRIVATE KEY-----'
 
+function recordingSpawn(calls: string[][]): typeof Bun.spawn {
+  return ((cmd: string[], _opts: unknown) => {
+    calls.push(cmd)
+    return {
+      stdin: {write: () => {}, end: () => {}},
+      stdout: emptyStream(),
+      stderr: emptyStream(),
+      exited: Promise.resolve(0),
+    }
+  }) as unknown as typeof Bun.spawn
+}
+
 describe('deploy (broker): a CI run with the key from the store', () => {
   beforeEach(() => {
     saveEnv()
@@ -197,6 +209,50 @@ describe('deploy (broker): a CI run with the key from the store', () => {
     // The build still has what bun needs to run.
     expect(build?.env?.PATH).toBe('/usr/bin:/bin')
     expect(build?.env?.HOME).toBe('/root')
+  })
+
+  // The key directories this process's temp directory holds. A run that stops early must leave none behind.
+  const keyDirs = (): string[] => readdirSync(tmpdir()).filter(name => name.startsWith('broker-key-'))
+
+  it('leaves no key directory, and starts nothing, when the host is refused: the key is written after the host is checked', async () => {
+    process.env.BROKER_HOST = '-oProxyCommand=touch /tmp/x'
+    const before = keyDirs()
+    const calls: string[][] = []
+    await expect(deploy({spawn: recordingSpawn(calls), fetch: async () => new Response('[]')})).rejects.toThrow()
+    expect(calls).toEqual([])
+    expect(keyDirs()).toEqual(before)
+  })
+
+  it('removes the key directory, and starts nothing, when writing the key fails', async () => {
+    const before = keyDirs()
+    const calls: string[][] = []
+    await expect(
+      deploy({
+        spawn: recordingSpawn(calls),
+        fetch: async () => new Response('[]'),
+        writeFile: () => {
+          throw new Error('disk full')
+        },
+      }),
+    ).rejects.toThrow('disk full')
+    expect(calls).toEqual([])
+    expect(keyDirs()).toEqual(before)
+  })
+
+  it('removes the key directory when a step after the write fails, too', async () => {
+    const before = keyDirs()
+    const calls: string[][] = []
+    const failing = ((cmd: string[], _opts: unknown) => {
+      calls.push(cmd)
+      return {
+        stdin: {write: () => {}, end: () => {}},
+        stdout: emptyStream(),
+        stderr: emptyStream(),
+        exited: Promise.resolve(cmd[0] === 'bun' ? 1 : 0),
+      }
+    }) as unknown as typeof Bun.spawn
+    await expect(deploy({spawn: failing, fetch: async () => new Response('[]')})).rejects.toThrow('bun build failed')
+    expect(keyDirs()).toEqual(before)
   })
 
   it('leaves the argv of an agent run as it was: no -i, no IdentitiesOnly', async () => {

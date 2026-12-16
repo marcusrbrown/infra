@@ -1116,6 +1116,8 @@ A sealed, unreachable or refusing store, a missing required input or a missing `
 
 Two ways in, both through the router: a push to `main` that changes the app's files, and a dispatch of the router for that app only, `gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=<app>` (`infra <app> deploy` does the same; the dashboard's `--image-version` and `--digest` become the router's `version` and `digest` inputs, which only the dashboard job receives). The router's `app` input is empty for every app, as before. Do not run a local and a CI deploy of one app at the same time; there is no lock.
 
+Until the CLI release that carries this change, the published `infra <app> deploy` still dispatches the old per-app workflows, which no longer accept dispatches: use `gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=<app>` instead.
+
 **Per app, in this order** (the role file and the workflow change are already in the repository):
 
 1. **Apply the role.** An operator `vault configure` (no root token: the mount exists) writes `ci role <app>` and `policy ci-<app>`; the second run must write nothing:

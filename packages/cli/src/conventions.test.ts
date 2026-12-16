@@ -3675,6 +3675,8 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
     context: {
       event: 'push' | 'workflow_dispatch'
       app?: string
+      version?: string
+      digest?: string
       changed?: string[]
       message?: string
       vaultEnabled?: boolean
@@ -3682,7 +3684,10 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
   ): boolean {
     const scope: Record<string, unknown> = {
       github: {event_name: context.event, event: {head_commit: {message: context.message ?? 'feat: change'}}},
-      inputs: context.event === 'workflow_dispatch' ? {app: context.app ?? ''} : {},
+      inputs:
+        context.event === 'workflow_dispatch'
+          ? {app: context.app ?? '', version: context.version ?? '', digest: context.digest ?? ''}
+          : {},
       needs: {
         'detect-changes': {
           outputs: Object.fromEntries(
@@ -3772,6 +3777,8 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
     expect(check?.if).toContain("github.event_name == 'workflow_dispatch'")
     expect(check?.env).toEqual({
       DEPLOY_APP: ghaExpression('inputs.app'),
+      DEPLOY_VERSION: ghaExpression('inputs.version'),
+      DEPLOY_DIGEST: ghaExpression('inputs.digest'),
       VAULT_DEPLOY_ENABLED: ghaExpression('vars.VAULT_DEPLOY_ENABLED'),
     })
     // Eight apps in one pattern, and `vault` apart: it is let through only while VAULT_DEPLOY_ENABLED is true.
@@ -3781,11 +3788,21 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
   })
 
   /** Runs the validate step's script under bash, as the runner does, with the step's env. */
-  async function validate(app: string, vaultEnabled: string): Promise<{exitCode: number; output: string}> {
+  async function validate(
+    app: string,
+    vaultEnabled: string,
+    release: {version?: string; digest?: string} = {},
+  ): Promise<{exitCode: number; output: string}> {
     const {jobs} = await loadRouter()
     const step = jobs['detect-changes']?.steps?.find(entry => entry.name === 'Validate the deploy target')
     const proc = Bun.spawn(['bash', '-e', '-c', step?.run ?? 'exit 99'], {
-      env: {PATH: process.env.PATH ?? '/usr/bin:/bin', DEPLOY_APP: app, VAULT_DEPLOY_ENABLED: vaultEnabled},
+      env: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        DEPLOY_APP: app,
+        DEPLOY_VERSION: release.version ?? '',
+        DEPLOY_DIGEST: release.digest ?? '',
+        VAULT_DEPLOY_ENABLED: vaultEnabled,
+      },
       stdout: 'pipe',
       stderr: 'pipe',
     })
@@ -3800,10 +3817,55 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
   it('hands the validate step the VAULT_DEPLOY_ENABLED variable, so an explicit vault target can be refused', async () => {
     const {jobs} = await loadRouter()
     const step = jobs['detect-changes']?.steps?.find(entry => entry.name === 'Validate the deploy target')
-    expect(step?.env).toEqual({
+    expect(step?.env).toMatchObject({
       DEPLOY_APP: ghaExpression('inputs.app'),
       VAULT_DEPLOY_ENABLED: ghaExpression('vars.VAULT_DEPLOY_ENABLED'),
     })
+  })
+
+  // `version` and `digest` are the dashboard release's. Any other target, or none (which deploys every app), would drop
+  // them without a word and still go green: so refuse them before a deploy job is picked.
+  it('runs the validate step for a dispatch that sets version or digest even with no target', async () => {
+    const {jobs} = await loadRouter()
+    const check = jobs['detect-changes']?.steps?.find(step => step.name === 'Validate the deploy target')
+    const condition = check?.if ?? ''
+    const evaluate = (inputs: {app?: string; version?: string; digest?: string}): boolean =>
+      runs(condition, {event: 'workflow_dispatch', ...inputs})
+    expect(evaluate({}), 'no inputs').toBe(false)
+    expect(evaluate({app: 'umami'}), 'a target').toBe(true)
+    expect(evaluate({version: '2026.06.47'}), 'a version and no target').toBe(true)
+    expect(evaluate({digest: 'sha256:abc'}), 'a digest and no target').toBe(true)
+  })
+
+  it.each([
+    ['', {version: '2026.06.47'}],
+    ['', {digest: `sha256:${'a'.repeat(64)}`}],
+    ['umami', {version: '2026.06.47'}],
+    ['vpn', {digest: `sha256:${'a'.repeat(64)}`}],
+    ['vault', {version: '2026.06.47', digest: `sha256:${'a'.repeat(64)}`}],
+    ['dashboards', {version: '2026.06.47'}],
+  ])('refuses a release input for target [%s] %j, naming the fix', async (app, release) => {
+    const result = await validate(app, 'true', release)
+    expect(result.exitCode).toBe(1)
+    expect(result.output).toContain('version')
+    expect(result.output).toContain('app=dashboard')
+    expect(result.output).not.toContain(Object.values(release)[0] ?? 'never')
+  })
+
+  it('lets the dashboard take a release input, or none', async () => {
+    expect((await validate('dashboard', '', {version: '2026.06.47'})).exitCode).toBe(0)
+    expect((await validate('dashboard', '', {digest: `sha256:${'a'.repeat(64)}`})).exitCode).toBe(0)
+    expect(
+      (await validate('dashboard', '', {version: '2026.06.47', digest: `sha256:${'a'.repeat(64)}`})).exitCode,
+    ).toBe(0)
+    expect((await validate('dashboard', '')).exitCode).toBe(0)
+  })
+
+  it('does not reach a deploy job: the check is in the job every deploy job needs', async () => {
+    const {jobs} = await loadRouter()
+    for (const app of APPS) {
+      expect(JSON.stringify(jobs[`deploy-${app}`]), app).toContain('detect-changes')
+    }
   })
 
   it('refuses app=vault while VAULT_DEPLOY_ENABLED is not exactly true, naming the variable, and lets it through when it is', async () => {

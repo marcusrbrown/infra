@@ -51,12 +51,20 @@ jobs:
 
       # A typo would skip every app and still go green: refuse a target no job below is named for. The same goes for
       # `vault` while the store deploy is switched off (VAULT_DEPLOY_ENABLED), which would also skip it and go green.
+      # `version` and `digest` are the dashboard release's: with any other target, or none, they would be dropped without
+      # a word and the run would go green, so they are refused here, before a deploy job is picked.
       - name: Validate the deploy target
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.app != '' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && !(inputs.app == '' && inputs.version == '' && inputs.digest == '') }}
         env:
           DEPLOY_APP: ${{ inputs.app }}
+          DEPLOY_VERSION: ${{ inputs.version }}
+          DEPLOY_DIGEST: ${{ inputs.digest }}
           VAULT_DEPLOY_ENABLED: ${{ vars.VAULT_DEPLOY_ENABLED }}
         run: |
+          if [[ -n "${DEPLOY_VERSION}" || -n "${DEPLOY_DIGEST}" ]] && [[ "${DEPLOY_APP}" != 'dashboard' ]]; then
+            echo "::error::The version and digest inputs are the dashboard release's: set app=dashboard to use them. They are not accepted with another target or an empty one, which would drop them and still go green."
+            exit 1
+          fi
           case "${DEPLOY_APP}" in
             keeweb|cliproxy|gateway|umami|vpn|dashboard|broker|traces) ;;
             vault)

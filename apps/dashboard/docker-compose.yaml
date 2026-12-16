@@ -28,7 +28,7 @@ services:
           - dashboard.fro.bot
 
   dashboard:
-    image: ghcr.io/fro-bot/dashboard:2026.12.1@sha256:cb558061076b14bdacc3301ee2c0f22a9b4e42792e5a1c7619e6530e7377c301
+    image: ghcr.io/fro-bot/dashboard:2026.12.2@sha256:e21e179f3a3e176c26502bdc82b5e322101912fb068d45e9bdbb1581d58842b3
     restart: unless-stopped
     env_file:
       - path: .env

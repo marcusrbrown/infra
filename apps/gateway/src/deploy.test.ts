@@ -179,6 +179,10 @@ function makeSpawnMock(handler?: (cmd: string[]) => SpawnResult | undefined): {s
     if (cmdStr.includes('PUSH_FILES_PROBE')) {
       return makeSpawnResult({stdout: 'PUSH_ABSENT'})
     }
+    // Default operator-listener probe (also before any remote mutation): the host runs none.
+    if (cmdStr.includes('OPERATOR_LISTENER_PROBE')) {
+      return makeSpawnResult({stdout: 'OPERATOR_ABSENT'})
+    }
     // Default git-checkout-exists sentinel probe: report EXISTS so the default happy-path
     // flow takes the fetch/reset/clean branch. Tests exercising the clone or throw paths
     // override via handler.
@@ -599,14 +603,22 @@ describe('parseDeployArgs', () => {
       forceRecreate: true,
       storeBacked: false,
       disablePush: false,
+      disableOperator: false,
     })
-    expect(parseDeployArgs(['--store-backed', '--disable-push'])).toEqual({
+    expect(parseDeployArgs(['--store-backed', '--disable-push', '--disable-operator'])).toEqual({
       dryRun: false,
       forceRecreate: false,
       storeBacked: true,
       disablePush: true,
+      disableOperator: true,
     })
-    expect(parseDeployArgs([])).toEqual({dryRun: false, forceRecreate: false, storeBacked: false, disablePush: false})
+    expect(parseDeployArgs([])).toEqual({
+      dryRun: false,
+      forceRecreate: false,
+      storeBacked: false,
+      disablePush: false,
+      disableOperator: false,
+    })
   })
 
   test('rejects unknown arguments instead of silently ignoring them', async () => {

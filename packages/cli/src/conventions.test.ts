@@ -3284,8 +3284,8 @@ const STORE_FED_SPECS: Record<
   broker: {secrets: [], inputs: [], stepEnv: []},
   cliproxy: {secrets: [], inputs: [], stepEnv: []},
   // The two image digests are this run's build outputs: the store never holds them.
-  // `--store-backed` turns on the deploy's host push-file guard: an empty VAPID quartet in the store must not quietly remove
-  // push from a host that has it.
+  // `--store-backed` turns on the deploy's host guards: an empty VAPID quartet or listener trio in the store must not quietly
+  // remove push, or turn off the operator listener, on a host that has them.
   gateway: {
     secrets: [],
     inputs: [],

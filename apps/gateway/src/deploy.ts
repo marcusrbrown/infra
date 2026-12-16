@@ -110,10 +110,15 @@ export interface MainOpts {
 export interface DeployArgs {
   dryRun: boolean
   forceRecreate: boolean
-  /** The inputs came from the store (`infra ... deploy --local`): a deploy that would remove the push files stops first. */
+  /**
+   * The inputs came from the store (`infra ... deploy --local`, or the workflow step): a deploy that would remove the push
+   * files, or turn off an operator listener the host runs, stops first.
+   */
   storeBacked: boolean
   /** A deliberate rollback: the four push inputs are gone, and the cleanup may remove the files. */
   disablePush: boolean
+  /** A deliberate rollback: the operator listener inputs are gone, and the deploy may turn the listener off. */
+  disableOperator: boolean
 }
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -1879,12 +1884,12 @@ ${announceBlock}${operatorBlock}  handle {
  * of silently ignoring a misspelled destructive-ish flag.
  */
 export function parseDeployArgs(args: string[]): DeployArgs {
-  const known = new Set(['--dry-run', '--force-recreate', '--store-backed', '--disable-push'])
+  const known = new Set(['--dry-run', '--force-recreate', '--store-backed', '--disable-push', '--disable-operator'])
   const unknown = args.filter(arg => !known.has(arg))
 
   if (unknown.length > 0) {
     throw new Error(
-      `Unknown deploy argument(s): ${unknown.join(', ')}. Supported: --dry-run, --force-recreate, --store-backed, --disable-push`,
+      `Unknown deploy argument(s): ${unknown.join(', ')}. Supported: --dry-run, --force-recreate, --store-backed, --disable-push, --disable-operator`,
     )
   }
 
@@ -1893,6 +1898,7 @@ export function parseDeployArgs(args: string[]): DeployArgs {
     forceRecreate: args.includes('--force-recreate'),
     storeBacked: args.includes('--store-backed'),
     disablePush: args.includes('--disable-push'),
+    disableOperator: args.includes('--disable-operator'),
   }
 }
 
@@ -2327,6 +2333,78 @@ async function remotePushFilesExist(
   )
 }
 
+/** The names the store must hold for the operator listener: the three the all-or-none rule is about. */
+const OPERATOR_LISTENER_INPUTS = [
+  'GATEWAY_OPERATOR_BIND_HOST',
+  'GATEWAY_OPERATOR_BIND_PORT',
+  'GATEWAY_OPERATOR_PUBLIC_ORIGIN',
+] as const
+
+/**
+ * A read-only POSIX `sh` script, run on the host before anything on it changes, that says whether the host already runs the
+ * operator listener. The sign is the listener's env in the compose override the last deploy wrote
+ * (`GATEWAY_OPERATOR_BIND_HOST: <ip>`, emitted whenever the listener is on, with or without the VPC publish). It prints one
+ * sentinel:
+ *
+ * - `OPERATOR_PRESENT`: the override is a readable file that carries the bind.
+ * - `OPERATOR_ABSENT`: it does not, or there is no override and the lookup could really tell: the nearest path that exists
+ *   above it is a directory this user can search (a first install has no deploy directory yet).
+ * - `OPERATOR_INCONCLUSIVE`, with a non-zero exit: anything else: an override that cannot be read, a directory or a dangling
+ *   symlink where the file should be, a path component that is a file, an ancestor that cannot be searched, or a `grep` that
+ *   failed.
+ *
+ * The script writes nothing: no redirect, no file command. A trailing comment carries `OPERATOR_LISTENER_PROBE`, the sentinel
+ * the deploy and its tests look for.
+ */
+export function buildOperatorListenerProbe(overridePath: string): string {
+  return [
+    `f='${overridePath}'`,
+    'if [ -f "$f" ] && [ -r "$f" ]',
+    'then grep -Eq \'^[[:space:]]+GATEWAY_OPERATOR_BIND_HOST:[[:space:]]*[^[:space:]]\' "$f"; rc=$?',
+    'if [ "$rc" = 0 ]; then echo OPERATOR_PRESENT',
+    'elif [ "$rc" = 1 ]; then echo OPERATOR_ABSENT',
+    'else echo OPERATOR_INCONCLUSIVE; exit 1; fi',
+    'elif [ -e "$f" ] || [ -L "$f" ]; then echo OPERATOR_INCONCLUSIVE; exit 1',
+    'else d="$f"',
+    // eslint-disable-next-line no-template-curly-in-string -- a POSIX parameter expansion in the remote script, not a template
+    'while [ ! -e "$d" ] && [ ! -L "$d" ] && [ "$d" != / ]; do d="${d%/*}"; [ -n "$d" ] || d=/; done',
+    'if [ -d "$d" ] && [ -x "$d" ]; then echo OPERATOR_ABSENT; else echo OPERATOR_INCONCLUSIVE; exit 1; fi',
+    'fi # OPERATOR_LISTENER_PROBE',
+  ].join('; ')
+}
+
+/**
+ * Whether the host already runs the operator listener, read-only and before anything on the host changes. With the three
+ * listener inputs empty the deploy writes an override without it and the listener goes away: right for a gateway that never
+ * had one, and a silent outage of the operator surface for one that did and whose inputs simply were not supplied. So an empty
+ * set over a host that runs it is a stop. A probe that is inconclusive (an ssh failure, an unrecognised answer) is a stop
+ * too: guessing "no listener" would turn it off.
+ */
+async function remoteOperatorListenerLive(
+  host: string,
+  deployEnv: DeployEnv,
+  spawnFn: SpawnFn,
+  keyPath?: string,
+  controlPath?: string,
+): Promise<boolean> {
+  const proc = spawnFn(
+    sshCommand(host, buildOperatorListenerProbe(`${DEPLOY_DIR}/compose.override.yaml`), keyPath, controlPath),
+    {env: deployEnv, stdout: 'pipe', stderr: 'pipe'},
+  )
+  const stdout = (await new Response(proc.stdout).text()).trim()
+  const stderr = (await new Response(proc.stderr).text()).trim()
+  const exitCode = await proc.exited
+
+  if (exitCode === 0 && stdout === 'OPERATOR_PRESENT') return true
+  if (exitCode === 0 && stdout === 'OPERATOR_ABSENT') return false
+  // Anything else fails closed, the push probe's way.
+  throw new Error(
+    `Could not determine whether the host runs the operator listener (exit code: ${exitCode}${
+      stdout === 'OPERATOR_INCONCLUSIVE' ? ', the lookup was inconclusive' : ''
+    }${stderr ? `, stderr: ${stderr}` : ''}). Nothing was changed: treating an inconclusive probe as "no listener" would turn it off.`,
+  )
+}
+
 async function readRemoteChecksum(
   host: string,
   deployEnv: DeployEnv,
@@ -2757,7 +2835,7 @@ async function runMain(opts: MainOpts): Promise<void> {
   const probeIntervalMs = opts.probeIntervalMs ?? 3_000
   const probePerAttemptTimeoutMs = opts.probePerAttemptTimeoutMs ?? 5_000
 
-  const {dryRun: isDryRun, forceRecreate, storeBacked, disablePush} = parseDeployArgs(args)
+  const {dryRun: isDryRun, forceRecreate, storeBacked, disablePush, disableOperator} = parseDeployArgs(args)
 
   // Phase 1: Validate env
   // SSH_AUTH_SOCK check in local mode (not CI)
@@ -2854,6 +2932,12 @@ async function runMain(opts: MainOpts): Promise<void> {
   // All three vars must be present together (all-or-none gate).
   // When enabled, validate the bind host/port/origin values for unsafe topology.
   const operatorState = getOperatorState(env)
+  if (disableOperator && operatorState !== 'disabled') {
+    // A rollback confirms that the listener inputs are gone. With any of them still set, it is not one.
+    throw new Error(
+      '--disable-operator confirms a deliberate rollback, and at least one operator listener input (GATEWAY_OPERATOR_BIND_HOST, GATEWAY_OPERATOR_BIND_PORT, GATEWAY_OPERATOR_PUBLIC_ORIGIN) is still set. Unset all three (and the four operator auth inputs), then run it again. Nothing was changed.',
+    )
+  }
   if (operatorState === 'invalid') {
     const hasBindHost = Boolean(env.GATEWAY_OPERATOR_BIND_HOST?.trim())
     const hasBindPort = Boolean(env.GATEWAY_OPERATOR_BIND_PORT?.trim())
@@ -3083,6 +3167,22 @@ async function runMain(opts: MainOpts): Promise<void> {
       throw new Error(
         'The host already holds the operator push files, but none of the four push inputs was supplied, so this deploy would remove them and turn push off. Nothing was changed. ' +
           `Either supply all four (${OPERATOR_PUSH_VAPID_SECRET_SPECS.map(spec => spec.envKey).join(', ')}): store each with \`infra vault inputs set <NAME>\`, then deploy again; or, to turn push off on purpose, run \`infra gateway deploy --local --disable-push\`.`,
+      )
+    }
+
+    // Phase 3k: the same stop for the operator listener. The three listener inputs are empty, so this deploy would write an
+    // override without the listener and the operator surface would go dark. For a deploy whose inputs came from the store,
+    // read the host first, still before any command that changes it, and stop if it already runs one: an input that was
+    // simply never stored must not turn it off. A deliberate rollback (`--disable-operator`, local only) is not stopped.
+    if (
+      storeBacked &&
+      !disableOperator &&
+      operatorState === 'disabled' &&
+      (await remoteOperatorListenerLive(host, deployEnv, spawnFn, keyPath, controlPath))
+    ) {
+      throw new Error(
+        'The host already runs the operator listener, but none of its inputs was supplied, so this deploy would turn it off. Nothing was changed. ' +
+          `Either supply all three (${OPERATOR_LISTENER_INPUTS.join(', ')}) and the operator auth inputs: store each with \`infra vault inputs set <NAME>\`, then deploy again; or, to turn the listener off on purpose, unset them all and run \`infra gateway deploy --local --disable-operator\`.`,
       )
     }
 

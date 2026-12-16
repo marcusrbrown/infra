@@ -97,7 +97,12 @@ const stream = (text: string): ReadableStream<Uint8Array> =>
 
 /** A spawn double: records argv, env and stdin, and answers the docker readbacks the deploy checks. */
 function recorder(
-  options: {exit?: (argv: string[]) => number; observe?: (argv: string[]) => void; pushProbe?: string} = {},
+  options: {
+    exit?: (argv: string[]) => number
+    observe?: (argv: string[]) => void
+    pushProbe?: string
+    operatorProbe?: string
+  } = {},
 ): {
   spawn: SpawnFn
   calls: Call[]
@@ -122,6 +127,7 @@ function recorder(
       stdout = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2\n'
     else if (last.includes('ip route get')) stdout = '10.116.0.5 via 10.116.0.1 dev eth1 src 10.116.0.3 uid 0\n cache'
     else if (text.includes('PUSH_FILES_PROBE')) stdout = options.pushProbe ?? 'PUSH_ABSENT'
+    else if (text.includes('OPERATOR_LISTENER_PROBE')) stdout = options.operatorProbe ?? 'OPERATOR_ABSENT'
     else if (text.includes('test -d') && text.includes('.git')) stdout = 'EXISTS'
     else if (last.includes('iptables') && last.includes('-nvL') && last.includes('DOCKER-USER')) {
       stdout = [
@@ -278,6 +284,89 @@ describe('gateway deploy: a CI run with the key from the store (no CI variable, 
     const {spawn, calls} = recorder({pushProbe: 'PUSH_PRESENT'})
     await run(env, spawn)
     expect(calls.some(call => call.argv.join(' ').includes('PUSH_FILES_PROBE'))).toBe(false)
+  })
+
+  // The same step passes `--store-backed`, so a store with no listener trio must not quietly turn off a listener the host runs.
+  describe('--store-backed and a live operator listener on the host', () => {
+    const probes = (calls: Call[]): string[] =>
+      calls.map(call => call.argv.join(' ')).filter(command => !command.includes('-O exit'))
+    const LISTENER_TRIO = {
+      GATEWAY_OPERATOR_BIND_HOST: '172.21.0.2',
+      GATEWAY_OPERATOR_BIND_PORT: '9300',
+      GATEWAY_OPERATOR_PUBLIC_ORIGIN: 'https://dashboard.fro.bot',
+    }
+
+    test('a valid push quartet, no listener inputs and a live listener: it stops with the probe as the last host command, before any change', async () => {
+      const {spawn, calls} = recorder({operatorProbe: 'OPERATOR_PRESENT'})
+      const rejected = run(ciEnv(), spawn, {args: ['--store-backed']})
+      await expect(rejected).rejects.toThrow(/already runs the operator listener/)
+      await expect(rejected).rejects.toThrow(
+        /GATEWAY_OPERATOR_BIND_HOST, GATEWAY_OPERATOR_BIND_PORT, GATEWAY_OPERATOR_PUBLIC_ORIGIN/,
+      )
+      await expect(rejected).rejects.toThrow(/--disable-operator/)
+
+      const commands = probes(calls)
+      expect(commands.filter(command => command.includes('OPERATOR_LISTENER_PROBE'))).toHaveLength(1)
+      expect(commands.at(-1)).toContain('OPERATOR_LISTENER_PROBE')
+      for (const command of commands) expect(command).not.toMatch(/mkdir|cat >|docker compose|git |rm |mv /)
+      expect(calls.every(call => call.stdin === '')).toBe(true)
+    })
+
+    test('with --disable-operator the same case proceeds, and the probe is not needed', async () => {
+      const {spawn, calls} = recorder({operatorProbe: 'OPERATOR_PRESENT'})
+      await run(ciEnv(), spawn, {args: ['--store-backed', '--disable-operator']})
+      expect(calls.some(call => call.argv.join(' ').includes('mkdir -p'))).toBe(true)
+      expect(calls.some(call => call.argv.join(' ').includes('OPERATOR_LISTENER_PROBE'))).toBe(false)
+    })
+
+    test('a host with no live listener proceeds', async () => {
+      const {spawn, calls} = recorder({operatorProbe: 'OPERATOR_ABSENT'})
+      await run(ciEnv(), spawn, {args: ['--store-backed']})
+      expect(calls.some(call => call.argv.join(' ').includes('OPERATOR_LISTENER_PROBE'))).toBe(true)
+      expect(calls.some(call => call.argv.join(' ').includes('mkdir -p'))).toBe(true)
+    })
+
+    test.each(['OPERATOR_INCONCLUSIVE', 'garbage', 'OPERATOR_ABSENT\nOPERATOR_PRESENT', ''])(
+      'an inconclusive probe (%j) fails closed, before any change',
+      async answer => {
+        const {spawn, calls} = recorder({
+          operatorProbe: answer,
+          exit: argv =>
+            argv.join(' ').includes('OPERATOR_LISTENER_PROBE') && answer === 'OPERATOR_INCONCLUSIVE' ? 1 : 0,
+        })
+        await expect(run(ciEnv(), spawn, {args: ['--store-backed']})).rejects.toThrow(
+          /Could not determine whether the host runs the operator listener/,
+        )
+        for (const command of probes(calls)) expect(command).not.toMatch(/mkdir|cat >|docker compose|git |rm |mv /)
+      },
+    )
+
+    test('an ssh failure of the probe fails closed', async () => {
+      const {spawn} = recorder({exit: argv => (argv.join(' ').includes('OPERATOR_LISTENER_PROBE') ? 255 : 0)})
+      await expect(run(ciEnv(), spawn, {args: ['--store-backed']})).rejects.toThrow(/Could not determine/)
+    })
+
+    test("without --store-backed the listener is not probed: the guard is the flag's", async () => {
+      const {spawn, calls} = recorder({operatorProbe: 'OPERATOR_PRESENT'})
+      await run(ciEnv(), spawn)
+      expect(calls.some(call => call.argv.join(' ').includes('OPERATOR_LISTENER_PROBE'))).toBe(false)
+    })
+
+    test('a partial trio still fails the all-or-none check, before any host command', async () => {
+      const {spawn, calls} = recorder({operatorProbe: 'OPERATOR_PRESENT'})
+      const env = {...ciEnv(), GATEWAY_OPERATOR_BIND_HOST: LISTENER_TRIO.GATEWAY_OPERATOR_BIND_HOST}
+      await expect(run(env, spawn, {args: ['--store-backed']})).rejects.toThrow(/must be set together \(all-or-none\)/)
+      expect(calls).toEqual([])
+    })
+
+    test('--disable-operator is a rollback: it is refused while any listener input is still set, before any host command', async () => {
+      const {spawn, calls} = recorder()
+      const env = {...ciEnv(), GATEWAY_OPERATOR_BIND_HOST: LISTENER_TRIO.GATEWAY_OPERATOR_BIND_HOST}
+      await expect(run(env, spawn, {args: ['--store-backed', '--disable-operator']})).rejects.toThrow(
+        /--disable-operator confirms a deliberate rollback/,
+      )
+      expect(calls).toEqual([])
+    })
   })
 
   test('says both ways in when there is no agent, no certificate and no key, and starts nothing', async () => {

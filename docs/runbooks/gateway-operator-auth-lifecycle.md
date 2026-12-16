@@ -176,8 +176,8 @@ To disable operator auth/config wiring entirely:
 1. Remove **both** the listener trio **and** the four auth/config secrets from the store (`bunx @marcusrbrown/infra vault inputs unset <NAME>…`, all seven in one command; a GitHub copy that still exists is deleted too):
    - Listener trio: `GATEWAY_OPERATOR_BIND_HOST`, `GATEWAY_OPERATOR_BIND_PORT`, `GATEWAY_OPERATOR_PUBLIC_ORIGIN`
    - Auth/config secrets: `GATEWAY_OPERATOR_GITHUB_CLIENT_ID`, `GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET`, `GATEWAY_OPERATOR_CSRF_SECRET`, `GATEWAY_OPERATOR_ALLOWLIST`
-2. Trigger a deploy: `bunx @marcusrbrown/infra gateway deploy`.
-3. Approve the environment gate.
+2. Deploy from your machine with the rollback flag: `bunx @marcusrbrown/infra gateway deploy --local --disable-operator`. The workflow deploy (`gateway deploy` without `--local`) passes `--store-backed`: with the three listener inputs empty over a host that still runs the listener, it stops before changing anything, so a listener never goes dark because an input was simply never stored. `--disable-operator` is local only and is refused while any listener input is still in the store.
+3. A local deploy has no environment gate to approve.
 4. The deploy detects the operator listener is disabled, skips all operator auth/config wiring, and runs `docker compose up --remove-orphans`.
 5. The gateway restarts with the operator listener disabled and serves no operator sessions. Session records stay in the object store; to invalidate them, rotate `GATEWAY_OPERATOR_CSRF_SECRET` or delete `operator-web/sessions/*`.
 6. Verify: `bunx @marcusrbrown/infra gateway status` shows all services healthy.

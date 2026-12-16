@@ -70,7 +70,8 @@ In CI the SSH key is materialized from `DASHBOARD_SSH_KEY` to a temp file with a
 - The first `deploy-dashboard` step, `Reject stale dashboard dispatch`, runs before app-token minting
   and checkout. On `workflow_dispatch`, it lists the router's (`deploy.yaml`) dispatched runs named
   `Deploy dashboard …` (the router's `run-name` for `app=dashboard`) with a `databaseId` greater than
-  the current run's and fails if any exist.
+  the current run's, on the run's own branch only (`--branch "${GITHUB_REF_NAME}"`, matching the branch-scoped
+  concurrency group), and fails if any exist.
 - It is scoped to `workflow_dispatch` only. Under `workflow_call` from the deploy router, the callee
   has no run of its own and `github.run_id` belongs to the router, so the comparison is meaningless.
 - The job declares `contents: read` and `actions: read`; a job-level `permissions:` block replaces the

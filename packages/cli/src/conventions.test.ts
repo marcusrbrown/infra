@@ -3258,6 +3258,149 @@ describe('deploy-dashboard.yaml: pre-gate staleness precheck in validate-inputs'
   })
 })
 
+describe('deploy-dashboard.yaml: the stale-dispatch guard looks at its own branch only', () => {
+  // The concurrency group is per branch (`deploy-dashboard-${{ github.ref_name }}`), so a newer dispatch on another branch
+  // never queues behind or cancels this run. The guard must not treat it as a supersession either: a feature-branch
+  // dispatch would otherwise reject the `main` release. These run the real step script under bash with a `gh` that answers
+  // from a fixture and honours `--branch`, and the real `--jq` filter through jq.
+  const DEPLOY_DASHBOARD_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy-dashboard.yaml')
+
+  interface GuardStep {
+    name?: string
+    run?: string
+  }
+  interface FixtureRun {
+    databaseId: number
+    displayTitle: string
+    headBranch: string
+  }
+
+  async function guardScripts(): Promise<{job: string; run: string}[]> {
+    const parsed = parseYaml(await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()) as {
+      jobs?: Record<string, {steps?: GuardStep[]}>
+    }
+    return ['validate-inputs', 'deploy-dashboard'].map(job => ({
+      job,
+      run: parsed.jobs?.[job]?.steps?.find(step => step.name === 'Reject stale dashboard dispatch')?.run ?? 'exit 99',
+    }))
+  }
+
+  // `@{` stands for a shell parameter's opening (the linter reads a dollar-brace in a string as a template mistake).
+  const FAKE_GH = [
+    '#!/usr/bin/env bash',
+    'set -euo pipefail',
+    'branch=""; expr=""',
+    'args=("$@")',
+    'for ((i = 0; i < @{#args[@]}; i++)); do',
+    '  case "@{args[i]}" in',
+    '    --branch) branch="@{args[i + 1]}" ;;',
+    '    --jq) expr="@{args[i + 1]}" ;;',
+    '  esac',
+    'done',
+    String.raw`printf "%s\n" "$*" >> "@{GH_LOG}"`,
+    'if [[ -n "@{branch}" ]]; then',
+    String.raw`  jq --arg b "@{branch}" "[.[] | select(.headBranch == \$b)]" "@{GH_FIXTURE}" | jq -r "@{expr}"`,
+    'else',
+    '  jq -r "@{expr}" "@{GH_FIXTURE}"',
+    'fi',
+    '',
+  ]
+    .join('\n')
+    .replaceAll('@{', '$' + '{')
+
+  /** Runs the guard as the runner does, for a run `current` on `branch`, with these runs in the repository's history. */
+  async function runGuard(
+    script: string,
+    options: {branch: string; current: number; runs: FixtureRun[]},
+  ): Promise<{exitCode: number; output: string; ghCalls: string}> {
+    const dir = mkdtempSync(join(tmpdir(), 'stale-guard-'))
+    try {
+      writeFileSync(join(dir, 'gh'), FAKE_GH, {mode: 0o755})
+      writeFileSync(join(dir, 'runs.json'), JSON.stringify(options.runs))
+      writeFileSync(join(dir, 'gh.log'), '')
+      const proc = Bun.spawn(['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', script], {
+        env: {
+          PATH: `${dir}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+          GH_TOKEN: 'token-for-tests',
+          CURRENT_RUN_ID: String(options.current),
+          GITHUB_REPOSITORY: 'example-org/example-repo',
+          GITHUB_REF_NAME: options.branch,
+          GH_FIXTURE: join(dir, 'runs.json'),
+          GH_LOG: join(dir, 'gh.log'),
+        },
+        stdout: 'pipe',
+        stderr: 'pipe',
+      })
+      const [out, err, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ])
+      return {exitCode, output: `${out}${err}`, ghCalls: readFileSync(join(dir, 'gh.log'), 'utf8')}
+    } finally {
+      rmSync(dir, {recursive: true, force: true})
+    }
+  }
+
+  const run = (databaseId: number, headBranch: string, displayTitle = 'Deploy dashboard 2026.12.1'): FixtureRun => ({
+    databaseId,
+    displayTitle,
+    headBranch,
+  })
+
+  it("passes --branch with the run's own branch name to the run list, in the pre-gate check and the recheck alike", async () => {
+    for (const {job, run: script} of await guardScripts()) {
+      const normalized = script.replaceAll(/\\\n\s*/g, ' ')
+      expect(normalized, job).toContain('--branch "$' + '{GITHUB_REF_NAME}"')
+      expect(normalized, job).toMatch(
+        /gh run list\s+--repo "\$\{GITHUB_REPOSITORY\}"[^|]*--branch "\$\{GITHUB_REF_NAME\}"/,
+      )
+    }
+  })
+
+  it('a newer dashboard dispatch on another branch does not supersede a main run', async () => {
+    for (const {job, run: script} of await guardScripts()) {
+      const result = await runGuard(script, {branch: 'main', current: 100, runs: [run(105, 'feat/something')]})
+      expect(result.exitCode, `${job}: ${result.output}`).toBe(0)
+      expect(result.output, job).toContain('No newer dashboard run found')
+      expect(result.ghCalls, job).toContain('--branch main')
+    }
+  })
+
+  it('a newer dashboard dispatch on the same branch still supersedes the run', async () => {
+    for (const {job, run: script} of await guardScripts()) {
+      const result = await runGuard(script, {
+        branch: 'main',
+        current: 100,
+        runs: [run(105, 'feat/something'), run(103, 'main')],
+      })
+      expect(result.exitCode, job).toBe(1)
+      expect(result.output, job).toContain('Newer dashboard run(s) supersede this run: 103.')
+      expect(result.output, job).not.toContain('105')
+    }
+  })
+
+  it('still ignores an older run, a newer run for another app and a newer run on the branch that is not a dashboard release', async () => {
+    for (const {job, run: script} of await guardScripts()) {
+      const result = await runGuard(script, {
+        branch: 'main',
+        current: 100,
+        runs: [run(99, 'main'), run(110, 'main', 'Deploy umami'), run(111, 'main', '')],
+      })
+      expect(result.exitCode, `${job}: ${result.output}`).toBe(0)
+    }
+  })
+
+  it('a run on a feature branch is superseded only by a newer run on that branch', async () => {
+    for (const {job, run: script} of await guardScripts()) {
+      const other = await runGuard(script, {branch: 'feat/x', current: 100, runs: [run(105, 'main')]})
+      expect(other.exitCode, job).toBe(0)
+      const same = await runGuard(script, {branch: 'feat/x', current: 100, runs: [run(105, 'feat/x')]})
+      expect(same.exitCode, job).toBe(1)
+    }
+  })
+})
+
 describe('deploy.yaml: dashboard job skips audit pin commits on push', () => {
   const DEPLOY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy.yaml')
 

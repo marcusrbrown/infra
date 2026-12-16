@@ -108,6 +108,7 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --workflow deploy.yaml \
             --event workflow_dispatch \
+            --branch "${GITHUB_REF_NAME}" \
             --limit 1000 \
             --json databaseId,displayTitle \
             --jq ".[] | select(.databaseId > ${CURRENT_RUN_ID} and (.displayTitle | startswith(\"Deploy dashboard\"))) | .databaseId")"; then
@@ -172,6 +173,7 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --workflow deploy.yaml \
             --event workflow_dispatch \
+            --branch "${GITHUB_REF_NAME}" \
             --limit 1000 \
             --json databaseId,displayTitle \
             --jq ".[] | select(.databaseId > ${CURRENT_RUN_ID} and (.displayTitle | startswith(\"Deploy dashboard\"))) | .databaseId")"; then

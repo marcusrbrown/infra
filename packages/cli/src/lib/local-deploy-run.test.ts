@@ -128,6 +128,9 @@ const NOT_TAKEN_LOCALLY: Record<string, string[] | undefined> = {
   gateway: ['GATEWAY_SSH_KEY', 'S3_PREFIX'],
   // The deploy script reads VPN_SSH_KEY only in CI mode; locally it needs the agent.
   vpn: ['VPN_SSH_KEY'],
+  // The deploy writes the key to a file only in a CI run (no agent, no certificate); locally it needs the agent or a certificate.
+  broker: ['BROKER_SSH_KEY'],
+  cliproxy: ['CLIPROXY_SSH_KEY'],
 }
 
 describe('deploy:<app> --local gives the child exactly its declared names', () => {

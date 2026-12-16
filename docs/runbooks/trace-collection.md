@@ -133,7 +133,7 @@ The alert text carries nothing the endpoint said. The exact reason is in the pro
 1. Start a deploy. All three paths run the same workflow:
 
    - Merge to `main` a change under `apps/traces/` that is not Markdown, a test, a fixture or a snapshot. The `Deploy` router triggers `deploy-traces`.
-   - Dispatch it directly: `bunx @marcusrbrown/infra traces deploy` runs `gh workflow run "Deploy Traces"`. `--dry-run` prints the plan.
+   - Dispatch it directly: `bunx @marcusrbrown/infra traces deploy` runs `gh workflow run deploy.yaml -f app=traces` (the router; `deploy-traces.yaml` has no trigger of its own). `--dry-run` prints the plan.
    - Dispatching the `Deploy` router itself runs every app's deploy. Use the command above instead.
 
 2. Wait for the run to reach the `traces` Environment gate. The `build-collector` job (`main` only) pushes the collector image to GHCR first, and the `notify` job posts one Discord message when the deploy reaches the gate (`DEPLOY_GATE_DISCORD_WEBHOOK`, see [Deploy-Gate Notifications](deploy-gate-notifications.md)). Before approving a deploy that bumps the collector or Tempo image, confirm that every metric name the loss alert rules use (`otelcol_exporter_send_failed_spans`, `otelcol_exporter_enqueue_failed_spans`, `http_server_request_duration_count`, `tempo_discarded_spans`, `tempo_distributor_attributes_truncated`) still exists in the new collector's and Tempo's `/metrics` (a counter that has never risen is not exported, so check the release notes or source for it); the rules use `noDataState: OK`, so a renamed metric silences them without any alert. Approve the gate. A dispatch from another branch builds no image and runs no deploy.
@@ -242,12 +242,14 @@ So a hold lasts only if no deploy can reach its final step. In an emergency, in 
 
    ```bash
    gh variable set TRACES_INGEST_OPEN --body false --repo marcusrbrown/infra
+   bunx @marcusrbrown/infra vault inputs set TRACES_INGEST_OPEN   # type false at the hidden prompt
    ```
 
-3. Find and stop any traces deploy. The router run `deploy.yaml` calls the same workflow, so list both:
+   A CI deploy reads the value from the store, the monitor reads the repository variable: set both, or a deploy can open what the variable says is closed.
+
+3. Find and stop any traces deploy. The router run `deploy.yaml` is the only way in (`deploy-traces.yaml` has no trigger of its own), so list its runs:
 
    ```bash
-   gh run list --workflow deploy-traces.yaml --repo marcusrbrown/infra --limit 5
    gh run list --workflow deploy.yaml --repo marcusrbrown/infra --limit 5
    ```
 
@@ -301,6 +303,7 @@ Success: `Ingest is open: every ingest path reached the collector and asked for 
 
    ```bash
    gh variable set TRACES_INGEST_OPEN --body true --repo marcusrbrown/infra
+   bunx @marcusrbrown/infra vault inputs set TRACES_INGEST_OPEN   # type true at the hidden prompt
    ```
 
 4. Deploy: `bunx @marcusrbrown/infra traces deploy`, and approve the `traces` gate.

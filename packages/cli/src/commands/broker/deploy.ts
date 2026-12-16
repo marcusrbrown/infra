@@ -8,8 +8,15 @@ import {runLocalDeploy, type LocalDeployPlan} from '../../lib/local-deploy-run'
 import {findRepoRoot} from '../../lib/repo-root'
 
 const REPO = 'marcusrbrown/infra'
-const WORKFLOW_NAME = 'Deploy Broker'
-const WORKFLOW_URL = 'https://github.com/marcusrbrown/infra/actions/workflows/deploy-broker.yaml'
+// The router is the only way into the broker deploy: the store's role for broker accepts a run of `deploy-broker.yaml`
+// through `deploy.yaml` as its caller, and the callee has no trigger of its own. A dispatch with `app=broker` runs only it.
+const ROUTER_WORKFLOW = 'deploy.yaml'
+const WORKFLOW_URL = 'https://github.com/marcusrbrown/infra/actions/workflows/deploy.yaml'
+
+/** The remote deploy: dispatch the router with the broker target, so only the broker job runs. */
+export function getRemoteDispatchCommand(): string[] {
+  return ['gh', 'workflow', 'run', ROUTER_WORKFLOW, '--repo', REPO, '-f', 'app=broker']
+}
 
 type CliInstance = ReturnType<typeof goke>
 
@@ -85,7 +92,7 @@ export function registerBrokerDeploy(cli: CliInstance): void {
   cli
     .command(
       'broker deploy',
-      'Deploy the credential broker. Default mode triggers the GitHub Deploy Broker workflow, while --local runs apps/broker/src/deploy.ts directly with Bun.',
+      'Deploy the credential broker. Default mode dispatches the GitHub Deploy router for broker only (the job reads its inputs from the store), while --local runs apps/broker/src/deploy.ts directly with Bun.',
     )
     .option(
       '--local',
@@ -105,7 +112,7 @@ export function registerBrokerDeploy(cli: CliInstance): void {
           'Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow.',
         ),
     )
-    .example('# Trigger remote GitHub Actions deploy (default mode)')
+    .example('# Dispatch the Deploy router for broker (default mode); the store must be unsealed')
     .example('infra broker deploy')
     .example('# Validate local deploy preconditions and planned command')
     .example('infra broker deploy --local --dry-run')
@@ -133,22 +140,23 @@ export function registerBrokerDeploy(cli: CliInstance): void {
 
       if (options.dryRun) {
         console.log('Dry run: remote broker deploy')
-        console.log(`- command: gh workflow run "${WORKFLOW_NAME}" --repo ${REPO}`)
+        console.log(`- command: ${getRemoteDispatchCommand().join(' ')}`)
         console.log(`- workflow URL: ${WORKFLOW_URL}`)
         return
       }
 
-      const child = Bun.spawn(['gh', 'workflow', 'run', WORKFLOW_NAME, '--repo', REPO], {
+      const child = Bun.spawn(getRemoteDispatchCommand(), {
         stdout: 'inherit',
         stderr: 'inherit',
       })
 
       const exitCode = await child.exited
       if (exitCode !== 0) {
-        throw new Error(`Failed to trigger "${WORKFLOW_NAME}" workflow (exit code ${exitCode})`)
+        throw new Error(`Failed to dispatch the Deploy router for broker (exit code ${exitCode})`)
       }
 
       console.log(`Workflow triggered: ${WORKFLOW_URL}`)
       console.log('Approve the broker environment deployment in GitHub Actions to continue.')
+      console.log('The deploy reads its inputs from the store: it stops before any host change if the store is sealed.')
     })
 }

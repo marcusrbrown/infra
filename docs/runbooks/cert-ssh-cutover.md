@@ -130,7 +130,7 @@ C rotate-deploy-key --app $A
 
 Pass: the host confirmed the new public key, a login with the new key alone worked, and `gh secret set` succeeded. The output ends with the new key's fingerprint; keep it for step 5. If `gh` fails or times out, GitHub may hold the new key or the old one, so do not rerun the command or retire anything: both keys are authorized and the rotation marker stays, which makes `keys retire` refuse. Follow the supersede procedure below (wait 15 minutes, `rotate-deploy-key --supersede-pending`, then `keys retire --keep` the key that run prints). The old key is not touched.
 
-For a store-fed app (umami now; [vault.md](vault.md#the-umami-deploy-from-the-store)) the rotation writes the new private key to the store (`<APP>_SSH_KEY` in `<app>/deploy`) and sets the GitHub secret only with `--github-copy`, the rollback copy while it exists: `C rotate-deploy-key --app umami --github-copy`, then without the flag once the GitHub copies are deleted. Confirm with `infra vault inputs status`: it shows the field is present, never the value.
+For a store-fed app (umami, vpn, traces, dashboard, broker and cliproxy; [vault.md](vault.md#store-fed-deploys)) the rotation writes the new private key to the store (`<APP>_SSH_KEY` in `<app>/deploy`) and sets the GitHub secret only with `--github-copy`, the rollback copy while it exists: `C rotate-deploy-key --app umami --github-copy`, then without the flag once the GitHub copies are deleted. Confirm with `infra vault inputs status`: it shows the field is present, never the value.
 
 `gh` needs permission to set an Environment secret on `marcusrbrown/infra`. Pass `--repo OWNER/REPO` to name another repository.
 

@@ -347,8 +347,23 @@ env:
          error, or a timeout. A 5xx or transport failure means the
          proxy is down. Do not interpret 401 as a failure — it confirms
          the proxy is up and enforcing auth.
-       - Verify the cliproxy environment exists with CLIPROXY_SSH_KEY,
-         CLIPROXY_MANAGEMENT_KEY, and CLIPROXY_DOMAIN configured.
+       - Check that the last cliproxy deploy ran from the store: the log
+         of its deploy job (the run its status links) holds the line
+         `ci exec: logged in to the store as role cliproxy` and, after it,
+         `ci exec: deploy:cliproxy:` with its input count. Report the
+         source as "from the store" only when both are there. A deploy
+         from before the store migration has neither line: report
+         "not from the store" in the table row, with no issue. A deploy
+         that failed at `ci exec` before either line (the store sealed,
+         unreachable or refusing, or an input missing) is the deploy
+         failure above: diagnose it from the step's message, which names
+         the cause and never a value. Do not look for CLIPROXY_SSH_KEY, CLIPROXY_MANAGEMENT_KEY or CLIPROXY_DOMAIN in
+         the cliproxy environment: the deploy no longer reads them, and
+         their GitHub copies are deleted once the first store deploy
+         passes. CLIPROXY_API_KEY is the exception: it is also a repository
+         secret, because the auth monitor below reads it, and it is not an
+         environment secret to check here. The cliproxy environment itself must still exist (it
+         holds the approval gate). Never print or paste a value from the log.
        - Check .github/known_hosts contains host keys for
          cliproxy.fro.bot (both domain and droplet IP entries).
        - CLIProxy auth monitor (authoritative for auth state): inspect the
@@ -520,10 +535,22 @@ env:
        - Verify broker.fro.bot is reachable: `curl -sf -o /dev/null -w
          "%{http_code}" https://broker.fro.bot/healthz` should return 200.
          A 5xx, connection error, or timeout means the broker is down.
-       - Verify the broker environment exists with BROKER_SSH_KEY,
-         BROKER_HOST, and CLIPROXY_MANAGEMENT_KEY configured (secrets), and
-         BROKER_AUD configured as an Environment VARIABLE (not a secret —
-         do not flag it as missing if absent from secrets listings).
+       - Check that the last broker deploy ran from the store: the log
+         of its deploy job (the run its status links) holds the line
+         `ci exec: logged in to the store as role broker` and, after it,
+         `ci exec: deploy:broker:` with its input count. Report the
+         source as "from the store" only when both are there. A deploy
+         from before the store migration has neither line: report
+         "not from the store" in the table row, with no issue. A deploy
+         that failed at `ci exec` before either line (the store sealed,
+         unreachable or refusing, or an input missing) is the deploy
+         failure above: diagnose it from the step's message, which names
+         the cause and never a value. Do not look for BROKER_SSH_KEY, BROKER_HOST, CLIPROXY_MANAGEMENT_KEY or BROKER_AUD in
+         the broker environment: the deploy no longer reads them, and
+         their GitHub copies are deleted once the first store deploy
+         passes. BROKER_AUD is read from the store too, so a
+         missing Environment variable of that name is not a finding. The broker environment itself must still exist (it
+         holds the approval gate). Never print or paste a value from the log.
        - Check .github/known_hosts contains host keys for broker.fro.bot
          (both domain and droplet IP entries).
 
@@ -1091,7 +1118,7 @@ env:
     | keeweb | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | cliproxy | Last deploy-cliproxy run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
     | cliproxy | cliproxy.fro.bot reachable | ✅ 401/200 / ❌ 5xx/timeout | [HTTP status] |
-    | cliproxy | Env secrets | ✅ Set / ⚠️ Missing | [details] |
+    | cliproxy | Last deploy ran from the store | ✅ Yes / ⚠️ No (<reason>) / ❔ Unknown | [run link] |
     | cliproxy | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | cliproxy | Auth monitor scheduled run | ✅ Healthy / ❌ Auth dead / ⚠️ Unknown / ⚠️ Monitor failing / — Missing | [run link + summary] |
     | gateway | Last deploy-gateway run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
@@ -1110,7 +1137,7 @@ env:
     | vpn | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | broker | Last deploy-broker run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
     | broker | broker.fro.bot/healthz reachable | ✅ 200 / ❌ 5xx/timeout | [HTTP status] |
-    | broker | Env secrets/variable | ✅ Set / ⚠️ Missing | [details] |
+    | broker | Last deploy ran from the store | ✅ Yes / ⚠️ No (<reason>) / ❔ Unknown | [run link] |
     | broker | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | vault | Last deploy-vault run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
     | vault | vault.fro.bot seal state | ✅ Unsealed / ❌ Sealed / ❌ Uninitialized / ❌ Inconclusive / ❌ 5xx/timeout | [HTTP status] |

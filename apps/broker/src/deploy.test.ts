@@ -1,5 +1,6 @@
 import type {FetchFn} from './deploy'
 
+import {existsSync, readFileSync, statSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
@@ -30,6 +31,7 @@ const managedEnvKeys = [
   'PATH',
   'HOME',
   'SSH_AUTH_SOCK',
+  'BROKER_SSH_KEY',
   'BROKER_HOST',
   'CLIPROXY_MANAGEMENT_URL',
   'CLIPROXY_MANAGEMENT_KEY',
@@ -130,6 +132,71 @@ async function runCertDeploy(sshCertDir?: string, options: {withoutAgent?: boole
   return calls.filter(isSshChild)
 }
 
+const CI_KEY = '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAAbm9uZQ\n-----END OPENSSH PRIVATE KEY-----'
+
+describe('deploy (broker): a CI run with the key from the store', () => {
+  beforeEach(() => {
+    saveEnv()
+    setValidEnv()
+    delete process.env.SSH_AUTH_SOCK
+    process.env.BROKER_SSH_KEY = CI_KEY
+  })
+
+  afterEach(() => {
+    restoreEnv()
+  })
+
+  it('gives every ssh and scp the key file the run wrote (0600, one trailing newline), and removes it afterwards', async () => {
+    const calls: {argv: string[]; env: Record<string, string> | undefined}[] = []
+    const seen: {mode: number; text: string}[] = []
+    const mockSpawn = (cmd: string[], opts: {env?: Record<string, string>} | undefined) => {
+      calls.push({argv: cmd, env: opts?.env})
+      const at = cmd.indexOf('-i')
+      if (at !== -1 && seen.length === 0) {
+        const path = cmd[at + 1] ?? ''
+        seen.push({mode: statSync(path).mode & 0o777, text: readFileSync(path, 'utf8')})
+      }
+      return {
+        stdin: {write: () => {}, end: () => {}},
+        stdout: emptyStream(),
+        stderr: emptyStream(),
+        exited: Promise.resolve(0),
+      }
+    }
+    const mockFetch: FetchFn = async () => new Response(JSON.stringify([]), {status: 200})
+    await deploy({fetch: mockFetch, spawn: mockSpawn as unknown as typeof Bun.spawn})
+
+    const remote = calls.map(call => call.argv).filter(isSshChild)
+    expect(remote.length).toBeGreaterThan(5)
+    const paths = new Set<string>()
+    for (const argv of remote) {
+      const at = argv.indexOf('-i')
+      expect(at, argv.join(' ')).toBeGreaterThan(-1)
+      expect(argv[at + 2]).toBe('-o')
+      expect(argv[at + 3]).toBe('IdentitiesOnly=yes')
+      paths.add(argv[at + 1] ?? '')
+    }
+    expect(paths.size).toBe(1)
+    expect(seen).toEqual([{mode: 0o600, text: `${CI_KEY}\n`}])
+    expect(existsSync([...paths][0] ?? '')).toBe(false)
+    // The key is in no argv and in no child's environment.
+    for (const call of calls) {
+      expect(call.argv.join(' ')).not.toContain('PRIVATE KEY')
+      expect(JSON.stringify(call.env ?? {})).not.toContain('PRIVATE KEY')
+      expect(Object.keys(call.env ?? {})).not.toContain('BROKER_SSH_KEY')
+    }
+  })
+
+  it('leaves the argv of an agent run as it was: no -i, no IdentitiesOnly', async () => {
+    delete process.env.BROKER_SSH_KEY
+    process.env.SSH_AUTH_SOCK = '/tmp/ssh.sock'
+    for (const argv of await runCertDeploy()) {
+      expect(argv).not.toContain('-i')
+      expect(argv).not.toContain('IdentitiesOnly=yes')
+    }
+  })
+})
+
 describe('deploy (broker)', () => {
   beforeEach(() => {
     saveEnv()
@@ -162,6 +229,22 @@ describe('deploy (broker)', () => {
       setValidEnv()
       delete process.env.SSH_AUTH_SOCK
       expect(() => getDeployEnv()).toThrow(/SSH_AUTH_SOCK/)
+    })
+
+    it('takes BROKER_SSH_KEY in place of an agent (CI), and keeps the key out of the env it hands its children', () => {
+      setValidEnv()
+      delete process.env.SSH_AUTH_SOCK
+      process.env.BROKER_SSH_KEY = CI_KEY
+      const env = getDeployEnv()
+      expect(env.BROKER_HOST).toBe('broker.fro.bot')
+      expect(Object.keys(env)).not.toContain('BROKER_SSH_KEY')
+      expect(JSON.stringify(env)).not.toContain('PRIVATE KEY')
+    })
+
+    it('says both ways in when there is no agent and no key', () => {
+      setValidEnv()
+      delete process.env.SSH_AUTH_SOCK
+      expect(() => getDeployEnv()).toThrow(/SSH_AUTH_SOCK or BROKER_SSH_KEY/)
     })
   })
 

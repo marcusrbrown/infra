@@ -5,6 +5,7 @@ import {RELEASE_INPUT_NAME, runStubDeploy, SENTINEL_NAME} from '../../lib/local-
 import {
   getLocalDeployCommand,
   getLocalDeployEnv,
+  getRemoteDispatchCommand,
   resolveLocalDeployScriptPath,
   validateRemotePreconditions,
 } from './deploy'
@@ -192,13 +193,14 @@ describe('broker deploy', () => {
       expect(stdout).not.toContain('--no-env-file')
     })
 
-    it('prints the remote dry-run plan', async () => {
+    it('prints the remote dry-run plan: the router with the broker target, never the callee', async () => {
       const {stdout, stderr, exitCode} = await runDeployCommand(['--dry-run'])
 
       expect(exitCode).toBe(0)
       expect(stderr).toBe('')
       expect(stdout).toContain('Dry run: remote broker deploy')
-      expect(stdout).toContain('Deploy Broker')
+      expect(stdout).toContain('gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=broker')
+      expect(stdout).not.toContain('deploy-broker.yaml')
     })
 
     it('rejects invalid options with a non-zero exit code', async () => {
@@ -206,6 +208,21 @@ describe('broker deploy', () => {
 
       expect(exitCode).not.toBe(0)
     })
+  })
+})
+
+describe('getRemoteDispatchCommand', () => {
+  it('dispatches the router with the broker target, never the callee workflow', () => {
+    expect(getRemoteDispatchCommand()).toEqual([
+      'gh',
+      'workflow',
+      'run',
+      'deploy.yaml',
+      '--repo',
+      'marcusrbrown/infra',
+      '-f',
+      'app=broker',
+    ])
   })
 })
 

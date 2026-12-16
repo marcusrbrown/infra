@@ -299,20 +299,22 @@ if (reason === undefined) {
       })
     }
 
-    // `traces` reads one record, so its token has two uses: the clearest role to count uses on.
+    // `traces` reads two records (its own and the host names), so its token has three uses: the role to count uses on.
     it('a refused request spends a use too: after one, a read and revoke-self cannot both happen', async () => {
       // Recorded on OpenBao 2.7.3: the use count drops before the policy check. So `ci exec` must make no request the
       // policy refuses, and the minute-long TTL is the backstop when one slips.
       const api = withToken((await loginAs('traces')).token)
       expect((await api('GET', 'kv/data/umami/deploy')).status).toBe(403)
       expect((await api('GET', 'kv/data/traces/deploy')).status).toBe(200)
+      expect((await api('GET', 'kv/data/config/hosts')).status).toBe(200)
       expect((await api('POST', 'auth/token/revoke-self')).status).toBe(403)
     })
 
     it('the login itself spends no use: a fresh token has all its uses left', async () => {
       const {token, auth} = await loginAs('traces')
-      expect(auth?.num_uses).toBe(2)
+      expect(auth?.num_uses).toBe(3)
       expect((await withToken(token)('GET', 'kv/data/traces/deploy')).status).toBe(200)
+      expect((await withToken(token)('GET', 'kv/data/config/hosts')).status).toBe(200)
       expect((await withToken(token)('POST', 'auth/token/revoke-self')).status).toBe(204)
     })
 
@@ -327,6 +329,7 @@ if (reason === undefined) {
     it('a token that skips revoke-self spends its uses and then stops working: no third request', async () => {
       const {token} = await loginAs('traces')
       const api = withToken(token)
+      expect((await api('GET', 'kv/data/traces/deploy')).status).toBe(200)
       expect((await api('GET', 'kv/data/traces/deploy')).status).toBe(200)
       expect((await api('GET', 'kv/data/traces/deploy')).status).toBe(200)
       expect((await api('GET', 'kv/data/traces/deploy')).status).toBe(403)
@@ -779,9 +782,18 @@ if (reason === undefined) {
       await apply('root', shipped)
       await seed()
       expect((await apply('operator', shipped)).writes).toEqual([])
-      expect(Object.keys(shipped.ci.roles)).toEqual(['umami'])
-      expect((await parent('GET', 'auth/github-actions/role/umami')).status).toBe(200)
-      expect((await parent('GET', 'auth/github-actions/role/traces')).status).toBe(404)
+      expect(Object.keys(shipped.ci.roles).toSorted()).toEqual([
+        'broker',
+        'cliproxy',
+        'dashboard',
+        'traces',
+        'umami',
+        'vpn',
+      ])
+      for (const app of Object.keys(shipped.ci.roles)) {
+        expect((await parent('GET', `auth/github-actions/role/${app}`)).status, app).toBe(200)
+      }
+      expect((await parent('GET', 'auth/github-actions/role/gateway')).status).toBe(404)
     })
 
     it('lets a router push run and a router dispatch run in, and spends exactly the three uses ci exec does', async () => {

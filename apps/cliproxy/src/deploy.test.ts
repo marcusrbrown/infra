@@ -1,5 +1,5 @@
 import type {DeployEnv, OpenCodeGoOptions} from './deploy'
-import {mkdtempSync, readdirSync, rmSync, writeFileSync} from 'node:fs'
+import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import snapshotJson from '@marcusrbrown/infra-shared/opencode-go/privacy-snapshot.json'
@@ -2268,6 +2268,73 @@ async function runCertDeploy(sshCertDir?: string, options: {fromProcessEnv?: boo
   })
   return remoteCalls(calls)
 }
+
+const CI_KEY = '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAAbm9uZQ\n-----END OPENSSH PRIVATE KEY-----'
+
+async function runKeyDeploy(env: DeployEnv) {
+  const configPath = join(tmpDir, 'config.yaml')
+  const composePath = join(tmpDir, 'docker-compose.yaml')
+  const caddyPath = join(tmpDir, 'Caddyfile')
+  writeFileSync(configPath, EMPTY_ALIAS_YAML)
+  writeFileSync(composePath, '')
+  writeFileSync(caddyPath, '')
+  const {spawnFn, calls} = makeConfigProbeSpawn({stdout: 'EXISTS\n', exitCode: 0})
+  const seen: {mode: number; text: string}[] = []
+  const watching = ((argv: string[], options?: {env?: Record<string, string>}) => {
+    const at = argv.indexOf('-i')
+    if (at !== -1 && seen.length === 0) {
+      const path = argv[at + 1] ?? ''
+      seen.push({mode: statSync(path).mode & 0o777, text: readFileSync(path, 'utf8')})
+    }
+    return (spawnFn as unknown as (a: string[], o?: unknown) => unknown)(argv, options)
+  }) as unknown as typeof Bun.spawn
+  await deploy({
+    files: {compose: composePath, config: configPath, caddy: caddyPath},
+    env,
+    fetch: makeSimpleFetch(),
+    spawn: watching,
+    tempRoot: tmpDir,
+  })
+  return {calls, seen}
+}
+
+describe('deploy: a CI run with the key from the store', () => {
+  const keyEnv = (): DeployEnv => {
+    const {SSH_AUTH_SOCK: _agent, ...rest} = makeDeployEnv()
+    return {...rest, CLIPROXY_SSH_KEY: CI_KEY} as DeployEnv
+  }
+
+  test('gives every ssh and scp the key file the run wrote (0600, one trailing newline), and removes it afterwards', async () => {
+    const {calls, seen} = await runKeyDeploy(keyEnv())
+    const remote = remoteCalls(calls)
+    expect(remote.length).toBeGreaterThan(3)
+    const paths = new Set<string>()
+    for (const argv of remote) {
+      const at = argv.indexOf('-i')
+      expect(at, argv.join(' ')).toBeGreaterThan(-1)
+      expect(argv.slice(at + 2, at + 4)).toEqual(['-o', 'IdentitiesOnly=yes'])
+      paths.add(argv[at + 1] ?? '')
+    }
+    expect(paths.size).toBe(1)
+    expect(seen).toEqual([{mode: 0o600, text: `${CI_KEY}\n`}])
+    expect(existsSync([...paths][0] ?? '')).toBe(false)
+  })
+
+  test('puts the key in no argv and in no child environment', async () => {
+    const {calls} = await runKeyDeploy(keyEnv())
+    for (const call of calls) {
+      expect(JSON.stringify(call)).not.toContain('PRIVATE KEY')
+    }
+  })
+
+  test('leaves the argv of an agent run as it was: no -i, no IdentitiesOnly', async () => {
+    const {calls} = await runKeyDeploy(makeDeployEnv())
+    for (const argv of remoteCalls(calls)) {
+      expect(argv).not.toContain('-i')
+      expect(argv).not.toContain('IdentitiesOnly=yes')
+    }
+  })
+})
 
 describe('deploy: closing the shared master', () => {
   test.each([true, false])(

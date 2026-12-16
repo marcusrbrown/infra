@@ -17,7 +17,7 @@ export type CertApp = (typeof CERT_APPS)[number]
  * with `--github-copy`, the rollback window while the GitHub copy still exists. A conventions test keeps this list equal to
  * the workflows that run `ci exec`, so an app joins it in the change that migrates its workflow.
  */
-export const STORE_FED_APPS = ['umami', 'vpn', 'traces', 'dashboard'] as const
+export const STORE_FED_APPS = ['umami', 'vpn', 'traces', 'dashboard', 'broker', 'cliproxy'] as const
 export type StoreFedApp = (typeof STORE_FED_APPS)[number]
 
 export function isStoreFedApp(app: string): app is StoreFedApp {

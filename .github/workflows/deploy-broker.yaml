@@ -3,22 +3,10 @@ name: Deploy Broker
 permissions:
   contents: read
 
+# Called by the router (deploy.yaml) only: the store's role for broker accepts a run of this file through that caller.
 on:
-  workflow_dispatch:
   workflow_call:
-    inputs:
-      broker_aud:
-        description: OIDC audience value for the broker (not a secret)
-        required: false
-        type: string
-        default: ''
     secrets:
-      BROKER_SSH_KEY:
-        required: true
-      BROKER_HOST:
-        required: true
-      CLIPROXY_MANAGEMENT_KEY:
-        required: false
       DEPLOY_GATE_DISCORD_WEBHOOK:
         required: false
 
@@ -54,9 +42,14 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     environment: broker
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -64,37 +57,14 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile --ignore-scripts
 
-      - name: Validate required secrets
-        env:
-          BROKER_SSH_KEY: ${{ secrets.BROKER_SSH_KEY }}
-          BROKER_HOST: ${{ secrets.BROKER_HOST }}
-        run: |
-          missing=()
-          [[ -n "${BROKER_SSH_KEY}" ]] || missing+=("BROKER_SSH_KEY")
-          [[ -n "${BROKER_HOST}" ]] || missing+=("BROKER_HOST")
-          if (( ${#missing[@]} > 0 )); then
-            echo "Missing required secret(s): ${missing[*]}"
-            exit 1
-          fi
-
       - name: Configure SSH known_hosts
         run: mkdir -p ~/.ssh && cp .github/known_hosts ~/.ssh/known_hosts
 
-      - name: Setup SSH agent
-        uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
-        with:
-          ssh-private-key: ${{ secrets.BROKER_SSH_KEY }}
-
+      # The deploy inputs come from the store: the job logs in with its own GitHub ID token and `ci exec` hands the
+      # deploy exactly the names the manifest declares for it. No BROKER_* or CLIPROXY_* secret or variable is passed
+      # (the deploy checks the broker's /healthz itself, so there is no separate health step to feed one).
+      # No `.env` anywhere in the chain: it runs from the app's directory, and both the CLI and the deploy it starts are told
+      # not to read one (`--no-env-file`; Bun before 1.3.3 ignores it silently, and setup-bun installs the latest).
       - name: Deploy broker
-        run: bun run deploy:broker
-        env:
-          BROKER_HOST: ${{ secrets.BROKER_HOST }}
-          CLIPROXY_MANAGEMENT_KEY: ${{ secrets.CLIPROXY_MANAGEMENT_KEY }}
-          BROKER_AUD: ${{ inputs.broker_aud || vars.BROKER_AUD }}
-
-      - name: Post-deploy health check
-        run: >-
-          curl -sf -o /dev/null -w "%{http_code}" "https://${BROKER_HOST}/healthz"
-          | grep -q "^200"
-        env:
-          BROKER_HOST: ${{ secrets.BROKER_HOST }}
+        working-directory: apps/broker
+        run: bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app broker -- bun --no-env-file src/deploy.ts

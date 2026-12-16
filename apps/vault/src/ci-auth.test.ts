@@ -25,7 +25,7 @@ import {loadConfiguration} from './configure'
 type Rec = Record<string, unknown>
 
 /** The apps with a shipped CI role: each joins in the change that moves its deploy to the store. */
-const MIGRATED = ['dashboard', 'traces', 'umami', 'vpn']
+const MIGRATED = ['broker', 'cliproxy', 'dashboard', 'traces', 'umami', 'vpn']
 const base = loadConfiguration()
 const manifest = base.inputs
 const shipped = loadCiConfiguration(new URL('../config', import.meta.url).pathname)
@@ -276,7 +276,12 @@ describe('a generated CI policy', () => {
 
   it('names the shared records the manifest gives the app, and no record of another app or a provision record', () => {
     const broker = policyPaths(renderCiPolicy(manifest, 'broker')).map(entry => entry.path)
-    expect(broker).toEqual(['kv/data/broker/deploy', 'kv/data/shared/cliproxy-management', 'auth/token/revoke-self'])
+    expect(broker).toEqual([
+      'kv/data/broker/deploy',
+      'kv/data/config/hosts',
+      'kv/data/shared/cliproxy-management',
+      'auth/token/revoke-self',
+    ])
     for (const app of ['umami', 'broker', 'dashboard', 'gateway', 'traces', 'vpn', 'cliproxy']) {
       const paths = policyPaths(renderCiPolicy(manifest, app)).map(entry => entry.path)
       expect(

@@ -336,6 +336,8 @@ describe('auth/github-actions.json', () => {
     vpn: ['vpn/address', 'vpn/deploy'],
     traces: ['config/hosts', 'traces/deploy'],
     dashboard: ['config/hosts', 'dashboard/deploy', 'shared/gateway-vpc'],
+    broker: ['broker/deploy', 'config/hosts', 'shared/cliproxy-management'],
+    cliproxy: ['cliproxy/deploy', 'config/hosts', 'shared/cliproxy-management'],
   } as const
 
   it('ships the CI role of each migrated app only, and never a CI policy file: a role binds claims a protected run carried, its policy is generated', async () => {
@@ -375,7 +377,7 @@ describe('auth/github-actions.json', () => {
 
     it(`generates the ci-${app} policy from the manifest: ${records.join(', ')} and revoke-self`, async () => {
       const manifest = parseInputManifest(await readJson('inputs.json'))
-      expect(ciRecordsFor(manifest, app)).toEqual(records)
+      expect(ciRecordsFor(manifest, app)).toEqual([...records])
       const paths = policyPaths(renderCiPolicy(manifest, app))
       expect(paths.map(entry => entry.path).toSorted()).toEqual(
         [...records.map(record => `kv/data/${record}`), 'auth/token/revoke-self'].toSorted(),

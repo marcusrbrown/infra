@@ -7015,38 +7015,36 @@ describe('cliproxy deploy: OpenCode Go secret wiring and router filters', () => 
   }
 
   for (const secret of GO_SECRETS) {
-    it(`deploy-cliproxy.yaml declares ${secret} as an optional workflow_call secret`, async () => {
+    it(`${secret} is a deploy:cliproxy input the store holds, and no workflow_call secret or step env`, async () => {
+      const input = loadInputManifest().inputs[secret]
+      expect(input?.uses).toContain('deploy:cliproxy')
+      expect(input?.record).toBe('cliproxy/deploy')
       const workflow = await loadWorkflowYaml(CALLEE)
       const on = isRecord(workflow.on) ? workflow.on : {}
       const call = isRecord(on.workflow_call) ? on.workflow_call : {}
       const secrets = isRecord(call.secrets) ? call.secrets : {}
-      expect(secrets[secret]).toEqual({required: false})
+      expect(secrets).not.toHaveProperty(secret)
+      const steps = stepsOf(workflowJob(workflow, 'deploy-cliproxy'))
+      const deployStep = steps.find(step => step.name === 'Deploy cliproxy')
+      expect(deployStep?.run).toBe(
+        'bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app cliproxy -- bun --no-env-file src/deploy.ts',
+      )
+      expect(deployStep?.env).toBeUndefined()
+      for (const step of steps) expect(JSON.stringify(step)).not.toContain(secret)
     })
 
-    it(`deploy-cliproxy.yaml puts ${secret} in the Deploy step env and nowhere else`, async () => {
-      const steps = stepsOf(workflowJob(await loadWorkflowYaml(CALLEE), 'deploy-cliproxy'))
-      const deployStep = steps.find(step => step.run === 'bun run --cwd apps/cliproxy deploy')
-      expect(deployStep).toBeDefined()
-      const env = isRecord(deployStep?.env) ? deployStep.env : {}
-      expect(env[secret]).toBe(ghaExpression(`secrets.${secret}`))
-      for (const other of steps.filter(step => step !== deployStep)) {
-        expect(JSON.stringify(other)).not.toContain(secret)
-      }
-    })
-
-    it(`deploy.yaml passes ${secret} to the deploy-cliproxy call explicitly`, async () => {
+    it(`deploy.yaml does not pass ${secret} to the deploy-cliproxy call`, async () => {
       const call = workflowJob(await loadWorkflowYaml(ROUTER), 'deploy-cliproxy')
       expect(call.secrets).not.toBe('inherit')
       const secrets = isRecord(call.secrets) ? call.secrets : {}
-      expect(secrets[secret]).toBe(ghaExpression(`secrets.${secret}`))
-    })
-
-    it(`the callee does not validate ${secret} itself (deploy.ts preflight is the only gate)`, async () => {
-      const steps = stepsOf(workflowJob(await loadWorkflowYaml(CALLEE), 'deploy-cliproxy'))
-      const validate = steps.find(step => step.name === 'Validate required secrets')
-      expect(JSON.stringify(validate)).not.toContain(secret)
+      expect(secrets).not.toHaveProperty(secret)
     })
   }
+
+  it('CLIPROXY_API_KEY stays a repository secret for the auth monitor: the two-copy exception', async () => {
+    const monitor = await Bun.file(resolve(REPO_ROOT, '.github/workflows/cliproxy-auth-monitor.yaml')).text()
+    expect(monitor).toContain('secrets.CLIPROXY_API_KEY')
+  })
 
   it('the router cliproxy filter includes packages/shared/opencode-go/**', async () => {
     const [first] = await filterGroup('cliproxy')

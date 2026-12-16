@@ -77,12 +77,12 @@ bunx @marcusrbrown/infra mcp             # stdio MCP server for coding agents
 | **CI** | PRs to `main` | Lint, type check, and test |
 | **CodeQL** | Push to `main`, PRs, weekly schedule | Static security analysis |
 | **Deploy KeeWeb** | Push to `main`, `workflow_dispatch` | Build and deploy KeeWeb (path-filtered) |
-| **Deploy CLIProxy** | Push to `main`, `workflow_dispatch` | Deploy CLIProxyAPI (path-filtered) |
+| **Deploy CLIProxy** | Called by **Deploy** only | Deploy CLIProxyAPI; reads its inputs from the secret store with the job's own GitHub ID token (`infra ci exec`) |
 | **Deploy Gateway** | Push to `main`, `workflow_dispatch` | Deploy gateway stack (path-filtered) |
 | **Deploy Umami** | Called by **Deploy** only | Deploy Umami analytics stack; reads its inputs from the secret store with the job's own GitHub ID token (`infra ci exec`) |
 | **Deploy Dashboard** | Called by **Deploy** only | Deploy the dashboard; reads its inputs from the secret store with the job's own GitHub ID token (`infra ci exec`) |
 | **Deploy VPN** | Called by **Deploy** only | Deploy WireGuard VPN box; reads its inputs from the secret store with the job's own GitHub ID token (`infra ci exec`) |
-| **Deploy Broker** | Push to `main`, `workflow_dispatch` | Deploy the credential broker stack (path-filtered) |
+| **Deploy Broker** | Called by **Deploy** only | Deploy the credential broker stack; reads its inputs from the secret store with the job's own GitHub ID token (`infra ci exec`) |
 | **Deploy Traces** | Called by **Deploy** only | Build the collector image to GHCR and deploy the trace collection stack; reads its inputs from the secret store with the job's own GitHub ID token (`infra ci exec`) |
 | **Traces Monitor** | Nominal 15-minute schedule, `workflow_dispatch` | Probe the trace stack's health path and certificate, and reconcile a GitHub issue/Discord alert |
 | **Traces Backup** | Daily schedule, `workflow_dispatch` | Snapshot the trace stack's data volume, prune snapshots by age, and reconcile an alert |

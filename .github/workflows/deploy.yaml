@@ -150,13 +150,12 @@ jobs:
     if: >-
       (github.event_name == 'workflow_dispatch' && (inputs.app == '' || inputs.app == 'cliproxy')) ||
       (github.event_name == 'push' && needs.detect-changes.outputs.cliproxy == 'true')
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/deploy-cliproxy.yaml
+    # The deploy inputs come from the store (`infra ci exec`), not from GitHub secrets.
     secrets:
-      CLIPROXY_SSH_KEY: ${{ secrets.CLIPROXY_SSH_KEY }}
-      CLIPROXY_MANAGEMENT_KEY: ${{ secrets.CLIPROXY_MANAGEMENT_KEY }}
-      CLIPROXY_DOMAIN: ${{ secrets.CLIPROXY_DOMAIN }}
-      CLIPROXY_OPENCODE_GO_KEY: ${{ secrets.CLIPROXY_OPENCODE_GO_KEY }}
-      CLIPROXY_API_KEY: ${{ secrets.CLIPROXY_API_KEY }}
       DEPLOY_GATE_DISCORD_WEBHOOK: ${{ secrets.DEPLOY_GATE_DISCORD_WEBHOOK }}
 
   deploy-gateway:
@@ -261,13 +260,12 @@ jobs:
     if: >-
       (github.event_name == 'workflow_dispatch' && (inputs.app == '' || inputs.app == 'broker')) ||
       (github.event_name == 'push' && needs.detect-changes.outputs.broker == 'true')
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/deploy-broker.yaml
-    with:
-      broker_aud: ${{ vars.BROKER_AUD }}
+    # The deploy inputs come from the store (`infra ci exec`), not from GitHub secrets or variables.
     secrets:
-      BROKER_SSH_KEY: ${{ secrets.BROKER_SSH_KEY }}
-      BROKER_HOST: ${{ secrets.BROKER_HOST }}
-      CLIPROXY_MANAGEMENT_KEY: ${{ secrets.CLIPROXY_MANAGEMENT_KEY }}
       DEPLOY_GATE_DISCORD_WEBHOOK: ${{ secrets.DEPLOY_GATE_DISCORD_WEBHOOK }}
 
   deploy-traces:

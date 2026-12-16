@@ -177,9 +177,16 @@ describe('validateConfiguration: refused before any request', () => {
     expect(() => validateConfiguration({...base, hosts: fewer})).toThrow('GATEWAY_HOST')
   })
 
-  it('accepts the checked-in configuration, the umami CI role included', () => {
+  it('accepts the checked-in configuration, the CI role of each migrated app included', () => {
     expect(() => validateConfiguration(loadConfiguration())).not.toThrow()
-    expect(Object.keys(loadConfiguration().ci.roles)).toEqual(['umami'])
+    expect(Object.keys(loadConfiguration().ci.roles).toSorted()).toEqual([
+      'broker',
+      'cliproxy',
+      'dashboard',
+      'traces',
+      'umami',
+      'vpn',
+    ])
   })
 })
 

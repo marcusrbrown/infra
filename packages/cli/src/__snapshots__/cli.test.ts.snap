@@ -83,7 +83,7 @@ Commands:
     --api-key [key]                              Downstream API key (bearer) for the upstream provider-auth probe. Falls back to CLIPROXY_API_KEY. Skipped when absent.
     --verbose                                    Enable verbose output for all commands
 
-  cliproxy deploy                                Deploy CLIProxyAPI. Default mode triggers the GitHub Deploy CLIProxy workflow, while --local runs apps/cliproxy/src/deploy.ts directly with Bun.
+  cliproxy deploy                                Deploy CLIProxyAPI. Default mode dispatches the GitHub Deploy router for cliproxy only (the job reads its inputs from the store), while --local runs apps/cliproxy/src/deploy.ts directly with Bun.
     --local                                      Run local deployment with Bun using apps/cliproxy/src/deploy.ts instead of triggering GitHub Actions. (default: false)
     --force-config                               Force upload config.yaml even if it exists on the server. WARNING: overwrites runtime API keys and settings. (default: false)
     --dry-run                                    Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow. (default: false)
@@ -147,7 +147,7 @@ Commands:
     --key [key]                                  Environment variable name holding the broker host. Defaults to BROKER_HOST; falls back to BROKER_DOMAIN, then BROKER_HOST, when that variable is unset.
     --verbose                                    Enable verbose output for all commands
 
-  broker deploy                                  Deploy the credential broker. Default mode triggers the GitHub Deploy Broker workflow, while --local runs apps/broker/src/deploy.ts directly with Bun.
+  broker deploy                                  Deploy the credential broker. Default mode dispatches the GitHub Deploy router for broker only (the job reads its inputs from the store), while --local runs apps/broker/src/deploy.ts directly with Bun.
     --local                                      Run local deployment with Bun using apps/broker/src/deploy.ts instead of triggering GitHub Actions. (default: false)
     --dry-run                                    Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow. (default: false)
 

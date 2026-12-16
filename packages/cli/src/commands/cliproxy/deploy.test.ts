@@ -5,6 +5,7 @@ import {RELEASE_INPUT_NAME, runStubDeploy, SENTINEL_NAME} from '../../lib/local-
 import {
   getLocalDeployCommand,
   getLocalDeployEnv,
+  getRemoteDispatchCommand,
   resolveLocalDeployScriptPath,
   validateRemotePreconditions,
 } from './deploy'
@@ -207,6 +208,16 @@ describe('cliproxy deploy', () => {
       expect(stdout).not.toContain('--no-env-file')
     })
 
+    it('prints the remote dry-run plan: the router with the cliproxy target, never the callee', async () => {
+      const {stdout, stderr, exitCode} = await runDeployCommand(['--dry-run'])
+
+      expect(exitCode).toBe(0)
+      expect(stderr).toBe('')
+      expect(stdout).toContain('Dry run: remote CLIProxyAPI deploy')
+      expect(stdout).toContain('gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=cliproxy')
+      expect(stdout).not.toContain('deploy-cliproxy.yaml')
+    })
+
     it('does not read the keys from the environment, and prints no value', async () => {
       const {stdout, exitCode} = await runDeployCommand(['--local', '--dry-run'], {
         CLIPROXY_API_KEY: 'downstream-key-value',
@@ -224,6 +235,21 @@ describe('cliproxy deploy', () => {
 
       expect(exitCode).not.toBe(0)
     })
+  })
+})
+
+describe('getRemoteDispatchCommand', () => {
+  it('dispatches the router with the cliproxy target, never the callee workflow', () => {
+    expect(getRemoteDispatchCommand()).toEqual([
+      'gh',
+      'workflow',
+      'run',
+      'deploy.yaml',
+      '--repo',
+      'marcusrbrown/infra',
+      '-f',
+      'app=cliproxy',
+    ])
   })
 })
 

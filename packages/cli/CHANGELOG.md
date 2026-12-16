@@ -1,5 +1,13 @@
 # @marcusrbrown/infra
 
+## 0.36.1
+
+### Patch Changes
+
+- Add `infra ci exec --app <app> -- <command>`, the GitHub Actions side of the store: a deploy job logs in with its own GitHub ID token, reads the inputs the manifest declares for its app, masks every value and runs the deploy with exactly those names. CLI-only, never an MCP tool. `infra umami deploy` now dispatches the router with `-f app=umami`. ([#2350](https://github.com/marcusrbrown/infra/pull/2350))
+
+- `infra broker|cliproxy|dashboard|traces|vpn deploy` now dispatch the Deploy router with `-f app=<app>` (dashboard also forwards `--image-version` and `--digest` as the router's `version` and `digest`): those deploys read their inputs from the secret store in CI, like umami. `ci exec` hands the dashboard its release inputs and step-output file from the step. `cert-cutover` resolves a missing `--host` from the store (`config/hosts`, or `vpn/address` for the VPN box) through the operator session it already opens. The broker and cliproxy deploys accept `<APP>_SSH_KEY` as a key file for a CI run. ([#2355](https://github.com/marcusrbrown/infra/pull/2355))
+
 ## 0.36.0
 
 ### Minor Changes

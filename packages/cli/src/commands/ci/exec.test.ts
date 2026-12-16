@@ -607,11 +607,12 @@ describe('infra ci exec: every failure stops before the child, names the cause, 
 
   it('refuses an app whose declared records its role cannot read, before any request', async () => {
     const h = harness()
-    const result = await runCiExec({app: 'dashboard', argv: DEPLOY}, h.deps)
+    // The gateway's role moves later: until its change names `ci:gateway` a reader of the host names, it cannot read them.
+    const result = await runCiExec({app: 'gateway', argv: DEPLOY}, h.deps)
     expect(result.ok).toBe(false)
     const message = result.ok ? '' : result.message
     expect(message).toContain('config/hosts')
-    expect(message).toContain('ci:dashboard')
+    expect(message).toContain('ci:gateway')
     expect(h.store.calls).toEqual([])
     expect(h.oidcRequests).toEqual([])
   })

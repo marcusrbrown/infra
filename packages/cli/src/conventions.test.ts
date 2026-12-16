@@ -1,6 +1,7 @@
 import {existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {dirname, join, relative, resolve} from 'node:path'
+import {inputsForCommand} from '@marcusrbrown/infra-shared/vault/input-manifest'
 import {describe, expect, it} from 'bun:test'
 import {goke} from 'goke'
 import {parse as parseYaml} from 'yaml'
@@ -14,6 +15,7 @@ import {ALERT_LABEL as VAULT_BACKUP_LABEL} from '../scripts/vault-backup'
 import {registerAgentCommands} from './commands/agent'
 import {MCP_ALLOWLIST} from './commands/mcp'
 import {isStoreFedApp, STORE_FED_APPS} from './lib/cert-hosts'
+import {loadInputManifest} from './lib/vault/input-manifest'
 
 const REPO_ROOT = resolve(import.meta.dir, '../../..')
 const INTERNAL_ORGS = new Set(['marcusrbrown'])
@@ -3432,17 +3434,39 @@ describe('deploy.yaml: reusable workflow permission parity', () => {
   })
 })
 
-// ─── deploy-umami.yaml: the deploy reads its inputs from the store ────────────
+// ─── store-fed deploy workflows: the deploy reads its inputs from the store ───
 //
-// The first app that deploys from the store (docs/plans/2026-12-11-001-feat-vault-ci-gateway-oidc-plan.md, Unit 2). The
-// deploy job logs in with its own GitHub ID token through `infra ci exec`; no UMAMI_* secret reaches the workflow, the
-// router is the only way in (the store's role binds the router as the caller), and the router caller grants the callee
-// `id-token: write` (a callee cannot request a scope its caller did not grant).
+// Each app on `STORE_FED_APPS` (docs/plans/2026-12-11-001-feat-vault-ci-gateway-oidc-plan.md, Units 2 and 3) deploys the
+// way umami does: the deploy job logs in with its own GitHub ID token through `infra ci exec`; no store-sourced secret
+// reaches the workflow, the router is the only way in (the store's role binds the router as the caller), and the router
+// caller grants the callee `id-token: write` (a callee cannot request a scope its caller did not grant). What differs per
+// app is data: the secrets that are not the store's, the workflow inputs, and the ci-only names the step passes.
 
-describe('deploy-umami.yaml: the deploy reads its inputs from the store', () => {
-  const UMAMI_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy-umami.yaml')
+interface StoreFedSpec {
+  /** `workflow_call.secrets` besides the gate webhook: values the store never holds (a roster, an App credential). */
+  secrets: string[]
+  /** `workflow_call.inputs`. */
+  inputs: string[]
+  /** The names the deploy step's `env` carries: manifest inputs with no record (`ci-only`), set by the workflow itself. */
+  stepEnv: string[]
+}
+
+const STORE_FED_SPECS: Record<'umami' | 'vpn' | 'traces' | 'dashboard' | 'broker' | 'cliproxy', StoreFedSpec> = {
+  umami: {secrets: [], inputs: [], stepEnv: []},
+  vpn: {secrets: ['VPN_PEERS'], inputs: [], stepEnv: ['VPN_PEERS']},
+  traces: {secrets: [], inputs: [], stepEnv: ['TRACES_COLLECTOR_IMAGE']},
+  dashboard: {
+    secrets: ['APPLICATION_ID', 'APPLICATION_PRIVATE_KEY'],
+    inputs: ['version', 'digest'],
+    stepEnv: ['DEPLOY_VERSION', 'DEPLOY_DIGEST'],
+  },
+  broker: {secrets: [], inputs: [], stepEnv: []},
+  cliproxy: {secrets: [], inputs: [], stepEnv: []},
+}
+
+describe('store-fed deploy workflows: the deploy reads its inputs from the store', () => {
   const DEPLOY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy.yaml')
-  const ROLE_FILE = resolve(REPO_ROOT, 'apps/vault/config/roles/ci-umami.json')
+  const manifest = loadInputManifest()
 
   interface Step {
     name?: string
@@ -3452,106 +3476,143 @@ describe('deploy-umami.yaml: the deploy reads its inputs from the store', () => 
     with?: Record<string, unknown>
     'working-directory'?: string
   }
+  interface Job {
+    permissions?: Record<string, string>
+    steps?: Step[]
+    environment?: string
+    secrets?: Record<string, string>
+    with?: Record<string, string>
+  }
   interface Workflow {
-    on?: Record<string, {secrets?: Record<string, unknown>} | null>
-    jobs?: Record<string, {permissions?: Record<string, string>; steps?: Step[]; environment?: string}>
+    on?: Record<string, {secrets?: Record<string, unknown>; inputs?: Record<string, unknown>} | null>
+    jobs?: Record<string, Job>
   }
 
-  async function loadUmami(): Promise<{text: string; parsed: Workflow}> {
-    const text = await Bun.file(UMAMI_WORKFLOW).text()
+  const router = async (): Promise<Workflow> => parseYaml(await Bun.file(DEPLOY_WORKFLOW).text()) as Workflow
+  const load = async (app: string): Promise<{text: string; parsed: Workflow}> => {
+    const text = await Bun.file(resolve(REPO_ROOT, `.github/workflows/deploy-${app}.yaml`)).text()
     return {text, parsed: parseYaml(text) as Workflow}
   }
+  const specs = STORE_FED_APPS.map(app => [app, STORE_FED_SPECS[app]] as const)
 
-  it('is called by the router only: no direct workflow_dispatch, so the store sees one caller', async () => {
-    const {parsed} = await loadUmami()
-    expect(Object.keys(parsed.on ?? {})).toEqual(['workflow_call'])
+  it('keeps a spec for every store-fed app', () => {
+    for (const app of STORE_FED_APPS) expect(Object.keys(STORE_FED_SPECS), app).toContain(app)
   })
 
-  it('declares no UMAMI_* secret, and the router passes none: the inputs are not GitHub secrets any more', async () => {
-    const {parsed, text} = await loadUmami()
-    expect(Object.keys(parsed.on?.workflow_call?.secrets ?? {})).toEqual(['DEPLOY_GATE_DISCORD_WEBHOOK'])
-    expect(text).not.toMatch(/secrets\.UMAMI_/)
-    const router = parseYaml(await Bun.file(DEPLOY_WORKFLOW).text()) as {
-      jobs?: Record<string, {secrets?: Record<string, string>}>
-    }
-    expect(Object.keys(router.jobs?.['deploy-umami']?.secrets ?? {})).toEqual(['DEPLOY_GATE_DISCORD_WEBHOOK'])
-  })
+  describe.each(specs)('%s', (app, spec) => {
+    const job = `deploy-${app}`
 
-  it('grants id-token: write to the deploy job and its router caller, and to no other job of either file', async () => {
-    const {parsed} = await loadUmami()
-    expect(parsed.jobs?.['deploy-umami']?.permissions).toEqual({contents: 'read', 'id-token': 'write'})
-    expect(parsed.jobs?.notify?.permissions).toEqual({contents: 'read'})
-    const router = parseYaml(await Bun.file(DEPLOY_WORKFLOW).text()) as Workflow
-    expect(router.jobs?.['deploy-umami']?.permissions).toEqual({contents: 'read', 'id-token': 'write'})
-    for (const [name, job] of Object.entries(router.jobs ?? {})) {
-      if (name !== 'deploy-umami') expect(job.permissions?.['id-token'], name).toBeUndefined()
-    }
-  })
+    it('is called by the router only: no direct workflow_dispatch, so the store sees one caller', async () => {
+      const {parsed} = await load(app)
+      expect(Object.keys(parsed.on ?? {})).toEqual(['workflow_call'])
+    })
 
-  it('runs the deploy through ci exec, from the checked-out source, after a frozen install', async () => {
-    const {parsed} = await loadUmami()
-    const steps = parsed.jobs?.['deploy-umami']?.steps ?? []
-    const install = steps.findIndex(step => step.name === 'Install dependencies')
-    const deploy = steps.findIndex(step => step.name === 'Deploy umami')
-    expect(steps[install]?.run).toBe('bun install --frozen-lockfile --ignore-scripts')
-    expect(deploy).toBeGreaterThan(install)
-    // No `.env` anywhere in the chain: `ci exec` runs from the app's directory with `--no-env-file`, and so does the child
-    // (`bun --no-env-file`, a real flag on the pinned Bun, 1.4.5; Bun before 1.3.3 ignored it silently).
-    expect(steps[deploy]?.run).toBe(
-      'bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app umami -- bun --no-env-file src/deploy.ts',
-    )
-    expect(steps[deploy]?.['working-directory']).toBe('apps/umami')
-    // The step holds no value: no env block, so no secret and no input rides in on it.
-    expect(steps[deploy]?.env).toBeUndefined()
-  })
+    it('takes no store-sourced secret, and the router passes exactly what the callee declares', async () => {
+      const {parsed, text} = await load(app)
+      const declared = Object.keys(parsed.on?.workflow_call?.secrets ?? {})
+      expect(declared.toSorted()).toEqual(['DEPLOY_GATE_DISCORD_WEBHOOK', ...spec.secrets].toSorted())
+      expect(Object.keys((await router()).jobs?.[job]?.secrets ?? {}).toSorted()).toEqual(declared.toSorted())
+      expect(Object.keys(parsed.on?.workflow_call?.inputs ?? {})).toEqual(spec.inputs)
+      // Not one of the names the manifest keeps in a store record for this deploy.
+      const stored = inputsForCommand(manifest, `deploy:${app}`)
+        .filter(input => input.record !== null)
+        .map(input => input.name)
+      for (const name of [...declared, ...spec.stepEnv]) expect(stored, name).not.toContain(name)
+      for (const name of stored) expect(text, name).not.toMatch(new RegExp(String.raw`secrets\.${name}\b`))
+    })
 
-  it('checks out without persisting the job token: the deploy job and its notify job both', async () => {
-    const {parsed} = await loadUmami()
-    const steps = parsed.jobs?.['deploy-umami']?.steps ?? []
-    const checkout = steps.find(step => step.uses?.startsWith('actions/checkout@'))
-    expect(checkout?.with?.['persist-credentials']).toBe(false)
-    const notify = parsed.jobs?.notify?.steps?.find(step => step.uses?.startsWith('actions/checkout@'))
-    expect(notify?.with?.['persist-credentials']).toBe(false)
-  })
+    it('grants id-token: write to the deploy job and its router caller, and to no other job of either file', async () => {
+      const {parsed} = await load(app)
+      expect(parsed.jobs?.[job]?.permissions?.['id-token']).toBe('write')
+      expect(parsed.jobs?.[job]?.permissions?.contents).toBe('read')
+      for (const [name, other] of Object.entries(parsed.jobs ?? {})) {
+        if (name !== job) expect(other.permissions?.['id-token'], name).toBeUndefined()
+      }
+      const caller = (await router()).jobs ?? {}
+      expect(caller[job]?.permissions?.['id-token']).toBe('write')
+      expect(caller[job]?.permissions?.contents).toBe('read')
+      for (const [name, other] of Object.entries(caller)) {
+        if (name === job) continue
+        // Only an app that is store-fed has a caller with the scope.
+        const named = /^deploy-(\w+)$/.exec(name)?.[1]
+        if (named !== undefined && isStoreFedApp(named)) continue
+        expect(other.permissions?.['id-token'], name).toBeUndefined()
+      }
+    })
 
-  it('never pins a Bun that ignores --no-env-file (before 1.3.3); with no pin, setup-bun installs the latest', async () => {
-    const {parsed} = await loadUmami()
-    const steps = parsed.jobs?.['deploy-umami']?.steps ?? []
-    const setup = steps.find(step => step.uses?.startsWith('oven-sh/setup-bun@'))
-    const pinned = setup?.with?.['bun-version']
-    if (pinned === undefined) return
-    const [major = 0, minor = 0, patch = 0] = String(pinned).split('.').map(Number)
-    expect(major > 1 || (major === 1 && (minor > 3 || (minor === 3 && patch >= 3)))).toBe(true)
-  })
+    it('runs the deploy through ci exec, from the checked-out source, after a frozen install', async () => {
+      const {parsed} = await load(app)
+      const steps = parsed.jobs?.[job]?.steps ?? []
+      const install = steps.findIndex(step => step.name === 'Install dependencies')
+      const deploy = steps.findIndex(step => step.name === `Deploy ${app}`)
+      expect(steps[install]?.run).toBe('bun install --frozen-lockfile --ignore-scripts')
+      expect(deploy).toBeGreaterThan(install)
+      // No `.env` anywhere in the chain: `ci exec` runs from the app's directory with `--no-env-file`, and so does the child
+      // (`bun --no-env-file`, a real flag on the pinned Bun, 1.4.5; Bun before 1.3.3 ignored it silently).
+      expect(steps[deploy]?.run).toBe(
+        `bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app ${app} -- bun --no-env-file src/deploy.ts`,
+      )
+      expect(steps[deploy]?.['working-directory']).toBe(`apps/${app}`)
+      // The step holds no store value: its env is the ci-only names the manifest lists for this deploy, and nothing else.
+      expect(Object.keys(steps[deploy]?.env ?? {}).toSorted()).toEqual([...spec.stepEnv].toSorted())
+      const ciOnly = inputsForCommand(manifest, `deploy:${app}`)
+        .filter(input => input.record === null)
+        .map(input => input.name)
+      for (const name of spec.stepEnv) expect(ciOnly, name).toContain(name)
+      for (const value of Object.values(steps[deploy]?.env ?? {})) expect(value).not.toMatch(/secrets\.[A-Z]+_SSH_KEY/)
+    })
 
-  it('has no preflight on secrets and no capture step left: the deploy validates its own inputs', async () => {
-    const {parsed, text} = await loadUmami()
-    const names = (parsed.jobs?.['deploy-umami']?.steps ?? []).map(step => step.name)
-    expect(names).not.toContain('Validate required secrets')
-    expect(names.some(name => /OIDC claims|capture/i.test(String(name)))).toBe(false)
-    expect(text).not.toMatch(/ACTIONS_ID_TOKEN_REQUEST|jq -S|base64 -d/)
-  })
+    it('checks out without persisting the job token, in every job of the file', async () => {
+      const {parsed} = await load(app)
+      for (const [name, entry] of Object.entries(parsed.jobs ?? {})) {
+        for (const step of (entry.steps ?? []).filter(candidate => candidate.uses?.startsWith('actions/checkout@'))) {
+          expect(step.with?.['persist-credentials'], name).toBe(false)
+        }
+      }
+    })
 
-  it('writes nothing for a later step: no GITHUB_ENV, GITHUB_OUTPUT or step summary, no artifact', async () => {
-    const {text} = await loadUmami()
-    expect(text).not.toMatch(/GITHUB_ENV|GITHUB_OUTPUT|GITHUB_STEP_SUMMARY|::set-output|upload-artifact/)
-  })
+    it('never pins a Bun that ignores --no-env-file (before 1.3.3); with no pin, setup-bun installs the latest', async () => {
+      const {parsed} = await load(app)
+      const steps = parsed.jobs?.[job]?.steps ?? []
+      const pinned = steps.find(step => step.uses?.startsWith('oven-sh/setup-bun@'))?.with?.['bun-version']
+      if (pinned === undefined) return
+      const [major = 0, minor = 0, patch = 0] = String(pinned).split('.').map(Number)
+      expect(major > 1 || (major === 1 && (minor > 3 || (minor === 3 && patch >= 3)))).toBe(true)
+    })
 
-  it('matches the role the store holds for it: the Environment, the called file, the router file, the app name', async () => {
-    const role = JSON.parse(await Bun.file(ROLE_FILE).text()) as {bound_claims: Record<string, unknown>}
-    const {parsed} = await loadUmami()
-    expect(parsed.jobs?.['deploy-umami']?.environment).toEqual(role.bound_claims.environment as string)
-    expect(role.bound_claims.job_workflow_ref).toBe(
-      `marcusrbrown/infra/.github/workflows/deploy-umami.yaml@${role.bound_claims.ref}`,
-    )
-    expect(role.bound_claims.workflow_ref).toBe(
-      `marcusrbrown/infra/.github/workflows/deploy.yaml@${role.bound_claims.ref}`,
-    )
-    // The router's events are the role's events.
-    const router = parseYaml(await Bun.file(DEPLOY_WORKFLOW).text()) as {on?: Record<string, unknown>}
-    expect([...Object.keys(router.on ?? {})].toSorted()).toEqual(
-      [...(role.bound_claims.event_name as string[])].toSorted(),
-    )
+    it('has no preflight on secrets and no capture step left: the deploy validates its own inputs', async () => {
+      const {parsed, text} = await load(app)
+      const names = (parsed.jobs?.[job]?.steps ?? []).map(step => step.name)
+      expect(names).not.toContain('Validate required secrets')
+      expect(names).not.toContain('Setup SSH agent')
+      expect(names.some(name => /OIDC claims|capture/i.test(String(name)))).toBe(false)
+      expect(text).not.toMatch(/ACTIONS_ID_TOKEN_REQUEST|jq -S|base64 -d|webfactory\/ssh-agent/)
+    })
+
+    it('writes nothing for a later step: no GITHUB_ENV, GITHUB_OUTPUT or step summary, no artifact', async () => {
+      const {text} = await load(app)
+      expect(text).not.toMatch(/GITHUB_ENV|GITHUB_OUTPUT|GITHUB_STEP_SUMMARY|::set-output|upload-artifact/)
+    })
+
+    it('matches the role the store holds for it: the Environment, the called file, the router file, the app name', async () => {
+      const role = JSON.parse(await Bun.file(resolve(REPO_ROOT, `apps/vault/config/roles/ci-${app}.json`)).text()) as {
+        bound_claims: Record<string, unknown>
+      }
+      const {parsed} = await load(app)
+      expect(parsed.jobs?.[job]?.environment).toEqual(role.bound_claims.environment as string)
+      expect(role.bound_claims.environment).toBe(app)
+      expect(role.bound_claims.job_workflow_ref).toBe(
+        `marcusrbrown/infra/.github/workflows/deploy-${app}.yaml@${role.bound_claims.ref}`,
+      )
+      expect(role.bound_claims.workflow_ref).toBe(
+        `marcusrbrown/infra/.github/workflows/deploy.yaml@${role.bound_claims.ref}`,
+      )
+      // The router's events are the role's events.
+      const events = parseYaml(await Bun.file(DEPLOY_WORKFLOW).text()) as {on?: Record<string, unknown>}
+      expect([...Object.keys(events.on ?? {})].toSorted()).toEqual(
+        [...(role.bound_claims.event_name as string[])].toSorted(),
+      )
+    })
   })
 })
 
@@ -3578,21 +3639,34 @@ describe('STORE_FED_APPS: the apps whose deploy runs `ci exec`', () => {
     for (const app of STORE_FED_APPS) {
       expect(isStoreFedApp(app)).toBe(true)
       expect(storeKeyTarget(app)).toEqual({name: `${app.toUpperCase()}_SSH_KEY`, record: `${app}/deploy`})
+      // The deploy itself declares the key, so `ci exec` reads it for the job (it has no agent and no certificate).
+      expect(loadInputManifest().inputs[`${app.toUpperCase()}_SSH_KEY`]?.uses, app).toContain(`deploy:${app}`)
     }
     expect(isStoreFedApp('gateway')).toBe(false)
   })
 })
 
-describe('fro-bot.yaml: the daily report checks that the last umami deploy ran from the store', () => {
-  it('names the two log lines `ci exec` prints, and no longer asks for UMAMI_* environment secrets', async () => {
+describe('fro-bot.yaml: the daily report checks that the last deploy of each store-fed app ran from the store', () => {
+  it('names the two log lines `ci exec` prints, and no longer asks for the app’s environment secrets', async () => {
     const text = await Bun.file(resolve(REPO_ROOT, '.github/workflows/fro-bot.yaml')).text()
-    const section = text.slice(text.indexOf('       Umami:\n'), text.indexOf('       Dashboard:\n'))
-    expect(section).toContain('ran from the store')
-    expect(section).toContain('ci exec: logged in to the store as role umami')
-    expect(section).toContain('ci exec: deploy:umami:')
-    expect(section).not.toMatch(/environment exists with UMAMI_/)
-    expect(text).toContain('| umami | Last deploy ran from the store |')
-    expect(text).not.toContain('| umami | Env secrets |')
+    const headings: Record<string, [string, string]> = {
+      umami: ['       Umami:\n', '       Dashboard:\n'],
+      vpn: ['       VPN:\n', '       Broker:\n'],
+      broker: ['       Broker:\n', '       Vault:\n'],
+      cliproxy: ['       CLIProxy:\n', '       Gateway:\n'],
+      dashboard: ['       Dashboard:\n', '       VPN:\n'],
+      traces: ['       Traces:\n', '    - [list of each PR'],
+    }
+    for (const app of STORE_FED_APPS) {
+      const [from, to] = headings[app] ?? ['', '']
+      const section = text.slice(text.indexOf(from), text.indexOf(to, text.indexOf(from)))
+      expect(section, app).toContain('ran from the store')
+      expect(section, app).toContain(`ci exec: logged in to the store as role ${app}`)
+      expect(section, app).toContain(`ci exec: deploy:${app}:`)
+      expect(section, app).not.toMatch(new RegExp(`environment exists with ${app.toUpperCase()}_`, 'i'))
+      expect(text, app).toContain(`| ${app} | Last deploy ran from the store |`)
+      expect(text, app).not.toMatch(new RegExp(String.raw`\| ${app} \| Env secrets`))
+    }
   })
 })
 

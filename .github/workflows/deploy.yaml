@@ -210,10 +210,12 @@ jobs:
     if: >-
       (github.event_name == 'workflow_dispatch' && (inputs.app == '' || inputs.app == 'vpn')) ||
       (github.event_name == 'push' && needs.detect-changes.outputs.vpn == 'true')
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/deploy-vpn.yaml
+    # The deploy inputs come from the store (`infra ci exec`); the roster is not one of them.
     secrets:
-      VPN_SSH_KEY: ${{ secrets.VPN_SSH_KEY }}
-      VPN_HOST: ${{ secrets.VPN_HOST }}
       VPN_PEERS: ${{ secrets.VPN_PEERS }}
       DEPLOY_GATE_DISCORD_WEBHOOK: ${{ secrets.DEPLOY_GATE_DISCORD_WEBHOOK }}
 

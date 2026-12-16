@@ -475,9 +475,23 @@ env:
          WireGuard over UDP 51820 only. The deploy verifies wg-quick@wg0 is
          active, so a successful deploy run IS the health signal; there is
          no URL to curl.
-       - Verify the vpn environment exists with VPN_SSH_KEY, VPN_HOST, and
-         VPN_PEERS configured. AWS provisioning credentials are
-         operator-local only — they are NOT in the vpn environment.
+       - Check that the last vpn deploy ran from the store: the log
+         of its deploy job (the run its status links) holds the line
+         `ci exec: logged in to the store as role vpn` and, after it,
+         `ci exec: deploy:vpn:` with its input count. Report the
+         source as "from the store" only when both are there. A deploy
+         from before the store migration has neither line: report
+         "not from the store" in the table row, with no issue. A deploy
+         that failed at `ci exec` before either line (the store sealed,
+         unreachable or refusing, or an input missing) is the deploy
+         failure above: diagnose it from the step's message, which names
+         the cause and never a value. Do not look for VPN_SSH_KEY or VPN_HOST in
+         the vpn environment: the deploy no longer reads them, and
+         their GitHub copies are deleted once the first store deploy
+         passes. VPN_PEERS (the roster, which is not a store input) is still an environment
+         secret and must be configured. AWS provisioning credentials are
+         operator-local only and are not in the vpn environment. The vpn environment itself must still exist (it
+         holds the approval gate). Never print or paste a value from the log.
        - Check .github/known_hosts contains host keys for the VPN box
          (hashed static-IP entries).
 
@@ -1073,7 +1087,7 @@ env:
     | dashboard | Env secrets | ✅ Set / ⚠️ Missing | [details] |
     | dashboard | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | vpn | Last deploy-vpn run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
-    | vpn | Env secrets | ✅ Set / ⚠️ Missing | [details] |
+    | vpn | Last deploy ran from the store | ✅ Yes / ⚠️ No (<reason>) / ❔ Unknown | [run link] |
     | vpn | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | broker | Last deploy-broker run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
     | broker | broker.fro.bot/healthz reachable | ✅ 200 / ❌ 5xx/timeout | [HTTP status] |

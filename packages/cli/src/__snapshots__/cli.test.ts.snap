@@ -211,7 +211,7 @@ Commands:
   vpn status                                     Show operational health of the VPN box via SSH and wg show.
     --key [key]                                  Environment variable name holding the SSH host, used instead of the store. When omitted the address comes from the store (vpn/address); under GitHub Actions VPN_HOST.
 
-  vpn deploy                                     Deploy the VPN. Default mode triggers the GitHub Deploy VPN workflow, while --local runs apps/vpn deploy directly with Bun.
+  vpn deploy                                     Deploy the VPN. Default mode dispatches the GitHub Deploy router for vpn only (the job reads its inputs from the store), while --local runs apps/vpn deploy directly with Bun, its inputs read from the store with your session.
     --local                                      Run local deployment with Bun using apps/vpn instead of triggering GitHub Actions. (default: false)
     --dry-run                                    Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow. (default: false)
     --force-server-key                           Force regeneration of the server WireGuard keypair. WARNING: invalidates all existing client configs. (default: false)

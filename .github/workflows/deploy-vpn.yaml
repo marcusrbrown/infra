@@ -3,14 +3,12 @@ name: Deploy VPN
 permissions:
   contents: read
 
+# Called by the router (deploy.yaml) only: the store's role for vpn accepts a run of this file through that caller.
+# VPN_PEERS stays a GitHub secret: the roster is not a store input (`vpn client add|remove` sync it), so it is the one
+# value the workflow passes to the deploy itself.
 on:
-  workflow_dispatch:
   workflow_call:
     secrets:
-      VPN_SSH_KEY:
-        required: true
-      VPN_HOST:
-        required: true
       VPN_PEERS:
         required: false
       DEPLOY_GATE_DISCORD_WEBHOOK:
@@ -48,9 +46,14 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     environment: vpn
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -58,25 +61,16 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile --ignore-scripts
 
-      - name: Validate required secrets
-        env:
-          VPN_SSH_KEY: ${{ secrets.VPN_SSH_KEY }}
-          VPN_HOST: ${{ secrets.VPN_HOST }}
-        run: |
-          missing=()
-          [[ -n "${VPN_SSH_KEY}" ]] || missing+=("VPN_SSH_KEY")
-          [[ -n "${VPN_HOST}" ]] || missing+=("VPN_HOST")
-          if (( ${#missing[@]} > 0 )); then
-            echo "Missing required secret(s): ${missing[*]}"
-            exit 1
-          fi
-
       - name: Configure SSH known_hosts
         run: mkdir -p ~/.ssh && cp .github/known_hosts ~/.ssh/known_hosts
 
+      # The deploy inputs come from the store: the job logs in with its own GitHub ID token and `ci exec` hands the
+      # deploy exactly the names the manifest declares for it. No VPN_SSH_KEY or VPN_HOST secret is passed. `VPN_PEERS` is
+      # the one name that is not in the store (the roster), so the step supplies it.
+      # No `.env` anywhere in the chain: it runs from the app's directory, and both the CLI and the deploy it starts are told
+      # not to read one (`--no-env-file`; Bun before 1.3.3 ignores it silently, and setup-bun installs the latest).
       - name: Deploy vpn
-        run: bun run --cwd apps/vpn deploy
+        working-directory: apps/vpn
         env:
-          VPN_SSH_KEY: ${{ secrets.VPN_SSH_KEY }}
-          VPN_HOST: ${{ secrets.VPN_HOST }}
           VPN_PEERS: ${{ secrets.VPN_PEERS }}
+        run: bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app vpn -- bun --no-env-file src/deploy.ts

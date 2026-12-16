@@ -24,6 +24,8 @@ import {loadConfiguration} from './configure'
 
 type Rec = Record<string, unknown>
 
+/** The apps with a shipped CI role: each joins in the change that moves its deploy to the store. */
+const MIGRATED = ['umami', 'vpn']
 const base = loadConfiguration()
 const manifest = base.inputs
 const shipped = loadCiConfiguration(new URL('../config', import.meta.url).pathname)
@@ -36,10 +38,10 @@ const role = (patch: Rec = {}, claims: Rec = {}): Rec => {
 const problems = (candidate: Rec): string[] => ciRoleProblems('umami', candidate, ci.audience, manifest)
 
 describe('loadCiConfiguration', () => {
-  it('reads the mount file, the dedicated audience, and the one role captured so far (umami), never a policy', () => {
+  it('reads the mount file, the dedicated audience, and the roles of the migrated apps, never a policy', () => {
     expect(shipped.mount).toEqual({type: 'jwt', description: 'GitHub Actions deploy jobs'})
     expect(shipped.audience).toBe('https://vault.fro.bot/github-actions')
-    expect(Object.keys(shipped.roles)).toEqual(['umami'])
+    expect(Object.keys(shipped.roles).toSorted()).toEqual(MIGRATED)
     expect('policies' in shipped).toBe(false)
     expect(shipped.config.bound_issuer).toBe('https://token.actions.githubusercontent.com')
   })
@@ -49,13 +51,14 @@ describe('loadCiConfiguration', () => {
     expect(() => validateCiConfiguration(shipped, manifest)).not.toThrow()
   })
 
-  it('generates the umami policy from the manifest for the shipped role: its records and revoke-self, nothing else', () => {
-    expect(Object.keys(ciPolicies(shipped, manifest))).toEqual(['umami'])
-    expect(policyPaths(renderCiPolicy(manifest, 'umami')).map(entry => entry.path)).toEqual([
-      'kv/data/config/hosts',
-      'kv/data/umami/deploy',
-      'auth/token/revoke-self',
-    ])
+  it('generates a policy from the manifest for each shipped role: its records and revoke-self, nothing else', () => {
+    expect(Object.keys(ciPolicies(shipped, manifest)).toSorted()).toEqual(MIGRATED)
+    for (const app of MIGRATED) {
+      expect(policyPaths(renderCiPolicy(manifest, app)).map(entry => entry.path)).toEqual([
+        ...ciRecordsFor(manifest, app).map(record => `kv/data/${record}`),
+        'auth/token/revoke-self',
+      ])
+    }
   })
 })
 

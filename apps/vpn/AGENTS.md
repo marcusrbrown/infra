@@ -93,15 +93,17 @@ Lightsail IAM is action-scoped, not ARN-scoped — many Lightsail actions requir
 
 Ed25519 key import: `ImportKeyPairCommand` is called with the Ed25519 public key encoded as base64. Lightsail historically documented RSA keys; Ed25519 import is attempted. If Lightsail rejects Ed25519 at runtime, fall back to an RSA key for this box only and record the outcome here.
 
-## REQUIRED SECRETS
+## REQUIRED INPUTS
 
-| Secret | Required | Description |
+The CI deploy reads `VPN_SSH_KEY` and `VPN_HOST` from the secret store (`infra ci exec --app vpn`, GitHub OIDC role `vpn`, records `vpn/deploy` and `vpn/address`); `deploy-vpn.yaml` takes no `VPN_SSH_KEY` or `VPN_HOST` secret and has no direct trigger, only the router (`deploy.yaml`, `app` input) reaches it. The GitHub copies of those two are leftovers kept until the first store-sourced deploy passes (rotate the key with `cert-cutover rotate-deploy-key --app vpn --github-copy` while they exist); then delete them.
+
+| Input | Required | Source |
 | --- | --- | --- |
-| `VPN_SSH_KEY` | ✓ | Ed25519 private key for the VPN box (`wg-egress` keypair) |
-| `VPN_HOST` | ✓ | Static IP of the Lightsail instance (printed by provisioning) |
-| `VPN_PEERS` | — | Peer roster JSON (`{"peers":[{"name":...,"publicKey":...,"tunnelIp":...}]}`). Auto-synced by `vpn client add/remove`. An empty roster is valid (first deploy before any peers). |
+| `VPN_SSH_KEY` | ✓ | Store, `vpn/deploy`: Ed25519 private key for the VPN box (`wg-egress` keypair) |
+| `VPN_HOST` | ✓ | Store, `vpn/address`: static IP of the Lightsail instance (printed by provisioning) |
+| `VPN_PEERS` | — | The `vpn` GitHub Environment secret, not the store: peer roster JSON (`{"peers":[{"name":...,"publicKey":...,"tunnelIp":...}]}`). Auto-synced by `vpn client add/remove`. An empty roster is valid (first deploy before any peers). The step passes it to `ci exec` as a ci-only input. |
 
-All three secrets are scoped to the `vpn` GitHub Environment.
+The roster stays a GitHub secret on purpose: the store is not the roster's authority, and `vpn client add|remove` keep syncing the secret.
 
 `VPN_PROBE_HOST` is not one of them. It is a **repository-level** secret holding the same address as `VPN_HOST`, read only by the `Take snapshot` step of `.github/workflows/status-snapshot.yaml`, where `status snapshot` uses it for a plain TCP connect to port 22 (the box's reachability on the public status page). The `vpn` Environment cannot hold it: its required reviewer would make every half-hourly snapshot wait for approval. Set it from the operator's terminal, and again whenever the static IP changes:
 
@@ -118,7 +120,7 @@ AWS provisioning credentials (`VPN_AWS_ACCESS_KEY_ID`, `VPN_AWS_SECRET_ACCESS_KE
 | Command | Purpose |
 | --- | --- |
 | `bunx @marcusrbrown/infra vpn status` | SSH to box, run `wg show wg0`, show interface state + server public key + peer count |
-| `bunx @marcusrbrown/infra vpn deploy` | Trigger the deploy workflow via `gh workflow run` (remote, default). `--local` runs the deploy script directly (requires `SSH_AUTH_SOCK`). `--force-server-key` rotates the server key (invalidates all client configs). |
+| `bunx @marcusrbrown/infra vpn deploy` | Dispatch the Deploy router with `app=vpn` (remote, default; the job reads its inputs from the store). `--local` runs the deploy script directly (requires `SSH_AUTH_SOCK`). `--force-server-key` rotates the server key (invalidates all client configs). |
 | `bunx @marcusrbrown/infra vpn logs [--tail N]` | Stream `journalctl -u wg-quick@wg0` from the box. Logs may reveal peer IPs; operator-only via SSH boundary. |
 | `bunx @marcusrbrown/infra vpn client add <name>` | Generate a client keypair locally, assign the next tunnel IP, append the public key to `peers.json`, sync the roster to the `VPN_PEERS` secret, write the client `.conf` to `apps/vpn/clients/`. Run `vpn deploy` explicitly to apply the change. |
 | `bunx @marcusrbrown/infra vpn client list` | List peers from the local `peers.json` (name, tunnel IP, public key). |

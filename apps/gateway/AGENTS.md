@@ -73,7 +73,7 @@ A deploy that adds or changes the workspace limit changes the override, and so t
 - **Roll back an upstream pin bump** — see [Rollback is not pin reversal](#rollback-is-not-pin-reversal). Never revert only `apps/gateway/upstream.json`.
 - **Roll back a bad secret rotation** — restore the previous value in the `gateway` GitHub Environment and redeploy. The checksum-after-success invariant means a failed rotation leaves the old checksum in place, so the next deploy will force-recreate — but the credential value must be rolled back manually first.
 - **A failed deploy does not destroy the live droplet** — containers either updated or didn't. Fix the underlying issue and retry; the deploy is safe to re-run.
-- **Scaling or region change** — provision a new droplet, update `GATEWAY_HOST` in the GitHub Environment, commit the updated `.github/known_hosts`, and trigger a deploy. Decommission the old droplet after verifying the new one is healthy.
+- **Scaling or region change** — provision a new droplet, update `GATEWAY_HOST` in `apps/vault/config/hosts.json` (merge it, then run `bun packages/cli/src/cli.ts vault configure`: the host name is configure-owned, never `inputs set`), commit the updated `.github/known_hosts`, and trigger a deploy. Decommission the old droplet after verifying the new one is healthy.
 
 ### Workspace memory
 
@@ -125,7 +125,7 @@ No `workspace-repos` volume restore is needed while both sides stay at or after 
 
 **Prerequisites:**
 
-- `DIGITALOCEAN_ACCESS_TOKEN` and `GATEWAY_HOST` in `.env`; `doctl auth init` run locally. `GATEWAY_HOST` is the FQDN used for host-key pinning (e.g. `gateway.fro.bot`) — DNS does not need to point at the new droplet yet.
+- `DIGITALOCEAN_ACCESS_TOKEN` in the store (`shared/digitalocean`) and `GATEWAY_HOST` in `config/hosts` (from `apps/vault/config/hosts.json`); `bun run provision:gateway` reads both through `infra run`, with no `.env`. `doctl auth init` run locally. `GATEWAY_HOST` is the FQDN used for host-key pinning (e.g. `gateway.fro.bot`) — DNS does not need to point at the new droplet yet.
 - Discord application created at <https://discord.com/developers/applications> with bot scope; token + application ID + guild ID captured
 - S3 or R2 bucket created; `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `S3_BUCKET`, `S3_REGION` captured (add `S3_ENDPOINT` for R2/MinIO); IAM identity granted the actions in [S3 State-Bucket IAM Actions](#s3-state-bucket-iam-actions)
 - `gateway` GitHub Environment created with required reviewer set
@@ -661,9 +661,9 @@ The CLI validates the archive locally first — it must contain exactly the two 
 
 **Restore — full disaster recovery (droplet destroyed):**
 
-1. Generate a fresh ed25519 key (the old provisioning key was retired at the certificate cutover). Import its public half into DigitalOcean under a new name, and put the private half in the store (`vault inputs set GATEWAY_SSH_KEY --stdin`), and set `GATEWAY_SSH_KEY_NAME` and `GATEWAY_HOST` (`vault inputs set`). The provisioner picks the droplet's key by name (default `fro-bot-gateway`, which still holds the retired key), so without `GATEWAY_SSH_KEY_NAME` the replacement gets a key nobody holds. Then run `bun run provision:gateway`.
+1. Generate a fresh ed25519 key (the old provisioning key was retired at the certificate cutover). Import its public half into DigitalOcean under a new name, put the private half in the store (`vault inputs set GATEWAY_SSH_KEY --stdin`) and the name in `GATEWAY_SSH_KEY_NAME` (`vault inputs set`); those two are the only `inputs set` here. If the hostname changes, edit `GATEWAY_HOST` in `apps/vault/config/hosts.json`, merge it, then run `bun packages/cli/src/cli.ts vault configure` (the host name is configure-owned: `inputs set` refuses it). The provisioner picks the droplet's key by name (default `fro-bot-gateway`, which still holds the retired key), so without `GATEWAY_SSH_KEY_NAME` the replacement gets a key nobody holds. Then run `bun run provision:gateway`.
 2. Commit and push the updated `.github/known_hosts`.
-3. Set `GATEWAY_HOST` in the store if it changed (the fresh `GATEWAY_SSH_KEY` is already there from step 1), and install CA trust on the replacement with `install-trust --static` as in [cert-ssh-cutover.md](../../docs/runbooks/cert-ssh-cutover.md#a-host-that-does-not-trust-the-current-ca). Until then `restore`, `status` and `logs` cannot reach it.
+3. The fresh `GATEWAY_SSH_KEY` is already in the store from step 1 (and `GATEWAY_HOST` from `vault configure`, if it changed). Install CA trust on the replacement with `install-trust --static` as in [cert-ssh-cutover.md](../../docs/runbooks/cert-ssh-cutover.md#a-host-that-does-not-trust-the-current-ca). Until then `restore`, `status` and `logs` cannot reach it.
 4. Trigger a deploy (`bun packages/cli/src/cli.ts gateway deploy`) and approve the environment gate. This creates `/opt/gateway/deploy/` on the new droplet.
 5. `bun packages/cli/src/cli.ts gateway restore --include-ca --input ./gateway-ca.tar` — restores the CA into the named volume. Run the checkout CLI for every step that reaches the host: it reads the `.github/known_hosts` that provisioning just updated, while the published CLI carries its own copy, which still pins the old host's keys until the next release.
 6. Verify: `bun packages/cli/src/cli.ts gateway status` and `bun packages/cli/src/cli.ts gateway logs gateway --tail 100`.

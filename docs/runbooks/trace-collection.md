@@ -1217,7 +1217,7 @@ Exercise either alert without a real failure by dispatching the workflow with `r
 
 A rebuild creates a new droplet, volume and firewall. Every token file is new, so all three sender tokens are reissued. A rebuild onto a volume made from a snapshot is [Restore](#restore).
 
-1. Provision. `bun run provision:traces` (`infra run provision:traces`) takes its inputs from the store: `DIGITALOCEAN_ACCESS_TOKEN` in `shared/digitalocean`, `TRACES_HOST` (`traces.fro.bot`) in `config/hosts`, and `TRACES_SSH_KEY_NAME` (the DigitalOcean SSH key, default `fro-bot-traces`) in `traces/provision`. `doctl` must be logged in.
+1. Provision. `bun run provision:traces` (`infra run provision:traces`) takes its inputs from the store: `DIGITALOCEAN_ACCESS_TOKEN` in `shared/digitalocean`, `TRACES_HOST` (`traces.fro.bot`) in `config/hosts` (configure-owned: from `apps/vault/config/hosts.json` by `vault configure`, never `inputs set`), and `TRACES_SSH_KEY_NAME` (the DigitalOcean SSH key, default `fro-bot-traces`) in `traces/provision`. `doctl` must be logged in.
 
    ```bash
    bun run provision:traces

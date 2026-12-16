@@ -3,7 +3,7 @@
   "source": {
     "repo": "anomalyco/opencode",
     "path": "services/site/src/docs/content/console/go.mdx",
-    "commit": "2183ebc4f8d8684abb1f61c970e535e9a1ea3e8f"
+    "commit": "55249ec4a438ef9068bec9a360c69081f3dd6c3c"
   },
   "models": {
     "beam-contributor": {
@@ -25,7 +25,7 @@
       "agreementExpiry": "2026-12-31"
     },
     "deepseek-v4.1-flash": {
-      "zeroRetention": false,
+      "zeroRetention": true,
       "trainsOnData": false,
       "regionGated": false,
       "agreementExpiry": "2026-12-31"
@@ -49,7 +49,7 @@
       "agreementExpiry": null
     },
     "glm-5.4": {
-      "zeroRetention": false,
+      "zeroRetention": true,
       "trainsOnData": false,
       "regionGated": false,
       "agreementExpiry": null
@@ -73,13 +73,13 @@
       "agreementExpiry": null
     },
     "hy4": {
-      "zeroRetention": false,
+      "zeroRetention": true,
       "trainsOnData": false,
       "regionGated": false,
       "agreementExpiry": null
     },
     "hy4-flash": {
-      "zeroRetention": false,
+      "zeroRetention": true,
       "trainsOnData": false,
       "regionGated": false,
       "agreementExpiry": null
@@ -138,7 +138,7 @@
       "regionGated": false,
       "agreementExpiry": null
     },
-    "muse-ember-1.1-free": {
+    "muse-ember-1.1": {
       "zeroRetention": false,
       "trainsOnData": false,
       "regionGated": true,

@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  issues: write
+  contents: read
 
 concurrency:
   group: release-alert
@@ -18,8 +18,11 @@ jobs:
   alert:
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'failure' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
     env:
-      GH_TOKEN: ${{ github.token }}
       REPOSITORY: ${{ github.repository }}
       RUN_URL: ${{ github.event.workflow_run.html_url }}
       HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
@@ -27,7 +30,13 @@ jobs:
       ACTIVE_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       ACTIVE_SHA: ${{ github.sha }}
     steps:
+      # Any API failure fails this step: a broken alert path must show as a red run. It records the CREATE transition
+      # (the first failing release of an outage) as the `notify` output; a comment on the open issue records nothing.
+      # This alert never closes its issue, so there is no recovery transition.
       - name: Report failed release
+        id: issue
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
@@ -96,6 +105,10 @@ jobs:
               exit 1
             fi
             CREATE_COMMENT_ID="$comment_id"
+          }
+
+          announce_created() {
+            printf 'notify=created\nissue-number=%s\n' "$1" >> "$GITHUB_OUTPUT"
           }
 
           verify_issue_exact() {
@@ -177,6 +190,7 @@ jobs:
                 echo 'error: synthetic issue readback failed' >&2
                 exit 1
               fi
+              announce_created "$CREATE_ISSUE_NUMBER"
               printf 'Release Alert synthetic validation: created %s\n' "$CREATE_ISSUE_URL" >> "$GITHUB_STEP_SUMMARY"
             elif [ "$match_count" -eq 1 ]; then
               matched_number=$(printf '%s' "$matches" | jq -r '.[0].number')
@@ -208,5 +222,34 @@ jobs:
               create_comment "$issue_number" "$body"
             else
               create_issue "$title" "$label" "$body"
+              announce_created "$CREATE_ISSUE_NUMBER"
             fi
           fi
+
+      # The steps below run only when the step above created the issue. They come after it on purpose: a failed checkout
+      # never keeps the issue from being opened. The default branch is checked out, never the failed run's head or a
+      # branch picked on a dispatch. If checkout or setup-bun fails after the issue was created, the issue stays open and
+      # a rerun only comments, so Discord is not retried.
+      - name: Checkout default branch
+        if: steps.issue.outputs.notify == 'created'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Setup Bun
+        if: steps.issue.outputs.notify == 'created'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      # The script always exits 0: a Discord failure never fails the job or undoes the issue. This is the only step that
+      # reads the webhook, and it holds no issue token.
+      - name: Notify Discord
+        if: steps.issue.outputs.notify == 'created'
+        env:
+          ALERT_NOTIFY: ${{ steps.issue.outputs.notify }}
+          ALERT_ISSUE_NUMBER: ${{ steps.issue.outputs.issue-number }}
+          ALERT_RELEASE_RUN_URL: ${{ github.event.workflow_run.html_url }}
+          CLIPROXY_AUTH_MONITOR_DISCORD_WEBHOOK: ${{ secrets.CLIPROXY_AUTH_MONITOR_DISCORD_WEBHOOK }}
+        run: bun run packages/cli/scripts/release-alert.ts notify

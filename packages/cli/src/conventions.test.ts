@@ -1007,15 +1007,19 @@ describe('frozen exact-pin assertion guard', () => {
 // ---------------------------------------------------------------------------
 //
 // These parsed-YAML invariants describe the mandatory shape of the synthetic
-// `workflow_dispatch` path before its runtime logic exists. They are RED until
-// U2 extends `.github/workflows/release-alert.yaml`.
+// `workflow_dispatch` path and of the Discord notice on the create transition.
+// The Release Alert never closes its issue, so there is no recovery message.
 
 describe('release-alert.yaml: synthetic validation contract', () => {
   const RELEASE_ALERT_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/release-alert.yaml')
 
   interface ReleaseAlertStep {
+    id?: string
+    if?: string
+    'continue-on-error'?: boolean
     name?: string
     uses?: string
+    with?: Record<string, unknown>
     run?: string
     env?: Record<string, string>
   }
@@ -1061,22 +1065,82 @@ describe('release-alert.yaml: synthetic validation contract', () => {
     expect(inputKeys).toEqual([])
   })
 
-  it('keeps issues:write as the only workflow and job GITHUB_TOKEN permission', async () => {
+  it('grants exactly contents: read and issues: write on the job and leaves the workflow read-only', async () => {
     const {parsed} = await loadReleaseAlert()
 
-    expect(parsed.permissions).toEqual({issues: 'write'})
-    expect(Object.keys(parsed.permissions ?? {})).toEqual(['issues'])
-    expect(parsed.jobs?.alert?.permissions ?? {}).toEqual({})
+    expect(parsed.permissions).toEqual({contents: 'read'})
+    expect(parsed.jobs?.alert?.permissions).toEqual({contents: 'read', issues: 'write'})
   })
 
-  it('remains checkout-free with no action, install, or bun setup step', async () => {
+  it('adds only the checkout and bun setup the Discord step needs, after the issue step, with no install', async () => {
     const {text, parsed} = await loadReleaseAlert()
     const steps = parsed.jobs?.alert?.steps ?? []
 
-    expect(steps.some(step => typeof step.uses === 'string')).toBe(false)
-    expect(text).not.toContain('actions/checkout')
-    expect(text).not.toContain('setup-bun')
+    expect(steps.map(step => step.name)).toEqual([
+      'Report failed release',
+      'Checkout default branch',
+      'Setup Bun',
+      'Notify Discord',
+    ])
+    // SHA-pinned like every other workflow; Renovate owns the digests, so only the format is asserted.
+    expect(steps[1]?.uses).toMatch(/^actions\/checkout@[0-9a-f]{40}$/)
+    expect(steps[2]?.uses).toMatch(/^oven-sh\/setup-bun@[0-9a-f]{40}$/)
+    expect(text).toContain('persist-credentials: false')
     expect(text).not.toContain('bun install')
+  })
+
+  it('checks out the repository default branch, never the ref a dispatch was started from', async () => {
+    const {parsed} = await loadReleaseAlert()
+    const checkout = (parsed.jobs?.alert?.steps ?? []).find(step => step.name === 'Checkout default branch')
+
+    expect(checkout?.with?.ref).toBe('$' + '{{ github.event.repository.default_branch }}')
+    expect(checkout?.with?.['persist-credentials']).toBe(false)
+  })
+
+  describe('Discord notification', () => {
+    const WEBHOOK_SECRET = 'CLIPROXY_AUTH_MONITOR_DISCORD_WEBHOOK'
+    const CREATED = "steps.issue.outputs.notify == 'created'"
+
+    it('reads the webhook secret in the Notify Discord step alone, through env, never in a script body', async () => {
+      const {parsed} = await loadReleaseAlert()
+      const steps = parsed.jobs?.alert?.steps ?? []
+      const readers = steps.filter(step => JSON.stringify(step).includes('secrets.'))
+
+      expect(readers.map(step => step.name)).toEqual(['Notify Discord'])
+      const notify = readers[0]
+      expect(notify?.env?.[WEBHOOK_SECRET]).toBe('$' + `{{ secrets.${WEBHOOK_SECRET} }}`)
+      expect(Object.values(notify?.env ?? {}).filter(value => value.includes('secrets.'))).toHaveLength(1)
+      expect(notify?.run).toBe('bun run packages/cli/scripts/release-alert.ts notify')
+      expect(JSON.stringify(parsed.jobs?.alert?.env ?? {})).not.toContain(WEBHOOK_SECRET)
+    })
+
+    it('keeps the issue token out of the Discord step and the webhook out of the issue step', async () => {
+      const {parsed} = await loadReleaseAlert()
+      const steps = parsed.jobs?.alert?.steps ?? []
+      const issue = steps.find(step => step.name === 'Report failed release')
+      const notify = steps.find(step => step.name === 'Notify Discord')
+
+      expect(issue?.env?.GH_TOKEN).toBe('$' + '{{ github.token }}')
+      expect(JSON.stringify(parsed.jobs?.alert?.env ?? {})).not.toContain('github.token')
+      expect(JSON.stringify(issue)).not.toContain(WEBHOOK_SECRET)
+      expect(JSON.stringify(notify)).not.toContain('github.token')
+      expect(JSON.stringify(notify)).not.toContain('GH_TOKEN')
+    })
+
+    it('sends on the create transition only: the issue step names its output and every later step waits for it', async () => {
+      const {parsed} = await loadReleaseAlert()
+      const steps = parsed.jobs?.alert?.steps ?? []
+      const run = alertRunBlock(parsed)
+
+      expect(steps[0]?.id).toBe('issue')
+      for (const step of steps.slice(1)) {
+        expect(step.if).toBe(CREATED)
+        expect(step['continue-on-error']).toBeUndefined()
+      }
+      // The Release Alert never closes its issue, so there is no recovery message to send.
+      expect(run).toContain('notify=created')
+      expect(run).not.toContain('notify=recovered')
+    })
   })
 
   it('guards the alert job to failed Release runs or manual synthetic dispatch only', async () => {

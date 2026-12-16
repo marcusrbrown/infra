@@ -183,6 +183,8 @@ interface RunResult {
   stderr: string
   calls: GhCall[]
   summary: string
+  /** What the step wrote to `$GITHUB_OUTPUT`, the contract with the Discord step. */
+  outputs: string
 }
 
 const FAKE_GH_SOURCE = String.raw`#!/usr/bin/env bun
@@ -375,6 +377,7 @@ async function runReleaseAlert(options: RunOptions): Promise<RunResult> {
     const configPath = join(dir, 'fixtures.json')
     const callLog = join(dir, 'gh-calls.jsonl')
     const summaryPath = join(dir, 'step-summary.md')
+    const outputPath = join(dir, 'github-output')
 
     mkdirSync(binDir, {recursive: true})
     mkdirSync(stateDir, {recursive: true})
@@ -382,6 +385,7 @@ async function runReleaseAlert(options: RunOptions): Promise<RunResult> {
     writeFileSync(configPath, JSON.stringify(options.fixture ?? {}), 'utf8')
     writeFileSync(callLog, '', 'utf8')
     writeFileSync(summaryPath, '', 'utf8')
+    writeFileSync(outputPath, '', 'utf8')
     writeFakeGh(dir, binDir)
 
     const environment: Record<string, string> = {
@@ -392,6 +396,7 @@ async function runReleaseAlert(options: RunOptions): Promise<RunResult> {
       GH_STATE_DIR: stateDir,
       GH_CALL_LOG: callLog,
       GITHUB_STEP_SUMMARY: summaryPath,
+      GITHUB_OUTPUT: outputPath,
       ...rawGithubEnv(context),
       ...resolveEnv(alertJob(workflow).env, context),
       ...resolveEnv(alertStep(workflow).env, context),
@@ -432,6 +437,7 @@ async function runReleaseAlert(options: RunOptions): Promise<RunResult> {
       stderr: execution.stderr,
       calls: readCalls(callLog),
       summary: readFileSync(summaryPath, 'utf8'),
+      outputs: readFileSync(outputPath, 'utf8'),
     }
   } finally {
     rmSync(dir, {recursive: true, force: true})
@@ -641,6 +647,8 @@ describe('release-alert: harness and production characterization', () => {
     expect(details.body).toContain(HEAD_SHA)
     expect(details.body).toContain('failure')
     expect(result.calls.filter(isComment)).toHaveLength(0)
+    // The create transition is the one thing the Discord step hears about.
+    expect(result.outputs).toBe('notify=created\nissue-number=4242\n')
   })
 
   it('comments on the oldest matching open production issue instead of creating a duplicate', async () => {
@@ -656,6 +664,8 @@ describe('release-alert: harness and production characterization', () => {
     const details = mutationFields(commentCall)
     expect(details.body).toContain(PRODUCTION_MARKER)
     expect(details.body).toContain(WORKFLOW_RUN_URL)
+    // A comment on the open issue is not a transition: Discord hears nothing.
+    expect(result.outputs).toBe('')
   })
 
   it('creates the production label when it is missing before listing issues', async () => {
@@ -714,6 +724,7 @@ describe('release-alert: synthetic dispatch contract', () => {
     expect(reads.length).toBeGreaterThanOrEqual(1)
     expect(reads[0]?.endpoint).toContain(`/issues/${exchange.number}`)
     expect(result.summary).toContain(`/issues/${exchange.number}`)
+    expect(result.outputs).toBe(`notify=created\nissue-number=${exchange.number}\n`)
   })
 
   it('comments on the one exact synthetic match and never creates another issue', async () => {
@@ -750,6 +761,7 @@ describe('release-alert: synthetic dispatch contract', () => {
     // returned by the list response, never the REST API `url`.
     expect(result.summary).toContain(issueBrowserUrl(matchNumber))
     expect(result.summary).not.toContain(issueApiUrl(matchNumber))
+    expect(result.outputs).toBe('')
   })
 
   it('fails closed without mutation when multiple issues match the full synthetic identity', async () => {

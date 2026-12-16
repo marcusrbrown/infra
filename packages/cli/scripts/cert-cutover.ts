@@ -167,6 +167,9 @@ export function resolveHost(
 }
 
 /** The store record and the fields of it that can hold an app's host, in the order tried. The VPN address is its own record. */
+/** What a plan shows as the host when the store would give it. */
+const STORE_HOST_PLACEHOLDER = 'host-from-the-store.invalid'
+
 function storeHostSource(app: CertApp): {path: string; fields: string[]} {
   if (app === 'vpn') return {path: VPN_ADDRESS_PATH, fields: [VPN_ADDRESS_FIELD]}
   return {path: HOSTS_PATH, fields: app === 'broker' ? [HOST_ENV[app], 'BROKER_DOMAIN'] : [HOST_ENV[app]]}
@@ -188,7 +191,8 @@ async function resolveCutoverHost(
   const given = hostWithoutStore(app, override, env)
   if (given !== undefined) return given
   const source = storeHostSource(app)
-  if (plan) return `<${source.path} ${source.fields[0]}, from the store>`
+  // A name every host check accepts (a DNS-shaped label, no leading dash), so the plan prints; main says where it comes from.
+  if (plan) return STORE_HOST_PLACEHOLDER
   const opened = await (deps.openStore ?? (request => defaultOpenStore(request, deps)))({
     command: 'cert-cutover host',
     target: app,
@@ -1991,6 +1995,12 @@ export async function main(
   const env = deps.env ?? process.env
   const app = parseApp(options.app)
   const host = await resolveCutoverHost(app, options.host, env, deps, plan)
+  if (plan && host === STORE_HOST_PLACEHOLDER) {
+    const source = storeHostSource(app)
+    print(
+      `PLAN host: no --host and no ${HOST_ENV[app]}, so a real run reads ${source.fields.join(' or ')} from ${source.path} in the store (${host} stands in below).`,
+    )
+  }
   const pauseMs = options['pace-ms'] === undefined ? DEFAULT_PACE_MS : Number(options['pace-ms'])
   if (!Number.isInteger(pauseMs) || pauseMs < 0) throw new Error('--pace-ms must be a whole number of milliseconds')
 

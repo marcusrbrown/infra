@@ -3384,6 +3384,28 @@ describe('static-refused', () => {
     expect(text).toContain('ssh -G')
     expect(text).toContain('keys list')
   })
+
+  // No --host and no shell variable: the host would come from the store, which a plan never opens. The placeholder must
+  // pass this command's own host check, so the plan prints, and it still says where the host will come from.
+  it.each([
+    ['umami', 'config/hosts'],
+    ['vpn', 'vpn/address'],
+  ])('--plan with no --host and no env prints the plan for %s without opening the store', async (app, record) => {
+    const {h} = workstation({agent: [FP('A')]})
+    const opened: unknown[] = []
+    h.deps.openStore = async request => {
+      opened.push(request)
+      return {ok: false, message: 'a plan must not open the store'}
+    }
+    expect(await main(['static-refused', '--app', app, '--plan'], h.deps, h.print)).toBe(true)
+    expect(opened).toEqual([])
+    expect(h.calls).toHaveLength(0)
+    expect(h.opens).toHaveLength(0)
+    const text = h.printed.join('\n')
+    expect(text).toContain('ssh -G')
+    expect(text).toContain('from-the-store')
+    expect(text).toContain(record)
+  })
 })
 
 describe('expired', () => {
@@ -3512,6 +3534,18 @@ describe('main', () => {
       expect(closed.calls).toHaveLength(0)
       expect(bad.calls).toHaveLength(0)
     })
+
+    it.each(['install-trust', 'verify', 'rotate-deploy-key', 'keys list', 'expired'])(
+      '%s --plan with no host prints the plan with a host that passes the validators',
+      async command => {
+        const h = harness()
+        const {opened} = storeFor(h, {'config/hosts': hosts})
+        expect(await main([...command.split(' '), '--app', 'umami', '--plan'], h.deps, h.print)).toBe(true)
+        expect(opened).toEqual([])
+        expect(h.calls).toHaveLength(0)
+        expect(h.printed.join('\n')).toContain('from-the-store')
+      },
+    )
 
     it('--plan opens no session and says where the host will come from', async () => {
       const h = harness()

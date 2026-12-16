@@ -9,8 +9,8 @@ This is a read-only verification procedure. Enabling or triggering the event is 
 ## Prerequisites
 
 - Gateway daemon pinned to a version that supports the event variant (e.g. `daily_digest` requires `fro-bot/agent` ≥ v0.57.0 — check `apps/gateway/upstream.json`).
-- The optional announce ingress is enabled: both `GATEWAY_WEBHOOK_SECRET` and `GATEWAY_PRESENCE_CHANNEL_ID` are set in the `gateway` GitHub environment (both-or-neither pair). When set, the deploy generates the Caddy override that path-scopes `/v1/announce`.
-- SSH access via `GATEWAY_SSH_KEY` from the repo-root `.env` (materialize to a temp `0600` key; the live droplet uses the repo-pinned `.github/known_hosts`).
+- The optional announce ingress is enabled: both `GATEWAY_WEBHOOK_SECRET` and `GATEWAY_PRESENCE_CHANNEL_ID` are set in the store (`gateway/deploy`; both-or-neither pair). When set, the deploy generates the Caddy override that path-scopes `/v1/announce`.
+- SSH access to the gateway droplet with an operator certificate: `bunx @marcusrbrown/infra login`, then a CLI command that reaches the host (`gateway status`, `gateway logs`). There is no repo-root `.env` and no key to materialize; the live droplet uses the repo-pinned `.github/known_hosts`.
 
 ---
 

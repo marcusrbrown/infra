@@ -2,23 +2,17 @@
 
 Day-2 procedures for the trace collection stack at `traces.fro.bot`: health checks, alerts, deploys, the ingest route, sender tokens, agent read access, backups, restore and rebuild. Design, networks, deploy ordering, locks and the rules that must not be broken are in [`apps/traces/AGENTS.md`](../../apps/traces/AGENTS.md); this runbook does not repeat them.
 
-Commands run from a checkout whose `bun install` is current. CLI commands reach the host as `root` over SSH with the host keys pinned in `.github/known_hosts`, using your SSH agent or `TRACES_SSH_KEY`. The host comes from `TRACES_HOST`, and defaults to `traces.fro.bot`.
+Commands run from a checkout whose `bun install` is current. CLI commands reach the host as `root` over SSH with a short-lived operator certificate that the store signs (Touch ID, store unsealed: `bunx @marcusrbrown/infra login` first), with the host keys pinned in `.github/known_hosts`. No SSH key, ssh-agent or `.env` is involved: the repo-root `.env` is retired, and the inputs a command needs come from the store ([vault.md](vault.md#operator-inputs)). The host comes from `TRACES_HOST`, and defaults to `traces.fro.bot`.
 
-A few steps use plain `ssh`. Raw `ssh` does not read `TRACES_SSH_KEY` from the environment as the CLI does. Define this helper in the shell (bash or zsh), from the repository root. Each call writes the key that `TRACES_SSH_KEY` holds in the root `.env` to a fresh mode-0600 temporary file and removes it afterwards:
+A few steps use plain `ssh`, for a command the CLI has no subcommand for. Plain `ssh` signs no certificate: it offers the keys in your ssh-agent, and the host's `authorized_keys` holds only the CI deploy key since the certificate cutover, which only the store holds. Until the CLI has a certificate-backed raw command, these steps need a key your agent holds that the host accepts. Define this helper in the shell (bash or zsh), from the repository root:
 
 ```bash
-traces_ssh() (
-  set +e
-  key=$(mktemp) || exit 1
-  trap 'rm -f "$key"' EXIT
-  chmod 600 "$key" || exit 1
-  bun --env-file=.env -e 'process.stdout.write((process.env.TRACES_SSH_KEY ?? "") + "\n")' > "$key" || exit 1
-  grep -q 'PRIVATE KEY' "$key" || { echo 'traces_ssh: TRACES_SSH_KEY is not set in .env' >&2; exit 1; }
-  ssh -i "$key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=.github/known_hosts root@traces.fro.bot "$@"
-)
+traces_ssh() {
+  ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile=.github/known_hosts root@traces.fro.bot "$@"
+}
 ```
 
-The trailing newline matters: a key without one is refused. `IdentitiesOnly=yes` offers only the key given with `-i`. `StrictHostKeyChecking=yes` with the pinned file refuses an unknown or changed host key. Later steps call `traces_ssh '<command>'`.
+`StrictHostKeyChecking=yes` with the pinned file refuses an unknown or changed host key. The host allows six new SSH connections per 30 seconds (`ufw limit 22/tcp`): run several commands in one call instead of many. Later steps call `traces_ssh '<command>'`.
 
 ---
 
@@ -206,7 +200,7 @@ A missing `TRACES_DISCORD_WEBHOOK_URL` never gets this far: the deploy refuses i
 
 ### Deploying from a checkout
 
-1. Run the checkout's CLI with the repo-root `.env` loaded:
+1. Run the checkout's CLI. It reads the deploy's inputs from the store through your operator session, with no `.env`:
 
    ```bash
    bun packages/cli/src/cli.ts traces deploy --local
@@ -843,7 +837,7 @@ Design and the exact checks are in [Restore](../../apps/traces/AGENTS.md#restore
 
    Write down the five trace IDs (each started at least an hour before the snapshot, which keeps them clear of Tempo's compaction gap) and the `spans` and `newest` values. Both are limited to spans that started by the snapshot time, so spans that arrive later do not change them. Trace IDs are not secret, but do not paste trace content anywhere. If the live stack cannot answer, there is no reference: continue only if the restore cannot wait, and keep the replaced volume at step 10.
 
-3. Run the restore from a checkout whose `bun install` is current. A stale install fails with a missing workspace module. The root `.env` needs `DIGITALOCEAN_ACCESS_TOKEN` and `TRACES_HOST`, and `doctl` must be logged in:
+3. Run the restore from a checkout whose `bun install` is current. A stale install fails with a missing workspace module. `bun run provision:traces` is `infra run provision:traces`: one Touch ID reads its inputs from the store, `DIGITALOCEAN_ACCESS_TOKEN` from `shared/digitalocean` and `TRACES_HOST` from `config/hosts` (`vault inputs status` shows what is missing), and starts the script with those names and nothing from a `.env`. `doctl` must be logged in:
 
    ```bash
    bun install
@@ -852,7 +846,7 @@ Design and the exact checks are in [Restore](../../apps/traces/AGENTS.md#restore
 
    The run closes ports 80 and 443 and proves it from the read-back, requires exactly one attached `traces-data*` volume, creates `traces-data-restore-<YYYYMMDD>-<HHMM>` from the snapshot, stops Docker, detaches the old volume, attaches the new one, mounts it, verifies the sentinel and moves torn Tempo blocks aside. Success ends with `Volume <new> is attached and mounted in place of <old> (kept, detached)`, with Docker stopped and the ports closed. A restore started in the same minute as an existing restore volume refuses: wait a minute. If it stops anywhere else, go to [Interrupted restore](#interrupted-restore).
 
-4. Start Docker on the host. The containers restart with it. `traces_ssh` is the raw SSH helper from the top of this runbook (it needs the private key from `TRACES_SSH_KEY` in a local file, passed with `-i`, with `StrictHostKeyChecking=yes` and `IdentitiesOnly=yes`):
+4. Start Docker on the host. The containers restart with it. `traces_ssh` is the raw SSH helper from the top of this runbook:
 
    ```bash
    traces_ssh 'systemctl start containerd docker'
@@ -1223,7 +1217,7 @@ Exercise either alert without a real failure by dispatching the workflow with `r
 
 A rebuild creates a new droplet, volume and firewall. Every token file is new, so all three sender tokens are reissued. A rebuild onto a volume made from a snapshot is [Restore](#restore).
 
-1. Provision. The repo-root `.env` needs `DIGITALOCEAN_ACCESS_TOKEN` and `TRACES_HOST` (`traces.fro.bot`); `TRACES_SSH_KEY_NAME` names the DigitalOcean SSH key (default `fro-bot-traces`). `doctl` must be logged in.
+1. Provision. `bun run provision:traces` (`infra run provision:traces`) takes its inputs from the store: `DIGITALOCEAN_ACCESS_TOKEN` in `shared/digitalocean`, `TRACES_HOST` (`traces.fro.bot`) in `config/hosts`, and `TRACES_SSH_KEY_NAME` (the DigitalOcean SSH key, default `fro-bot-traces`) in `traces/provision`. `doctl` must be logged in.
 
    ```bash
    bun run provision:traces

@@ -12,15 +12,16 @@ that all four controls are in place and the path is healthy.
 
 - The gateway operator listener is enabled: `GATEWAY_OPERATOR_BIND_HOST`, `GATEWAY_OPERATOR_BIND_PORT`,
   and `GATEWAY_OPERATOR_PUBLIC_ORIGIN` are set in the `gateway` GitHub Environment.
-- The VPC bridge is enabled: `GATEWAY_VPC_IP` and `DASHBOARD_VPC_IP` are set in the `gateway`
-  GitHub Environment (both are required whenever the listener is enabled; `DASHBOARD_VPC_IP` is
-  also the derived `GATEWAY_OPERATOR_TRUSTED_PROXIES` value); `GATEWAY_VPC_IP` is set in the
-  `dashboard` GitHub Environment.
+- The VPC bridge is enabled: `GATEWAY_VPC_IP` and `DASHBOARD_VPC_IP` are set in the store
+  (`shared/gateway-vpc` and `gateway/deploy`; both are required whenever the listener is enabled;
+  `DASHBOARD_VPC_IP` is also the derived `GATEWAY_OPERATOR_TRUSTED_PROXIES` value); the dashboard
+  reads `GATEWAY_VPC_IP` from the same shared record.
 - The `gateway-operator-fw` Cloud Firewall was created by provisioning (`bun run provision:gateway`
   with `GATEWAY_VPC_IP` and `DASHBOARD_VPC_IP` set). `DIGITALOCEAN_ACCESS_TOKEN` is a
-  provisioning-time concern (local `.env` only) — it is not required in the `gateway` GitHub
-  Environment for deploy.
-- SSH access to the gateway droplet via `GATEWAY_SSH_KEY` from the repo-root `.env`.
+  provisioning-time concern (`shared/digitalocean` in the store, read by `infra run provision:gateway`) —
+  the deploy does not read it.
+- SSH access to the gateway droplet with an operator certificate (`bunx @marcusrbrown/infra login`, then a
+  CLI command that reaches the host). There is no repo-root `.env` and no key to materialize.
 - `doctl` authenticated locally (`doctl auth init`).
 
 ---

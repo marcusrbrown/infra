@@ -1285,17 +1285,6 @@ describe('per-app invariants', () => {
     expect(afterDeployStep).not.toContain('DIGITALOCEAN_ACCESS_TOKEN')
   })
 
-  it('deploy-gateway.yaml still forwards GATEWAY_VPC_IP and DASHBOARD_VPC_IP to the deploy step', async () => {
-    const text = await Bun.file(resolve(REPO_ROOT, '.github/workflows/deploy-gateway.yaml')).text()
-    // GATEWAY_VPC_IP and DASHBOARD_VPC_IP are still needed by deploy.ts for the compose VPC-IP
-    // publish and the DOCKER-USER iptables rule.
-    const deployStepIndex = text.indexOf('name: Deploy gateway')
-    expect(deployStepIndex).toBeGreaterThan(-1)
-    const afterDeployStep = text.slice(deployStepIndex)
-    expect(afterDeployStep).toContain('GATEWAY_VPC_IP')
-    expect(afterDeployStep).toContain('DASHBOARD_VPC_IP')
-  })
-
   it('deploy-gateway.yaml build-images checkouts do not persist credentials', async () => {
     const text = await Bun.file(resolve(REPO_ROOT, '.github/workflows/deploy-gateway.yaml')).text()
     const parsed = parseYaml(text) as {
@@ -1894,238 +1883,73 @@ const OPERATOR_PUSH_VAPID_VARS = [
 
 const OPERATOR_PUSH_VAPID_PRIVATE_KEY = 'GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY' as const
 
-describe('deploy-gateway.yaml: operator auth/config secrets in workflow_call.secrets', () => {
-  const DEPLOY_GATEWAY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy-gateway.yaml')
-
-  for (const secret of OPERATOR_AUTH_SECRETS) {
-    it(`workflow_call.secrets declares ${secret} as optional (required: false)`, async () => {
-      const text = await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()
-      const parsed = parseYaml(text) as {on?: {workflow_call?: {secrets?: Record<string, {required?: boolean}>}}}
-      const secrets = parsed?.on?.workflow_call?.secrets ?? {}
-      expect(secrets).toHaveProperty(secret)
-      expect(secrets[secret]?.required).toBe(false)
-    })
-  }
-})
-
-describe('deploy-gateway.yaml: operator tuning vars in workflow_call.secrets', () => {
-  const DEPLOY_GATEWAY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy-gateway.yaml')
-
-  for (const secret of OPERATOR_TUNING_SECRETS) {
-    it(`workflow_call.secrets declares ${secret} as optional (required: false)`, async () => {
-      const text = await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()
-      const parsed = parseYaml(text) as {on?: {workflow_call?: {secrets?: Record<string, {required?: boolean}>}}}
-      const secrets = parsed?.on?.workflow_call?.secrets ?? {}
-      expect(secrets).toHaveProperty(secret)
-      expect(secrets[secret]?.required).toBe(false)
-    })
-  }
-
-  it('workflow_call.inputs does NOT declare any GATEWAY_OPERATOR_OAUTH_ tuning vars', async () => {
-    const text = await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()
-    const parsed = parseYaml(text) as {on?: {workflow_call?: {inputs?: Record<string, unknown>}}}
-    const inputs = parsed?.on?.workflow_call?.inputs ?? {}
-    for (const secret of OPERATOR_TUNING_SECRETS) {
-      expect(inputs).not.toHaveProperty(secret)
-    }
-  })
-})
-
-describe('deploy-gateway.yaml: deploy step env forwards operator auth/config vars', () => {
-  const DEPLOY_GATEWAY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy-gateway.yaml')
-
-  for (const secret of OPERATOR_AUTH_SECRETS) {
-    it(`Deploy gateway step env forwards ${secret}`, async () => {
-      const text = await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()
-      const parsed = parseYaml(text) as {
-        jobs?: {'deploy-gateway'?: {steps?: {name?: string; env?: Record<string, string>}[]}}
-      }
-      const steps = parsed?.jobs?.['deploy-gateway']?.steps ?? []
-      const deployStep = steps.find(s => s.name === 'Deploy gateway')
-      expect(deployStep).toBeDefined()
-      expect(deployStep?.env).toHaveProperty(secret)
-      expect(deployStep?.env?.[secret]).toContain(secret)
-    })
-  }
-
-  for (const secret of OPERATOR_TUNING_SECRETS) {
-    it(`Deploy gateway step env forwards ${secret} from secrets context (not inputs)`, async () => {
-      const text = await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()
-      const parsed = parseYaml(text) as {
-        jobs?: {'deploy-gateway'?: {steps?: {name?: string; env?: Record<string, string>}[]}}
-      }
-      const steps = parsed?.jobs?.['deploy-gateway']?.steps ?? []
-      const deployStep = steps.find(s => s.name === 'Deploy gateway')
-      expect(deployStep).toBeDefined()
-      expect(deployStep?.env).toHaveProperty(secret)
-      // Must source from secrets context, not inputs context
-      expect(deployStep?.env?.[secret]).toMatch(/\$\{\{\s*secrets\./)
-    })
-  }
-})
-
-describe('deploy.yaml: fan-out passes operator auth/config secrets to deploy-gateway job', () => {
-  const DEPLOY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy.yaml')
-
-  for (const secret of OPERATOR_AUTH_SECRETS) {
-    it(`deploy-gateway job secrets block passes ${secret}`, async () => {
-      const text = await Bun.file(DEPLOY_WORKFLOW).text()
-      const parsed = parseYaml(text) as {
-        jobs?: {'deploy-gateway'?: {secrets?: Record<string, string>}}
-      }
-      const secrets = parsed?.jobs?.['deploy-gateway']?.secrets ?? {}
-      expect(secrets).toHaveProperty(secret)
-      expect(secrets[secret]).toContain(secret)
-    })
-  }
-})
-
-describe('deploy.yaml: fan-out passes operator tuning vars via secrets: to deploy-gateway job', () => {
-  const DEPLOY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy.yaml')
-
-  for (const secret of OPERATOR_TUNING_SECRETS) {
-    it(`deploy-gateway job secrets block passes ${secret}`, async () => {
-      const text = await Bun.file(DEPLOY_WORKFLOW).text()
-      const parsed = parseYaml(text) as {
-        jobs?: {'deploy-gateway'?: {secrets?: Record<string, string>}}
-      }
-      const secrets = parsed?.jobs?.['deploy-gateway']?.secrets ?? {}
-      expect(secrets).toHaveProperty(secret)
-      expect(secrets[secret]).toContain(secret)
-    })
-  }
-
-  it('deploy-gateway job does NOT have a with: block for GATEWAY_OPERATOR_OAUTH_ tuning vars', async () => {
-    const text = await Bun.file(DEPLOY_WORKFLOW).text()
-    const parsed = parseYaml(text) as {
-      jobs?: {'deploy-gateway'?: {with?: Record<string, unknown>}}
-    }
-    const withBlock = parsed?.jobs?.['deploy-gateway']?.with ?? {}
-    for (const secret of OPERATOR_TUNING_SECRETS) {
-      expect(withBlock).not.toHaveProperty(secret)
-    }
-  })
-})
-
-// ─── operator push VAPID workflow forwarding ──────────────────────────────────
-
-describe('deploy-gateway.yaml: operator push VAPID workflow contract', () => {
-  const DEPLOY_GATEWAY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy-gateway.yaml')
-
-  async function readWorkflow() {
-    const text = await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()
-    const parsed = parseYaml(text) as {
-      on?: {workflow_call?: {secrets?: Record<string, {required?: boolean}>}}
-      jobs?: {
-        'deploy-gateway'?: {
-          steps?: {name?: string; env?: Record<string, string>; run?: string}[]
-        }
-      }
-    }
-    const steps = parsed?.jobs?.['deploy-gateway']?.steps ?? []
-    return {text, parsed, steps}
-  }
-
-  it('declares only the private VAPID key as an optional workflow_call secret', async () => {
-    const {parsed} = await readWorkflow()
-    const secrets = parsed?.on?.workflow_call?.secrets ?? {}
-
-    expect(secrets).toHaveProperty(OPERATOR_PUSH_VAPID_PRIVATE_KEY)
-    expect(secrets[OPERATOR_PUSH_VAPID_PRIVATE_KEY]?.required).toBe(false)
-    for (const variable of OPERATOR_PUSH_VAPID_VARS) {
-      expect(secrets).not.toHaveProperty(variable)
-    }
-  })
-
-  it('forwards push metadata from vars and the private key from secrets only in the deploy step', async () => {
-    const {steps} = await readWorkflow()
-    const deployStep = steps.find(s => s.name === 'Deploy gateway')
-    expect(deployStep).toBeDefined()
-
-    for (const variable of OPERATOR_PUSH_VAPID_VARS) {
-      expect(deployStep?.env).toHaveProperty(variable)
-      expect(deployStep?.env?.[variable]).toBe(`\${{ vars.${variable} }}`)
-    }
-
-    expect(deployStep?.env).toHaveProperty(OPERATOR_PUSH_VAPID_PRIVATE_KEY)
-    expect(deployStep?.env?.[OPERATOR_PUSH_VAPID_PRIVATE_KEY]).toBe(
-      `\${{ secrets.${OPERATOR_PUSH_VAPID_PRIVATE_KEY} }}`,
-    )
-    expect(deployStep?.env).not.toHaveProperty('GATEWAY_OPERATOR_PUSH_ENABLED')
-
-    const nonDeploySteps = steps.filter(s => s !== deployStep)
-    for (const step of nonDeploySteps) {
-      expect(JSON.stringify(step)).not.toContain(OPERATOR_PUSH_VAPID_PRIVATE_KEY)
-    }
-  })
-
-  it('keeps VAPID values out of required-secret validation', async () => {
-    const {steps} = await readWorkflow()
-    const validationStep = steps.find(s => s.name === 'Validate required secrets')
-    expect(validationStep).toBeDefined()
-
-    const validationText = JSON.stringify(validationStep)
-    for (const variable of [...OPERATOR_PUSH_VAPID_VARS, OPERATOR_PUSH_VAPID_PRIVATE_KEY]) {
-      expect(validationText).not.toContain(variable)
-    }
-  })
-
-  it('does not expose an independently operator-set gateway push enabled input', async () => {
-    const {text, parsed} = await readWorkflow()
-    const inputs = (parsed?.on?.workflow_call as {inputs?: Record<string, unknown>} | undefined)?.inputs ?? {}
-    expect(text).not.toContain('GATEWAY_OPERATOR_PUSH_ENABLED')
-    expect(inputs).not.toHaveProperty('GATEWAY_OPERATOR_PUSH_ENABLED')
-  })
-})
-
-// ─── GATEWAY_BINDER_ALLOWLIST: non-secret Environment variable ────────────
+// ─── gateway deploy inputs: the manifest decides, the workflows hold none ─────
 //
-// Discord user IDs allowed to run /add-project. Operator decision: an optional `gateway`
-// Environment *variable* (vars context), not a secret — it must reach the deploy step via
-// `vars.`, must not be declared as a workflow_call secret, and must not be fanned out by
-// deploy.yaml (the callee job reads the Environment variable itself).
+// The gateway deploy reads its inputs from the store (`infra ci exec --app gateway`), the operator listener, the push
+// quartet, the announce pair, the binder allowlist and the VPC bridge among them. Each optional group stays optional in
+// the manifest, so a group that is absent in the record is absent for the deploy (never an empty string it would have to
+// tell from "unset"), and the deploy's own all-or-none checks still decide a half-set group. The only names the workflow
+// itself supplies are the two image digests its build job produced.
+
+const OPERATOR_LISTENER_INPUTS = [
+  'GATEWAY_OPERATOR_BIND_HOST',
+  'GATEWAY_OPERATOR_BIND_PORT',
+  'GATEWAY_OPERATOR_PUBLIC_ORIGIN',
+] as const
+const ANNOUNCE_INPUTS = ['GATEWAY_WEBHOOK_SECRET', 'GATEWAY_PRESENCE_CHANNEL_ID'] as const
+
+describe('gateway deploy inputs: the store holds them, and no workflow passes one', () => {
+  const manifest = loadInputManifest()
+  const DEPLOY_GATEWAY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy-gateway.yaml')
+  const DEPLOY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy.yaml')
+  const declared = inputsForCommand(manifest, 'deploy:gateway')
+  const stored = declared.filter(input => input.record !== null).map(input => input.name)
+  const optionalGroups = [
+    ['the operator listener', OPERATOR_LISTENER_INPUTS],
+    ['the operator auth/config', OPERATOR_AUTH_SECRETS],
+    ['the operator tuning', OPERATOR_TUNING_SECRETS],
+    ['the push quartet', [...OPERATOR_PUSH_VAPID_VARS, OPERATOR_PUSH_VAPID_PRIVATE_KEY]],
+    ['the announce pair', ANNOUNCE_INPUTS],
+    ['the binder allowlist', ['GATEWAY_BINDER_ALLOWLIST']],
+    ['the VPC bridge', ['GATEWAY_VPC_IP', 'DASHBOARD_VPC_IP']],
+  ] as const
+
+  it.each(optionalGroups)('keeps %s in the store as optional, so an absent group stays absent', (_group, names) => {
+    for (const name of names) {
+      const input = manifest.inputs[name]
+      expect(input?.uses, name).toContain('deploy:gateway')
+      expect(input?.requirement, name).toBe('optional')
+      expect(input?.record, name).not.toBeNull()
+      expect(stored, name).toContain(name)
+    }
+  })
+
+  it('passes nothing but the two image digests from the step: they are the only ci-only names', async () => {
+    const ciOnly = declared.filter(input => input.record === null).map(input => input.name)
+    expect(ciOnly.toSorted()).toEqual(['GATEWAY_IMAGE_DIGEST', 'WORKSPACE_IMAGE_DIGEST'])
+  })
+
+  it('names no stored input in deploy-gateway.yaml or in the router, as a secret, a variable, a step env or a job secret', async () => {
+    const callee = await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()
+    const router = await Bun.file(DEPLOY_WORKFLOW).text()
+    const calleeParsed = parseYaml(callee) as {
+      on?: {workflow_call?: {secrets?: Record<string, unknown>; inputs?: Record<string, unknown>}}
+    }
+    const routerParsed = parseYaml(router) as {jobs?: {'deploy-gateway'?: {secrets?: Record<string, string>}}}
+    for (const name of stored) {
+      expect(callee, name).not.toMatch(new RegExp(String.raw`(secrets|vars)\.${name}\b`))
+      expect(router, name).not.toMatch(new RegExp(String.raw`(secrets|vars)\.${name}\b`))
+      expect(calleeParsed.on?.workflow_call?.secrets ?? {}, name).not.toHaveProperty(name)
+      expect(calleeParsed.on?.workflow_call?.inputs ?? {}, name).not.toHaveProperty(name)
+      expect(routerParsed.jobs?.['deploy-gateway']?.secrets ?? {}, name).not.toHaveProperty(name)
+    }
+    // The deploy derives push from a valid quartet: no workflow carries an independent switch.
+    expect(callee + router).not.toContain('GATEWAY_OPERATOR_PUSH_ENABLED')
+  })
+})
 
 describe('GATEWAY_BINDER_ALLOWLIST wiring', () => {
   const VARIABLE = 'GATEWAY_BINDER_ALLOWLIST'
-  const DEPLOY_GATEWAY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy-gateway.yaml')
-  const DEPLOY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy.yaml')
-
-  it('deploy-gateway.yaml forwards it to the deploy step from the vars context', async () => {
-    const parsed = parseYaml(await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()) as {
-      jobs?: {'deploy-gateway'?: {steps?: {name?: string; env?: Record<string, string>}[]}}
-    }
-    const deployStep = (parsed?.jobs?.['deploy-gateway']?.steps ?? []).find(s => s.name === 'Deploy gateway')
-    expect(deployStep).toBeDefined()
-    expect(deployStep?.env?.[VARIABLE]).toBe(`\${{ vars.${VARIABLE} }}`)
-  })
-
-  it('deploy-gateway.yaml does not declare it as a workflow_call secret or input', async () => {
-    const parsed = parseYaml(await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()) as {
-      on?: {workflow_call?: {secrets?: Record<string, unknown>; inputs?: Record<string, unknown>}}
-    }
-    expect(parsed?.on?.workflow_call?.secrets ?? {}).not.toHaveProperty(VARIABLE)
-    expect(parsed?.on?.workflow_call?.inputs ?? {}).not.toHaveProperty(VARIABLE)
-  })
-
-  it('deploy-gateway.yaml keeps it out of required-secret validation', async () => {
-    const parsed = parseYaml(await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()) as {
-      jobs?: {'deploy-gateway'?: {steps?: {name?: string}[]}}
-    }
-    const validationStep = (parsed?.jobs?.['deploy-gateway']?.steps ?? []).find(
-      s => s.name === 'Validate required secrets',
-    )
-    expect(validationStep).toBeDefined()
-    expect(JSON.stringify(validationStep)).not.toContain(VARIABLE)
-  })
-
-  it('deploy.yaml does not fan it out through the aggregate router', async () => {
-    const parsed = parseYaml(await Bun.file(DEPLOY_WORKFLOW).text()) as {
-      jobs?: {'deploy-gateway'?: {secrets?: Record<string, string>; with?: Record<string, unknown>}}
-    }
-    const job = parsed?.jobs?.['deploy-gateway']
-    expect(job?.secrets ?? {}).not.toHaveProperty(VARIABLE)
-    expect(job?.with ?? {}).not.toHaveProperty(VARIABLE)
-  })
 
   it('getGatewayDeployEnv passes it through (and still excludes DIGITALOCEAN_ACCESS_TOKEN)', async () => {
     const {getGatewayDeployEnv} = await import('./commands/gateway/deploy')
@@ -2302,34 +2126,6 @@ describe('deploy-gateway.yaml: scan-images report-only invariants', () => {
   })
 })
 
-describe('deploy.yaml: aggregate router forwards the optional operator push private key', () => {
-  const DEPLOY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy.yaml')
-
-  it('passes the private VAPID key through the deploy-gateway job secrets block', async () => {
-    const text = await Bun.file(DEPLOY_WORKFLOW).text()
-    const parsed = parseYaml(text) as {
-      jobs?: {'deploy-gateway'?: {secrets?: Record<string, string>}}
-    }
-    const secrets = parsed?.jobs?.['deploy-gateway']?.secrets ?? {}
-
-    expect(secrets).toHaveProperty(OPERATOR_PUSH_VAPID_PRIVATE_KEY)
-    expect(secrets[OPERATOR_PUSH_VAPID_PRIVATE_KEY]).toBe(`\${{ secrets.${OPERATOR_PUSH_VAPID_PRIVATE_KEY} }}`)
-  })
-
-  it('does not pass non-secret push metadata or an independent enabled flag through the aggregate router', async () => {
-    const text = await Bun.file(DEPLOY_WORKFLOW).text()
-    const parsed = parseYaml(text) as {
-      jobs?: {'deploy-gateway'?: {secrets?: Record<string, string>}}
-    }
-    const secrets = parsed?.jobs?.['deploy-gateway']?.secrets ?? {}
-
-    for (const variable of OPERATOR_PUSH_VAPID_VARS) {
-      expect(secrets).not.toHaveProperty(variable)
-    }
-    expect(text).not.toContain('GATEWAY_OPERATOR_PUSH_ENABLED')
-  })
-})
-
 describe('CLI getGatewayDeployEnv: operator auth/config passthrough', () => {
   it('getGatewayDeployEnv includes all four operator auth/config secret vars', async () => {
     const {getGatewayDeployEnv} = await import('./commands/gateway/deploy')
@@ -2415,149 +2211,7 @@ describe('CLI getGatewayDeployEnv: operator auth/config passthrough', () => {
   })
 })
 
-// ─── deploy.yaml: aggregate router passes operator secrets to deploy-gateway ──
-
-describe('deploy.yaml: aggregate router forwards operator secrets to deploy-gateway job', () => {
-  const DEPLOY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy.yaml')
-
-  it('deploy-gateway job secrets block passes GATEWAY_OPERATOR_BIND_HOST', async () => {
-    const text = await Bun.file(DEPLOY_WORKFLOW).text()
-    const parsed = parseYaml(text) as {
-      jobs?: {
-        'deploy-gateway'?: {
-          secrets?: Record<string, string>
-        }
-      }
-    }
-    const secrets = parsed?.jobs?.['deploy-gateway']?.secrets ?? {}
-    expect(secrets).toHaveProperty('GATEWAY_OPERATOR_BIND_HOST')
-    expect(secrets.GATEWAY_OPERATOR_BIND_HOST).toContain('GATEWAY_OPERATOR_BIND_HOST')
-  })
-
-  it('deploy-gateway job secrets block passes GATEWAY_OPERATOR_BIND_PORT', async () => {
-    const text = await Bun.file(DEPLOY_WORKFLOW).text()
-    const parsed = parseYaml(text) as {
-      jobs?: {
-        'deploy-gateway'?: {
-          secrets?: Record<string, string>
-        }
-      }
-    }
-    const secrets = parsed?.jobs?.['deploy-gateway']?.secrets ?? {}
-    expect(secrets).toHaveProperty('GATEWAY_OPERATOR_BIND_PORT')
-    expect(secrets.GATEWAY_OPERATOR_BIND_PORT).toContain('GATEWAY_OPERATOR_BIND_PORT')
-  })
-
-  it('deploy-gateway job secrets block passes GATEWAY_OPERATOR_PUBLIC_ORIGIN', async () => {
-    const text = await Bun.file(DEPLOY_WORKFLOW).text()
-    const parsed = parseYaml(text) as {
-      jobs?: {
-        'deploy-gateway'?: {
-          secrets?: Record<string, string>
-        }
-      }
-    }
-    const secrets = parsed?.jobs?.['deploy-gateway']?.secrets ?? {}
-    expect(secrets).toHaveProperty('GATEWAY_OPERATOR_PUBLIC_ORIGIN')
-    expect(secrets.GATEWAY_OPERATOR_PUBLIC_ORIGIN).toContain('GATEWAY_OPERATOR_PUBLIC_ORIGIN')
-  })
-})
-
 // ─── deploy-gateway.yaml: optional operator secret declarations ───────────────
-
-describe('deploy-gateway.yaml: optional operator secret declarations (issue 1)', () => {
-  const DEPLOY_GATEWAY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy-gateway.yaml')
-
-  it('workflow_call.secrets declares GATEWAY_OPERATOR_BIND_HOST as optional', async () => {
-    const text = await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()
-    const parsed = parseYaml(text) as {on?: {workflow_call?: {secrets?: Record<string, {required?: boolean}>}}}
-    const secrets = parsed?.on?.workflow_call?.secrets ?? {}
-    expect(secrets).toHaveProperty('GATEWAY_OPERATOR_BIND_HOST')
-    expect(secrets.GATEWAY_OPERATOR_BIND_HOST?.required).toBe(false)
-  })
-
-  it('workflow_call.secrets declares GATEWAY_OPERATOR_BIND_PORT as optional', async () => {
-    const text = await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()
-    const parsed = parseYaml(text) as {on?: {workflow_call?: {secrets?: Record<string, {required?: boolean}>}}}
-    const secrets = parsed?.on?.workflow_call?.secrets ?? {}
-    expect(secrets).toHaveProperty('GATEWAY_OPERATOR_BIND_PORT')
-    expect(secrets.GATEWAY_OPERATOR_BIND_PORT?.required).toBe(false)
-  })
-
-  it('workflow_call.secrets declares GATEWAY_OPERATOR_PUBLIC_ORIGIN as optional', async () => {
-    const text = await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()
-    const parsed = parseYaml(text) as {on?: {workflow_call?: {secrets?: Record<string, {required?: boolean}>}}}
-    const secrets = parsed?.on?.workflow_call?.secrets ?? {}
-    expect(secrets).toHaveProperty('GATEWAY_OPERATOR_PUBLIC_ORIGIN')
-    expect(secrets.GATEWAY_OPERATOR_PUBLIC_ORIGIN?.required).toBe(false)
-  })
-
-  it('Deploy gateway step env forwards GATEWAY_OPERATOR_BIND_HOST', async () => {
-    const text = await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()
-    const parsed = parseYaml(text) as {
-      jobs?: {
-        'deploy-gateway'?: {
-          steps?: {name?: string; env?: Record<string, string>}[]
-        }
-      }
-    }
-    const steps = parsed?.jobs?.['deploy-gateway']?.steps ?? []
-    const deployStep = steps.find(s => s.name === 'Deploy gateway')
-    expect(deployStep).toBeDefined()
-    expect(deployStep?.env).toHaveProperty('GATEWAY_OPERATOR_BIND_HOST')
-    expect(deployStep?.env?.GATEWAY_OPERATOR_BIND_HOST).toContain('GATEWAY_OPERATOR_BIND_HOST')
-  })
-
-  it('Deploy gateway step env forwards GATEWAY_OPERATOR_BIND_PORT', async () => {
-    const text = await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()
-    const parsed = parseYaml(text) as {
-      jobs?: {
-        'deploy-gateway'?: {
-          steps?: {name?: string; env?: Record<string, string>}[]
-        }
-      }
-    }
-    const steps = parsed?.jobs?.['deploy-gateway']?.steps ?? []
-    const deployStep = steps.find(s => s.name === 'Deploy gateway')
-    expect(deployStep).toBeDefined()
-    expect(deployStep?.env).toHaveProperty('GATEWAY_OPERATOR_BIND_PORT')
-    expect(deployStep?.env?.GATEWAY_OPERATOR_BIND_PORT).toContain('GATEWAY_OPERATOR_BIND_PORT')
-  })
-
-  it('Deploy gateway step env forwards GATEWAY_OPERATOR_PUBLIC_ORIGIN', async () => {
-    const text = await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()
-    const parsed = parseYaml(text) as {
-      jobs?: {
-        'deploy-gateway'?: {
-          steps?: {name?: string; env?: Record<string, string>}[]
-        }
-      }
-    }
-    const steps = parsed?.jobs?.['deploy-gateway']?.steps ?? []
-    const deployStep = steps.find(s => s.name === 'Deploy gateway')
-    expect(deployStep).toBeDefined()
-    expect(deployStep?.env).toHaveProperty('GATEWAY_OPERATOR_PUBLIC_ORIGIN')
-    expect(deployStep?.env?.GATEWAY_OPERATOR_PUBLIC_ORIGIN).toContain('GATEWAY_OPERATOR_PUBLIC_ORIGIN')
-  })
-
-  it('operator vars are NOT in the required-secret validation step env', async () => {
-    const text = await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()
-    const parsed = parseYaml(text) as {
-      jobs?: {
-        'deploy-gateway'?: {
-          steps?: {name?: string; env?: Record<string, string>; run?: string}[]
-        }
-      }
-    }
-    const steps = parsed?.jobs?.['deploy-gateway']?.steps ?? []
-    const validateStep = steps.find(s => s.name === 'Validate required secrets')
-    expect(validateStep).toBeDefined()
-    // Operator vars must NOT be in the validation step env (deploy script enforces all-or-none)
-    expect(validateStep?.env ?? {}).not.toHaveProperty('GATEWAY_OPERATOR_BIND_HOST')
-    expect(validateStep?.env ?? {}).not.toHaveProperty('GATEWAY_OPERATOR_BIND_PORT')
-    expect(validateStep?.env ?? {}).not.toHaveProperty('GATEWAY_OPERATOR_PUBLIC_ORIGIN')
-  })
-})
 
 // ─── deploy.yaml: aggregate concurrency guard ────────────────────────────────
 //
@@ -2820,43 +2474,24 @@ describe('deploy-gateway.yaml: concurrency is workflow-scoped, with unchanged ga
 const VPC_GATEWAY_SECRETS = ['GATEWAY_VPC_IP', 'DASHBOARD_VPC_IP'] as const
 const VPC_DASHBOARD_SECRETS = ['GATEWAY_VPC_IP'] as const
 
-describe('deploy-gateway.yaml: VPC bridge secrets wired end-to-end', () => {
+describe('deploy-gateway.yaml: VPC bridge inputs come from the store', () => {
   const DEPLOY_GATEWAY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy-gateway.yaml')
 
   for (const secret of VPC_GATEWAY_SECRETS) {
-    it(`workflow_call.secrets declares ${secret} as optional (required: false)`, async () => {
-      const text = await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()
-      const parsed = parseYaml(text) as {on?: {workflow_call?: {secrets?: Record<string, {required?: boolean}>}}}
-      const secrets = parsed?.on?.workflow_call?.secrets ?? {}
-      expect(secrets).toHaveProperty(secret)
-      expect(secrets[secret]?.required).toBe(false)
-    })
-
-    it(`Deploy gateway step env forwards ${secret} from secrets context`, async () => {
-      const text = await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()
-      const parsed = parseYaml(text) as {
+    it(`${secret} is an optional deploy:gateway input the store holds, and no workflow_call secret or step env`, async () => {
+      const input = loadInputManifest().inputs[secret]
+      expect(input?.uses).toContain('deploy:gateway')
+      expect(input?.requirement).toBe('optional')
+      expect(input?.record).not.toBeNull()
+      const parsed = parseYaml(await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()) as {
+        on?: {workflow_call?: {secrets?: Record<string, unknown>}}
         jobs?: {'deploy-gateway'?: {steps?: {name?: string; env?: Record<string, string>}[]}}
       }
-      const steps = parsed?.jobs?.['deploy-gateway']?.steps ?? []
-      const deployStep = steps.find(s => s.name === 'Deploy gateway')
-      expect(deployStep).toBeDefined()
-      expect(deployStep?.env).toHaveProperty(secret)
-      expect(deployStep?.env?.[secret]).toMatch(/\$\{\{\s*secrets\./)
+      expect(parsed.on?.workflow_call?.secrets ?? {}).not.toHaveProperty(secret)
+      const deployStep = parsed.jobs?.['deploy-gateway']?.steps?.find(s => s.name === 'Deploy gateway')
+      expect(deployStep?.env ?? {}).not.toHaveProperty(secret)
     })
   }
-
-  it('VPC bridge secrets are NOT in the required-secret validation step env', async () => {
-    const text = await Bun.file(DEPLOY_GATEWAY_WORKFLOW).text()
-    const parsed = parseYaml(text) as {
-      jobs?: {'deploy-gateway'?: {steps?: {name?: string; env?: Record<string, string>; run?: string}[]}}
-    }
-    const steps = parsed?.jobs?.['deploy-gateway']?.steps ?? []
-    const validateStep = steps.find(s => s.name === 'Validate required secrets')
-    expect(validateStep).toBeDefined()
-    for (const secret of VPC_GATEWAY_SECRETS) {
-      expect(validateStep?.env ?? {}).not.toHaveProperty(secret)
-    }
-  })
 })
 
 describe('deploy-dashboard.yaml: VPC bridge secret comes from the store', () => {
@@ -2883,14 +2518,11 @@ describe('deploy.yaml: aggregate router forwards VPC bridge secrets', () => {
   const DEPLOY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy.yaml')
 
   for (const secret of VPC_GATEWAY_SECRETS) {
-    it(`deploy-gateway job secrets block passes ${secret}`, async () => {
-      const text = await Bun.file(DEPLOY_WORKFLOW).text()
-      const parsed = parseYaml(text) as {
+    it(`deploy-gateway job secrets block does not pass ${secret}: the store holds it`, async () => {
+      const parsed = parseYaml(await Bun.file(DEPLOY_WORKFLOW).text()) as {
         jobs?: {'deploy-gateway'?: {secrets?: Record<string, string>}}
       }
-      const secrets = parsed?.jobs?.['deploy-gateway']?.secrets ?? {}
-      expect(secrets).toHaveProperty(secret)
-      expect(secrets[secret]).toContain(secret)
+      expect(parsed?.jobs?.['deploy-gateway']?.secrets ?? {}).not.toHaveProperty(secret)
     })
   }
 
@@ -3627,7 +3259,10 @@ interface StoreFedSpec {
   stepEnv: string[]
 }
 
-const STORE_FED_SPECS: Record<'umami' | 'vpn' | 'traces' | 'dashboard' | 'broker' | 'cliproxy', StoreFedSpec> = {
+const STORE_FED_SPECS: Record<
+  'umami' | 'vpn' | 'traces' | 'dashboard' | 'broker' | 'cliproxy' | 'gateway',
+  StoreFedSpec
+> = {
   umami: {secrets: [], inputs: [], stepEnv: []},
   vpn: {secrets: ['VPN_PEERS'], inputs: [], stepEnv: ['VPN_PEERS']},
   traces: {secrets: [], inputs: [], stepEnv: ['TRACES_COLLECTOR_IMAGE']},
@@ -3638,6 +3273,8 @@ const STORE_FED_SPECS: Record<'umami' | 'vpn' | 'traces' | 'dashboard' | 'broker
   },
   broker: {secrets: [], inputs: [], stepEnv: []},
   cliproxy: {secrets: [], inputs: [], stepEnv: []},
+  // The two image digests are this run's build outputs: the store never holds them.
+  gateway: {secrets: [], inputs: [], stepEnv: ['GATEWAY_IMAGE_DIGEST', 'WORKSPACE_IMAGE_DIGEST']},
 }
 
 describe('store-fed deploy workflows: the deploy reads its inputs from the store', () => {
@@ -3766,9 +3403,13 @@ describe('store-fed deploy workflows: the deploy reads its inputs from the store
       expect(text).not.toMatch(/ACTIONS_ID_TOKEN_REQUEST|jq -S|base64 -d|webfactory\/ssh-agent/)
     })
 
+    // The deploy job only: a workflow that builds in an earlier job (the gateway's images, the traces collector) hands the
+    // deploy its digest through that job's own outputs and summary.
     it('writes nothing for a later step: no GITHUB_ENV, GITHUB_OUTPUT or step summary, no artifact', async () => {
-      const {text} = await load(app)
-      expect(text).not.toMatch(/GITHUB_ENV|GITHUB_OUTPUT|GITHUB_STEP_SUMMARY|::set-output|upload-artifact/)
+      const {parsed} = await load(app)
+      expect(JSON.stringify(parsed.jobs?.[job])).not.toMatch(
+        /GITHUB_ENV|GITHUB_OUTPUT|GITHUB_STEP_SUMMARY|::set-output|upload-artifact/,
+      )
     })
 
     it('matches the role the store holds for it: the Environment, the called file, the router file, the app name', async () => {
@@ -3819,7 +3460,9 @@ describe('STORE_FED_APPS: the apps whose deploy runs `ci exec`', () => {
       // The deploy itself declares the key, so `ci exec` reads it for the job (it has no agent and no certificate).
       expect(loadInputManifest().inputs[`${app.toUpperCase()}_SSH_KEY`]?.uses, app).toContain(`deploy:${app}`)
     }
-    expect(isStoreFedApp('gateway')).toBe(false)
+    // keeweb has not moved, and the vault deploys from the offline kit: neither is store-fed.
+    expect(isStoreFedApp('keeweb')).toBe(false)
+    expect(isStoreFedApp('vault')).toBe(false)
   })
 })
 
@@ -3831,6 +3474,7 @@ describe('fro-bot.yaml: the daily report checks that the last deploy of each sto
       vpn: ['       VPN:\n', '       Broker:\n'],
       broker: ['       Broker:\n', '       Vault:\n'],
       cliproxy: ['       CLIProxy:\n', '       Gateway:\n'],
+      gateway: ['       Gateway:\n', '       Umami:\n'],
       dashboard: ['       Dashboard:\n', '       VPN:\n'],
       traces: ['       Traces:\n', '    - [list of each PR'],
     }

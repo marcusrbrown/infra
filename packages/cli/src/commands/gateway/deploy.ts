@@ -7,8 +7,15 @@ import {runLocalDeploy, type LocalDeployPlan} from '../../lib/local-deploy-run'
 import {assertLocalOnlyFlags} from '../../lib/local-only-flags'
 
 const REPO = 'marcusrbrown/infra'
-const WORKFLOW_NAME = 'Deploy Gateway'
-const WORKFLOW_URL = 'https://github.com/marcusrbrown/infra/actions/workflows/deploy-gateway.yaml'
+// The router is the only way into the gateway deploy: the store's role for gateway accepts a run of `deploy-gateway.yaml`
+// through `deploy.yaml` as its caller, and the callee has no trigger of its own. A dispatch with `app=gateway` runs only it.
+const ROUTER_WORKFLOW = 'deploy.yaml'
+const WORKFLOW_URL = 'https://github.com/marcusrbrown/infra/actions/workflows/deploy.yaml'
+
+/** The remote deploy: dispatch the router with the gateway target, so only the gateway job runs. */
+export function getGatewayRemoteDispatchCommand(): string[] {
+  return ['gh', 'workflow', 'run', ROUTER_WORKFLOW, '--repo', REPO, '-f', 'app=gateway']
+}
 
 type CliInstance = ReturnType<typeof goke>
 
@@ -146,7 +153,7 @@ export function registerGatewayDeploy(cli: CliInstance): void {
   cli
     .command(
       'gateway deploy',
-      'Deploy the gateway. Default mode triggers the GitHub Deploy Gateway workflow, while --local runs apps/gateway deploy directly with Bun.',
+      'Deploy the gateway. Default mode dispatches the GitHub Deploy router for gateway only (the job reads its inputs from the store), while --local runs apps/gateway deploy directly with Bun, its inputs read from the store with your session.',
     )
     .option(
       '--local',
@@ -195,7 +202,7 @@ export function registerGatewayDeploy(cli: CliInstance): void {
           'WORKSPACE_IMAGE_DIGEST for this local run (sha256:<64 hex>). A workflow builds the image, so the store does not hold it. Local mode only.',
         ),
     )
-    .example('# Trigger remote GitHub Actions deploy (default mode)')
+    .example('# Dispatch the Deploy router for gateway (default mode); the store must be unsealed')
     .example('infra gateway deploy')
     .example('# Validate local deploy preconditions and planned command')
     .example('infra gateway deploy --local --dry-run')
@@ -239,22 +246,23 @@ export function registerGatewayDeploy(cli: CliInstance): void {
 
       if (options.dryRun) {
         console.log('Dry run: remote gateway deploy')
-        console.log(`- command: gh workflow run "${WORKFLOW_NAME}" --repo ${REPO}`)
+        console.log(`- command: ${getGatewayRemoteDispatchCommand().join(' ')}`)
         console.log(`- workflow URL: ${WORKFLOW_URL}`)
         return
       }
 
-      const child = Bun.spawn(['gh', 'workflow', 'run', WORKFLOW_NAME, '--repo', REPO], {
+      const child = Bun.spawn(getGatewayRemoteDispatchCommand(), {
         stdout: 'inherit',
         stderr: 'inherit',
       })
 
       const exitCode = await child.exited
       if (exitCode !== 0) {
-        throw new Error(`Failed to trigger "${WORKFLOW_NAME}" workflow (exit code ${exitCode})`)
+        throw new Error(`Failed to dispatch the Deploy router for gateway (exit code ${exitCode})`)
       }
 
       console.log(`Workflow triggered: ${WORKFLOW_URL}`)
       console.log('Approve the gateway environment deployment in GitHub Actions to continue.')
+      console.log('The deploy reads its inputs from the store: it stops before any host change if the store is sealed.')
     })
 }

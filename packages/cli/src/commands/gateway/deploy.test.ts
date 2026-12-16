@@ -7,6 +7,7 @@ import {
   getGatewayDeployEnv,
   getGatewayLocalDeployCommand,
   getGatewayLocalDeployPlan,
+  getGatewayRemoteDispatchCommand,
   validateGatewayRemotePreconditions,
 } from './deploy'
 
@@ -489,7 +490,7 @@ describe('gateway deploy', () => {
   })
 
   describe('--remote (default) dry-run', () => {
-    it('prints planned actions without invoking gh', async () => {
+    it('prints the router with the gateway target, never the callee, without invoking gh', async () => {
       const {stdout, exitCode} = await runDeployCommand(['--dry-run'], {
         HOME: '/tmp/test-home',
         PATH: process.env.PATH ?? '/usr/bin:/bin',
@@ -498,7 +499,23 @@ describe('gateway deploy', () => {
 
       expect(exitCode).toBe(0)
       expect(stdout).toContain('Dry run')
-      expect(stdout).toContain('Deploy Gateway')
+      expect(stdout).toContain('gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=gateway')
+      expect(stdout).not.toContain('deploy-gateway.yaml')
+    })
+  })
+
+  describe('getGatewayRemoteDispatchCommand', () => {
+    it('dispatches the router with the gateway target, never the callee workflow', () => {
+      expect(getGatewayRemoteDispatchCommand()).toEqual([
+        'gh',
+        'workflow',
+        'run',
+        'deploy.yaml',
+        '--repo',
+        'marcusrbrown/infra',
+        '-f',
+        'app=gateway',
+      ])
     })
   })
 

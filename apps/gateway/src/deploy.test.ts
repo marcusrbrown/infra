@@ -1258,11 +1258,13 @@ describe('main', () => {
     expect(calls).toHaveLength(0)
   })
 
-  test('edge case (SSH_AUTH_SOCK local mode): CI unset + SSH_AUTH_SOCK unset → fails fast', async () => {
+  test('edge case (SSH_AUTH_SOCK local mode): CI unset + SSH_AUTH_SOCK unset + no key → fails fast', async () => {
     const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
     const env = makeEnv({CI: ''})
     delete (env as Record<string, string>).SSH_AUTH_SOCK
+    // A key from the store is a CI run's way in (`infra ci exec` sets no CI variable); without one there is no way in.
+    delete (env as Record<string, string>).GATEWAY_SSH_KEY
 
     await expect(main({env, args: [], spawn: spawnFn})).rejects.toThrow(/SSH_AUTH_SOCK/)
     expect(calls).toHaveLength(0)

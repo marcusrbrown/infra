@@ -175,43 +175,11 @@ jobs:
       contents: read
       packages: write
       security-events: write
+      id-token: write
     uses: ./.github/workflows/deploy-gateway.yaml
+    # The deploy inputs come from the store (`infra ci exec`), not from GitHub secrets or variables. The callee's build and
+    # scan jobs hold `packages` and `security-events`; only its deploy job holds `id-token`.
     secrets:
-      GATEWAY_SSH_KEY: ${{ secrets.GATEWAY_SSH_KEY }}
-      DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
-      DISCORD_APPLICATION_ID: ${{ secrets.DISCORD_APPLICATION_ID }}
-      DISCORD_GUILD_ID: ${{ secrets.DISCORD_GUILD_ID }}
-      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-      S3_BUCKET: ${{ secrets.S3_BUCKET }}
-      S3_REGION: ${{ secrets.S3_REGION }}
-      GATEWAY_HOST: ${{ secrets.GATEWAY_HOST }}
-      GH_APP_ID: ${{ secrets.GH_APP_ID }}
-      GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
-      S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
-      OBJECT_STORE_HOSTS: ${{ secrets.OBJECT_STORE_HOSTS }}
-      AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
-      DISCORD_PRIVILEGED_INTENTS: ${{ secrets.DISCORD_PRIVILEGED_INTENTS }}
-      WORKSPACE_OPENCODE_TOKEN: ${{ secrets.WORKSPACE_OPENCODE_TOKEN }}
-      WORKSPACE_OPENCODE_AUTH: ${{ secrets.WORKSPACE_OPENCODE_AUTH }}
-      WORKSPACE_OPENCODE_MODEL: ${{ secrets.WORKSPACE_OPENCODE_MODEL }}
-      WORKSPACE_OPENCODE_CONFIG: ${{ secrets.WORKSPACE_OPENCODE_CONFIG }}
-      GATEWAY_TRIGGER_ROLE_ID: ${{ secrets.GATEWAY_TRIGGER_ROLE_ID }}
-      GATEWAY_WEBHOOK_SECRET: ${{ secrets.GATEWAY_WEBHOOK_SECRET }}
-      GATEWAY_PRESENCE_CHANNEL_ID: ${{ secrets.GATEWAY_PRESENCE_CHANNEL_ID }}
-      GATEWAY_OPERATOR_BIND_HOST: ${{ secrets.GATEWAY_OPERATOR_BIND_HOST }}
-      GATEWAY_OPERATOR_BIND_PORT: ${{ secrets.GATEWAY_OPERATOR_BIND_PORT }}
-      GATEWAY_OPERATOR_PUBLIC_ORIGIN: ${{ secrets.GATEWAY_OPERATOR_PUBLIC_ORIGIN }}
-      GATEWAY_OPERATOR_GITHUB_CLIENT_ID: ${{ secrets.GATEWAY_OPERATOR_GITHUB_CLIENT_ID }}
-      GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET: ${{ secrets.GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET }}
-      GATEWAY_OPERATOR_CSRF_SECRET: ${{ secrets.GATEWAY_OPERATOR_CSRF_SECRET }}
-      GATEWAY_OPERATOR_ALLOWLIST: ${{ secrets.GATEWAY_OPERATOR_ALLOWLIST }}
-      GATEWAY_OPERATOR_OAUTH_ALLOWED_RETURN_PATHS: ${{ secrets.GATEWAY_OPERATOR_OAUTH_ALLOWED_RETURN_PATHS }}
-      GATEWAY_OPERATOR_OAUTH_STATE_TTL_MS: ${{ secrets.GATEWAY_OPERATOR_OAUTH_STATE_TTL_MS }}
-      GATEWAY_OPERATOR_OAUTH_MAX_OUTSTANDING_ATTEMPTS: ${{ secrets.GATEWAY_OPERATOR_OAUTH_MAX_OUTSTANDING_ATTEMPTS }}
-      GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY: ${{ secrets.GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY }}
-      GATEWAY_VPC_IP: ${{ secrets.GATEWAY_VPC_IP }}
-      DASHBOARD_VPC_IP: ${{ secrets.DASHBOARD_VPC_IP }}
       DEPLOY_GATE_DISCORD_WEBHOOK: ${{ secrets.DEPLOY_GATE_DISCORD_WEBHOOK }}
 
   deploy-umami:

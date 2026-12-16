@@ -73,6 +73,8 @@ export interface MainOpts {
    * identity, as before.
    */
   sshCertDir?: string | undefined
+  /** Writes the key file of a CI run. Default: `writeFileSync`. Tests only. */
+  writeFile?: typeof writeFileSync | undefined
   env?: Record<string, string>
   args?: string[]
   fetch?: typeof globalThis.fetch
@@ -284,7 +286,8 @@ const REQUIRED_ENV_VARS = [
 /**
  * Validates required environment variables are present and non-empty.
  * Returns the list of missing variable names.
- * GATEWAY_SSH_KEY is required only when CI=true.
+ * GATEWAY_SSH_KEY is required only when CI=true. A store-fed run (`infra ci exec`) has no `CI` variable: it carries the
+ * key, and `runMain` takes the key's presence as the sign of a CI run.
  *
  * Empty and whitespace-only values are treated as missing — this is the
  * fail-closed gate for security-sensitive vars like GATEWAY_TRIGGER_ROLE_ID
@@ -2758,9 +2761,12 @@ async function runMain(opts: MainOpts): Promise<void> {
 
   // Phase 1: Validate env
   // SSH_AUTH_SOCK check in local mode (not CI)
-  // A certificate run carries its identity in the issued key and certificate: it needs no agent.
-  if (env.CI !== 'true' && !certModeActive() && !env.SSH_AUTH_SOCK) {
-    throw new Error('SSH_AUTH_SOCK is required in local mode. Start ssh-agent and load your key first.')
+  // A certificate run carries its identity in the issued key and certificate: it needs no agent. A CI run carries the key
+  // itself (`GATEWAY_SSH_KEY`, from the store): it is written to a file for the run below and never passed on.
+  if (env.CI !== 'true' && !certModeActive() && !env.SSH_AUTH_SOCK && !env.GATEWAY_SSH_KEY?.trim()) {
+    throw new Error(
+      'SSH_AUTH_SOCK or GATEWAY_SSH_KEY is required in local mode. Start ssh-agent and load your key first.',
+    )
   }
 
   const missing = validateRequiredEnv(env)
@@ -3041,11 +3047,12 @@ async function runMain(opts: MainOpts): Promise<void> {
     // Control socket dir: always under /tmp so the socket path stays short.
     controlTmpDir = mkdtempSync(join('/tmp', 'gw-cm-'))
 
-    if (env.CI === 'true' && env.GATEWAY_SSH_KEY) {
+    // A run with a key and no certificate is a CI run, with or without the `CI` variable (`ci exec` does not pass it on).
+    if (!certModeActive() && env.GATEWAY_SSH_KEY?.trim()) {
       try {
         keyPath = join(keyTmpDir, 'id')
         const keyContent = env.GATEWAY_SSH_KEY.endsWith('\n') ? env.GATEWAY_SSH_KEY : `${env.GATEWAY_SSH_KEY}\n`
-        writeFileSync(keyPath, keyContent, {mode: 0o600})
+        ;(opts.writeFile ?? writeFileSync)(keyPath, keyContent, {mode: 0o600})
         // Defensive chmod in case umask narrowed the initial mode
         chmodSync(keyPath, 0o600)
       } catch (error) {

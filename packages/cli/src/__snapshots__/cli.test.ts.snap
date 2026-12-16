@@ -161,7 +161,7 @@ Commands:
     --key [key]                                  Environment variable name holding the SSH host. Falls back to GATEWAY_HOST when omitted.
     --json                                       Output a single JSON object with ok, services and the structured workspace memory status.
 
-  gateway deploy                                 Deploy the gateway. Default mode triggers the GitHub Deploy Gateway workflow, while --local runs apps/gateway deploy directly with Bun.
+  gateway deploy                                 Deploy the gateway. Default mode dispatches the GitHub Deploy router for gateway only (the job reads its inputs from the store), while --local runs apps/gateway deploy directly with Bun, its inputs read from the store with your session.
     --local                                      Run local deployment with Bun using apps/gateway instead of triggering GitHub Actions. (default: false)
     --dry-run                                    Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow. (default: false)
     --force-recreate                             Force recreate containers. Forwarded only in local mode. (default: false)

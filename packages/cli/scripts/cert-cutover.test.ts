@@ -3415,6 +3415,16 @@ describe('expired', () => {
   })
 })
 
+function storeFor(h: ReturnType<typeof harness>, records: Record<string, Record<string, unknown>>) {
+  const kv = fakeKv({records})
+  const transport = createTransport({origin: 'https://vault.example.test', fetch: kv.fetch})
+  const opened: {command: string; target: string}[] = []
+  h.deps.openStore = async request => {
+    opened.push(request)
+    return {ok: true, api: (method, path, body) => transport(method, path, {token: 'operator-token-for-tests', body})}
+  }
+  return {kv, opened}
+}
 describe('main', () => {
   it('refuses an unknown command and a missing app', async () => {
     const h = harness()
@@ -3448,6 +3458,68 @@ describe('main', () => {
       main(['keys', 'retire', '--app', 'umami', '--host', 'h.example.test'], h.deps, h.print),
     ).rejects.toThrow('--keep')
     expect(h.calls).toHaveLength(0)
+  })
+
+  describe('the host from the store when --host and the shell give none', () => {
+    const hosts = {UMAMI_DOMAIN: 'metrics.example.test', BROKER_DOMAIN: 'broker.example.test'}
+
+    it('reads config/hosts through the operator session and uses the app field', async () => {
+      const h = harness({mode: 'static'})
+      const {opened} = storeFor(h, {'config/hosts': hosts})
+      await main(['keys', 'list', '--app', 'umami'], h.deps, h.print)
+      expect(opened).toEqual([{command: 'cert-cutover host', target: 'umami'}])
+      expect(h.calls.length).toBeGreaterThan(0)
+      expect(h.calls.every(call => call.argv.includes('root@metrics.example.test'))).toBe(true)
+    })
+
+    it('takes broker from its BROKER_DOMAIN when config/hosts holds no BROKER_HOST', async () => {
+      const h = harness({mode: 'static'})
+      storeFor(h, {'config/hosts': hosts})
+      await main(['keys', 'list', '--app', 'broker'], h.deps, h.print)
+      expect(h.calls.length).toBeGreaterThan(0)
+      expect(h.calls.every(call => call.argv.includes('root@broker.example.test'))).toBe(true)
+    })
+
+    it('reads the VPN address from vpn/address, never from config/hosts', async () => {
+      const h = harness({mode: 'static', user: 'ubuntu'})
+      storeFor(h, {'config/hosts': hosts, 'vpn/address': {VPN_HOST: '203.0.113.9'}})
+      await main(['keys', 'list', '--app', 'vpn'], h.deps, h.print)
+      expect(h.calls.length).toBeGreaterThan(0)
+      expect(h.calls.every(call => call.argv.includes('ubuntu@203.0.113.9'))).toBe(true)
+    })
+
+    it('leaves the store alone when --host, the shell or the vault default gives the host', async () => {
+      const h = harness({mode: 'static'})
+      const {opened} = storeFor(h, {'config/hosts': hosts})
+      await main(['keys', 'list', '--app', 'umami', '--host', 'h.example.test'], h.deps, h.print)
+      h.deps.env = {...h.deps.env, UMAMI_DOMAIN: 'env.example.test'}
+      await main(['keys', 'list', '--app', 'umami'], h.deps, h.print)
+      await main(['keys', 'list', '--app', 'vault'], h.deps, h.print)
+      expect(opened).toEqual([])
+    })
+
+    it('stops, naming the cause and no value, when the store has no host, refuses, or is not open', async () => {
+      const h = harness({mode: 'static'})
+      storeFor(h, {'config/hosts': {OTHER: 'x.example.test'}})
+      await expect(main(['keys', 'list', '--app', 'umami'], h.deps, h.print)).rejects.toThrow('UMAMI_DOMAIN')
+      const closed = harness({mode: 'static'})
+      closed.deps.openStore = async () => ({ok: false, message: 'Run `infra login`.'})
+      await expect(main(['keys', 'list', '--app', 'umami'], closed.deps, closed.print)).rejects.toThrow('infra login')
+      const bad = harness({mode: 'static'})
+      storeFor(bad, {'config/hosts': {UMAMI_DOMAIN: '-oProxyCommand=x'}})
+      await expect(main(['keys', 'list', '--app', 'umami'], bad.deps, bad.print)).rejects.toThrow('Invalid host')
+      expect(h.calls).toHaveLength(0)
+      expect(closed.calls).toHaveLength(0)
+      expect(bad.calls).toHaveLength(0)
+    })
+
+    it('--plan opens no session and says where the host will come from', async () => {
+      const h = harness()
+      const {opened} = storeFor(h, {'config/hosts': hosts})
+      expect(await main(['keys', 'list', '--app', 'umami', '--plan'], h.deps, h.print)).toBe(true)
+      expect(opened).toEqual([])
+      expect(h.printed.join('\n')).toContain('config/hosts')
+    })
   })
 
   it('never reads a secret from the process environment: the script has no secret names', () => {

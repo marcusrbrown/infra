@@ -9,7 +9,8 @@
  *
  * `--plan` prints every local command and the text sent to the host, and runs nothing. Read it first.
  * Host: `--host H`, else the app's environment variable (GATEWAY_HOST, UMAMI_DOMAIN, DASHBOARD_DOMAIN, CLIPROXY_DOMAIN,
- * BROKER_HOST, TRACES_HOST, VPN_HOST; the vault defaults to its public name).
+ * BROKER_HOST, TRACES_HOST, VPN_HOST; the vault defaults to its public name), else the store: `config/hosts` (`vpn/address` for
+ * the VPN box), read through the operator session the cutover opens anyway, so no extra Touch ID. `--plan` opens nothing.
  *
  * Commands, in cutover order (`docs/runbooks/cert-ssh-cutover.md` has the full sequence)
  *
@@ -95,7 +96,14 @@ import {
 } from '../src/lib/ssh-identity'
 import {openSession, type VaultApi} from '../src/lib/vault/client'
 import {loadInputManifest} from '../src/lib/vault/input-manifest'
-import {readSecretRecord, setSecretField} from '../src/lib/vault/secrets'
+import {
+  HOSTS_PATH,
+  readSecret,
+  readSecretRecord,
+  setSecretField,
+  VPN_ADDRESS_FIELD,
+  VPN_ADDRESS_PATH,
+} from '../src/lib/vault/secrets'
 import {
   certIdentity,
   parseArgs,
@@ -131,16 +139,74 @@ export function parseApp(value: string | undefined): CertApp {
   return value as CertApp
 }
 
+function checkedHost(value: string): string {
+  const host = value.trim()
+  if (!HOST_SHAPE.test(host)) throw new Error('Invalid host: expected a DNS name or an IPv4 address')
+  return host
+}
+
+/** The host `--host`, the shell or (for the vault) the public default gives, or `undefined`. */
+function hostWithoutStore(
+  app: CertApp,
+  override: string | undefined,
+  env: Record<string, string | undefined>,
+): string | undefined {
+  const host = (override ?? env[HOST_ENV[app]] ?? (app === 'vault' ? VAULT_DEFAULT : '')).trim()
+  return host === '' ? undefined : checkedHost(host)
+}
+
 /** A DNS name or IPv4 address that ssh cannot read as an option. */
 export function resolveHost(
   app: CertApp,
   override: string | undefined,
   env: Record<string, string | undefined>,
 ): string {
-  const host = (override ?? env[HOST_ENV[app]] ?? (app === 'vault' ? VAULT_DEFAULT : '')).trim()
-  if (host === '') throw new Error(`No host: pass --host, or set ${HOST_ENV[app]}`)
-  if (!HOST_SHAPE.test(host)) throw new Error('Invalid host: expected a DNS name or an IPv4 address')
+  const host = hostWithoutStore(app, override, env)
+  if (host === undefined) throw new Error(`No host: pass --host, or set ${HOST_ENV[app]}`)
   return host
+}
+
+/** The store record and the fields of it that can hold an app's host, in the order tried. The VPN address is its own record. */
+function storeHostSource(app: CertApp): {path: string; fields: string[]} {
+  if (app === 'vpn') return {path: VPN_ADDRESS_PATH, fields: [VPN_ADDRESS_FIELD]}
+  return {path: HOSTS_PATH, fields: app === 'broker' ? [HOST_ENV[app], 'BROKER_DOMAIN'] : [HOST_ENV[app]]}
+}
+
+/**
+ * The host to connect to: `--host`, else the app's shell variable, else the store (`config/hosts`, or `vpn/address` for the
+ * VPN box), read through the operator session a cutover opens anyway: its token is the session store's, so this adds no
+ * Touch ID. With `--plan` nothing is opened and the host is a placeholder naming its source. A store that gives no host
+ * stops the run, naming the record and the field and never a value.
+ */
+async function resolveCutoverHost(
+  app: CertApp,
+  override: string | undefined,
+  env: Record<string, string | undefined>,
+  deps: CutoverDeps,
+  plan: boolean,
+): Promise<string> {
+  const given = hostWithoutStore(app, override, env)
+  if (given !== undefined) return given
+  const source = storeHostSource(app)
+  if (plan) return `<${source.path} ${source.fields[0]}, from the store>`
+  const opened = await (deps.openStore ?? (request => defaultOpenStore(request, deps)))({
+    command: 'cert-cutover host',
+    target: app,
+  })
+  if (!opened.ok) throw new Error(`No host: pass --host, or set ${HOST_ENV[app]}. ${opened.message}`)
+  const read = await readSecret(opened.api, source.path)
+  if (!read.ok) {
+    throw new Error(
+      `No host: pass --host, or set ${HOST_ENV[app]}. The store could not give ${source.path} (${read.reason}).`,
+    )
+  }
+  const field = source.fields.find(name => (read.values[name] ?? '').trim() !== '')
+  if (field === undefined) {
+    throw new Error(
+      `No host: pass --host, or set ${HOST_ENV[app]}. The store holds no ${source.fields.join(' or ')} in ${source.path}.`,
+    )
+  }
+  return checkedHost(read.values[field] ?? '')
 }
 
 export function secretNameFor(app: CertApp): string {
@@ -1924,7 +1990,7 @@ export async function main(
   const plan = flags.includes('plan')
   const env = deps.env ?? process.env
   const app = parseApp(options.app)
-  const host = resolveHost(app, options.host, env)
+  const host = await resolveCutoverHost(app, options.host, env, deps, plan)
   const pauseMs = options['pace-ms'] === undefined ? DEFAULT_PACE_MS : Number(options['pace-ms'])
   if (!Number.isInteger(pauseMs) || pauseMs < 0) throw new Error('--pace-ms must be a whole number of milliseconds')
 

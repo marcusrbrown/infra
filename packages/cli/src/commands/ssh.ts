@@ -75,7 +75,9 @@ export async function runSsh(app: string, remote: readonly string[], deps: SshCo
     err(`Unknown app ${JSON.stringify(app)}. \`infra ssh\` takes one of: ${SSH_APPS.join(', ')}. Nothing was sent.`)
     return 1
   }
-  if (remote.length === 0) {
+  // An empty command (none, or only blanks once joined) would open a login shell, which is not what a pipeline or a runbook
+  // step means. Checked before the store is read.
+  if (remote.join(' ').trim() === '') {
     err(`Give the command to run after the app: \`infra ssh ${app} -- <command...>\`. Nothing was sent.`)
     return 1
   }
@@ -143,6 +145,9 @@ export async function runSsh(app: string, remote: readonly string[], deps: SshCo
       // A terminal only when there is one: a piped or heredoc stdin must reach the remote command as bytes.
       ...(tty ? ['-t'] : []),
       ...ssh.args,
+      // OpenSSH keeps parsing options after the destination, so a remote command that starts with `-` would be read as a
+      // local option (`-oProxyCommand=...`). `--` ends them, after every option of ours.
+      '--',
       `${ssh.user}@${host}`,
       // ssh joins these with spaces and the remote shell parses the result: quote a command with pipes, redirects or
       // quotes as one argument.

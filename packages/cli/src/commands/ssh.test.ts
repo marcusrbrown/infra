@@ -129,16 +129,61 @@ describe('infra ssh: what it runs', () => {
     }
   })
 
-  it('a command that starts with a dash is still the remote command, never an ssh option', async () => {
+  it('a command that starts with a dash is still the remote command: `--` ends the options right before the destination', async () => {
     const {fixture, access} = setup('gateway')
     try {
       const {spawn, calls} = spawner()
       await runSsh('gateway', ['-oProxyCommand=x', 'id'], {access, spawn, isTty: false, printErr: () => {}})
       const argv = calls[0]?.argv ?? []
-      expect(argv.indexOf('-oProxyCommand=x')).toBeGreaterThan(argv.indexOf('root@gateway.hosts.example.test'))
+      const at = argv.indexOf('root@gateway.hosts.example.test')
+      expect(argv[at - 1]).toBe('--')
+      expect(argv.slice(at + 1)).toEqual(['-oProxyCommand=x', 'id'])
+      // Only one `--`: none of ours sits among the options.
+      expect(argv.filter(arg => arg === '--')).toHaveLength(1)
     } finally {
       fixture.dispose()
     }
+  })
+
+  // OpenSSH keeps parsing options after the destination, so without `--` a remote command that starts with `-` is read as a
+  // local option. `ssh -G` parses the whole command line and prints the resulting config without connecting.
+  const hasSsh = Bun.which('ssh') !== null
+  it.skipIf(!hasSsh)(
+    'real OpenSSH parsing: a remote command that looks like an option is not taken as one',
+    async () => {
+      const {fixture, access} = setup('gateway')
+      try {
+        const {spawn, calls} = spawner()
+        await runSsh('gateway', ['-oLogLevel=DEBUG3', '-oUser=mallory', 'id'], {
+          access,
+          spawn,
+          isTty: false,
+          printErr: () => {},
+        })
+        const argv = calls[0]?.argv ?? []
+        const parsed = Bun.spawnSync([argv[0] ?? 'ssh', '-G', ...argv.slice(1)], {
+          env: {PATH: process.env.PATH ?? '/usr/bin:/bin'},
+        })
+        expect(parsed.exitCode, new TextDecoder().decode(parsed.stderr)).toBe(0)
+        const config = new TextDecoder().decode(parsed.stdout)
+        expect(config).toContain('hostname gateway.hosts.example.test')
+        expect(config).toContain('user root')
+        expect(config).not.toMatch(/^loglevel debug3$/im)
+        expect(config).not.toMatch(/^user mallory$/im)
+      } finally {
+        fixture.dispose()
+      }
+    },
+  )
+
+  it.skipIf(!hasSsh)('the same check, without `--`, would have failed (the test can tell)', () => {
+    const parsed = Bun.spawnSync(
+      ['ssh', '-G', '-F', '/dev/null', 'root@gateway.hosts.example.test', '-oLogLevel=DEBUG3', 'id'],
+      {
+        env: {PATH: process.env.PATH ?? '/usr/bin:/bin'},
+      },
+    )
+    expect(new TextDecoder().decode(parsed.stdout)).toMatch(/^loglevel debug3$/im)
   })
 })
 
@@ -226,17 +271,22 @@ describe('infra ssh: refusals, before anything is sent', () => {
     expect(errors.join('\n')).toContain(CERT_APPS.join(', '))
   })
 
-  it('refuses an empty command', async () => {
-    const {fixture, access} = setup('traces')
-    try {
-      const errors: string[] = []
-      expect(await runSsh('traces', [], {access, spawn: never, printErr: m => errors.push(m)})).toBe(1)
-      expect(errors.join('\n')).toContain('infra ssh traces -- <command...>')
-      expect(fixture.store.calls).toEqual([])
-    } finally {
-      fixture.dispose()
-    }
-  })
+  it.each([[[]], [['']], [['   ']], [['', ' ', '\t']]])(
+    'refuses an empty command %j without reading the store, signing or spawning',
+    async remote => {
+      const {fixture, access, kv, touch} = setup('traces')
+      try {
+        const errors: string[] = []
+        expect(await runSsh('traces', remote, {access, spawn: never, printErr: m => errors.push(m)})).toBe(1)
+        expect(errors.join('\n')).toContain('infra ssh traces -- <command...>')
+        expect(fixture.store.calls).toEqual([])
+        expect(kv.reads).toEqual([])
+        expect(touch.releases).toEqual([])
+      } finally {
+        fixture.dispose()
+      }
+    },
+  )
 
   it('flag off: no store request, no prompt, no spawn, and no fallback to the agent', async () => {
     const {fixture, access, kv, touch} = setup('traces', {flagOff: true})

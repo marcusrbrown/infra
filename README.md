@@ -80,10 +80,10 @@ bunx @marcusrbrown/infra mcp             # stdio MCP server for coding agents
 | **Deploy CLIProxy** | Push to `main`, `workflow_dispatch` | Deploy CLIProxyAPI (path-filtered) |
 | **Deploy Gateway** | Push to `main`, `workflow_dispatch` | Deploy gateway stack (path-filtered) |
 | **Deploy Umami** | Called by **Deploy** only | Deploy Umami analytics stack; reads its inputs from the secret store with the job's own GitHub ID token (`infra ci exec`) |
-| **Deploy Dashboard** | Push to `main`, `workflow_dispatch` | Build dashboard image to GHCR and deploy (path-filtered) |
-| **Deploy VPN** | Push to `main`, `workflow_dispatch` | Deploy WireGuard VPN box (path-filtered) |
+| **Deploy Dashboard** | Called by **Deploy** only | Deploy the dashboard; reads its inputs from the secret store with the job's own GitHub ID token (`infra ci exec`) |
+| **Deploy VPN** | Called by **Deploy** only | Deploy WireGuard VPN box; reads its inputs from the secret store with the job's own GitHub ID token (`infra ci exec`) |
 | **Deploy Broker** | Push to `main`, `workflow_dispatch` | Deploy the credential broker stack (path-filtered) |
-| **Deploy Traces** | Push to `main`, `workflow_dispatch` | Build the collector image to GHCR and deploy the trace collection stack (path-filtered) |
+| **Deploy Traces** | Called by **Deploy** only | Build the collector image to GHCR and deploy the trace collection stack; reads its inputs from the secret store with the job's own GitHub ID token (`infra ci exec`) |
 | **Traces Monitor** | Nominal 15-minute schedule, `workflow_dispatch` | Probe the trace stack's health path and certificate, and reconcile a GitHub issue/Discord alert |
 | **Traces Backup** | Daily schedule, `workflow_dispatch` | Snapshot the trace stack's data volume, prune snapshots by age, and reconcile an alert |
 | **Deploy** | Push to `main`, `workflow_dispatch` (optional `app` input) | Router that path-filters changes and dispatches the per-app deploy workflows; `app` deploys one app |

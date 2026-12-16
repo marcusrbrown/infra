@@ -13,6 +13,7 @@ import {ALERT_LABEL as TRACES_BACKUP_LABEL} from '../scripts/traces-backup'
 import {PROBE_JOB_NAME, ALERT_LABEL as TRACES_MONITOR_LABEL, WORKFLOW_FILE} from '../scripts/traces-monitor'
 import {ALERT_LABEL as VAULT_BACKUP_LABEL} from '../scripts/vault-backup'
 import {registerAgentCommands} from './commands/agent'
+import {CI_APP_RUNTIME_ENV} from './commands/ci/exec'
 import {MCP_ALLOWLIST} from './commands/mcp'
 import {isStoreFedApp, STORE_FED_APPS} from './lib/cert-hosts'
 import {loadInputManifest} from './lib/vault/input-manifest'
@@ -2794,41 +2795,24 @@ describe('deploy-gateway.yaml: VPC bridge secrets wired end-to-end', () => {
   })
 })
 
-describe('deploy-dashboard.yaml: VPC bridge secret wired end-to-end', () => {
+describe('deploy-dashboard.yaml: VPC bridge secret comes from the store', () => {
   const DEPLOY_DASHBOARD_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy-dashboard.yaml')
 
   for (const secret of VPC_DASHBOARD_SECRETS) {
-    it(`workflow_call.secrets declares ${secret} as optional (required: false)`, async () => {
-      const text = await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()
-      const parsed = parseYaml(text) as {on?: {workflow_call?: {secrets?: Record<string, {required?: boolean}>}}}
-      const secrets = parsed?.on?.workflow_call?.secrets ?? {}
-      expect(secrets).toHaveProperty(secret)
-      expect(secrets[secret]?.required).toBe(false)
-    })
-
-    it(`Deploy step env forwards ${secret} from secrets context`, async () => {
-      const text = await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()
-      const parsed = parseYaml(text) as {
+    it(`${secret} is an optional deploy:dashboard input the store holds, and no workflow_call secret or step env`, async () => {
+      const input = loadInputManifest().inputs[secret]
+      expect(input?.uses).toContain('deploy:dashboard')
+      expect(input?.requirement).toBe('optional')
+      expect(input?.record).toBe('shared/gateway-vpc')
+      const parsed = parseYaml(await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()) as {
+        on?: {workflow_call?: {secrets?: Record<string, unknown>}}
         jobs?: {'deploy-dashboard'?: {steps?: {name?: string; env?: Record<string, string>}[]}}
       }
-      const steps = parsed?.jobs?.['deploy-dashboard']?.steps ?? []
-      const deployStep = steps.find(s => s.name === 'Deploy')
-      expect(deployStep).toBeDefined()
-      expect(deployStep?.env).toHaveProperty(secret)
-      expect(deployStep?.env?.[secret]).toMatch(/\$\{\{\s*secrets\./)
+      expect(parsed.on?.workflow_call?.secrets ?? {}).not.toHaveProperty(secret)
+      const deployStep = parsed.jobs?.['deploy-dashboard']?.steps?.find(s => s.name === 'Deploy dashboard')
+      expect(deployStep?.env ?? {}).not.toHaveProperty(secret)
     })
   }
-
-  it('GATEWAY_VPC_IP is NOT in the required-secret validation step env', async () => {
-    const text = await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()
-    const parsed = parseYaml(text) as {
-      jobs?: {'deploy-dashboard'?: {steps?: {name?: string; env?: Record<string, string>; run?: string}[]}}
-    }
-    const steps = parsed?.jobs?.['deploy-dashboard']?.steps ?? []
-    const validateStep = steps.find(s => s.name === 'Validate required secrets')
-    expect(validateStep).toBeDefined()
-    expect(validateStep?.env ?? {}).not.toHaveProperty('GATEWAY_VPC_IP')
-  })
 })
 
 describe('deploy.yaml: aggregate router forwards VPC bridge secrets', () => {
@@ -2847,24 +2831,20 @@ describe('deploy.yaml: aggregate router forwards VPC bridge secrets', () => {
   }
 
   for (const secret of VPC_DASHBOARD_SECRETS) {
-    it(`deploy-dashboard job secrets block passes ${secret}`, async () => {
-      const text = await Bun.file(DEPLOY_WORKFLOW).text()
-      const parsed = parseYaml(text) as {
+    it(`deploy-dashboard job secrets block does not pass ${secret}: the store holds it`, async () => {
+      const parsed = parseYaml(await Bun.file(DEPLOY_WORKFLOW).text()) as {
         jobs?: {'deploy-dashboard'?: {secrets?: Record<string, string>}}
       }
-      const secrets = parsed?.jobs?.['deploy-dashboard']?.secrets ?? {}
-      expect(secrets).toHaveProperty(secret)
-      expect(secrets[secret]).toContain(secret)
+      expect(parsed?.jobs?.['deploy-dashboard']?.secrets ?? {}).not.toHaveProperty(secret)
     })
   }
 })
 
-// ─── Dashboard App credentials: required secrets wired through every hop ─────
+// ─── Dashboard App credentials: read from the store, never a workflow secret ──
 //
-// The Fro Bot App credential (DASHBOARD_FRO_BOT_APP_*) is wired exactly like the
-// dashboard GitHub App credential (DASHBOARD_GITHUB_APP_*): router -> workflow_call
-// (required) -> pre-deploy validation step -> Deploy step env. Asserting both pairs
-// together keeps the two from drifting apart.
+// The Fro Bot App credential (DASHBOARD_FRO_BOT_APP_*) and the dashboard GitHub App credential (DASHBOARD_GITHUB_APP_*)
+// are deploy inputs the store holds for `deploy:dashboard`. The workflow's own App credential (APPLICATION_ID and
+// APPLICATION_PRIVATE_KEY, the mrbro-bot App behind the checkout and the audit PR) is a different one and stays a secret.
 
 const DASHBOARD_APP_SECRETS = [
   'DASHBOARD_GITHUB_APP_ID',
@@ -2873,7 +2853,7 @@ const DASHBOARD_APP_SECRETS = [
   'DASHBOARD_FRO_BOT_APP_KEY',
 ] as const
 
-describe('dashboard App credentials: wired end-to-end as required secrets', () => {
+describe('dashboard App credentials: required inputs the store holds', () => {
   const DEPLOY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy.yaml')
   const DEPLOY_DASHBOARD_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy-dashboard.yaml')
 
@@ -2882,47 +2862,32 @@ describe('dashboard App credentials: wired end-to-end as required secrets', () =
   }
 
   for (const secret of DASHBOARD_APP_SECRETS) {
-    it(`deploy.yaml deploy-dashboard job passes ${secret} from the secrets context`, async () => {
-      const parsed = parseYaml(await Bun.file(DEPLOY_WORKFLOW).text()) as {
+    it(`${secret} is a required deploy:dashboard input in dashboard/deploy, passed by no workflow`, async () => {
+      const input = loadInputManifest().inputs[secret]
+      expect(input?.uses).toContain('deploy:dashboard')
+      expect(input?.requirement).toBe('required')
+      expect(input?.record).toBe('dashboard/deploy')
+      const router = parseYaml(await Bun.file(DEPLOY_WORKFLOW).text()) as {
         jobs?: {'deploy-dashboard'?: {secrets?: Record<string, string>}}
       }
-      const secrets = parsed.jobs?.['deploy-dashboard']?.secrets ?? {}
-      expect(secrets[secret]).toBe(`\${{ secrets.${secret} }}`)
-    })
-
-    it(`deploy-dashboard.yaml workflow_call.secrets declares ${secret} as required`, async () => {
-      const parsed = parseYaml(await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()) as {
-        on?: {workflow_call?: {secrets?: Record<string, {required?: boolean}>}}
-      }
-      expect(parsed.on?.workflow_call?.secrets?.[secret]?.required).toBe(true)
-    })
-
-    it(`deploy-dashboard.yaml Validate required secrets step checks ${secret}`, async () => {
-      const parsed = parseYaml(await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()) as {
+      expect(router.jobs?.['deploy-dashboard']?.secrets ?? {}).not.toHaveProperty(secret)
+      const callee = parseYaml(await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()) as {
+        on?: {workflow_call?: {secrets?: Record<string, unknown>}}
         jobs?: {'deploy-dashboard'?: DashboardJob}
       }
-      const step = parsed.jobs?.['deploy-dashboard']?.steps?.find(s => s.name === 'Validate required secrets')
-      expect(step?.env?.[secret]).toBe(`\${{ secrets.${secret} }}`)
-      expect(step?.run).toContain(`[[ -n "\${${secret}}" ]] || missing+=("${secret}")`)
-    })
-
-    it(`deploy-dashboard.yaml Deploy step env forwards ${secret}`, async () => {
-      const parsed = parseYaml(await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()) as {
-        jobs?: {'deploy-dashboard'?: DashboardJob}
-      }
-      const step = parsed.jobs?.['deploy-dashboard']?.steps?.find(s => s.name === 'Deploy')
-      expect(step?.env?.[secret]).toBe(`\${{ secrets.${secret} }}`)
+      expect(callee.on?.workflow_call?.secrets ?? {}).not.toHaveProperty(secret)
+      const step = callee.jobs?.['deploy-dashboard']?.steps?.find(s => s.name === 'Deploy dashboard')
+      expect(step?.env ?? {}).not.toHaveProperty(secret)
     })
   }
 
-  it('the Fro Bot App credential does not reuse the mrbro-bot App secrets', async () => {
+  it('the Fro Bot App credential does not reuse the mrbro-bot App secrets: the deploy step carries neither', async () => {
     const parsed = parseYaml(await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()) as {
       jobs?: {'deploy-dashboard'?: DashboardJob}
     }
-    const deployStep = parsed.jobs?.['deploy-dashboard']?.steps?.find(s => s.name === 'Deploy')
-    expect(deployStep?.env?.DASHBOARD_FRO_BOT_APP_ID).not.toContain('APPLICATION_ID')
-    expect(deployStep?.env?.DASHBOARD_FRO_BOT_APP_KEY).not.toContain('APPLICATION_PRIVATE_KEY')
+    const deployStep = parsed.jobs?.['deploy-dashboard']?.steps?.find(s => s.name === 'Deploy dashboard')
     expect(deployStep?.env ?? {}).not.toHaveProperty('APPLICATION_ID')
+    expect(deployStep?.env ?? {}).not.toHaveProperty('APPLICATION_PRIVATE_KEY')
   })
 })
 
@@ -2972,7 +2937,7 @@ describe('deploy-dashboard.yaml: dispatch/call inputs and job structure', () => 
       jobs?: {'deploy-dashboard'?: {steps?: {id?: string; name?: string; if?: string; 'continue-on-error'?: unknown}[]}}
     }
     const steps = parsed.jobs?.['deploy-dashboard']?.steps ?? []
-    const deploy = steps.find(step => step.name === 'Deploy')
+    const deploy = steps.find(step => step.name === 'Deploy dashboard')
     expect(deploy?.id).toBe('deploy')
     // The job must still fail with the deploy: no continue-on-error on it.
     expect(deploy?.['continue-on-error']).toBeUndefined()
@@ -2983,33 +2948,31 @@ describe('deploy-dashboard.yaml: dispatch/call inputs and job structure', () => 
       expect(condition).toContain("steps.deploy.outputs.shipped == 'true'")
     }
     const order = steps.map(step => step.name)
-    expect(order.indexOf('Deploy')).toBeLessThan(order.indexOf('Get audit PR app token'))
+    expect(order.indexOf('Deploy dashboard')).toBeLessThan(order.indexOf('Get audit PR app token'))
   })
 
-  it('workflow_dispatch and workflow_call both declare version input with default empty string', async () => {
+  it('workflow_call declares the version input with default empty string, and there is no direct workflow_dispatch', async () => {
     const text = await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()
     const parsed = parseYaml(text) as {
       on?: {
-        workflow_dispatch?: {inputs?: Record<string, {default?: unknown}>}
+        workflow_dispatch?: unknown
         workflow_call?: {inputs?: Record<string, {default?: unknown}>}
       }
     }
-    expect(parsed.on?.workflow_dispatch?.inputs).toHaveProperty('version')
-    expect(parsed.on?.workflow_dispatch?.inputs?.version?.default).toBe('')
+    expect(parsed.on).not.toHaveProperty('workflow_dispatch')
     expect(parsed.on?.workflow_call?.inputs).toHaveProperty('version')
     expect(parsed.on?.workflow_call?.inputs?.version?.default).toBe('')
   })
 
-  it('workflow_dispatch and workflow_call both declare digest input with default empty string', async () => {
+  it('workflow_call declares the digest input with default empty string, and there is no direct workflow_dispatch', async () => {
     const text = await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()
     const parsed = parseYaml(text) as {
       on?: {
-        workflow_dispatch?: {inputs?: Record<string, {default?: unknown}>}
+        workflow_dispatch?: unknown
         workflow_call?: {inputs?: Record<string, {default?: unknown}>}
       }
     }
-    expect(parsed.on?.workflow_dispatch?.inputs).toHaveProperty('digest')
-    expect(parsed.on?.workflow_dispatch?.inputs?.digest?.default).toBe('')
+    expect(parsed.on).not.toHaveProperty('workflow_dispatch')
     expect(parsed.on?.workflow_call?.inputs).toHaveProperty('digest')
     expect(parsed.on?.workflow_call?.inputs?.digest?.default).toBe('')
   })
@@ -3025,9 +2988,9 @@ describe('deploy-dashboard.yaml: dispatch/call inputs and job structure', () => 
       }
       jobs?: {'deploy-dashboard'?: {steps?: {name?: string; env?: Record<string, string>}[]}}
     }
-    const deployStep = parsed.jobs?.['deploy-dashboard']?.steps?.find(step => step.name === 'Deploy')
+    const deployStep = parsed.jobs?.['deploy-dashboard']?.steps?.find(step => step.name === 'Deploy dashboard')
 
-    expect(parsed.on?.workflow_dispatch?.inputs).not.toHaveProperty(removedInputName)
+    expect(parsed.on?.workflow_dispatch?.inputs ?? {}).not.toHaveProperty(removedInputName)
     expect(parsed.on?.workflow_call?.inputs).not.toHaveProperty(removedInputName)
     expect(deployStep?.env).not.toHaveProperty(removedEnvName)
   })
@@ -3053,7 +3016,7 @@ describe('deploy-dashboard.yaml: dispatch/call inputs and job structure', () => 
       jobs?: {'deploy-dashboard'?: {steps?: {name?: string; env?: Record<string, string>}[]}}
     }
     const steps = parsed.jobs?.['deploy-dashboard']?.steps ?? []
-    const deployStep = steps.find(s => s.name === 'Deploy')
+    const deployStep = steps.find(s => s.name === 'Deploy dashboard')
     expect(deployStep).toBeDefined()
     expect(deployStep?.env).toHaveProperty('DEPLOY_VERSION')
     expect(deployStep?.env?.DEPLOY_VERSION).toContain('inputs.version')
@@ -3065,7 +3028,7 @@ describe('deploy-dashboard.yaml: dispatch/call inputs and job structure', () => 
       jobs?: {'deploy-dashboard'?: {steps?: {name?: string; env?: Record<string, string>}[]}}
     }
     const steps = parsed.jobs?.['deploy-dashboard']?.steps ?? []
-    const deployStep = steps.find(s => s.name === 'Deploy')
+    const deployStep = steps.find(s => s.name === 'Deploy dashboard')
     expect(deployStep).toBeDefined()
     expect(deployStep?.env).toHaveProperty('DEPLOY_DIGEST')
     expect(deployStep?.env?.DEPLOY_DIGEST).toContain('inputs.digest')
@@ -3199,12 +3162,13 @@ describe('deploy-dashboard.yaml: dispatch/call inputs and job structure', () => 
     expect(parsed.permissions?.contents).toBe('read')
   })
 
-  it('deploy-dashboard job grants read-only permissions for the staleness guard', async () => {
+  it('deploy-dashboard job grants read-only permissions for the staleness guard, and the ID token the store login needs', async () => {
     const text = await Bun.file(DEPLOY_DASHBOARD_WORKFLOW).text()
     const parsed = parseYaml(text) as {jobs?: {'deploy-dashboard'?: {permissions?: unknown}}}
     expect(parsed.jobs?.['deploy-dashboard']?.permissions).toEqual({
       contents: 'read',
       actions: 'read',
+      'id-token': 'write',
     })
   })
 
@@ -3235,6 +3199,10 @@ describe('deploy-dashboard.yaml: dispatch/call inputs and job structure', () => 
     expect(normalizedRun).toContain('gh run list')
     expect(normalizedRun).toMatch(/gh run list\s+--repo "\$\{GITHUB_REPOSITORY\}"/)
     expect(normalizedRun).toMatch(/databaseId > \$\{CURRENT_RUN_ID\}/)
+    // The unit is the router run a dashboard dispatch makes (its run-name), the callee having no run of its own.
+    expect(normalizedRun).toContain('--workflow deploy.yaml')
+    expect(normalizedRun).toContain('--event workflow_dispatch')
+    expect(normalizedRun).toContain(String.raw`startswith(\"Deploy dashboard\")`)
     expect(guardIndex, 'staleness guard step not found in the deploy-dashboard job').toBeGreaterThanOrEqual(0)
     expect(
       getTokenIndex,
@@ -3328,6 +3296,7 @@ describe('deploy.yaml: dashboard job skips audit pin commits on push', () => {
     expect(parsed.jobs?.['deploy-dashboard']?.permissions).toEqual({
       contents: 'read',
       actions: 'read',
+      'id-token': 'write',
     })
   })
 })
@@ -3558,7 +3527,8 @@ describe('store-fed deploy workflows: the deploy reads its inputs from the store
       const ciOnly = inputsForCommand(manifest, `deploy:${app}`)
         .filter(input => input.record === null)
         .map(input => input.name)
-      for (const name of spec.stepEnv) expect(ciOnly, name).toContain(name)
+      // Each is a ci-only name the manifest lists, or one `ci exec` passes this app from its step.
+      for (const name of spec.stepEnv) expect([...ciOnly, ...(CI_APP_RUNTIME_ENV[app] ?? [])], name).toContain(name)
       for (const value of Object.values(steps[deploy]?.env ?? {})) expect(value).not.toMatch(/secrets\.[A-Z]+_SSH_KEY/)
     })
 
@@ -4178,21 +4148,31 @@ describe('cancel-superseded-dashboard-deploys.yaml: contract', () => {
     return {text, parsed: parseYaml(text) as CancelWorkflow}
   }
 
-  it('triggers only on requested runs of the exact Deploy Dashboard workflow name', async () => {
+  // A dashboard dispatch is a run of the router (the callee has no trigger of its own), named by the router's `run-name`.
+  it('triggers only on requested runs of the exact router workflow name', async () => {
     const {parsed} = await load()
-    const workflowName = 'Deploy Dashboard'
-    const dashboard = parseYaml(
-      await Bun.file(resolve(REPO_ROOT, '.github/workflows/deploy-dashboard.yaml')).text(),
-    ) as {name?: string}
-    expect(dashboard.name).toBe(workflowName)
-    expect(parsed.on).toEqual({workflow_run: {workflows: [workflowName], types: ['requested']}})
+    const router = parseYaml(await Bun.file(resolve(REPO_ROOT, '.github/workflows/deploy.yaml')).text()) as {
+      name?: string
+    }
+    expect(router.name).toBe('Deploy')
+    expect(parsed.on).toEqual({workflow_run: {workflows: ['Deploy'], types: ['requested']}})
   })
 
-  it('gates on dispatched runs from main', async () => {
-    const {parsed} = await load()
+  it('gates on dispatched runs from main that the router named for a dashboard release, and no other router run', async () => {
+    const {parsed, text} = await load()
     const condition = parsed.jobs?.['cancel-superseded']?.if ?? ''
     expect(condition).toContain("github.event.workflow_run.event == 'workflow_dispatch'")
     expect(condition).toContain("github.event.workflow_run.head_branch == 'main'")
+    expect(condition).toContain("startsWith(github.event.workflow_run.display_title, 'Deploy dashboard')")
+    // The runs it lists to cancel are narrowed the same way, and are the router's.
+    expect(text).toContain('--workflow deploy.yaml')
+    expect(text).toContain('startswith("Deploy dashboard")')
+    // The title the router gives a dashboard dispatch, and only that.
+    const router = parseYaml(await Bun.file(resolve(REPO_ROOT, '.github/workflows/deploy.yaml')).text()) as {
+      'run-name'?: string
+    }
+    expect(router['run-name']).toContain("inputs.app == 'dashboard'")
+    expect(router['run-name']).toContain("format('Deploy dashboard {0}'")
   })
 
   it('has least-privilege permissions, no concurrency group, no secrets, and a timeout', async () => {

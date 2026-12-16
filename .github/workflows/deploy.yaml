@@ -1,5 +1,10 @@
 name: Deploy
 
+# A dashboard dispatch is named for its release, so a newer one can be told from an older one that still waits at the
+# approval gate (`cancel-superseded-dashboard-deploys.yaml`, and the stale-dispatch guard in `deploy-dashboard.yaml`). Any
+# other run keeps the default name: an empty result falls back to it.
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.app == 'dashboard' && format('Deploy dashboard {0}', inputs.version || 'latest pin') || '' }}
+
 permissions:
   contents: read
 
@@ -10,6 +15,16 @@ on:
     inputs:
       app:
         description: Deploy only this app (keeweb, cliproxy, gateway, umami, vpn, dashboard, broker, traces or vault). Empty deploys every app.
+        type: string
+        required: false
+        default: ''
+      version:
+        description: Dashboard release only (app=dashboard). CalVer version to deploy (e.g. 2026.06.47); empty uses the committed pin.
+        type: string
+        required: false
+        default: ''
+      digest:
+        description: Dashboard release only (app=dashboard). Expected sha256 digest, cross-checked against the resolved image; empty skips the check.
         type: string
         required: false
         default: ''
@@ -229,19 +244,14 @@ jobs:
     permissions:
       contents: read
       actions: read
+      id-token: write
     uses: ./.github/workflows/deploy-dashboard.yaml
+    # The release inputs go to the dashboard only. The deploy inputs come from the store (`infra ci exec`); the App
+    # credential below is the workflow's own (checkout and the audit PR), not a deploy input.
+    with:
+      version: ${{ inputs.version }}
+      digest: ${{ inputs.digest }}
     secrets:
-      DASHBOARD_SSH_KEY: ${{ secrets.DASHBOARD_SSH_KEY }}
-      DASHBOARD_DOMAIN: ${{ secrets.DASHBOARD_DOMAIN }}
-      DASHBOARD_GITHUB_APP_ID: ${{ secrets.DASHBOARD_GITHUB_APP_ID }}
-      DASHBOARD_GITHUB_APP_KEY: ${{ secrets.DASHBOARD_GITHUB_APP_KEY }}
-      DASHBOARD_FRO_BOT_APP_ID: ${{ secrets.DASHBOARD_FRO_BOT_APP_ID }}
-      DASHBOARD_FRO_BOT_APP_KEY: ${{ secrets.DASHBOARD_FRO_BOT_APP_KEY }}
-      DASHBOARD_OAUTH_CLIENT_ID: ${{ secrets.DASHBOARD_OAUTH_CLIENT_ID }}
-      DASHBOARD_OAUTH_CLIENT_SECRET: ${{ secrets.DASHBOARD_OAUTH_CLIENT_SECRET }}
-      DASHBOARD_OPERATOR_LOGIN: ${{ secrets.DASHBOARD_OPERATOR_LOGIN }}
-      DASHBOARD_COOKIE_KEY: ${{ secrets.DASHBOARD_COOKIE_KEY }}
-      GATEWAY_VPC_IP: ${{ secrets.GATEWAY_VPC_IP }}
       APPLICATION_ID: ${{ secrets.APPLICATION_ID }}
       APPLICATION_PRIVATE_KEY: ${{ secrets.APPLICATION_PRIVATE_KEY }}
       DEPLOY_GATE_DISCORD_WEBHOOK: ${{ secrets.DEPLOY_GATE_DISCORD_WEBHOOK }}

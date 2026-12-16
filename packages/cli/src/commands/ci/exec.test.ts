@@ -12,7 +12,15 @@ import {goke, GokeProcessExit} from 'goke'
 import {createCapturedCtx, MockProcessExit} from '../../lib/mcp-ctx-fixture'
 import {fakeStore, unreachableFetch, type RouteHandler} from '../../lib/vault/__fixtures__/fakes'
 import {loadInputManifest} from '../../lib/vault/input-manifest'
-import {CI_AUDIENCE, CI_RUNTIME_ENV, ciExecAction, escapeData, registerCiExec, runCiExec} from './exec'
+import {
+  CI_APP_RUNTIME_ENV,
+  CI_AUDIENCE,
+  CI_RUNTIME_ENV,
+  ciExecAction,
+  escapeData,
+  registerCiExec,
+  runCiExec,
+} from './exec'
 
 const OIDC_URL = 'https://pipelines.actions.test/oidc/token?api-version=2.0'
 const OIDC_BEARER = 'oidc-request-bearer-for-tests-0001'
@@ -263,6 +271,46 @@ describe('infra ci exec: the run', () => {
 
   it('pins the runtime allowlist: PATH and HOME, which the umami deploy reads, and no GITHUB_* name', () => {
     expect([...CI_RUNTIME_ENV]).toEqual(['PATH', 'HOME'])
+  })
+
+  it('adds the names one app reads from the step, to that app only: the dashboard release inputs and its step-output file', async () => {
+    expect(CI_APP_RUNTIME_ENV).toEqual({dashboard: ['DEPLOY_VERSION', 'DEPLOY_DIGEST', 'GITHUB_OUTPUT']})
+    const manifest = parseInputManifest({
+      version: 1,
+      records: {'dashboard/deploy': {readers: ['operator', 'ci:dashboard']}},
+      inputs: {
+        DASHBOARD_COOKIE_KEY: {
+          record: 'dashboard/deploy',
+          requirement: 'required',
+          recovery: 'host-file',
+          uses: ['deploy:dashboard'],
+        },
+      },
+    })
+    const step = {
+      DEPLOY_VERSION: '2026.12.2',
+      DEPLOY_DIGEST: `sha256:${'a'.repeat(64)}`,
+      GITHUB_OUTPUT: '/home/runner/work/_temp/_runner_file_commands/set_output_1',
+      GITHUB_ENV: '/home/runner/work/_temp/_runner_file_commands/set_env_1',
+    }
+    const routes = {'GET kv/data/dashboard/deploy': kvReply({DASHBOARD_COOKIE_KEY: 'cookie-key-for-tests-0001'})}
+    const dashboard = harness(routes, {manifest, env: step})
+    expect((await runCiExec({app: 'dashboard', argv: DEPLOY}, dashboard.deps)).ok).toBe(true)
+    expect(dashboard.spawned[0]?.env).toEqual({
+      PATH: ENV.PATH,
+      HOME: ENV.HOME,
+      DASHBOARD_COOKIE_KEY: 'cookie-key-for-tests-0001',
+      DEPLOY_VERSION: step.DEPLOY_VERSION,
+      DEPLOY_DIGEST: step.DEPLOY_DIGEST,
+      GITHUB_OUTPUT: step.GITHUB_OUTPUT,
+    })
+    // A step that sets none of them passes none, and another app never gets them.
+    const bare = harness(routes, {manifest})
+    await runCiExec({app: 'dashboard', argv: DEPLOY}, bare.deps)
+    expect(Object.keys(bare.spawned[0]?.env ?? {}).toSorted()).toEqual(['DASHBOARD_COOKIE_KEY', 'HOME', 'PATH'])
+    const other = harness({}, {env: step})
+    await umami(other)
+    for (const name of Object.keys(step)) expect(Object.keys(other.spawned[0]?.env ?? {})).not.toContain(name)
   })
 
   it('masks every line of every value, and every trimmed line, before anything else is printed or started', async () => {

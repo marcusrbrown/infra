@@ -455,11 +455,23 @@ env:
          dashboard app is down. (Note: /operator/* is auth-gated; do not
          treat a 302/401/404 on operator routes as a deploy-health
          failure — only /api/healthz is the public health surface.)
-       - Verify the dashboard environment exists with DASHBOARD_SSH_KEY,
-         DASHBOARD_DOMAIN, DASHBOARD_GITHUB_APP_ID, DASHBOARD_GITHUB_APP_KEY,
-         DASHBOARD_FRO_BOT_APP_ID, DASHBOARD_FRO_BOT_APP_KEY,
-         DASHBOARD_OAUTH_CLIENT_ID, DASHBOARD_OAUTH_CLIENT_SECRET,
-         DASHBOARD_OPERATOR_LOGIN, and DASHBOARD_COOKIE_KEY configured.
+       - Check that the last dashboard deploy ran from the store: the log
+         of its deploy job (the run its status links) holds the line
+         `ci exec: logged in to the store as role dashboard` and, after it,
+         `ci exec: deploy:dashboard:` with its input count. Report the
+         source as "from the store" only when both are there. A deploy
+         from before the store migration has neither line: report
+         "not from the store" in the table row, with no issue. A deploy
+         that failed at `ci exec` before either line (the store sealed,
+         unreachable or refusing, or an input missing) is the deploy
+         failure above: diagnose it from the step's message, which names
+         the cause and never a value. Do not look for the DASHBOARD_* secrets and variables in
+         the dashboard environment: the deploy no longer reads them, and
+         their GitHub copies are deleted once the first store deploy
+         passes. The workflow's own App credential (APPLICATION_ID and
+         APPLICATION_PRIVATE_KEY, repository-level) is not a deploy input and
+         stays a secret. The dashboard environment itself must still exist (it
+         holds the approval gate). Never print or paste a value from the log.
        - Check .github/known_hosts contains host keys for dashboard.fro.bot
          (both domain and droplet IP entries).
 
@@ -1091,7 +1103,7 @@ env:
     | umami | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | dashboard | Last deploy-dashboard run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
     | dashboard | dashboard.fro.bot/api/healthz reachable | ✅ 200 / ❌ 5xx/timeout | [HTTP status] |
-    | dashboard | Env secrets | ✅ Set / ⚠️ Missing | [details] |
+    | dashboard | Last deploy ran from the store | ✅ Yes / ⚠️ No (<reason>) / ❔ Unknown | [run link] |
     | dashboard | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | vpn | Last deploy-vpn run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
     | vpn | Last deploy ran from the store | ✅ Yes / ⚠️ No (<reason>) / ❔ Unknown | [run link] |

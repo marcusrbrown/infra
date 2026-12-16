@@ -335,6 +335,7 @@ describe('auth/github-actions.json', () => {
     umami: ['config/hosts', 'umami/deploy'],
     vpn: ['vpn/address', 'vpn/deploy'],
     traces: ['config/hosts', 'traces/deploy'],
+    dashboard: ['config/hosts', 'dashboard/deploy', 'shared/gateway-vpc'],
   } as const
 
   it('ships the CI role of each migrated app only, and never a CI policy file: a role binds claims a protected run carried, its policy is generated', async () => {

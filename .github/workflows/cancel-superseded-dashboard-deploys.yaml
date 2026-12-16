@@ -1,12 +1,14 @@
 # A dashboard run waiting at its approval gate holds the deploy-dashboard concurrency slot, and
 # newer runs queue behind it without starting a job. This cancels the older dispatched runs
-# when a newer one is requested. Fails open; router-dispatched runs are not covered.
+# when a newer one is requested. A dashboard dispatch is a run of the Deploy router named
+# "Deploy dashboard <version>" (its `run-name`); the router's other runs and its pushes are not
+# covered. Fails open.
 
 name: Cancel Superseded Dashboard Deploys
 
 on:
   workflow_run:
-    workflows: [Deploy Dashboard]
+    workflows: [Deploy]
     types: [requested]
 
 permissions:
@@ -14,7 +16,7 @@ permissions:
 
 jobs:
   cancel-superseded:
-    if: ${{ github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch == 'main' }}
+    if: ${{ github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch == 'main' && startsWith(github.event.workflow_run.display_title, 'Deploy dashboard') }}
     runs-on: ubuntu-latest
     permissions:
       actions: write
@@ -33,13 +35,13 @@ jobs:
 
           for status in waiting queued pending; do
             if ! runs="$(gh run list \
-              --workflow deploy-dashboard.yaml \
+              --workflow deploy.yaml \
               --branch main \
               --event workflow_dispatch \
               --status "${status}" \
               --limit 100 \
-              --json databaseId,createdAt \
-              --jq '.[] | [.databaseId, .createdAt] | @tsv' 2>&1)"; then
+              --json databaseId,createdAt,displayTitle \
+              --jq '.[] | select(.displayTitle | startswith("Deploy dashboard")) | [.databaseId, .createdAt] | @tsv' 2>&1)"; then
               echo "::warning::Unable to list ${status} dashboard runs: ${runs}"
               continue
             fi

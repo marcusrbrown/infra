@@ -6,8 +6,11 @@ import {getAppLocalDeployCommand, type LocalDeployCommand} from '../../lib/local
 import {runLocalDeploy, type LocalDeployPlan} from '../../lib/local-deploy-run'
 
 const REPO = 'marcusrbrown/infra'
-const WORKFLOW_NAME = 'Deploy Dashboard'
-const WORKFLOW_URL = 'https://github.com/marcusrbrown/infra/actions/workflows/deploy-dashboard.yaml'
+// The router is the only way into the dashboard deploy: the store's role for dashboard accepts a run of
+// `deploy-dashboard.yaml` through `deploy.yaml` as its caller, and the callee has no trigger of its own. A dispatch with
+// `app=dashboard` runs only it, and the router hands `version` and `digest` to the dashboard alone.
+const ROUTER_WORKFLOW = 'deploy.yaml'
+const WORKFLOW_URL = 'https://github.com/marcusrbrown/infra/actions/workflows/deploy.yaml'
 
 // Mirrors the workflow's validate-inputs step regexes exactly.
 const CALVER_RE = /^\d{4}\.\d{2}\.\d+$/
@@ -51,7 +54,7 @@ function validateReleaseFlags(options: {imageVersion?: string; digest?: string; 
 // ─── Remote argv builder ──────────────────────────────────────────────────────
 
 function buildRemoteArgv(options: {imageVersion?: string; digest?: string}): string[] {
-  const argv = ['gh', 'workflow', 'run', WORKFLOW_NAME, '--repo', REPO]
+  const argv = ['gh', 'workflow', 'run', ROUTER_WORKFLOW, '--repo', REPO, '-f', 'app=dashboard']
   if (options.imageVersion !== undefined) {
     argv.push('-f', `version=${options.imageVersion}`)
   }
@@ -175,7 +178,7 @@ export function registerDashboardDeploy(cli: CliInstance): void {
   cli
     .command(
       'dashboard deploy',
-      'Deploy the dashboard. Default mode triggers the GitHub Deploy Dashboard workflow, while --local runs apps/dashboard deploy directly with Bun.',
+      'Deploy the dashboard. Default mode dispatches the GitHub Deploy router for dashboard only (the job reads its inputs from the store), while --local runs apps/dashboard deploy directly with Bun, its inputs read from the store with your session.',
     )
     .option(
       '--local',
@@ -199,7 +202,7 @@ export function registerDashboardDeploy(cli: CliInstance): void {
         .string()
         .optional()
         .describe(
-          'CalVer version to deploy (e.g. 2026.06.47). Remote-only. Triggers the versioned release path and requires dashboard environment approval. Must match YYYY.MM.N. Forwarded as -f version=<value> to gh workflow run.',
+          'CalVer version to deploy (e.g. 2026.06.47). Remote-only. Triggers the versioned release path and requires dashboard environment approval. Must match YYYY.MM.N. Forwarded as -f version=<value> to the Deploy router.',
         ),
     )
     .option(
@@ -258,10 +261,11 @@ export function registerDashboardDeploy(cli: CliInstance): void {
 
       const exitCode = await child.exited
       if (exitCode !== 0) {
-        throw new Error(`Failed to trigger "${WORKFLOW_NAME}" workflow (exit code ${exitCode})`)
+        throw new Error(`Failed to dispatch the Deploy router for dashboard (exit code ${exitCode})`)
       }
 
       console.log(`Workflow triggered: ${WORKFLOW_URL}`)
       console.log('Approve the dashboard environment deployment in GitHub Actions to continue.')
+      console.log('The deploy reads its inputs from the store: it stops before any host change if the store is sealed.')
     })
 }

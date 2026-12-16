@@ -1506,25 +1506,19 @@ describe('deploy forwards DASHBOARD_OPERATOR_PUSH_ENABLED independently of gatew
   })
 })
 
-// ─── deploy-dashboard.yaml: DASHBOARD_OPERATOR_PUSH_ENABLED forwarding ───────
+// ─── deploy-dashboard.yaml: DASHBOARD_OPERATOR_PUSH_ENABLED comes from the store ──
 //
-// The flag is a non-secret, dashboard-Environment `vars` value. It must be
-// forwarded from `vars.DASHBOARD_OPERATOR_PUSH_ENABLED` in the Deploy step's
-// env block — never declared as a `workflow_call` secret, and no VAPID
-// key/endpoint values may be introduced anywhere in the workflow file.
+// The flag is a non-secret value the store holds in `dashboard/deploy` (the deploy step no longer forwards it from the
+// `dashboard` Environment's variables). It is never declared as a `workflow_call` secret, and no VAPID key/endpoint
+// values may be introduced anywhere in the workflow file.
 
-describe('deploy-dashboard.yaml: DASHBOARD_OPERATOR_PUSH_ENABLED forwarding', () => {
+describe('deploy-dashboard.yaml: DASHBOARD_OPERATOR_PUSH_ENABLED', () => {
   const workflowPath = new URL('../../../.github/workflows/deploy-dashboard.yaml', import.meta.url)
 
-  it('Deploy step env forwards DASHBOARD_OPERATOR_PUSH_ENABLED from the vars context', async () => {
+  it('is read from the store by `ci exec`, so the Deploy step forwards it from no context', async () => {
     const text = await Bun.file(workflowPath).text()
-    // Isolate the "Deploy" step block (from "- name: Deploy" to the next "- name:").
-    const deployStepMatch = /- name: Deploy\n[\s\S]*?(?=\n {6}- name:|\n {6}$)/.exec(text)
-    expect(deployStepMatch).not.toBeNull()
-    const deployStep = deployStepMatch?.[0] ?? ''
-    expect(deployStep).toMatch(
-      /DASHBOARD_OPERATOR_PUSH_ENABLED:\s*\$\{\{\s*vars\.DASHBOARD_OPERATOR_PUSH_ENABLED\s*\}\}/,
-    )
+    expect(text).not.toContain('DASHBOARD_OPERATOR_PUSH_ENABLED')
+    expect(text).toContain('ci exec --app dashboard')
   })
 
   it('does NOT declare DASHBOARD_OPERATOR_PUSH_ENABLED as a workflow_call secret', async () => {

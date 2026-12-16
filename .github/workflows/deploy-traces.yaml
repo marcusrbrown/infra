@@ -3,56 +3,18 @@ name: Deploy Traces
 permissions:
   contents: read
 
-# The deploy inputs are exactly the names exported by apps/traces/src/deploy.ts as TRACES_DEPLOY_SECRETS and
-# TRACES_DEPLOY_VARS; packages/cli/src/conventions.test.ts compares them with this file and with the caller in
-# deploy.yaml, so a name can never be added to one place and forgotten in another.
+# The deploy inputs are exactly the names exported by apps/traces/src/deploy.ts as TRACES_DEPLOY_SECRETS,
+# TRACES_DEPLOY_VARS and TRACES_DEPLOY_BUILD_INPUTS. They come from the secret store (`infra ci exec --app traces`), except
+# the collector image, which this workflow derives from the build job's digest; packages/cli/src/conventions.test.ts and
+# the input manifest keep the two together.
+#
+# Called by the router (deploy.yaml) only: the store's role for traces accepts a run of this file through that caller.
 #
 # Never passed here, by design: a sender token (tokens exist only on the host and at the senders), the snapshot
 # workflow's DigitalOcean token (read by that workflow only) and the account-wide DigitalOcean token.
 on:
-  workflow_dispatch:
   workflow_call:
     secrets:
-      TRACES_SSH_KEY:
-        required: true
-      TRACES_HOST:
-        required: true
-      TRACES_POSTGRES_PASSWORD:
-        required: true
-      TRACES_CLICKHOUSE_PASSWORD:
-        required: true
-      TRACES_CLICKHOUSE_READER_PASSWORD:
-        required: true
-      TRACES_REDIS_PASSWORD:
-        required: true
-      TRACES_MINIO_PASSWORD:
-        required: true
-      TRACES_NEXTAUTH_SECRET:
-        required: true
-      TRACES_SALT:
-        required: true
-      TRACES_ENCRYPTION_KEY:
-        required: true
-      TRACES_GRAFANA_ADMIN_PASSWORD:
-        required: true
-      TRACES_GRAFANA_SECRET_KEY:
-        required: true
-      TRACES_DISCORD_WEBHOOK_URL:
-        required: true
-      TRACES_LANGFUSE_USER_EMAIL:
-        required: true
-      TRACES_LANGFUSE_USER_PASSWORD:
-        required: true
-      # Unset on the very first deploy: the operator creates the Application-role key in the Langfuse UI, then sets them.
-      TRACES_LANGFUSE_PUBLIC_KEY:
-        required: false
-      TRACES_LANGFUSE_SECRET_KEY:
-        required: false
-      # First deploy only. The operator deletes these secrets after bootstrap; the deploy then proves the key is dead.
-      TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY:
-        required: false
-      TRACES_LANGFUSE_BOOTSTRAP_SECRET_KEY:
-        required: false
       DEPLOY_GATE_DISCORD_WEBHOOK:
         required: false
 
@@ -141,9 +103,14 @@ jobs:
     if: ${{ !cancelled() && needs.build-collector.result == 'success' }}
     runs-on: ubuntu-latest
     environment: traces
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -151,45 +118,10 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile --ignore-scripts
 
-      - name: Validate required secrets
+      - name: Validate the collector digest
         env:
-          TRACES_SSH_KEY: ${{ secrets.TRACES_SSH_KEY }}
-          TRACES_HOST: ${{ secrets.TRACES_HOST }}
-          TRACES_POSTGRES_PASSWORD: ${{ secrets.TRACES_POSTGRES_PASSWORD }}
-          TRACES_CLICKHOUSE_PASSWORD: ${{ secrets.TRACES_CLICKHOUSE_PASSWORD }}
-          TRACES_CLICKHOUSE_READER_PASSWORD: ${{ secrets.TRACES_CLICKHOUSE_READER_PASSWORD }}
-          TRACES_REDIS_PASSWORD: ${{ secrets.TRACES_REDIS_PASSWORD }}
-          TRACES_MINIO_PASSWORD: ${{ secrets.TRACES_MINIO_PASSWORD }}
-          TRACES_NEXTAUTH_SECRET: ${{ secrets.TRACES_NEXTAUTH_SECRET }}
-          TRACES_SALT: ${{ secrets.TRACES_SALT }}
-          TRACES_ENCRYPTION_KEY: ${{ secrets.TRACES_ENCRYPTION_KEY }}
-          TRACES_GRAFANA_ADMIN_PASSWORD: ${{ secrets.TRACES_GRAFANA_ADMIN_PASSWORD }}
-          TRACES_GRAFANA_SECRET_KEY: ${{ secrets.TRACES_GRAFANA_SECRET_KEY }}
-          TRACES_DISCORD_WEBHOOK_URL: ${{ secrets.TRACES_DISCORD_WEBHOOK_URL }}
-          TRACES_LANGFUSE_USER_EMAIL: ${{ secrets.TRACES_LANGFUSE_USER_EMAIL }}
-          TRACES_LANGFUSE_USER_PASSWORD: ${{ secrets.TRACES_LANGFUSE_USER_PASSWORD }}
           COLLECTOR_DIGEST: ${{ needs.build-collector.outputs.digest }}
         run: |
-          missing=()
-          [[ -n "${TRACES_SSH_KEY}" ]] || missing+=("TRACES_SSH_KEY")
-          [[ -n "${TRACES_HOST}" ]] || missing+=("TRACES_HOST")
-          [[ -n "${TRACES_POSTGRES_PASSWORD}" ]] || missing+=("TRACES_POSTGRES_PASSWORD")
-          [[ -n "${TRACES_CLICKHOUSE_PASSWORD}" ]] || missing+=("TRACES_CLICKHOUSE_PASSWORD")
-          [[ -n "${TRACES_CLICKHOUSE_READER_PASSWORD}" ]] || missing+=("TRACES_CLICKHOUSE_READER_PASSWORD")
-          [[ -n "${TRACES_REDIS_PASSWORD}" ]] || missing+=("TRACES_REDIS_PASSWORD")
-          [[ -n "${TRACES_MINIO_PASSWORD}" ]] || missing+=("TRACES_MINIO_PASSWORD")
-          [[ -n "${TRACES_NEXTAUTH_SECRET}" ]] || missing+=("TRACES_NEXTAUTH_SECRET")
-          [[ -n "${TRACES_SALT}" ]] || missing+=("TRACES_SALT")
-          [[ -n "${TRACES_ENCRYPTION_KEY}" ]] || missing+=("TRACES_ENCRYPTION_KEY")
-          [[ -n "${TRACES_GRAFANA_ADMIN_PASSWORD}" ]] || missing+=("TRACES_GRAFANA_ADMIN_PASSWORD")
-          [[ -n "${TRACES_GRAFANA_SECRET_KEY}" ]] || missing+=("TRACES_GRAFANA_SECRET_KEY")
-          [[ -n "${TRACES_DISCORD_WEBHOOK_URL}" ]] || missing+=("TRACES_DISCORD_WEBHOOK_URL")
-          [[ -n "${TRACES_LANGFUSE_USER_EMAIL}" ]] || missing+=("TRACES_LANGFUSE_USER_EMAIL")
-          [[ -n "${TRACES_LANGFUSE_USER_PASSWORD}" ]] || missing+=("TRACES_LANGFUSE_USER_PASSWORD")
-          if (( ${#missing[@]} > 0 )); then
-            echo "Missing required secret(s): ${missing[*]}"
-            exit 1
-          fi
           if [[ ! "${COLLECTOR_DIGEST}" =~ ^sha256:[a-f0-9]{64}$ ]]; then
             echo "The collector build did not output a sha256 digest"
             exit 1
@@ -198,28 +130,13 @@ jobs:
       - name: Configure SSH known_hosts
         run: mkdir -p ~/.ssh && cp .github/known_hosts ~/.ssh/known_hosts
 
+      # The deploy inputs come from the store: the job logs in with its own GitHub ID token and `ci exec` hands the
+      # deploy exactly the names the manifest declares for it. No TRACES_* secret or variable is passed; the collector
+      # image is the one name the store does not hold.
+      # No `.env` anywhere in the chain: it runs from the app's directory, and both the CLI and the deploy it starts are told
+      # not to read one (`--no-env-file`; Bun before 1.3.3 ignores it silently, and setup-bun installs the latest).
       - name: Deploy traces
-        run: bun run apps/traces/src/deploy.ts
+        working-directory: apps/traces
         env:
-          TRACES_SSH_KEY: ${{ secrets.TRACES_SSH_KEY }}
-          TRACES_HOST: ${{ secrets.TRACES_HOST }}
-          TRACES_POSTGRES_PASSWORD: ${{ secrets.TRACES_POSTGRES_PASSWORD }}
-          TRACES_CLICKHOUSE_PASSWORD: ${{ secrets.TRACES_CLICKHOUSE_PASSWORD }}
-          TRACES_CLICKHOUSE_READER_PASSWORD: ${{ secrets.TRACES_CLICKHOUSE_READER_PASSWORD }}
-          TRACES_REDIS_PASSWORD: ${{ secrets.TRACES_REDIS_PASSWORD }}
-          TRACES_MINIO_PASSWORD: ${{ secrets.TRACES_MINIO_PASSWORD }}
-          TRACES_NEXTAUTH_SECRET: ${{ secrets.TRACES_NEXTAUTH_SECRET }}
-          TRACES_SALT: ${{ secrets.TRACES_SALT }}
-          TRACES_ENCRYPTION_KEY: ${{ secrets.TRACES_ENCRYPTION_KEY }}
-          TRACES_GRAFANA_ADMIN_PASSWORD: ${{ secrets.TRACES_GRAFANA_ADMIN_PASSWORD }}
-          TRACES_GRAFANA_SECRET_KEY: ${{ secrets.TRACES_GRAFANA_SECRET_KEY }}
-          TRACES_DISCORD_WEBHOOK_URL: ${{ secrets.TRACES_DISCORD_WEBHOOK_URL }}
-          TRACES_LANGFUSE_USER_EMAIL: ${{ secrets.TRACES_LANGFUSE_USER_EMAIL }}
-          TRACES_LANGFUSE_USER_PASSWORD: ${{ secrets.TRACES_LANGFUSE_USER_PASSWORD }}
-          TRACES_LANGFUSE_PUBLIC_KEY: ${{ secrets.TRACES_LANGFUSE_PUBLIC_KEY }}
-          TRACES_LANGFUSE_SECRET_KEY: ${{ secrets.TRACES_LANGFUSE_SECRET_KEY }}
-          TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY: ${{ secrets.TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY }}
-          TRACES_LANGFUSE_BOOTSTRAP_SECRET_KEY: ${{ secrets.TRACES_LANGFUSE_BOOTSTRAP_SECRET_KEY }}
-          TRACES_DOMAIN: ${{ vars.TRACES_DOMAIN }}
-          TRACES_INGEST_OPEN: ${{ vars.TRACES_INGEST_OPEN }}
           TRACES_COLLECTOR_IMAGE: ghcr.io/${{ github.repository }}/traces-collector@${{ needs.build-collector.outputs.digest }}
+        run: bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app traces -- bun --no-env-file src/deploy.ts

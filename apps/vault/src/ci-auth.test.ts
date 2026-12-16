@@ -25,7 +25,7 @@ import {loadConfiguration} from './configure'
 type Rec = Record<string, unknown>
 
 /** The apps with a shipped CI role: each joins in the change that moves its deploy to the store. */
-const MIGRATED = ['umami', 'vpn']
+const MIGRATED = ['traces', 'umami', 'vpn']
 const base = loadConfiguration()
 const manifest = base.inputs
 const shipped = loadCiConfiguration(new URL('../config', import.meta.url).pathname)

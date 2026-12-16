@@ -265,31 +265,14 @@ jobs:
     if: >-
       (github.event_name == 'workflow_dispatch' && (inputs.app == '' || inputs.app == 'traces')) ||
       (github.event_name == 'push' && needs.detect-changes.outputs.traces == 'true')
-    # The callee's build-collector job pushes the collector image to GHCR.
+    # The callee's build-collector job pushes the collector image to GHCR; its deploy job reads the store.
     permissions:
       contents: read
       packages: write
+      id-token: write
     uses: ./.github/workflows/deploy-traces.yaml
+    # The deploy inputs come from the store (`infra ci exec`), not from GitHub secrets or variables.
     secrets:
-      TRACES_SSH_KEY: ${{ secrets.TRACES_SSH_KEY }}
-      TRACES_HOST: ${{ secrets.TRACES_HOST }}
-      TRACES_POSTGRES_PASSWORD: ${{ secrets.TRACES_POSTGRES_PASSWORD }}
-      TRACES_CLICKHOUSE_PASSWORD: ${{ secrets.TRACES_CLICKHOUSE_PASSWORD }}
-      TRACES_CLICKHOUSE_READER_PASSWORD: ${{ secrets.TRACES_CLICKHOUSE_READER_PASSWORD }}
-      TRACES_REDIS_PASSWORD: ${{ secrets.TRACES_REDIS_PASSWORD }}
-      TRACES_MINIO_PASSWORD: ${{ secrets.TRACES_MINIO_PASSWORD }}
-      TRACES_NEXTAUTH_SECRET: ${{ secrets.TRACES_NEXTAUTH_SECRET }}
-      TRACES_SALT: ${{ secrets.TRACES_SALT }}
-      TRACES_ENCRYPTION_KEY: ${{ secrets.TRACES_ENCRYPTION_KEY }}
-      TRACES_GRAFANA_ADMIN_PASSWORD: ${{ secrets.TRACES_GRAFANA_ADMIN_PASSWORD }}
-      TRACES_GRAFANA_SECRET_KEY: ${{ secrets.TRACES_GRAFANA_SECRET_KEY }}
-      TRACES_DISCORD_WEBHOOK_URL: ${{ secrets.TRACES_DISCORD_WEBHOOK_URL }}
-      TRACES_LANGFUSE_USER_EMAIL: ${{ secrets.TRACES_LANGFUSE_USER_EMAIL }}
-      TRACES_LANGFUSE_USER_PASSWORD: ${{ secrets.TRACES_LANGFUSE_USER_PASSWORD }}
-      TRACES_LANGFUSE_PUBLIC_KEY: ${{ secrets.TRACES_LANGFUSE_PUBLIC_KEY }}
-      TRACES_LANGFUSE_SECRET_KEY: ${{ secrets.TRACES_LANGFUSE_SECRET_KEY }}
-      TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY: ${{ secrets.TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY }}
-      TRACES_LANGFUSE_BOOTSTRAP_SECRET_KEY: ${{ secrets.TRACES_LANGFUSE_BOOTSTRAP_SECRET_KEY }}
       DEPLOY_GATE_DISCORD_WEBHOOK: ${{ secrets.DEPLOY_GATE_DISCORD_WEBHOOK }}
 
   # Gated on the repository variable VAULT_DEPLOY_ENABLED: until the host exists and has been provisioned, a change under

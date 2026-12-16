@@ -8425,40 +8425,38 @@ function routerCaller(workflow: Record<string, unknown>): Record<string, unknown
 }
 
 describe('traces deploy: workflow inputs are one contract', () => {
-  it('passes the deploy step exactly the names deploy.ts exports: secrets from secrets.*, variables from vars.*, and the image', async () => {
+  it('reads every name deploy.ts exports from the store, and passes the deploy step only the image', async () => {
     const {secrets, vars, build} = await exportedInputs()
     const {workflow} = await loadTracesWorkflow(TRACES_CALLEE_FILE)
+    const manifest = loadInputManifest()
 
     expect(build).toEqual([IMAGE_NAME])
-    const expected: Record<string, string> = {
-      ...Object.fromEntries(secrets.map(name => [name, ghaExpression(`secrets.${name}`)])),
-      ...Object.fromEntries(vars.map(name => [name, ghaExpression(`vars.${name}`)])),
+    // The image is the one value the workflow itself derives: it is the digest the build job just pushed.
+    expect(deployStepEnv(workflow)).toEqual({
       [IMAGE_NAME]: `ghcr.io/${ghaExpression('github.repository')}/traces-collector@${ghaExpression('needs.build-collector.outputs.digest')}`,
-    }
-
-    expect(deployStepEnv(workflow)).toEqual(expected)
+    })
+    // Every other name the deploy takes is a manifest input of deploy:traces that `ci exec` reads from the store.
+    const declared = inputsForCommand(manifest, 'deploy:traces').map(input => input.name)
+    for (const name of [...secrets, ...vars, ...build]) expect(declared, name).toContain(name)
+    for (const name of [...secrets, ...vars]) expect(manifest.inputs[name]?.record, name).not.toBeNull()
   })
 
-  it('declares exactly the exported secrets, plus the gate webhook, under workflow_call.secrets', async () => {
-    const {secrets} = await exportedInputs()
+  it('declares no secret but the gate webhook under workflow_call.secrets', async () => {
     const {workflow} = await loadTracesWorkflow(TRACES_CALLEE_FILE)
     const on = isRecord(workflow.on) ? workflow.on : {}
     const declared = isRecord(on.workflow_call) && isRecord(on.workflow_call.secrets) ? on.workflow_call.secrets : {}
 
-    expect(Object.keys(declared).toSorted()).toEqual([...secrets, GATE_WEBHOOK].toSorted())
+    expect(Object.keys(declared)).toEqual([GATE_WEBHOOK])
   })
 
-  it('has the router caller pass exactly the exported secrets, plus the gate webhook, each as its own secret and never inherited', async () => {
-    const {secrets} = await exportedInputs()
+  it('has the router caller pass the gate webhook only, as its own secret and never inherited', async () => {
     const {workflow} = await loadTracesWorkflow(TRACES_ROUTER_FILE)
     const caller = routerCaller(workflow)
 
     expect(caller.uses).toBe('./.github/workflows/deploy-traces.yaml')
     expect(caller.secrets).not.toBe('inherit')
-    expect(caller.secrets).toEqual(
-      Object.fromEntries([...secrets, GATE_WEBHOOK].map(name => [name, ghaExpression(`secrets.${name}`)])),
-    )
-    // No `with:` inputs: the variables are read from the repository variables inside the callee.
+    expect(caller.secrets).toEqual({[GATE_WEBHOOK]: ghaExpression(`secrets.${GATE_WEBHOOK}`)})
+    // No `with:` inputs: the deploy's variables come from the store inside the callee.
     expect(caller.with).toBeUndefined()
   })
 
@@ -8491,7 +8489,10 @@ describe('traces deploy: workflow inputs are one contract', () => {
     expect(build.outputs).toEqual({digest: ghaExpression('steps.build.outputs.digest')})
     for (const [id, job] of Object.entries(jobs)) {
       if (id === 'build-collector' || !isRecord(job)) continue
-      expect(JSON.stringify(job.permissions ?? {}), `${id} must not write packages`).not.toContain('write')
+      const permissions = isRecord(job.permissions) ? job.permissions : {}
+      expect(permissions.packages, `${id} must not write packages`).toBeUndefined()
+      // The deploy job alone reads the store, and no other job may ask for an ID token.
+      expect(permissions['id-token'], id).toBe(id === 'deploy-traces' ? 'write' : undefined)
     }
 
     const buildStep = stepsOf(build).find(step => step.id === 'build')
@@ -8516,13 +8517,13 @@ describe('traces deploy: workflow inputs are one contract', () => {
     expect(normalizeExpression(deploy.if)).toBe("!cancelled() && needs.build-collector.result == 'success'")
     // The step that validates the digest runs before the deploy step.
     const names = stepsOf(deploy).map(step => step.name)
-    expect(names.indexOf('Validate required secrets')).toBeLessThan(names.indexOf('Deploy traces'))
+    expect(names.indexOf('Validate the collector digest')).toBeLessThan(names.indexOf('Deploy traces'))
     expect(names.indexOf('Configure SSH known_hosts')).toBeLessThan(names.indexOf('Deploy traces'))
   })
 
   it('grants the router caller exactly the permissions the callee jobs request', async () => {
     const {workflow} = await loadTracesWorkflow(TRACES_ROUTER_FILE)
-    expect(routerCaller(workflow).permissions).toEqual({contents: 'read', packages: 'write'})
+    expect(routerCaller(workflow).permissions).toEqual({contents: 'read', packages: 'write', 'id-token': 'write'})
   })
 
   it('has the router path filter match apps/traces and leave out markdown, tests, fixtures and snapshots', async () => {

@@ -650,24 +650,31 @@ env:
          be).
          Langfuse and Grafana are loopback-only with no hostname: do not
          probe them, and do not treat their absence as a failure.
-       - Verify the traces environment exists with TRACES_SSH_KEY,
-         TRACES_HOST, TRACES_POSTGRES_PASSWORD,
-         TRACES_CLICKHOUSE_PASSWORD, TRACES_CLICKHOUSE_READER_PASSWORD,
-         TRACES_REDIS_PASSWORD, TRACES_MINIO_PASSWORD,
-         TRACES_NEXTAUTH_SECRET, TRACES_SALT, TRACES_ENCRYPTION_KEY,
-         TRACES_GRAFANA_ADMIN_PASSWORD, TRACES_GRAFANA_SECRET_KEY,
-         TRACES_DISCORD_WEBHOOK_URL, TRACES_LANGFUSE_USER_EMAIL, and
-         TRACES_LANGFUSE_USER_PASSWORD configured.
-         TRACES_LANGFUSE_PUBLIC_KEY and TRACES_LANGFUSE_SECRET_KEY (the
-         collector's Application-role key) are set by the operator after
-         the first deploy; report them missing only as a warning.
-         TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY
-         and TRACES_LANGFUSE_BOOTSTRAP_SECRET_KEY must be ABSENT after
-         bootstrap: their presence is a finding. TRACES_DOMAIN and
-         TRACES_INGEST_OPEN are repository variables, and
-         TRACES_SNAPSHOT_DO_TOKEN is a repository secret; none of them is
-         an environment secret, so do not flag them as missing from the
-         environment.
+       - Check that the last traces deploy ran from the store: the log
+         of its deploy job (the run its status links) holds the line
+         `ci exec: logged in to the store as role traces` and, after it,
+         `ci exec: deploy:traces:` with its input count. Report the
+         source as "from the store" only when both are there. A deploy
+         from before the store migration has neither line: report
+         "not from the store" in the table row, with no issue. A deploy
+         that failed at `ci exec` before either line (the store sealed,
+         unreachable or refusing, or an input missing) is the deploy
+         failure above: diagnose it from the step's message, which names
+         the cause and never a value. Do not look for the TRACES_* secrets in
+         the traces environment: the deploy no longer reads them, and
+         their GitHub copies are deleted once the first store deploy
+         passes. The second line names the inputs it read: the first deploy
+         leaves TRACES_LANGFUSE_PUBLIC_KEY and TRACES_LANGFUSE_SECRET_KEY out
+         until the operator sets them (report that only as a warning), and
+         TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY or
+         TRACES_LANGFUSE_BOOTSTRAP_SECRET_KEY in that list is a finding: they
+         must be absent after bootstrap. TRACES_INGEST_OPEN and TRACES_DOMAIN
+         are read from the store by the deploy, while the monitor and this
+         report still read the repository variable TRACES_INGEST_OPEN, and
+         TRACES_SNAPSHOT_DO_TOKEN is a repository secret; none of them is an
+         environment secret, so do not flag them as missing from the
+         environment. The traces environment itself must still exist (it
+         holds the approval gate). Never print or paste a value from the log.
        - Check .github/known_hosts contains host keys for traces.fro.bot
          (both domain and droplet IP entries).
        - Traces monitor and backup (reporting only — never remediate):
@@ -1102,7 +1109,7 @@ env:
     | traces | Last deploy-traces run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
     | traces | traces.fro.bot/healthz reachable | ✅ 200 / ❌ 5xx/timeout | [HTTP status] |
     | traces | Ingest route | ✅ As expected / ❌ Unexpected | [HTTP status, TRACES_INGEST_OPEN] |
-    | traces | Env secrets | ✅ Set / ⚠️ Missing / ❌ Bootstrap keys present | [details] |
+    | traces | Last deploy ran from the store | ✅ Yes / ⚠️ No (<reason>) / ❌ Bootstrap keys present / ❔ Unknown | [run link] |
     | traces | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | traces | Monitor scheduled run | ✅ Healthy / ⚠️ Pending / ❌ Failing / ⚠️ No-op (not configured) / ⚠️ Unknown (log unreadable) / — Missing | [run link] |
     | traces | Backup scheduled run | ✅ Healthy / ⚠️ Pending / ❌ Failing / ⚠️ No-op (not configured) / ⚠️ Unknown (log unreadable) / — Missing | [run link] |

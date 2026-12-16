@@ -399,18 +399,22 @@ describe('the source table', () => {
       expect(deploy).toContain("'pk-lf-unset:sk-lf-unset'")
     })
 
-    it('reads the same GitHub variables the deploy workflows pass from `vars.`', async () => {
+    it('reads the same GitHub variables the workflows read from `vars.`, until a deploy moves to the store', async () => {
       const gateway = await read('.github/workflows/deploy-gateway.yaml')
       const dashboard = await read('.github/workflows/deploy-dashboard.yaml')
       const traces = await read('.github/workflows/deploy-traces.yaml')
-      const workflows = {gateway, dashboard, traces, repository: traces}
+      // `TRACES_INGEST_OPEN` stays a repository variable after the traces deploy reads it from the store: the monitor reads it.
+      const repository = await read('.github/workflows/traces-monitor.yaml')
+      const workflows = {gateway, dashboard, traces, repository}
       for (const input of INPUT_RECOVERIES) {
         for (const src of input.sources) {
-          if (src.kind === 'variable') {
-            expect(workflows[src.scope], `${input.name} is not a vars. input of its workflow`).toContain(
-              `vars.${src.name}`,
-            )
-          }
+          if (src.kind !== 'variable') continue
+          // A deploy that runs `ci exec` reads the name from the store: the GitHub variable is then the one-time source
+          // `vault inputs recover` imports from, and the workflow no longer passes it.
+          if (/\bci exec --app\b/.test(workflows[src.scope])) continue
+          expect(workflows[src.scope], `${input.name} is not a vars. input of its workflow`).toContain(
+            `vars.${src.name}`,
+          )
         }
       }
     })

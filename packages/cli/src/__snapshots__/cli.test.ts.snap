@@ -233,7 +233,7 @@ Commands:
     --key [key]                                  Environment variable name holding the SSH host. Falls back to TRACES_HOST, then traces.fro.bot.
     --json                                       Output one JSON object with ok, services and the reporter detail.
 
-  traces deploy                                  Deploy the trace collection stack. Default mode triggers the GitHub Deploy Traces workflow, while --local runs apps/traces/src/deploy.ts directly with Bun.
+  traces deploy                                  Deploy the trace collection stack. Default mode dispatches the GitHub Deploy router for traces only (the job reads its inputs from the store), while --local runs apps/traces/src/deploy.ts directly with Bun, its inputs read from the store with your session.
     --local                                      Run local deployment with Bun using apps/traces/src/deploy.ts instead of triggering GitHub Actions. (default: false)
     --dry-run                                    Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow. (default: false)
     --collector-image <image>                    TRACES_COLLECTOR_IMAGE for this local run (ghcr.io/<owner>/<repo>/traces-collector@sha256:<digest>). The workflow builds the image, so the store does not hold it. Local mode only.

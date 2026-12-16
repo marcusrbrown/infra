@@ -18,7 +18,7 @@
       "readers": ["operator"]
     },
     "config/hosts": {
-      "readers": ["operator", "status", "ci:umami"]
+      "readers": ["operator", "status", "ci:traces", "ci:umami"]
     },
     "dashboard/deploy": {
       "readers": ["operator", "ci:dashboard"]

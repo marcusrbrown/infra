@@ -179,12 +179,24 @@ describe('deploy (broker): a CI run with the key from the store', () => {
     expect(paths.size).toBe(1)
     expect(seen).toEqual([{mode: 0o600, text: `${CI_KEY}\n`}])
     expect(existsSync([...paths][0] ?? '')).toBe(false)
-    // The key is in no argv and in no child's environment.
+    // The key is in no argv and in no child's environment. A spawn that passes no `env` inherits the parent's, so an
+    // omitted env is the parent's environment here, which holds the key (set in beforeEach): only an explicit one is clean.
+    const effective = (call: {env: Record<string, string> | undefined}): Record<string, string | undefined> =>
+      call.env ?? process.env
+    expect(Object.keys(process.env)).toContain('BROKER_SSH_KEY')
     for (const call of calls) {
       expect(call.argv.join(' ')).not.toContain('PRIVATE KEY')
-      expect(JSON.stringify(call.env ?? {})).not.toContain('PRIVATE KEY')
-      expect(Object.keys(call.env ?? {})).not.toContain('BROKER_SSH_KEY')
+      expect(JSON.stringify(effective(call))).not.toContain('PRIVATE KEY')
+      expect(Object.keys(effective(call))).not.toContain('BROKER_SSH_KEY')
     }
+    // The two spawns that used to pass no env: the bundle build and the write of the remote .env.
+    const build = calls.find(call => call.argv[0] === 'bun')
+    const envWrite = calls.find(call => call.argv.at(-1)?.startsWith('cat > '))
+    expect(build?.env).toBeDefined()
+    expect(envWrite?.env).toBeDefined()
+    // The build still has what bun needs to run.
+    expect(build?.env?.PATH).toBe('/usr/bin:/bin')
+    expect(build?.env?.HOME).toBe('/root')
   })
 
   it('leaves the argv of an agent run as it was: no -i, no IdentitiesOnly', async () => {

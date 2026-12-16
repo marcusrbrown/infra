@@ -92,6 +92,18 @@ export interface DeployDeps {
 // Env resolution
 // ---------------------------------------------------------------------------
 
+/**
+ * The environment of a child that is not given `DeployEnv` (the bundle build): the process's own without the SSH key of a
+ * CI run. A spawn with no `env` inherits the parent's whole environment, so the key would ride in on it.
+ */
+export function childProcessEnv(source: Record<string, string | undefined> = process.env): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(source).filter(
+      (entry): entry is [string, string] => entry[0] !== 'BROKER_SSH_KEY' && entry[1] !== undefined,
+    ),
+  )
+}
+
 export function getDeployEnv(): DeployEnv {
   const path = process.env.PATH
   const home = process.env.HOME
@@ -369,6 +381,7 @@ export async function writeRemoteEnvFile(
 
   const spawnFn = deps.spawn ?? Bun.spawn
   const proc = spawnFn(sshCommand(host, `cat > ${REMOTE_DIR}/.env`, controlPath, deps.sshKeyPath), {
+    env,
     stdin: 'pipe',
     stdout: 'inherit',
     stderr: 'inherit',
@@ -397,6 +410,7 @@ export async function buildBundle(appRoot: string, deps: DeployDeps = {}): Promi
   const spawnFn = deps.spawn ?? Bun.spawn
   const proc = spawnFn(['bun', 'build', 'src/main.ts', '--target', 'bun', '--outfile', 'dist/main.js'], {
     cwd: appRoot,
+    env: childProcessEnv(),
     stdout: 'pipe',
     stderr: 'pipe',
   })

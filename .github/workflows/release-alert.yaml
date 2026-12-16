@@ -227,11 +227,14 @@ jobs:
           fi
 
       # The steps below run only when the step above created the issue. They come after it on purpose: a failed checkout
-      # never keeps the issue from being opened. The default branch is checked out, never the failed run's head.
+      # never keeps the issue from being opened. The default branch is checked out, never the failed run's head or a
+      # branch picked on a dispatch. If checkout or setup-bun fails after the issue was created, the issue stays open and
+      # a rerun only comments, so Discord is not retried.
       - name: Checkout default branch
         if: steps.issue.outputs.notify == 'created'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - name: Setup Bun

@@ -1019,6 +1019,7 @@ describe('release-alert.yaml: synthetic validation contract', () => {
     'continue-on-error'?: boolean
     name?: string
     uses?: string
+    with?: Record<string, unknown>
     run?: string
     env?: Record<string, string>
   }
@@ -1086,6 +1087,14 @@ describe('release-alert.yaml: synthetic validation contract', () => {
     expect(steps[2]?.uses).toMatch(/^oven-sh\/setup-bun@[0-9a-f]{40}$/)
     expect(text).toContain('persist-credentials: false')
     expect(text).not.toContain('bun install')
+  })
+
+  it('checks out the repository default branch, never the ref a dispatch was started from', async () => {
+    const {parsed} = await loadReleaseAlert()
+    const checkout = (parsed.jobs?.alert?.steps ?? []).find(step => step.name === 'Checkout default branch')
+
+    expect(checkout?.with?.ref).toBe('$' + '{{ github.event.repository.default_branch }}')
+    expect(checkout?.with?.['persist-credentials']).toBe(false)
   })
 
   describe('Discord notification', () => {

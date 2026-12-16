@@ -37,6 +37,7 @@ import {createMcpAction} from '@goke/mcp'
  * - `broker deploy`         — mutating: deploys the credential broker to a live droplet; CLI-only
  * - `broker logs`           — sensitive: streams logs that may reveal run identities and minted key prefixes; CLI-only
  * - `cliproxy monitor`      — mutating: reconciles GitHub issue and Discord alert state; CLI-only
+ * - `ssh`                  — arbitrary commands as root on an app host over an operator certificate; CLI-only
  * - `traces deploy`         — mutating: deploys the trace collection stack to a live droplet; CLI-only
  * - `traces logs`           — sensitive: streams service logs that can quote trace content and sender identities; CLI-only
  * - `traces open`           — sensitive: opens an SSH tunnel to Langfuse and Grafana, which hold full trace content; CLI-only

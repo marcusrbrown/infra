@@ -40,10 +40,10 @@ primary health signal for the private path.
 
 ### Droplet-local listener liveness
 
-SSH to the gateway droplet and probe the daemon directly on the gateway-net address:
+Probe the daemon directly on the gateway-net address, on the droplet. Host commands run with `bunx @marcusrbrown/infra ssh gateway -- <command>`: one Touch ID signs a short-lived operator certificate, the host comes from the store, and the pinned `.github/known_hosts` is the only host-key source. It needs an unsealed store and `infra login` first. Until the CLI release that carries `infra ssh`, run it from the checkout: `bun packages/cli/src/cli.ts ssh gateway -- <command>`. If the store is down, use the DigitalOcean Recovery Console.
 
 ```sh
-ssh root@gateway.fro.bot \
+bunx @marcusrbrown/infra ssh gateway -- \
   'curl -sf http://172.21.0.2:9300/operator/health'
 # expect: 200 {"ok":true,"contractVersion":"<semver>"}
 ```
@@ -76,10 +76,10 @@ not a live foreign-source packet — the runner is not a VPC peer.
 
 ### DOCKER-USER iptables rule
 
-SSH to the gateway droplet and read the DOCKER-USER chain:
+Read the DOCKER-USER chain on the droplet (same `infra ssh gateway --` form):
 
 ```sh
-ssh root@gateway.fro.bot \
+bunx @marcusrbrown/infra ssh gateway -- \
   'iptables -nvL DOCKER-USER --line-numbers'
 ```
 
@@ -135,10 +135,10 @@ adds the missing rule without touching existing rules).
 
 ### VPC-scoped Docker port publish
 
-SSH to the gateway droplet and confirm the publish is VPC-scoped:
+Confirm the publish is VPC-scoped on the droplet (same form):
 
 ```sh
-ssh root@gateway.fro.bot \
+bunx @marcusrbrown/infra ssh gateway -- \
   'docker compose --project-directory /opt/gateway/deploy ps'
 ```
 

@@ -13,6 +13,7 @@ import {registerKeewebCommands} from './commands/keeweb'
 import {registerMcp} from './commands/mcp'
 import {registerMcpLaunch} from './commands/mcp-launch'
 import {registerRun} from './commands/run'
+import {registerSsh} from './commands/ssh'
 import {registerStatus} from './commands/status'
 import {registerTracesCommands} from './commands/traces'
 import {registerUmamiCommands} from './commands/umami'
@@ -41,6 +42,7 @@ registerVpnCommands(cli)
 registerTracesCommands(cli)
 registerVaultCommands(cli)
 registerRun(cli)
+registerSsh(cli)
 registerStatus(cli)
 registerMcp(cli)
 registerMcpLaunch(cli)

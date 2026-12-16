@@ -73,6 +73,7 @@ Bun workspace monorepo for personal infrastructure — KeeWeb deploy automation,
 | Trace privacy page | `apps/docs/src/content/docs/trace-privacy.md` | Must be published before any sender or reader token is issued |
 | Traces operator docs | `apps/traces/AGENTS.md` | Stack layout, networks, ingest states, deploy flow |
 | Traces runbook | `docs/runbooks/trace-collection.md` | Health and alerts (Grafana-managed rules over Prometheus, silencing), deploy gates, ingest hold/open, sender tokens, Topics (summary, naming and embedding connections, costs, disable), backups, restore, rebuild; the target of the `traces-unhealthy` and `traces-backup-failure` issues |
+| Run a command on an app host | `bunx @marcusrbrown/infra ssh <app> -- <command...>` | One raw command as root (as `ubuntu` for vpn) over a short-lived operator certificate: one Touch ID, the host from the store (`config/hosts`, `vpn/address` for vpn), pinned `known_hosts`, no static-key fallback, key removed when the command ends; stdin streams, a tty only when stdin is one, the exit code is the remote's. Needs an unsealed store and `infra login`; the DigitalOcean Recovery Console is the fallback when the store is down. CLI-only, never over MCP |
 | Check store health | `bunx @marcusrbrown/infra vault status` | Public HTTPS, no token: reachable, sealed or unsealed, audit writable, and the age of the last Raft snapshot from the public marker (also while sealed); `--json` for machine output |
 | Trigger store deploy | `bunx @marcusrbrown/infra vault deploy` | Remote (default) or `--local`; never initialises the store and never needs the root token |
 | Unseal the store | `bunx @marcusrbrown/infra vault unseal` | Takes the share at a hidden prompt and sends it over HTTPS only; CLI-only, never over MCP |
@@ -207,6 +208,7 @@ bunx @marcusrbrown/infra traces ingest hold       # Emergency close of the publi
 bunx @marcusrbrown/infra traces sender add <group>  # Issue a sender token for a group (also: list, revoke)
 bunx @marcusrbrown/infra traces reader add <consumer> --repo OWNER/REPO  # Issue a reader token; without --repo it writes a 0600 workstation file (also: list, revoke, revoke --all)
 bunx @marcusrbrown/infra traces reader backend langfuse  # Install or rotate the Langfuse Viewer key (also: grafana, status; --confirm-old-revoked on langfuse)
+bunx @marcusrbrown/infra ssh traces -- 'systemctl is-active docker'  # One raw command on an app host over an operator certificate (CLI-only; any of the eight cert-SSH apps)
 bunx @marcusrbrown/infra vault status            # Reachable, sealed or unsealed, audit writable (public HTTPS, no token; --json)
 bunx @marcusrbrown/infra vault deploy            # Trigger the store deploy (GitHub Actions); --local runs apps/vault/src/deploy.ts
 bunx @marcusrbrown/infra vault unseal            # Send the unseal share over HTTPS (hidden prompt; CLI-only)

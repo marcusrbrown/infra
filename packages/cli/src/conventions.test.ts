@@ -116,6 +116,8 @@ const SENSITIVE_MCP_COMMANDS: readonly string[] = [
   'run',
   // Ci exec: reads an app's deploy inputs with the job's own GitHub ID token and starts the deploy; Actions-only — CLI-only.
   'ci exec',
+  // Ssh: runs an arbitrary command as root on an app host over an operator certificate — CLI-only.
+  'ssh',
   // Mcp-launch: starts the Discord MCP container with the credential read from the store — CLI-only, run by OpenCode.
   'mcp-launch',
   'cliproxy monitor',
@@ -1408,6 +1410,12 @@ const SSH_UNMULTIPLEXED_ALLOWLIST: readonly SshUnmultiplexedEntry[] = [
     file: 'packages/cli/src/commands/vpn/logs.ts',
     maxSites: 1,
     reason: 'one streaming `journalctl` session',
+  },
+  {
+    file: 'packages/cli/src/commands/ssh.ts',
+    maxSites: 1,
+    reason:
+      'one raw command per run: a single connection that carries its own stdin, and the certificate is gone when it ends',
   },
   {
     file: 'packages/cli/src/commands/vpn/shared.ts',

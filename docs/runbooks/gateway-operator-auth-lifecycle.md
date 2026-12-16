@@ -102,7 +102,7 @@ Leave these unset to use upstream defaults (`/operator`, `600000`, `5`).
    bunx @marcusrbrown/infra gateway deploy
    ```
 2. **Approve the environment gate** in GitHub Actions.
-3. **Verify gateway-side liveness** using the droplet-local direct probe (run on the droplet or via SSH):
+3. **Verify gateway-side liveness** using the droplet-local direct probe (run it on the droplet: `bunx @marcusrbrown/infra ssh gateway -- 'curl -sf http://172.21.0.2:9300/operator/health'`):
    ```bash
    curl -sf http://172.21.0.2:9300/operator/health
    ```
@@ -120,7 +120,7 @@ Leave these unset to use upstream defaults (`/operator`, `600000`, `5`).
 
 6. **Allowlist enforcement check:** Attempt to complete the OAuth flow with a GitHub account that is NOT in the allowlist. Confirm the response is a coarse auth-failure (non-5xx, no route or allowlist detail leaked).
 
-7. **Session survives restart:** After a successful auth, trigger a gateway restart (`docker compose restart gateway` on the droplet). Confirm the gateway log shows `session restore finished` and the same cookie still returns `200` from `/operator/session`. Sessions are durable (object store, fixed seven days from sign-in) — a restart does not end them.
+7. **Session survives restart:** After a successful auth, trigger a gateway restart (`bunx @marcusrbrown/infra ssh gateway -- 'cd /opt/gateway/deploy && docker compose restart gateway'`). Confirm the gateway log shows `session restore finished` and the same cookie still returns `200` from `/operator/session`. Sessions are durable (object store, fixed seven days from sign-in) — a restart does not end them.
 
 8. **VPC-scoped operator port:** `docker compose ps` on the gateway droplet shows the operator port published only on the VPC IP (`10.116.0.3:9300->9300`), never on `0.0.0.0`/all interfaces. The port is further restricted to the dashboard droplet by a `DOCKER-USER` iptables rule (per-deploy) and a DigitalOcean Cloud Firewall (provisioning). Confirm public `gateway.fro.bot:9300` is unreachable.
 
@@ -138,7 +138,7 @@ Leave these unset to use upstream defaults (`/operator`, `600000`, `5`).
    ```
 4. Trigger a deploy: `bunx @marcusrbrown/infra gateway deploy`.
 5. Approve the environment gate.
-6. Verify: `curl -sf http://172.21.0.2:9300/operator/health` (run on the droplet or via SSH) returns `200 {"ok":true,"contractVersion":"<semver>"}`.
+6. Verify: `curl -sf http://172.21.0.2:9300/operator/health` (run it on the droplet: `bunx @marcusrbrown/infra ssh gateway -- 'curl -sf http://172.21.0.2:9300/operator/health'`) returns `200 {"ok":true,"contractVersion":"<semver>"}`.
 7. Delete the old client secret in the GitHub OAuth App settings.
 
 Sessions are durable — the restart triggered by the checksum change does not end operator sessions, so operators stay signed in.
@@ -152,7 +152,7 @@ Sessions are durable — the restart triggered by the checksum change does not e
    ```
 3. Trigger a deploy: `bunx @marcusrbrown/infra gateway deploy`.
 4. Approve the environment gate.
-5. Verify: `curl -sf http://172.21.0.2:9300/operator/health` (run on the droplet or via SSH) returns `200 {"ok":true,"contractVersion":"<semver>"}`.
+5. Verify: `curl -sf http://172.21.0.2:9300/operator/health` (run it on the droplet: `bunx @marcusrbrown/infra ssh gateway -- 'curl -sf http://172.21.0.2:9300/operator/health'`) returns `200 {"ok":true,"contractVersion":"<semver>"}`.
 
 Rotating this secret is also how to invalidate every stored operator session; operators sign in again afterwards.
 

@@ -5,6 +5,7 @@ import {describe, expect, it} from 'bun:test'
 import {goke} from 'goke'
 import {parse as parseYaml} from 'yaml'
 import {changesetFileName, runIdentityFromEnv} from '../../../apps/cliproxy/scripts/refresh-go-privacy'
+import {storeKeyTarget} from '../scripts/cert-cutover'
 import {ALERT_LABEL} from '../scripts/go-privacy-alert'
 import {MANAGED_MARKER, REQUIRED_HEADINGS, runMarker} from '../scripts/reconcile-autoheal-reports'
 import {ALERT_LABEL as TRACES_BACKUP_LABEL} from '../scripts/traces-backup'
@@ -12,6 +13,7 @@ import {PROBE_JOB_NAME, ALERT_LABEL as TRACES_MONITOR_LABEL, WORKFLOW_FILE} from
 import {ALERT_LABEL as VAULT_BACKUP_LABEL} from '../scripts/vault-backup'
 import {registerAgentCommands} from './commands/agent'
 import {MCP_ALLOWLIST} from './commands/mcp'
+import {isStoreFedApp, STORE_FED_APPS} from './lib/cert-hosts'
 
 const REPO_ROOT = resolve(import.meta.dir, '../../..')
 const INTERNAL_ORGS = new Set(['marcusrbrown'])
@@ -53,6 +55,7 @@ const AGENT_MUTATING_COMMANDS = [
 //   vault configure      — secret-bearing: takes the init root token and shows the operator's TOTP seed
 //   vault snapshot-token — secret-bearing: issues a snapshot token and installs it on the vault host
 //   run                  — secret-bearing and mutating: starts an app's provision script with the inputs the store holds for it, or for the vault the offline kit's
+//   ci exec              — secret-bearing and mutating: runs an app's deploy command in GitHub Actions with the inputs its CI role reads from the store
 //   vault inputs *       — secret-bearing: import reads the repo .env, set takes a value at a hidden prompt or from stdin, unset removes fields, and all four open the operator session
 //   agent plugin systematic — mutating: writes FRO_BOT_SYSTEMATIC_CONFIG repository variables across repositories
 //
@@ -108,6 +111,8 @@ const SENSITIVE_MCP_COMMANDS: readonly string[] = [
   'vault inputs status',
   // Run: starts a provision script with the store's inputs for it (the vault's from the offline kit) — CLI-only.
   'run',
+  // Ci exec: reads an app's deploy inputs with the job's own GitHub ID token and starts the deploy; Actions-only — CLI-only.
+  'ci exec',
   // Mcp-launch: starts the Discord MCP container with the credential read from the store — CLI-only, run by OpenCode.
   'mcp-launch',
   'cliproxy monitor',
@@ -3427,107 +3432,386 @@ describe('deploy.yaml: reusable workflow permission parity', () => {
   })
 })
 
-// ─── deploy-umami.yaml: OIDC claim capture (temporary role-binding step) ─────
+// ─── deploy-umami.yaml: the deploy reads its inputs from the store ────────────
 //
-// The step prints the claims GitHub sends so the store's CI role can be bound to
-// them. It must never print the token, must not block the deploy, and the router
-// caller must grant `id-token: write` (the callee cannot request a scope the
-// caller does not grant).
+// The first app that deploys from the store (docs/plans/2026-12-11-001-feat-vault-ci-gateway-oidc-plan.md, Unit 2). The
+// deploy job logs in with its own GitHub ID token through `infra ci exec`; no UMAMI_* secret reaches the workflow, the
+// router is the only way in (the store's role binds the router as the caller), and the router caller grants the callee
+// `id-token: write` (a callee cannot request a scope its caller did not grant).
 
-describe('deploy-umami.yaml: OIDC claim capture step', () => {
+describe('deploy-umami.yaml: the deploy reads its inputs from the store', () => {
   const UMAMI_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy-umami.yaml')
   const DEPLOY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy.yaml')
-  const STEP_NAME = 'Print OIDC claims (role binding capture)'
-  const CLAIMS = [
-    'iss',
-    'aud',
-    'repository',
-    'repository_id',
-    'repository_owner_id',
-    'environment',
-    'ref',
-    'ref_type',
-    'ref_protected',
-    'event_name',
-    'workflow_ref',
-    'job_workflow_ref',
-    'sub',
-    'runner_environment',
-  ]
+  const ROLE_FILE = resolve(REPO_ROOT, 'apps/vault/config/roles/ci-umami.json')
 
-  interface CaptureStep {
+  interface Step {
     name?: string
     run?: string
-    'continue-on-error'?: boolean
-    'timeout-minutes'?: number
+    env?: Record<string, string>
+    uses?: string
+    with?: Record<string, unknown>
+    'working-directory'?: string
+  }
+  interface Workflow {
+    on?: Record<string, {secrets?: Record<string, unknown>} | null>
+    jobs?: Record<string, {permissions?: Record<string, string>; steps?: Step[]; environment?: string}>
   }
 
-  async function loadDeployJob(): Promise<{
-    permissions?: Record<string, string>
-    steps: CaptureStep[]
-  }> {
-    const parsed = parseYaml(await Bun.file(UMAMI_WORKFLOW).text()) as {
-      jobs?: Record<string, {permissions?: Record<string, string>; steps?: CaptureStep[]}>
-    }
-    const job = parsed.jobs?.['deploy-umami']
-    expect(job).toBeDefined()
-    return {permissions: job?.permissions, steps: job?.steps ?? []}
+  async function loadUmami(): Promise<{text: string; parsed: Workflow}> {
+    const text = await Bun.file(UMAMI_WORKFLOW).text()
+    return {text, parsed: parseYaml(text) as Workflow}
   }
 
-  it('deploy-umami job grants contents: read and id-token: write', async () => {
-    const job = await loadDeployJob()
-    expect(job.permissions).toEqual({contents: 'read', 'id-token': 'write'})
+  it('is called by the router only: no direct workflow_dispatch, so the store sees one caller', async () => {
+    const {parsed} = await loadUmami()
+    expect(Object.keys(parsed.on ?? {})).toEqual(['workflow_call'])
   })
 
-  it('the router caller grants the callee id-token: write and nothing wider', async () => {
-    const parsed = parseYaml(await Bun.file(DEPLOY_WORKFLOW).text()) as {
-      jobs?: Record<string, {permissions?: Record<string, string>}>
+  it('declares no UMAMI_* secret, and the router passes none: the inputs are not GitHub secrets any more', async () => {
+    const {parsed, text} = await loadUmami()
+    expect(Object.keys(parsed.on?.workflow_call?.secrets ?? {})).toEqual(['DEPLOY_GATE_DISCORD_WEBHOOK'])
+    expect(text).not.toMatch(/secrets\.UMAMI_/)
+    const router = parseYaml(await Bun.file(DEPLOY_WORKFLOW).text()) as {
+      jobs?: Record<string, {secrets?: Record<string, string>}>
     }
+    expect(Object.keys(router.jobs?.['deploy-umami']?.secrets ?? {})).toEqual(['DEPLOY_GATE_DISCORD_WEBHOOK'])
+  })
+
+  it('grants id-token: write to the deploy job and its router caller, and to no other job of either file', async () => {
+    const {parsed} = await loadUmami()
     expect(parsed.jobs?.['deploy-umami']?.permissions).toEqual({contents: 'read', 'id-token': 'write'})
-  })
-
-  it('is non-fatal, bounded and runs before the deploy step', async () => {
-    const {steps} = await loadDeployJob()
-    const captureIndex = steps.findIndex(step => step.name === STEP_NAME)
-    const deployIndex = steps.findIndex(step => step.name === 'Deploy umami')
-    expect(captureIndex).toBeGreaterThanOrEqual(0)
-    expect(captureIndex).toBeLessThan(deployIndex)
-    expect(steps[captureIndex]?.['continue-on-error']).toBe(true)
-    expect(steps[captureIndex]?.['timeout-minutes']).toBe(1)
-    expect(steps[captureIndex]?.run).toContain('--max-time 15')
-  })
-
-  it('requests the vault audience and prints exactly the listed claims', async () => {
-    const {steps} = await loadDeployJob()
-    const run = steps.find(step => step.name === STEP_NAME)?.run ?? ''
-    expect(run).toContain('audience=https://vault.fro.bot/github-actions')
-    const selector = /jq -S '\{([^}]*)\}'/.exec(run)?.[1]
-    expect(selector?.split(',').map(claim => claim.trim())).toEqual(CLAIMS)
-  })
-
-  it('masks the raw token before decoding it and never prints, stores or exports it', async () => {
-    const {steps} = await loadDeployJob()
-    const run = steps.find(step => step.name === STEP_NAME)?.run ?? ''
-    const lines = run.split('\n')
-
-    const maskIndex = lines.findIndex(line => line.includes('::add-mask::') && line.includes('oidc_token'))
-    const decodeIndex = lines.findIndex(line => line.includes('cut -d.'))
-    expect(maskIndex).toBeGreaterThanOrEqual(0)
-    expect(decodeIndex).toBeGreaterThan(maskIndex)
-
-    const tokenLines = lines.map((line, index) => ({line, index})).filter(({line}) => line.includes('oidc_token'))
-    for (const {line, index} of tokenLines) {
-      if (index === maskIndex) continue
-      expect(line, `line ${index} must not print or export the token`).not.toMatch(
-        /\becho\b|\bprintf\b|\bcat\b|\btee\b|GITHUB_ENV|GITHUB_OUTPUT|GITHUB_STEP_SUMMARY|::set-output|::notice|::error|::warning/,
-      )
+    expect(parsed.jobs?.notify?.permissions).toEqual({contents: 'read'})
+    const router = parseYaml(await Bun.file(DEPLOY_WORKFLOW).text()) as Workflow
+    expect(router.jobs?.['deploy-umami']?.permissions).toEqual({contents: 'read', 'id-token': 'write'})
+    for (const [name, job] of Object.entries(router.jobs ?? {})) {
+      if (name !== 'deploy-umami') expect(job.permissions?.['id-token'], name).toBeUndefined()
     }
-    for (const line of lines) {
-      if (line.includes('ACTIONS_ID_TOKEN_REQUEST_TOKEN')) {
-        expect(line).toMatch(/--header "Authorization: bearer \$\{ACTIONS_ID_TOKEN_REQUEST_TOKEN\}"/)
+  })
+
+  it('runs the deploy through ci exec, from the checked-out source, after a frozen install', async () => {
+    const {parsed} = await loadUmami()
+    const steps = parsed.jobs?.['deploy-umami']?.steps ?? []
+    const install = steps.findIndex(step => step.name === 'Install dependencies')
+    const deploy = steps.findIndex(step => step.name === 'Deploy umami')
+    expect(steps[install]?.run).toBe('bun install --frozen-lockfile --ignore-scripts')
+    expect(deploy).toBeGreaterThan(install)
+    // No `.env` anywhere in the chain: `ci exec` runs from the app's directory with `--no-env-file`, and so does the child
+    // (`bun --no-env-file`, a real flag on the pinned Bun, 1.4.5; Bun before 1.3.3 ignored it silently).
+    expect(steps[deploy]?.run).toBe(
+      'bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app umami -- bun --no-env-file src/deploy.ts',
+    )
+    expect(steps[deploy]?.['working-directory']).toBe('apps/umami')
+    // The step holds no value: no env block, so no secret and no input rides in on it.
+    expect(steps[deploy]?.env).toBeUndefined()
+  })
+
+  it('checks out without persisting the job token: the deploy job and its notify job both', async () => {
+    const {parsed} = await loadUmami()
+    const steps = parsed.jobs?.['deploy-umami']?.steps ?? []
+    const checkout = steps.find(step => step.uses?.startsWith('actions/checkout@'))
+    expect(checkout?.with?.['persist-credentials']).toBe(false)
+    const notify = parsed.jobs?.notify?.steps?.find(step => step.uses?.startsWith('actions/checkout@'))
+    expect(notify?.with?.['persist-credentials']).toBe(false)
+  })
+
+  it('never pins a Bun that ignores --no-env-file (before 1.3.3); with no pin, setup-bun installs the latest', async () => {
+    const {parsed} = await loadUmami()
+    const steps = parsed.jobs?.['deploy-umami']?.steps ?? []
+    const setup = steps.find(step => step.uses?.startsWith('oven-sh/setup-bun@'))
+    const pinned = setup?.with?.['bun-version']
+    if (pinned === undefined) return
+    const [major = 0, minor = 0, patch = 0] = String(pinned).split('.').map(Number)
+    expect(major > 1 || (major === 1 && (minor > 3 || (minor === 3 && patch >= 3)))).toBe(true)
+  })
+
+  it('has no preflight on secrets and no capture step left: the deploy validates its own inputs', async () => {
+    const {parsed, text} = await loadUmami()
+    const names = (parsed.jobs?.['deploy-umami']?.steps ?? []).map(step => step.name)
+    expect(names).not.toContain('Validate required secrets')
+    expect(names.some(name => /OIDC claims|capture/i.test(String(name)))).toBe(false)
+    expect(text).not.toMatch(/ACTIONS_ID_TOKEN_REQUEST|jq -S|base64 -d/)
+  })
+
+  it('writes nothing for a later step: no GITHUB_ENV, GITHUB_OUTPUT or step summary, no artifact', async () => {
+    const {text} = await loadUmami()
+    expect(text).not.toMatch(/GITHUB_ENV|GITHUB_OUTPUT|GITHUB_STEP_SUMMARY|::set-output|upload-artifact/)
+  })
+
+  it('matches the role the store holds for it: the Environment, the called file, the router file, the app name', async () => {
+    const role = JSON.parse(await Bun.file(ROLE_FILE).text()) as {bound_claims: Record<string, unknown>}
+    const {parsed} = await loadUmami()
+    expect(parsed.jobs?.['deploy-umami']?.environment).toEqual(role.bound_claims.environment as string)
+    expect(role.bound_claims.job_workflow_ref).toBe(
+      `marcusrbrown/infra/.github/workflows/deploy-umami.yaml@${role.bound_claims.ref}`,
+    )
+    expect(role.bound_claims.workflow_ref).toBe(
+      `marcusrbrown/infra/.github/workflows/deploy.yaml@${role.bound_claims.ref}`,
+    )
+    // The router's events are the role's events.
+    const router = parseYaml(await Bun.file(DEPLOY_WORKFLOW).text()) as {on?: Record<string, unknown>}
+    expect([...Object.keys(router.on ?? {})].toSorted()).toEqual(
+      [...(role.bound_claims.event_name as string[])].toSorted(),
+    )
+  })
+})
+
+describe('STORE_FED_APPS: the apps whose deploy runs `ci exec`', () => {
+  it('is exactly the set of deploy-<app>.yaml workflows whose deploy step runs `infra ci exec --app <app>`', async () => {
+    const dir = resolve(REPO_ROOT, '.github/workflows')
+    const found: string[] = []
+    for (const file of readdirSync(dir).filter(name => /^deploy-[a-z]+\.yaml$/.test(name))) {
+      const app = /^deploy-([a-z]+)\.yaml$/.exec(file)?.[1] ?? ''
+      const workflow = parseYaml(await Bun.file(resolve(dir, file)).text()) as {
+        jobs?: Record<string, {steps?: {run?: string}[]}>
       }
+      const runs = Object.values(workflow.jobs ?? {}).flatMap(job => (job.steps ?? []).map(step => step.run ?? ''))
+      const execs = runs.filter(run => /\bci exec\b/.test(run))
+      if (execs.length === 0) continue
+      // A workflow that runs `ci exec` runs it for its own app, and nothing else.
+      for (const run of execs) expect(run, file).toMatch(new RegExp(String.raw`ci exec --app ${app}(\s|$)`))
+      found.push(app)
     }
-    expect(run).not.toMatch(/set -x|set -o xtrace|curl .*--verbose/)
+    expect(found.toSorted()).toEqual([...STORE_FED_APPS].toSorted())
+  })
+
+  it('names, for every app on it, a deploy record that declares the key: rotate-deploy-key writes there', () => {
+    for (const app of STORE_FED_APPS) {
+      expect(isStoreFedApp(app)).toBe(true)
+      expect(storeKeyTarget(app)).toEqual({name: `${app.toUpperCase()}_SSH_KEY`, record: `${app}/deploy`})
+    }
+    expect(isStoreFedApp('gateway')).toBe(false)
+  })
+})
+
+describe('fro-bot.yaml: the daily report checks that the last umami deploy ran from the store', () => {
+  it('names the two log lines `ci exec` prints, and no longer asks for UMAMI_* environment secrets', async () => {
+    const text = await Bun.file(resolve(REPO_ROOT, '.github/workflows/fro-bot.yaml')).text()
+    const section = text.slice(text.indexOf('       Umami:\n'), text.indexOf('       Dashboard:\n'))
+    expect(section).toContain('ran from the store')
+    expect(section).toContain('ci exec: logged in to the store as role umami')
+    expect(section).toContain('ci exec: deploy:umami:')
+    expect(section).not.toMatch(/environment exists with UMAMI_/)
+    expect(text).toContain('| umami | Last deploy ran from the store |')
+    expect(text).not.toContain('| umami | Env secrets |')
+  })
+})
+
+// ─── deploy.yaml: the router's `app` target ───────────────────────────────────
+//
+// A dispatch with no `app` deploys every app, as before. With an app it deploys that one (`infra <app> deploy` dispatches
+// it so, which is how a migrated app's callee, with no direct trigger, is reached). Path detection belongs to pushes: on a
+// dispatch on main, dorny/paths-filter compares with the previous commit, so a targeted dispatch must not read it.
+
+describe('deploy.yaml: the router targets one app on a dispatch', () => {
+  const ROUTER = resolve(REPO_ROOT, '.github/workflows/deploy.yaml')
+  const APPS = ['keeweb', 'cliproxy', 'gateway', 'umami', 'vpn', 'dashboard', 'broker', 'traces', 'vault'] as const
+  const PIN_COMMIT = 'chore(dashboard): pin image to sha256:abc'
+
+  async function loadRouter(): Promise<{
+    on: Record<string, {inputs?: Record<string, {type?: string; default?: unknown}>} | null>
+    jobs: Record<string, {if?: string; steps?: Step[]}>
+  }> {
+    return parseYaml(await Bun.file(ROUTER).text()) as Awaited<ReturnType<typeof loadRouter>>
+  }
+  interface Step {
+    name?: string
+    if?: string
+    run?: string
+    env?: Record<string, string>
+  }
+
+  /**
+   * The `if:` of an app's caller job, evaluated for one event. A test-only reading of the few operators the router uses
+   * (`||`, `&&`, `!`, `==`, parentheses, `startsWith`, string literals and context paths); a name it does not know throws,
+   * so a new operator in the router fails here and is added here, rather than being read wrongly. Like GitHub, an
+   * unset value equals the empty string.
+   */
+  function runs(
+    expression: string,
+    context: {
+      event: 'push' | 'workflow_dispatch'
+      app?: string
+      changed?: string[]
+      message?: string
+      vaultEnabled?: boolean
+    },
+  ): boolean {
+    const scope: Record<string, unknown> = {
+      github: {event_name: context.event, event: {head_commit: {message: context.message ?? 'feat: change'}}},
+      inputs: context.event === 'workflow_dispatch' ? {app: context.app ?? ''} : {},
+      needs: {
+        'detect-changes': {
+          outputs: Object.fromEntries(
+            APPS.map(name => [name, context.changed?.includes(name) === true ? 'true' : 'false']),
+          ),
+        },
+      },
+      vars: {VAULT_DEPLOY_ENABLED: context.vaultEnabled === false ? '' : 'true'},
+    }
+    const tokens = [...normalizeExpression(expression).matchAll(/\|\||&&|==|[!(),]|'[^']*'|[\w.-]+/g)].map(
+      match => match[0],
+    )
+    let at = 0
+    const peek = (): string | undefined => tokens[at]
+    const take = (expected?: string): string => {
+      const token = tokens[at]
+      if (token === undefined || (expected !== undefined && token !== expected)) {
+        throw new Error(`expected ${expected ?? 'a token'} at ${at} in: ${expression}`)
+      }
+      at += 1
+      return token
+    }
+    const text = (value: unknown): string =>
+      typeof value === 'string' ? value : value === undefined ? '' : String(value)
+    const primary = (): unknown => {
+      const token = take()
+      if (token === '(') {
+        const inner = or()
+        take(')')
+        return inner
+      }
+      if (token === '!') return !primary()
+      if (token.startsWith("'")) return token.slice(1, -1)
+      if (token === 'startsWith') {
+        take('(')
+        const subject = text(or())
+        take(',')
+        const prefix = text(or())
+        take(')')
+        return subject.startsWith(prefix)
+      }
+      return token.split('.').reduce<unknown>((value, key) => (isRecord(value) ? value[key] : undefined), scope)
+    }
+    const compare = (): unknown => {
+      const left = primary()
+      if (peek() !== '==') return left
+      take('==')
+      return text(left) === text(primary())
+    }
+    const and = (): unknown => {
+      let value = compare()
+      while (peek() === '&&') {
+        take('&&')
+        const right = compare()
+        value = Boolean(value) && Boolean(right)
+      }
+      return value
+    }
+    function or(): unknown {
+      let value = and()
+      while (peek() === '||') {
+        take('||')
+        const right = and()
+        value = Boolean(value) || Boolean(right)
+      }
+      return value
+    }
+    const result = or()
+    if (at !== tokens.length) throw new Error(`unread tokens after ${at} in: ${expression}`)
+    return Boolean(result)
+  }
+
+  it('adds an optional string input `app`, empty by default, to the router dispatch', async () => {
+    const {on} = await loadRouter()
+    expect(on.workflow_dispatch?.inputs?.app).toMatchObject({type: 'string', default: ''})
+  })
+
+  it('names the same nine apps in the target check as it has caller jobs', async () => {
+    const {jobs} = await loadRouter()
+    expect(
+      Object.keys(jobs)
+        .filter(name => name.startsWith('deploy-'))
+        .map(name => name.slice('deploy-'.length))
+        .toSorted(),
+    ).toEqual([...APPS].toSorted())
+    const check = jobs['detect-changes']?.steps?.find(step => step.name === 'Validate the deploy target')
+    expect(check?.if).toContain("github.event_name == 'workflow_dispatch'")
+    expect(check?.env).toEqual({
+      DEPLOY_APP: ghaExpression('inputs.app'),
+      VAULT_DEPLOY_ENABLED: ghaExpression('vars.VAULT_DEPLOY_ENABLED'),
+    })
+    // Eight apps in one pattern, and `vault` apart: it is let through only while VAULT_DEPLOY_ENABLED is true.
+    const plain = /^\s*([\w|]+)\) ;;/m.exec(check?.run ?? '')?.[1]?.split('|') ?? []
+    const vault = /^\s*vault\)$/m.test(check?.run ?? '') ? ['vault'] : []
+    expect([...plain, ...vault].toSorted()).toEqual([...APPS].toSorted())
+  })
+
+  /** Runs the validate step's script under bash, as the runner does, with the step's env. */
+  async function validate(app: string, vaultEnabled: string): Promise<{exitCode: number; output: string}> {
+    const {jobs} = await loadRouter()
+    const step = jobs['detect-changes']?.steps?.find(entry => entry.name === 'Validate the deploy target')
+    const proc = Bun.spawn(['bash', '-e', '-c', step?.run ?? 'exit 99'], {
+      env: {PATH: process.env.PATH ?? '/usr/bin:/bin', DEPLOY_APP: app, VAULT_DEPLOY_ENABLED: vaultEnabled},
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    const [out, err, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ])
+    return {exitCode, output: `${out}${err}`}
+  }
+
+  it('hands the validate step the VAULT_DEPLOY_ENABLED variable, so an explicit vault target can be refused', async () => {
+    const {jobs} = await loadRouter()
+    const step = jobs['detect-changes']?.steps?.find(entry => entry.name === 'Validate the deploy target')
+    expect(step?.env).toEqual({
+      DEPLOY_APP: ghaExpression('inputs.app'),
+      VAULT_DEPLOY_ENABLED: ghaExpression('vars.VAULT_DEPLOY_ENABLED'),
+    })
+  })
+
+  it('refuses app=vault while VAULT_DEPLOY_ENABLED is not exactly true, naming the variable, and lets it through when it is', async () => {
+    for (const disabled of ['', 'false', 'TRUE', 'yes', '1']) {
+      const result = await validate('vault', disabled)
+      expect(result.exitCode, `[${disabled}]`).toBe(1)
+      expect(result.output).toContain('VAULT_DEPLOY_ENABLED')
+      expect(result.output).toContain('disabled')
+    }
+    expect((await validate('vault', 'true')).exitCode).toBe(0)
+  })
+
+  it('does not tie any other target, or an empty one, to VAULT_DEPLOY_ENABLED, and still refuses an unknown one', async () => {
+    for (const app of APPS.filter(name => name !== 'vault')) {
+      expect((await validate(app, '')).exitCode, app).toBe(0)
+    }
+    const unknown = await validate('umamii', 'true')
+    expect(unknown.exitCode).toBe(1)
+    expect(unknown.output).toContain('Unknown deploy target')
+  })
+
+  for (const app of APPS) {
+    it(`${app}: a dispatch with no target or its own name deploys it; another app's name, or a push with no change, does not`, async () => {
+      const {jobs} = await loadRouter()
+      const condition = jobs[`deploy-${app}`]?.if ?? ''
+      expect(runs(condition, {event: 'workflow_dispatch'}), 'no target').toBe(true)
+      expect(runs(condition, {event: 'workflow_dispatch', app}), 'own name').toBe(true)
+      for (const other of APPS.filter(name => name !== app)) {
+        // Every path-filter output is true on a targeted dispatch of another app: none may pull this one in.
+        expect(runs(condition, {event: 'workflow_dispatch', app: other, changed: [...APPS]}), other).toBe(false)
+      }
+      expect(runs(condition, {event: 'push', changed: []}), 'push, nothing changed').toBe(false)
+      expect(runs(condition, {event: 'push', changed: [app]}), 'push, own path changed').toBe(true)
+      expect(runs(condition, {event: 'push', changed: APPS.filter(name => name !== app)}), 'push, others only').toBe(
+        false,
+      )
+    })
+  }
+
+  it('dashboard: a push that only pins the image does not deploy, a dispatch for it does', async () => {
+    const {jobs} = await loadRouter()
+    const condition = jobs['deploy-dashboard']?.if ?? ''
+    expect(runs(condition, {event: 'push', changed: ['dashboard'], message: PIN_COMMIT})).toBe(false)
+    expect(runs(condition, {event: 'workflow_dispatch', app: 'dashboard', message: PIN_COMMIT})).toBe(true)
+  })
+
+  it('vault: still needs VAULT_DEPLOY_ENABLED on a push and on a dispatch', async () => {
+    const {jobs} = await loadRouter()
+    const condition = jobs['deploy-vault']?.if ?? ''
+    expect(runs(condition, {event: 'workflow_dispatch', app: 'vault', vaultEnabled: false})).toBe(false)
+    expect(runs(condition, {event: 'push', changed: ['vault'], vaultEnabled: false})).toBe(false)
+    expect(runs(condition, {event: 'push', changed: ['vault']})).toBe(true)
   })
 })
 
@@ -8186,7 +8470,7 @@ describe('traces deploy: workflow inputs are one contract', () => {
     const outputs = isRecord(detect.outputs) ? detect.outputs : {}
     expect(outputs.traces).toBe(ghaExpression('steps.filter.outputs.traces'))
     expect(normalizeExpression(routerCaller(workflow).if)).toBe(
-      "github.event_name == 'workflow_dispatch' || needs.detect-changes.outputs.traces == 'true'",
+      "(github.event_name == 'workflow_dispatch' && (inputs.app == '' || inputs.app == 'traces')) || (github.event_name == 'push' && needs.detect-changes.outputs.traces == 'true')",
     )
   })
 })
@@ -8307,7 +8591,7 @@ describe('vault deploy: workflow inputs are one contract', () => {
     const outputs = isRecord(detect.outputs) ? detect.outputs : {}
     expect(outputs.vault).toBe(ghaExpression('steps.filter.outputs.vault'))
     expect(normalizeExpression(workflowJob(workflow, 'deploy-vault').if)).toBe(
-      "vars.VAULT_DEPLOY_ENABLED == 'true' && (github.event_name == 'workflow_dispatch' || needs.detect-changes.outputs.vault == 'true')",
+      "vars.VAULT_DEPLOY_ENABLED == 'true' && ((github.event_name == 'workflow_dispatch' && (inputs.app == '' || inputs.app == 'vault')) || (github.event_name == 'push' && needs.detect-changes.outputs.vault == 'true'))",
     )
   })
 

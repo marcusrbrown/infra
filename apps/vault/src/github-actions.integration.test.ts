@@ -10,6 +10,7 @@ import {afterAll, describe, expect, it} from 'bun:test'
 
 import {sampleCiRole} from './__fixtures__/ci-sample'
 import {GITHUB_KEY_FILE} from './__fixtures__/local-store'
+import {withCiSet} from './__fixtures__/record-openbao'
 import {disableCiRoles, GITHUB_ACTIONS_ISSUER} from './ci-auth'
 import {applyConfiguration, createBaoApi, loadConfiguration} from './configure'
 
@@ -98,7 +99,9 @@ if (reason === undefined) {
 
   // ─── The configuration under test: the real mount file, and the made-up roles of two apps ─────────────────────────
 
-  const base = loadConfiguration()
+  // The shipped role files are tried in their own describe at the end; the rest runs on made-up roles, so `base` has none.
+  const shipped = loadConfiguration()
+  const base = withCiSet(shipped, 'none')
   const rolesFor = (apps: string[]): Configuration => ({
     ...base,
     ci: {
@@ -203,7 +206,8 @@ if (reason === undefined) {
       expect((await apply('operator', configured)).writes).toEqual([])
       const role = (await parent('GET', 'auth/github-actions/role/umami')).body as {data: Rec}
       expect(role.data.token_type).toBe('service')
-      expect(role.data.token_num_uses).toBe(2)
+      // The sample umami role reads two records (config/hosts, umami/deploy) and keeps one use for revoke-self.
+      expect(role.data.token_num_uses).toBe(3)
       expect(role.data.token_no_default_policy).toBe(true)
       expect(role.data.token_explicit_max_ttl).toBe(60)
     })
@@ -295,19 +299,20 @@ if (reason === undefined) {
       })
     }
 
+    // `traces` reads one record, so its token has two uses: the clearest role to count uses on.
     it('a refused request spends a use too: after one, a read and revoke-self cannot both happen', async () => {
       // Recorded on OpenBao 2.7.3: the use count drops before the policy check. So `ci exec` must make no request the
       // policy refuses, and the minute-long TTL is the backstop when one slips.
-      const api = withToken((await loginAs('umami')).token)
-      expect((await api('GET', 'kv/data/dashboard/deploy')).status).toBe(403)
-      expect((await api('GET', 'kv/data/umami/deploy')).status).toBe(200)
+      const api = withToken((await loginAs('traces')).token)
+      expect((await api('GET', 'kv/data/umami/deploy')).status).toBe(403)
+      expect((await api('GET', 'kv/data/traces/deploy')).status).toBe(200)
       expect((await api('POST', 'auth/token/revoke-self')).status).toBe(403)
     })
 
-    it('the login itself spends no use: a fresh token has both its uses left', async () => {
-      const {token, auth} = await loginAs('umami')
+    it('the login itself spends no use: a fresh token has all its uses left', async () => {
+      const {token, auth} = await loginAs('traces')
       expect(auth?.num_uses).toBe(2)
-      expect((await withToken(token)('GET', 'kv/data/umami/deploy')).status).toBe(200)
+      expect((await withToken(token)('GET', 'kv/data/traces/deploy')).status).toBe(200)
       expect((await withToken(token)('POST', 'auth/token/revoke-self')).status).toBe(204)
     })
 
@@ -320,11 +325,11 @@ if (reason === undefined) {
     })
 
     it('a token that skips revoke-self spends its uses and then stops working: no third request', async () => {
-      const {token} = await loginAs('umami')
+      const {token} = await loginAs('traces')
       const api = withToken(token)
-      expect((await api('GET', 'kv/data/umami/deploy')).status).toBe(200)
-      expect((await api('GET', 'kv/data/umami/deploy')).status).toBe(200)
-      expect((await api('GET', 'kv/data/umami/deploy')).status).toBe(403)
+      expect((await api('GET', 'kv/data/traces/deploy')).status).toBe(200)
+      expect((await api('GET', 'kv/data/traces/deploy')).status).toBe(200)
+      expect((await api('GET', 'kv/data/traces/deploy')).status).toBe(403)
     })
 
     it('another app’s role reads its own record and is refused the umami record, a VPN address and a provision record', async () => {
@@ -749,6 +754,76 @@ if (reason === undefined) {
       expect(await policyStatus('ci-umami')).toBe(404)
       await apply('operator', configured)
     })
+  })
+
+  // The role file the repository ships, applied from the files as `vault configure` does, with claims carrying exactly the
+  // values a router run of the umami deploy job was captured with (2026-12-15). Last: it replaces the made-up roles.
+  describe('the shipped umami role, against a local store', () => {
+    const captured = shipped.ci.roles.umami?.bound_claims as Rec
+    const realClaims = (patch: Rec = {}, event = 'workflow_dispatch'): Rec => {
+      const now = Math.floor(Date.now() / 1000)
+      return {
+        iss: GITHUB_ACTIONS_ISSUER,
+        aud: shipped.ci.audience,
+        sub: 'repo:marcusrbrown/infra:environment:umami',
+        iat: now,
+        nbf: now - 5,
+        exp: now + 300,
+        ...captured,
+        event_name: event,
+        ...patch,
+      }
+    }
+
+    it('applies from the files and then writes nothing', async () => {
+      await apply('root', shipped)
+      await seed()
+      expect((await apply('operator', shipped)).writes).toEqual([])
+      expect(Object.keys(shipped.ci.roles)).toEqual(['umami'])
+      expect((await parent('GET', 'auth/github-actions/role/umami')).status).toBe(200)
+      expect((await parent('GET', 'auth/github-actions/role/traces')).status).toBe(404)
+    })
+
+    it('lets a router push run and a router dispatch run in, and spends exactly the three uses ci exec does', async () => {
+      for (const event of ['push', 'workflow_dispatch']) {
+        const result = await login('umami', await sign(realClaims({}, event)))
+        expect(result.token, event).toBeDefined()
+        expect(result.auth?.num_uses).toBe(3)
+        const api = withToken(result.token ?? '')
+        expect((await api('GET', 'kv/data/config/hosts')).status).toBe(200)
+        const deploy = await api('GET', 'kv/data/umami/deploy')
+        expect(deploy.status).toBe(200)
+        expect((await api('POST', 'auth/token/revoke-self')).status).toBe(204)
+        expect((await api('GET', 'kv/data/umami/deploy')).status).toBe(403)
+      }
+    })
+
+    it('is refused a record its policy does not name, a provision record and the policies', async () => {
+      for (const path of ['kv/data/vpn/address', 'kv/data/umami/provision', 'sys/policies/acl/ci-umami']) {
+        const {token} = await login('umami', await sign(realClaims()))
+        expect((await withToken(token ?? '')('GET', path)).status, path).toBe(403)
+      }
+    })
+
+    const refused: [string, Rec][] = [
+      ['another Environment', {environment: 'traces'}],
+      ['a branch that is not main', {ref: 'refs/heads/feature'}],
+      ['a ref that is not protected', {ref_protected: 'false'}],
+      ['another caller', {workflow_ref: 'marcusrbrown/infra/.github/workflows/deploy-umami.yaml@refs/heads/main'}],
+      [
+        'another called workflow',
+        {job_workflow_ref: 'marcusrbrown/infra/.github/workflows/deploy-traces.yaml@refs/heads/main'},
+      ],
+      ['another repository', {repository_id: '1200110669'}],
+      ['another owner', {repository_owner_id: '831618'}],
+      ['a pull request event', {event_name: 'pull_request'}],
+      ['another audience', {aud: 'https://vault.fro.bot'}],
+    ]
+    for (const [name, patch] of refused) {
+      it(`refuses ${name}`, async () => {
+        expect((await login('umami', await sign(realClaims(patch)))).token).toBeUndefined()
+      })
+    }
   })
 } else {
   describe('the GitHub Actions mount, against a local store', () => {

@@ -26,7 +26,9 @@ type Rec = Record<string, unknown>
 
 const base = loadConfiguration()
 const manifest = base.inputs
-const ci = loadCiConfiguration(new URL('../config', import.meta.url).pathname)
+const shipped = loadCiConfiguration(new URL('../config', import.meta.url).pathname)
+/** The mount file with no role: the rules are tried on candidates below, and the shipped role has its own test. */
+const ci = {...shipped, roles: {}}
 const role = (patch: Rec = {}, claims: Rec = {}): Rec => {
   const sample = sampleCiRole('umami', ci.audience, manifest)
   return {...sample, ...patch, bound_claims: {...(sample.bound_claims as Rec), ...claims}}
@@ -34,17 +36,26 @@ const role = (patch: Rec = {}, claims: Rec = {}): Rec => {
 const problems = (candidate: Rec): string[] => ciRoleProblems('umami', candidate, ci.audience, manifest)
 
 describe('loadCiConfiguration', () => {
-  it('reads the mount file, the dedicated audience, and no role or policy: none ships until claims are captured', () => {
-    expect(ci.mount).toEqual({type: 'jwt', description: 'GitHub Actions deploy jobs'})
-    expect(ci.audience).toBe('https://vault.fro.bot/github-actions')
-    expect(ci.roles).toEqual({})
-    expect('policies' in ci).toBe(false)
-    expect(ci.config.bound_issuer).toBe('https://token.actions.githubusercontent.com')
+  it('reads the mount file, the dedicated audience, and the one role captured so far (umami), never a policy', () => {
+    expect(shipped.mount).toEqual({type: 'jwt', description: 'GitHub Actions deploy jobs'})
+    expect(shipped.audience).toBe('https://vault.fro.bot/github-actions')
+    expect(Object.keys(shipped.roles)).toEqual(['umami'])
+    expect('policies' in shipped).toBe(false)
+    expect(shipped.config.bound_issuer).toBe('https://token.actions.githubusercontent.com')
   })
 
   it('is part of the loaded configuration, and the checked-in files pass every rule', () => {
-    expect(base.ci.audience).toBe(ci.audience)
-    expect(() => validateCiConfiguration(ci, manifest)).not.toThrow()
+    expect(base.ci.audience).toBe(shipped.audience)
+    expect(() => validateCiConfiguration(shipped, manifest)).not.toThrow()
+  })
+
+  it('generates the umami policy from the manifest for the shipped role: its records and revoke-self, nothing else', () => {
+    expect(Object.keys(ciPolicies(shipped, manifest))).toEqual(['umami'])
+    expect(policyPaths(renderCiPolicy(manifest, 'umami')).map(entry => entry.path)).toEqual([
+      'kv/data/config/hosts',
+      'kv/data/umami/deploy',
+      'auth/token/revoke-self',
+    ])
   })
 })
 
@@ -218,13 +229,13 @@ describe('a CI role', () => {
   })
 
   it('requires the token limits: service type, no default policy, uses = records + 1, a minute, never periodic', () => {
-    expect(ciRecordsFor(manifest, 'umami')).toEqual(['umami/deploy'])
+    expect(ciRecordsFor(manifest, 'umami')).toEqual(['config/hosts', 'umami/deploy'])
     expect(problems(role({token_type: 'batch'})).join('\n')).toContain('token_type')
     expect(problems(role({token_no_default_policy: false})).join('\n')).toContain('token_no_default_policy')
     expect(problems(role({token_policies: ['ci-umami', 'default']})).join('\n')).toContain('token_policies')
     expect(problems(role({token_policies: ['operator']})).join('\n')).toContain('token_policies')
-    expect(problems(role({token_num_uses: 0})).join('\n')).toContain('token_num_uses must be 2')
-    expect(problems(role({token_num_uses: 5})).join('\n')).toContain('token_num_uses must be 2')
+    expect(problems(role({token_num_uses: 0})).join('\n')).toContain('token_num_uses must be 3')
+    expect(problems(role({token_num_uses: 5})).join('\n')).toContain('token_num_uses must be 3')
     expect(problems(role({token_period: 3600})).join('\n')).toContain('token_period')
     for (const field of ['token_ttl', 'token_max_ttl', 'token_explicit_max_ttl']) {
       expect(problems(role({[field]: 0})).join('\n'), field).toContain(field)
@@ -252,8 +263,9 @@ describe('a generated CI policy', () => {
   const rendered = renderCiPolicy(manifest, 'umami')
 
   it('is read on exactly the records the manifest names for ci:<app>, and update on revoke-self', () => {
-    expect(ciRecordsFor(manifest, 'umami')).toEqual(['umami/deploy'])
+    expect(ciRecordsFor(manifest, 'umami')).toEqual(['config/hosts', 'umami/deploy'])
     expect(policyPaths(rendered)).toEqual([
+      {path: 'kv/data/config/hosts', capabilities: ['read']},
       {path: 'kv/data/umami/deploy', capabilities: ['read']},
       {path: 'auth/token/revoke-self', capabilities: ['update']},
     ])
@@ -285,12 +297,16 @@ describe('a generated CI policy', () => {
       records: {...manifest.records, 'dashboard/deploy': {readers: ['operator', 'ci:dashboard', 'ci:umami']}},
     }
     expect(policyPaths(renderCiPolicy(widened, 'umami')).map(entry => entry.path)).toEqual([
+      'kv/data/config/hosts',
       'kv/data/dashboard/deploy',
       'kv/data/umami/deploy',
       'auth/token/revoke-self',
     ])
     const narrowed = {...manifest, records: {...manifest.records, 'umami/deploy': {readers: ['operator']}}}
-    expect(policyPaths(renderCiPolicy(narrowed, 'umami')).map(entry => entry.path)).toEqual(['auth/token/revoke-self'])
+    expect(policyPaths(renderCiPolicy(narrowed, 'umami')).map(entry => entry.path)).toEqual([
+      'kv/data/config/hosts',
+      'auth/token/revoke-self',
+    ])
   })
 
   it('is made for each role file and no other app: ciPolicies', () => {

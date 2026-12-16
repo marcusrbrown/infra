@@ -7,6 +7,7 @@ import {
 } from '@marcusrbrown/infra-shared/vault/input-manifest'
 import {describe, expect, it} from 'bun:test'
 
+import {ciRecordsFor, ciRoleProblems, renderCiPolicy} from '../src/ci-auth'
 import {VAULT_DEPLOY_SECRETS} from '../src/deploy'
 
 // The declarative store configuration: policies, roles, host names. Each assertion pins a finding of the sign-in proof
@@ -328,11 +329,43 @@ describe('auth/github-actions.json', () => {
     expect(JSON.stringify(config)).not.toMatch(/secret/)
   })
 
-  it('ships no CI role yet, and never a CI policy file: a role comes only from claims captured on a protected run, its policy is generated', async () => {
+  it('ships the umami CI role only, and never a CI policy file: a role comes only from claims captured on a protected run, its policy is generated', async () => {
     const {readdirSync} = await import('node:fs')
     const dir = (name: string): string[] => readdirSync(new URL(name, import.meta.url).pathname)
-    expect(dir('roles').filter(name => name.startsWith('ci-'))).toEqual([])
+    expect(dir('roles').filter(name => name.startsWith('ci-'))).toEqual(['ci-umami.json'])
     expect(dir('policies').filter(name => name.startsWith('ci-'))).toEqual([])
+  })
+
+  it('binds the umami role to the claims a router run of the umami deploy job carried, and meets every rule unchanged', async () => {
+    const manifest = parseInputManifest(await readJson('inputs.json'))
+    const {audience} = await file()
+    const role = await readJson('roles/ci-umami.json')
+    expect(ciRoleProblems('umami', role, String(audience), manifest)).toEqual([])
+    // The values a run of the router (push and manual dispatch) was captured with, 2026-12-15, never the token.
+    expect(role.bound_claims).toEqual({
+      repository_id: '1200110668',
+      repository_owner_id: '831617',
+      environment: 'umami',
+      ref: 'refs/heads/main',
+      ref_protected: 'true',
+      job_workflow_ref: 'marcusrbrown/infra/.github/workflows/deploy-umami.yaml@refs/heads/main',
+      workflow_ref: 'marcusrbrown/infra/.github/workflows/deploy.yaml@refs/heads/main',
+      event_name: ['push', 'workflow_dispatch'],
+    })
+    expect(role.bound_audiences).toEqual(['https://vault.fro.bot/github-actions'])
+  })
+
+  it('generates the ci-umami policy from the manifest: the deploy record, the host names, and revoke-self', async () => {
+    const manifest = parseInputManifest(await readJson('inputs.json'))
+    expect(ciRecordsFor(manifest, 'umami')).toEqual(['config/hosts', 'umami/deploy'])
+    const paths = policyPaths(renderCiPolicy(manifest, 'umami'))
+    expect(paths.map(entry => entry.path).toSorted()).toEqual([
+      'auth/token/revoke-self',
+      'kv/data/config/hosts',
+      'kv/data/umami/deploy',
+    ])
+    // One use per record read, and one reserved for revoke-self.
+    expect((await readJson('roles/ci-umami.json')).token_num_uses).toBe(3)
   })
 
   it('names the CI readers the manifest gives each record, and no app a role could not read', async () => {

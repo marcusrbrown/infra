@@ -277,6 +277,15 @@ export async function ensureFields(
   return {ok: false, reason: 'unknown-outcome'}
 }
 
+export interface SetFieldOptions {
+  /**
+   * The record's version as read earlier (0 when it was not there). The write is a check-and-set on exactly this version,
+   * so a rotation that was suspended past a newer writer cannot overwrite it. Without it the write is made against the
+   * version read just now.
+   */
+  expectVersion?: number | undefined
+}
+
 export type SetResult =
   | {ok: true; created: boolean; confirmedByReadBack: boolean}
   | {ok: false; reason: 'conflict'; record: string; field: string}
@@ -292,16 +301,27 @@ export type SetResult =
  * write; if the record moved on in the meantime (another writer, or this very write landed and was replaced), the store
  * refuses it and the result is `conflict`. The write is never rebased onto a newer version.
  */
-export async function setSecretField(api: RecordApi, path: string, name: string, value: string): Promise<SetResult> {
+export async function setSecretField(
+  api: RecordApi,
+  path: string,
+  name: string,
+  value: string,
+  options: SetFieldOptions = {},
+): Promise<SetResult> {
   if (!validPath(path)) return {ok: false, reason: 'invalid-path'}
   if (refuses(path, {[name]: value})) return {ok: false, reason: 'refused'}
 
   const current = await readSecretRecord(api, path)
   if (!current.ok && current.reason !== 'not-found') return {ok: false, reason: current.reason}
   const created = !current.ok
-  const original = current.ok ? current.version : 0
-  const data = {...(current.ok ? current.fields : {}), [name]: value}
+  const held = current.ok ? current.version : 0
+  const {expectVersion} = options
   const conflict: SetResult = {ok: false, reason: 'conflict', record: path, field: name}
+  // Against a version read earlier, the write is made to that version and no other: a record that has moved on since
+  // (or appeared, or gone) is a conflict before anything is sent.
+  if (expectVersion !== undefined && held !== expectVersion) return conflict
+  const original = held
+  const data = {...(current.ok ? current.fields : {}), [name]: value}
 
   const first = await put(api, path, data, original)
   if (first.kind === 'ok') return {ok: true, created, confirmedByReadBack: false}
@@ -310,7 +330,10 @@ export async function setSecretField(api: RecordApi, path: string, name: string,
 
   // The answer was lost. Read back before anything more is sent.
   const after = await readSecretRecord(api, path)
-  if (after.ok && after.fields[name] === value) return {ok: true, created, confirmedByReadBack: true}
+  // Against a version read earlier, only our own write counts: the value at the version it makes. The same value at a
+  // later version is someone else's, and the retry below is then refused by the store.
+  const ours = expectVersion === undefined || (after.ok && after.version === expectVersion + 1)
+  if (after.ok && after.fields[name] === value && ours) return {ok: true, created, confirmedByReadBack: true}
   if (!after.ok && after.reason !== 'not-found') return {ok: false, reason: 'unknown-outcome'}
 
   // Reachable, and the new value is not there. Send the same write once more, with the same version.

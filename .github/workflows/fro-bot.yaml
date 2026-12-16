@@ -423,9 +423,21 @@ env:
          "%{http_code}" https://metrics.fro.bot/api/heartbeat` should
          return 200. A 5xx, connection error, or timeout means the
          analytics app is down.
-       - Verify the umami environment exists with UMAMI_SSH_KEY,
-         UMAMI_DOMAIN, UMAMI_APP_SECRET, UMAMI_DB_PASSWORD, and
-         UMAMI_ADMIN_PASSWORD configured.
+       - Check that the last umami deploy ran from the store: the log
+         of its deploy job (the run its status links) holds the line
+         `ci exec: logged in to the store as role umami` and, after it,
+         `ci exec: deploy:umami: 5 input(s) from the store`. Report the
+         source as "from the store" only when both are there. A deploy
+         from before the store migration has neither line: report
+         "not from the store" in the table row, with no issue. A deploy
+         that failed at `ci exec` before either line (the store sealed,
+         unreachable or refusing, or an input missing) is the deploy
+         failure above: diagnose it from the step's message, which names
+         the cause and never a value. Do not look for UMAMI_* secrets in
+         the umami environment: the deploy no longer reads them, and
+         their GitHub copies are deleted once the pilot checks pass. The
+         umami environment itself must still exist (it holds the
+         approval gate). Never print or paste a value from the log.
        - Check .github/known_hosts contains host keys for metrics.fro.bot
          (both domain and droplet IP entries).
 
@@ -1054,7 +1066,7 @@ env:
     | gateway | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | umami | Last deploy-umami run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
     | umami | metrics.fro.bot reachable | ✅ 200 / ❌ 5xx/timeout | [HTTP status] |
-    | umami | Env secrets | ✅ Set / ⚠️ Missing | [details] |
+    | umami | Last deploy ran from the store | ✅ Yes / ⚠️ No (<reason>) / ❔ Unknown | [run link] |
     | umami | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | dashboard | Last deploy-dashboard run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
     | dashboard | dashboard.fro.bot/api/healthz reachable | ✅ 200 / ❌ 5xx/timeout | [HTTP status] |

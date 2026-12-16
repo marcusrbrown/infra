@@ -668,6 +668,101 @@ describe('setSecretField', () => {
     })
   })
 
+  // A write made against a version read earlier (a rotation's preflight): `expectVersion` is that version, 0 for "absent".
+  // Anything that wrote in between is a conflict, and nothing is sent over it.
+  describe('against a version read earlier (expectVersion)', () => {
+    const PATH = 'umami/deploy'
+
+    it('writes with cas = that version when the record is still at it, keeping the other fields', async () => {
+      const kv = fakeKv({records: {[PATH]: {A: '1', KEEP: 'k'}}})
+      expect(await setSecretField(apiFor(kv.fetch), PATH, 'A', '2', {expectVersion: 1})).toEqual({
+        ok: true,
+        created: false,
+        confirmedByReadBack: false,
+      })
+      expect(kv.writes).toEqual([{path: PATH, cas: 1, fields: ['A', 'KEEP']}])
+    })
+
+    it('is a conflict, with no write at all, when the record is already past that version', async () => {
+      const kv = fakeKv({records: {[PATH]: {A: '1'}}})
+      kv.put(PATH, {A: 'theirs'})
+      expect(await setSecretField(apiFor(kv.fetch), PATH, 'A', '2', {expectVersion: 1})).toEqual({
+        ok: false,
+        reason: 'conflict',
+        record: PATH,
+        field: 'A',
+      })
+      expect(kv.writes).toEqual([])
+      expect(kv.get(PATH)?.data).toEqual({A: 'theirs'})
+    })
+
+    it('expectVersion 0 means absent: it creates with cas 0, and is a conflict when the record has appeared', async () => {
+      const absent = fakeKv()
+      expect(await setSecretField(apiFor(absent.fetch), PATH, 'A', '2', {expectVersion: 0})).toEqual({
+        ok: true,
+        created: true,
+        confirmedByReadBack: false,
+      })
+      expect(absent.writes).toEqual([{path: PATH, cas: 0, fields: ['A']}])
+
+      const appeared = fakeKv({records: {[PATH]: {B: 'theirs'}}})
+      expect(await setSecretField(apiFor(appeared.fetch), PATH, 'A', '2', {expectVersion: 0})).toMatchObject({
+        ok: false,
+        reason: 'conflict',
+      })
+      expect(appeared.writes).toEqual([])
+      expect(appeared.get(PATH)?.data).toEqual({B: 'theirs'})
+    })
+
+    it('is a conflict when the record was deleted after the version was read', async () => {
+      const kv = fakeKv()
+      expect(await setSecretField(apiFor(kv.fetch), PATH, 'A', '2', {expectVersion: 3})).toMatchObject({
+        ok: false,
+        reason: 'conflict',
+      })
+      expect(kv.writes).toEqual([])
+    })
+
+    it('a lost answer is confirmed only by our value at the version our write makes', async () => {
+      const kv = fakeKv({records: {[PATH]: {A: '1'}}})
+      kv.state.loseResponses = 1
+      expect(await setSecretField(apiFor(kv.fetch), PATH, 'A', '2', {expectVersion: 1})).toEqual({
+        ok: true,
+        created: false,
+        confirmedByReadBack: true,
+      })
+      expect(kv.writes).toHaveLength(1)
+    })
+
+    it('the value turning up at a later version is not ours: the retry is sent with the old cas and refused', async () => {
+      const kv = fakeKv({records: {[PATH]: {A: '1'}}})
+      kv.state.loseRequests = 1
+      const moving = async (url: Parameters<typeof kv.fetch>[0], init?: Parameters<typeof kv.fetch>[1]) => {
+        try {
+          return await kv.fetch(url, init)
+        } catch (error) {
+          // Two other writes: the second leaves the very value asked for, but two versions on.
+          kv.put(PATH, {A: 'other'})
+          kv.put(PATH, {A: '2'})
+          throw error
+        }
+      }
+      expect(await setSecretField(apiFor(moving), PATH, 'A', '2', {expectVersion: 1})).toMatchObject({
+        ok: false,
+        reason: 'conflict',
+      })
+      expect(kv.writes.map(write => write.cas)).toEqual([1])
+      expect(kv.get(PATH)?.version).toBe(3)
+    })
+
+    it('a conflict result carries no value', async () => {
+      const kv = fakeKv({records: {[PATH]: {A: 'secret-old'}}})
+      kv.put(PATH, {A: 'secret-theirs'})
+      const result = await setSecretField(apiFor(kv.fetch), PATH, 'A', 'secret-new', {expectVersion: 1})
+      expect(JSON.stringify(result)).not.toContain('secret-')
+    })
+  })
+
   it('says the outcome is unknown when the answer was lost and the read-back fails', async () => {
     const kv = fakeKv({records: {'cliproxy/deploy': {A: '1'}}})
     kv.state.loseResponses = 1

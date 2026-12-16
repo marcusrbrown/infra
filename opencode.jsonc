@@ -87,6 +87,8 @@
     "infra_vault_inputs_status": "deny",
     // Run: starts a provision script with the inputs the store holds for it. CLI-only (defense-in-depth backstop).
     "infra_run": "deny",
+    // Ci exec: reads an app's deploy inputs with the job's own GitHub ID token and starts the deploy. Actions-only, CLI-only (defense-in-depth backstop).
+    "infra_ci_exec": "deny",
     // Mcp-launch: starts a container holding the Discord MCP bot credential. CLI-only, run by OpenCode as the discord server's command.
     "infra_mcp-launch": "deny",
     "infra_cliproxy_monitor": "deny",

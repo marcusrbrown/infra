@@ -23,7 +23,8 @@ import {
 
 const OIDC_SECRET = 'oidc-client-secret-for-tests-only-0000000000'
 
-const config = (): Configuration => loadConfiguration()
+/** The checked-in configuration with no CI role: the CI roles are exercised below, on the sample and on the real file. */
+const config = (): Configuration => withCiSet(loadConfiguration(), 'none')
 
 interface Harness {
   fake: FakeOpenBao
@@ -176,8 +177,9 @@ describe('validateConfiguration: refused before any request', () => {
     expect(() => validateConfiguration({...base, hosts: fewer})).toThrow('GATEWAY_HOST')
   })
 
-  it('accepts the checked-in configuration', () => {
-    expect(() => validateConfiguration(config())).not.toThrow()
+  it('accepts the checked-in configuration, the umami CI role included', () => {
+    expect(() => validateConfiguration(loadConfiguration())).not.toThrow()
+    expect(Object.keys(loadConfiguration().ci.roles)).toEqual(['umami'])
   })
 })
 

@@ -244,7 +244,7 @@ sequenceDiagram
 - Integration (live): with the store sealed, the deploy fails before SSH, and the vault status check and status snapshot still report.
 - Integration (live): `infra auth reads` finds the pilot read from the accessor in the run log after the token is gone.
 - Integration (live): reverting the umami workflow PR deploys from the GitHub copies; re-applying it deploys from the store.
-- Integration (live): before the umami copies are deleted, a protected umami deploy authenticates and reads its records against a store restored from a snapshot taken after Unit 1 (the 2026-12-10 rehearsal predates the JWT mount), without the GitHub copies.
+- Dropped (Marcus, 2026-12-15): the "store restored from a post-Unit-1 snapshot" scenario is not needed; the live push and dispatch runs, the sealed-store check and the revert rehearsal cover the pilot.
 
 **Verification:**
 - Umami deploys from the store on both router paths, every denial case is refused, the revert rehearsal passed, and the umami GitHub copies are deleted.

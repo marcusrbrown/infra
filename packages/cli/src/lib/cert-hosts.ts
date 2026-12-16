@@ -11,6 +11,19 @@ import type {StatusHostType} from '@marcusrbrown/infra-shared/server/status-scri
 export const CERT_APPS = ['gateway', 'umami', 'dashboard', 'cliproxy', 'broker', 'traces', 'vpn', 'vault'] as const
 export type CertApp = (typeof CERT_APPS)[number]
 
+/**
+ * The apps whose deploy reads its inputs, the SSH key among them, from the secret store in CI (`infra ci exec`): the
+ * `deploy-<app>.yaml` workflows that run it. `rotate-deploy-key` writes the store for these and sets the GitHub secret only
+ * with `--github-copy`, the rollback window while the GitHub copy still exists. A conventions test keeps this list equal to
+ * the workflows that run `ci exec`, so an app joins it in the change that migrates its workflow.
+ */
+export const STORE_FED_APPS = ['umami'] as const
+export type StoreFedApp = (typeof STORE_FED_APPS)[number]
+
+export function isStoreFedApp(app: string): app is StoreFedApp {
+  return (STORE_FED_APPS as readonly string[]).includes(app)
+}
+
 export type CertHostFlags = Readonly<Record<CertApp, boolean>>
 
 export const CERT_HOSTS: CertHostFlags = {

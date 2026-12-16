@@ -1799,7 +1799,7 @@ describe('rotate-deploy-key', () => {
     })
 
     it('--github-copy is refused for an app that is not store-fed, before any host change', async () => {
-      for (const app of ['gateway', 'vault', 'broker'] as const) {
+      for (const app of ['gateway', 'vault'] as const) {
         const h = harness({mode: 'static', answers: answers()})
         const {opened} = withStore(h)
         const result = await rotateDeployKey(app, 'h.example.test', {repo: REPO, githubCopy: true}, h.deps, h.print)

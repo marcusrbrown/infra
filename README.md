@@ -88,7 +88,7 @@ bunx @marcusrbrown/infra mcp             # stdio MCP server for coding agents
 | **Traces Backup** | Daily schedule, `workflow_dispatch` | Snapshot the trace stack's data volume, prune snapshots by age, and reconcile an alert |
 | **Deploy** | Push to `main`, `workflow_dispatch` (optional `app` input) | Router that path-filters changes and dispatches the per-app deploy workflows; `app` deploys one app |
 | **Release** | Push to `main` | Version and publish `@marcusrbrown/infra` via Changesets |
-| **Release Alert** | `Release` workflow completion, `workflow_dispatch` | Open a GitHub issue when `Release` fails |
+| **Release Alert** | `Release` workflow completion, `workflow_dispatch` | Open a GitHub issue when `Release` fails, and post to Discord when it opens one |
 | **Renovate** | Schedule, issue/PR edits, post-deploy | Automated dependency updates |
 | **Renovate Changesets** | Renovate PRs | Auto-create changeset files for dependency updates |
 | **Prune Packages** | `workflow_dispatch` | Delete untagged GHCR package versions (dry-run unless `apply: true`) |

@@ -21,7 +21,7 @@
  * https://cliproxy.fro.bot directly.
  */
 
-import {existsSync, mkdtempSync, rmSync} from 'node:fs'
+import {chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 import {collectRun, ensureCaTrust, type CaTrustDeployOption} from '@marcusrbrown/infra-shared/server/ssh-ca-reconcile'
@@ -81,11 +81,30 @@ export interface DeployDeps {
    * identity, as before.
    */
   sshCertDir?: string | undefined
+  /**
+   * The static key file of a CI run (`BROKER_SSH_KEY` from the store, written by `deploy()` for the run and removed after).
+   * Absent: the agent, or the certificate of a certificate run.
+   */
+  sshKeyPath?: string | undefined
+  /** Writes the CI key file. Default: `writeFileSync`. Tests only. */
+  writeFile?: typeof writeFileSync | undefined
 }
 
 // ---------------------------------------------------------------------------
 // Env resolution
 // ---------------------------------------------------------------------------
+
+/**
+ * The environment of a child that is not given `DeployEnv` (the bundle build): the process's own without the SSH key of a
+ * CI run. A spawn with no `env` inherits the parent's whole environment, so the key would ride in on it.
+ */
+export function childProcessEnv(source: Record<string, string | undefined> = process.env): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(source).filter(
+      (entry): entry is [string, string] => entry[0] !== 'BROKER_SSH_KEY' && entry[1] !== undefined,
+    ),
+  )
+}
 
 export function getDeployEnv(): DeployEnv {
   const path = process.env.PATH
@@ -95,9 +114,12 @@ export function getDeployEnv(): DeployEnv {
 
   if (!path) throw new Error('PATH is required for deploy')
   if (!home) throw new Error('HOME is required for deploy')
-  // A certificate run carries its identity in the issued key and certificate: it needs no agent.
-  if (!certModeActive() && !sshAuthSock)
-    throw new Error('SSH_AUTH_SOCK is required for deploy. Start ssh-agent and load your key first.')
+  // A certificate run carries its identity in the issued key and certificate: it needs no agent. A CI run carries the
+  // key itself (`BROKER_SSH_KEY`, from the store): `deploy()` writes it to a file for the run and it is never passed on.
+  if (!certModeActive() && !sshAuthSock && !process.env.BROKER_SSH_KEY)
+    throw new Error(
+      'SSH_AUTH_SOCK or BROKER_SSH_KEY is required for deploy. Start ssh-agent and load your key first (SSH_AUTH_SOCK is required for a local run).',
+    )
   if (!brokerHost) throw new Error('BROKER_HOST is required for deploy.')
 
   return {
@@ -151,10 +173,10 @@ function validatePreconditions(): {compose: string; caddy: string; bundle: strin
  * share a single authenticated connection, avoiding repeated auth and
  * reducing the risk of hitting UFW's rate limit (6 connections/30s).
  */
-export function sshCommand(host: string, command: string, controlPath: string): string[] {
+export function sshCommand(host: string, command: string, controlPath: string, keyPath?: string): string[] {
   return [
     'ssh',
-    ...sshIdentityArgs(undefined),
+    ...sshIdentityArgs(keyPath),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -170,10 +192,16 @@ export function sshCommand(host: string, command: string, controlPath: string): 
   ]
 }
 
-export function scpCommand(host: string, source: string, destination: string, controlPath: string): string[] {
+export function scpCommand(
+  host: string,
+  source: string,
+  destination: string,
+  controlPath: string,
+  keyPath?: string,
+): string[] {
   return [
     'scp',
-    ...sshIdentityArgs(undefined),
+    ...sshIdentityArgs(keyPath),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -354,7 +382,8 @@ export async function writeRemoteEnvFile(
   ].join('\n')}\n`
 
   const spawnFn = deps.spawn ?? Bun.spawn
-  const proc = spawnFn(sshCommand(host, `cat > ${REMOTE_DIR}/.env`, controlPath), {
+  const proc = spawnFn(sshCommand(host, `cat > ${REMOTE_DIR}/.env`, controlPath, deps.sshKeyPath), {
+    env,
     stdin: 'pipe',
     stdout: 'inherit',
     stderr: 'inherit',
@@ -383,6 +412,7 @@ export async function buildBundle(appRoot: string, deps: DeployDeps = {}): Promi
   const spawnFn = deps.spawn ?? Bun.spawn
   const proc = spawnFn(['bun', 'build', 'src/main.ts', '--target', 'bun', '--outfile', 'dist/main.js'], {
     cwd: appRoot,
+    env: childProcessEnv(),
     stdout: 'pipe',
     stderr: 'pipe',
   })
@@ -426,19 +456,35 @@ async function runDeploy(callerDeps: DeployDeps, privateControlPath: string | un
   // Tells the closing step whether any ssh ran: a deploy that stopped before its first connection has no master to end.
   const rawSpawn = callerDeps.spawn ?? Bun.spawn
   const sshUse = trackSshUse(rawSpawn)
-  const deps: DeployDeps = {...callerDeps, spawn: sshUse.spawn}
   const files = validatePreconditions()
   const env = getDeployEnv()
   const host = env.BROKER_HOST
   const appRoot = resolve(import.meta.dir, '..')
 
-  // Validate host before any SSH argv construction.
+  // Validate host before any SSH argv construction, and before a key file exists: a refused host leaves nothing on disk.
   validateBrokerHost(host)
 
   // Generate a single ControlPath for all SSH/SCP calls in this deploy.
   const controlPath = privateControlPath ?? makeControlPath(host)
 
+  let keyDir: string | undefined
+  let keyPath: string | undefined
   try {
+    // A CI run (no agent, no certificate) writes the key from the store to a 0600 file in a directory of its own. It is made
+    // and written inside this try, so the finally below removes it whatever fails, the write included. The key is in no argv
+    // and no child's environment.
+    const keyText = process.env.BROKER_SSH_KEY
+    if (!certModeActive() && keyText) {
+      keyDir = mkdtempSync(join(tmpdir(), 'broker-key-'))
+      keyPath = join(keyDir, 'id')
+      ;(callerDeps.writeFile ?? writeFileSync)(keyPath, keyText.endsWith('\n') ? keyText : `${keyText}\n`, {
+        mode: 0o600,
+      })
+      // In case a umask narrowed the mode it was created with.
+      chmodSync(keyPath, 0o600)
+    }
+    const deps: DeployDeps = {...callerDeps, spawn: sshUse.spawn, sshKeyPath: keyPath}
+
     // Preflight: verify management keys and cliproxy reachability BEFORE any compose change.
     await preflightChecks(env, deps)
 
@@ -448,7 +494,7 @@ async function runDeploy(callerDeps: DeployDeps, privateControlPath: string | un
     // Create remote directories.
     await runCommand(
       'Creating remote directories',
-      sshCommand(host, `mkdir -p ${REMOTE_DIR}/config ${REMOTE_DIR}/dist`, controlPath),
+      sshCommand(host, `mkdir -p ${REMOTE_DIR}/config ${REMOTE_DIR}/dist`, controlPath, keyPath),
       env,
       deps,
     )
@@ -456,19 +502,19 @@ async function runDeploy(callerDeps: DeployDeps, privateControlPath: string | un
     // Upload compose, Caddyfile, and bundle.
     await runCommand(
       'Uploading docker-compose.yaml',
-      scpCommand(host, files.compose, `${REMOTE_DIR}/docker-compose.yaml`, controlPath),
+      scpCommand(host, files.compose, `${REMOTE_DIR}/docker-compose.yaml`, controlPath, keyPath),
       env,
       deps,
     )
     await runCommand(
       'Uploading config/Caddyfile',
-      scpCommand(host, files.caddy, `${REMOTE_DIR}/config/Caddyfile`, controlPath),
+      scpCommand(host, files.caddy, `${REMOTE_DIR}/config/Caddyfile`, controlPath, keyPath),
       env,
       deps,
     )
     await runCommand(
       'Uploading dist/main.js',
-      scpCommand(host, files.bundle, `${REMOTE_DIR}/dist/main.js`, controlPath),
+      scpCommand(host, files.bundle, `${REMOTE_DIR}/dist/main.js`, controlPath, keyPath),
       env,
       deps,
     )
@@ -480,7 +526,7 @@ async function runDeploy(callerDeps: DeployDeps, privateControlPath: string | un
     try {
       await runCommand(
         'Pruning unused images (disk reclaim)',
-        sshCommand(host, 'docker image prune -af', controlPath),
+        sshCommand(host, 'docker image prune -af', controlPath, keyPath),
         env,
         deps,
       )
@@ -498,6 +544,7 @@ async function runDeploy(callerDeps: DeployDeps, privateControlPath: string | un
         host,
         `cd ${REMOTE_DIR} && docker compose pull && docker compose up -d --force-recreate --wait --wait-timeout 90`,
         controlPath,
+        keyPath,
       ),
       env,
       deps,
@@ -517,23 +564,32 @@ async function runDeploy(callerDeps: DeployDeps, privateControlPath: string | un
         log: message => console.warn(message),
         run: (command, stdin) =>
           collectRun(
-            spawnFn(sshCommand(host, command, controlPath), {env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe'}),
+            spawnFn(sshCommand(host, command, controlPath, keyPath), {
+              env,
+              stdin: 'pipe',
+              stdout: 'pipe',
+              stderr: 'pipe',
+            }),
             stdin,
           ),
       })
     }
   } finally {
     // End the shared master before the caller removes its directory: removing the socket would leave it logged in until it idles out.
-    await closeControlMaster({
-      controlPath: sshUse.used() ? controlPath : undefined,
-      user: DEFAULT_REMOTE_USER,
-      host,
-      identityArgs: sshIdentityArgs(undefined),
-      run: async argv => {
-        const proc = rawSpawn(argv, {env, stdout: 'pipe', stderr: 'pipe'})
-        await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
-      },
-    })
+    try {
+      await closeControlMaster({
+        controlPath: sshUse.used() ? controlPath : undefined,
+        user: DEFAULT_REMOTE_USER,
+        host,
+        identityArgs: sshIdentityArgs(keyPath),
+        run: async argv => {
+          const proc = rawSpawn(argv, {env, stdout: 'pipe', stderr: 'pipe'})
+          await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
+        },
+      })
+    } finally {
+      if (keyDir !== undefined) rmSync(keyDir, {recursive: true, force: true})
+    }
   }
 }
 

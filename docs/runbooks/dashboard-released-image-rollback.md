@@ -2,7 +2,7 @@
 
 The dashboard image is pinned by tag and digest in `apps/dashboard/docker-compose.yaml`. Renovate
 opens PRs to bump the pin when a new `ghcr.io/fro-bot/dashboard` release is published; merging
-triggers the Deploy Dashboard workflow, which pulls the new digest and ships it to the droplet.
+triggers the Deploy router for the dashboard (`app=dashboard`), which pulls the new digest and ships it to the droplet.
 
 This runbook covers rolling back to a prior image digest when a release is bad. For the deploy flow
 and anti-patterns, see [`apps/dashboard/AGENTS.md`](../../apps/dashboard/AGENTS.md).
@@ -81,7 +81,7 @@ Open a PR against `main`. Title it clearly, e.g.:
 
 ### Step 4: Merge and deploy
 
-Merge the PR. The Deploy Dashboard workflow triggers automatically on merge to `main`.
+Merge the PR. The Deploy router runs its dashboard job automatically on merge to `main`.
 
 Approve the `dashboard` environment gate in the GitHub Actions UI. The deploy pulls the reverted
 digest and ships it to the droplet through the single locked SSH transaction. The transaction

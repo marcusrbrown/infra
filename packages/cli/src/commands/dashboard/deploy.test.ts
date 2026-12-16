@@ -1,8 +1,10 @@
 import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
+import {inputsForCommand} from '@marcusrbrown/infra-shared/vault/input-manifest'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
+import {loadInputManifest} from '../../lib/vault/input-manifest'
 import {
   DASHBOARD_LOCAL_DEPLOY_ENV,
   getDashboardDeployEnv,
@@ -261,14 +263,15 @@ describe('DASHBOARD_LOCAL_DEPLOY_ENV', () => {
     }
   })
 
-  it('matches the inputs of the workflow Deploy step', () => {
-    const step = workflowSource.split('      - name: Deploy\n')[1]?.split('        run:')[0] ?? ''
+  it('matches the store inputs the manifest declares for deploy:dashboard, and the workflow step passes only the release inputs', () => {
+    const declared = inputsForCommand(loadInputManifest(), 'deploy:dashboard')
+      .filter(input => input.record !== null)
+      .map(input => input.name)
+    expect(declared.length).toBeGreaterThan(10)
+    expect(declared.toSorted()).toEqual([...DASHBOARD_LOCAL_DEPLOY_ENV].toSorted())
+    const step = workflowSource.split('      - name: Deploy dashboard\n')[1]?.split('        run:')[0] ?? ''
     const inputs = [...step.matchAll(/^ {10}([A-Z][A-Z0-9_]*):/gm)].map(match => match[1] as string)
-
-    expect(inputs.length).toBeGreaterThan(10)
-    expect(inputs.filter(name => !remoteOnly.includes(name)).toSorted()).toEqual(
-      [...DASHBOARD_LOCAL_DEPLOY_ENV].toSorted(),
-    )
+    expect(inputs.toSorted()).toEqual([...remoteOnly].toSorted())
   })
 
   it('never carries an unrelated token', () => {
@@ -358,7 +361,9 @@ describe('deploy command', () => {
 
     expect(exitCode).toBe(0)
     expect(stdout).toContain('Dry run')
-    expect(stdout).toContain('gh workflow run "Deploy Dashboard" --repo marcusrbrown/infra')
+    expect(stdout).toContain('gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=dashboard')
+    // The callee has no trigger of its own: it is never named as the workflow to run.
+    expect(stdout).not.toContain('deploy-dashboard.yaml')
     expect(stdout).not.toContain('-f version=')
     expect(stdout).not.toContain('-f digest=')
   })
@@ -400,7 +405,7 @@ describe('deploy command', () => {
     ])
 
     expect(exitCode).toBe(0)
-    expect(stdout).toContain('Deploy Dashboard')
+    expect(stdout).toContain('gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=dashboard')
     expect(stdout).toContain('-f version=2026.06.50')
     expect(stdout).not.toContain('-f digest=')
   })
@@ -435,7 +440,7 @@ describe('deploy command', () => {
     ])
 
     expect(exitCode).toBe(0)
-    expect(stdout).toContain('Deploy Dashboard')
+    expect(stdout).toContain('gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=dashboard')
     expect(stdout).toContain('-f version=2026.06.50')
     expect(stdout).toContain(`-f digest=${digest}`)
   })

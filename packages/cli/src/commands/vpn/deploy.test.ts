@@ -3,7 +3,12 @@ import {resolve} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test'
 
 import {RELEASE_INPUT_NAME, runStubDeploy, SENTINEL_NAME} from '../../lib/local-deploy-fixture'
-import {getVpnDeployEnv, getVpnLocalDeployCommand, validateVpnRemotePreconditions} from './deploy'
+import {
+  getVpnDeployEnv,
+  getVpnLocalDeployCommand,
+  getVpnRemoteDispatchCommand,
+  validateVpnRemotePreconditions,
+} from './deploy'
 
 const cliDir = resolve(import.meta.dir, '../../..')
 
@@ -166,7 +171,9 @@ describe('vpn deploy', () => {
 
       expect(exitCode).toBe(0)
       expect(stdout).toContain('Dry run')
-      expect(stdout).toContain('Deploy VPN')
+      expect(stdout).toContain('gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=vpn')
+      // The callee has no trigger of its own: it is never named as the workflow to run.
+      expect(stdout).not.toContain('deploy-vpn.yaml')
     })
   })
 
@@ -206,6 +213,21 @@ describe('vpn deploy', () => {
       expect(exitCode).toBe(0)
       expect(stdout).toContain('--force-server-key')
     })
+  })
+})
+
+describe('getVpnRemoteDispatchCommand', () => {
+  it('dispatches the router with the vpn target, never the callee workflow', () => {
+    expect(getVpnRemoteDispatchCommand()).toEqual([
+      'gh',
+      'workflow',
+      'run',
+      'deploy.yaml',
+      '--repo',
+      'marcusrbrown/infra',
+      '-f',
+      'app=vpn',
+    ])
   })
 })
 

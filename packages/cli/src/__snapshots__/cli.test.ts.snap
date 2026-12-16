@@ -83,7 +83,7 @@ Commands:
     --api-key [key]                              Downstream API key (bearer) for the upstream provider-auth probe. Falls back to CLIPROXY_API_KEY. Skipped when absent.
     --verbose                                    Enable verbose output for all commands
 
-  cliproxy deploy                                Deploy CLIProxyAPI. Default mode triggers the GitHub Deploy CLIProxy workflow, while --local runs apps/cliproxy/src/deploy.ts directly with Bun.
+  cliproxy deploy                                Deploy CLIProxyAPI. Default mode dispatches the GitHub Deploy router for cliproxy only (the job reads its inputs from the store), while --local runs apps/cliproxy/src/deploy.ts directly with Bun.
     --local                                      Run local deployment with Bun using apps/cliproxy/src/deploy.ts instead of triggering GitHub Actions. (default: false)
     --force-config                               Force upload config.yaml even if it exists on the server. WARNING: overwrites runtime API keys and settings. (default: false)
     --dry-run                                    Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow. (default: false)
@@ -147,7 +147,7 @@ Commands:
     --key [key]                                  Environment variable name holding the broker host. Defaults to BROKER_HOST; falls back to BROKER_DOMAIN, then BROKER_HOST, when that variable is unset.
     --verbose                                    Enable verbose output for all commands
 
-  broker deploy                                  Deploy the credential broker. Default mode triggers the GitHub Deploy Broker workflow, while --local runs apps/broker/src/deploy.ts directly with Bun.
+  broker deploy                                  Deploy the credential broker. Default mode dispatches the GitHub Deploy router for broker only (the job reads its inputs from the store), while --local runs apps/broker/src/deploy.ts directly with Bun.
     --local                                      Run local deployment with Bun using apps/broker/src/deploy.ts instead of triggering GitHub Actions. (default: false)
     --dry-run                                    Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow. (default: false)
 
@@ -197,10 +197,10 @@ Commands:
   dashboard status                               Show operational health of the dashboard deployment via docker compose ps.
     --key [key]                                  Environment variable name holding the SSH host. Falls back to DASHBOARD_DOMAIN when omitted.
 
-  dashboard deploy                               Deploy the dashboard. Default mode triggers the GitHub Deploy Dashboard workflow, while --local runs apps/dashboard deploy directly with Bun.
+  dashboard deploy                               Deploy the dashboard. Default mode dispatches the GitHub Deploy router for dashboard only (the job reads its inputs from the store), while --local runs apps/dashboard deploy directly with Bun, its inputs read from the store with your session.
     --local                                      Run local deployment with Bun using apps/dashboard instead of triggering GitHub Actions. (default: false)
     --dry-run                                    Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow. (default: false)
-    --image-version <version>                    CalVer version to deploy (e.g. 2026.06.47). Remote-only. Triggers the versioned release path and requires dashboard environment approval. Must match YYYY.MM.N. Forwarded as -f version=<value> to gh workflow run.
+    --image-version <version>                    CalVer version to deploy (e.g. 2026.06.47). Remote-only. Triggers the versioned release path and requires dashboard environment approval. Must match YYYY.MM.N. Forwarded as -f version=<value> to the Deploy router.
     --digest <digest>                            Expected sha256 digest (e.g. sha256:abc...def). Remote-only. Requires --image-version. When set, the workflow fails if GHCR resolves the tag to a different digest. Must match sha256:<64 hex chars>.
 
   dashboard logs [service]                       Stream logs from a dashboard service via SSH and docker compose.
@@ -211,7 +211,7 @@ Commands:
   vpn status                                     Show operational health of the VPN box via SSH and wg show.
     --key [key]                                  Environment variable name holding the SSH host, used instead of the store. When omitted the address comes from the store (vpn/address); under GitHub Actions VPN_HOST.
 
-  vpn deploy                                     Deploy the VPN. Default mode triggers the GitHub Deploy VPN workflow, while --local runs apps/vpn deploy directly with Bun.
+  vpn deploy                                     Deploy the VPN. Default mode dispatches the GitHub Deploy router for vpn only (the job reads its inputs from the store), while --local runs apps/vpn deploy directly with Bun, its inputs read from the store with your session.
     --local                                      Run local deployment with Bun using apps/vpn instead of triggering GitHub Actions. (default: false)
     --dry-run                                    Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow. (default: false)
     --force-server-key                           Force regeneration of the server WireGuard keypair. WARNING: invalidates all existing client configs. (default: false)
@@ -233,7 +233,7 @@ Commands:
     --key [key]                                  Environment variable name holding the SSH host. Falls back to TRACES_HOST, then traces.fro.bot.
     --json                                       Output one JSON object with ok, services and the reporter detail.
 
-  traces deploy                                  Deploy the trace collection stack. Default mode triggers the GitHub Deploy Traces workflow, while --local runs apps/traces/src/deploy.ts directly with Bun.
+  traces deploy                                  Deploy the trace collection stack. Default mode dispatches the GitHub Deploy router for traces only (the job reads its inputs from the store), while --local runs apps/traces/src/deploy.ts directly with Bun, its inputs read from the store with your session.
     --local                                      Run local deployment with Bun using apps/traces/src/deploy.ts instead of triggering GitHub Actions. (default: false)
     --dry-run                                    Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow. (default: false)
     --collector-image <image>                    TRACES_COLLECTOR_IMAGE for this local run (ghcr.io/<owner>/<repo>/traces-collector@sha256:<digest>). The workflow builds the image, so the store does not hold it. Local mode only.

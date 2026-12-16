@@ -51,6 +51,14 @@ const REVOKE_SELF_PATH = 'auth/token/revoke-self'
  * with its own change, so the list stays a decision and not a default.
  */
 export const CI_RUNTIME_ENV = ['PATH', 'HOME'] as const
+/**
+ * What one app's deploy also reads from the step, by app: the dashboard release inputs its workflow passes, and the runner's
+ * step-output file, which its deploy writes `shipped=true` to so the audit PR step runs. None of them is a store value or a
+ * credential, and no other app gets them. A name here is passed only when the step sets it.
+ */
+export const CI_APP_RUNTIME_ENV: Readonly<Record<string, readonly string[]>> = {
+  dashboard: ['DEPLOY_VERSION', 'DEPLOY_DIGEST', 'GITHUB_OUTPUT'],
+}
 const DEFAULT_TIMEOUT_MS = 15_000
 const APP = /^[a-z][a-z\d-]*$/
 
@@ -183,9 +191,9 @@ function missingSentence(missing: string[], manifest: InputManifest): string {
   return missing.map(name => `${name} (${manifest.inputs[name]?.record ?? 'the step'})`).join(', ')
 }
 
-function runtimeEnv(env: Record<string, string | undefined>): Record<string, string> {
+function runtimeEnv(env: Record<string, string | undefined>, app: string): Record<string, string> {
   const base: Record<string, string> = {}
-  for (const name of CI_RUNTIME_ENV) {
+  for (const name of [...CI_RUNTIME_ENV, ...(CI_APP_RUNTIME_ENV[app] ?? [])]) {
     const value = env[name]
     if (value !== undefined && value !== '') base[name] = value
   }
@@ -318,7 +326,7 @@ export async function runCiExec(request: CiExecRequest, deps: CiExecDeps = {}): 
     out(`ci exec: not in the store (optional, so the deploy uses its default): ${resolved.missing.optional.join(', ')}`)
   }
 
-  const childEnv = {...runtimeEnv(env), ...fromStep, ...resolved.values}
+  const childEnv = {...runtimeEnv(env, app), ...fromStep, ...resolved.values}
   const spawn =
     deps.spawn ??
     ((argvToRun: string[], options: {env: Record<string, string>}): SpawnedChild =>

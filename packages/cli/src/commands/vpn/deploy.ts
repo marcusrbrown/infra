@@ -6,8 +6,10 @@ import {getAppLocalDeployCommand, type LocalDeployCommand} from '../../lib/local
 import {runLocalDeploy, type LocalDeployPlan} from '../../lib/local-deploy-run'
 
 const REPO = 'marcusrbrown/infra'
-const WORKFLOW_NAME = 'Deploy VPN'
-const WORKFLOW_URL = 'https://github.com/marcusrbrown/infra/actions/workflows/deploy-vpn.yaml'
+// The router is the only way into the vpn deploy: the store's role for vpn accepts a run of `deploy-vpn.yaml` through
+// `deploy.yaml` as its caller, and the callee has no trigger of its own. A dispatch with `app=vpn` runs only it.
+const ROUTER_WORKFLOW = 'deploy.yaml'
+const WORKFLOW_URL = 'https://github.com/marcusrbrown/infra/actions/workflows/deploy.yaml'
 
 type CliInstance = ReturnType<typeof goke>
 
@@ -53,6 +55,11 @@ export function getVpnLocalDeployPlan(options: {forceServerKey: boolean}, appDir
   return {app: 'vpn', inputs: 'deploy:vpn', command: 'vpn deploy', argv, cwd, buildEnv: getVpnDeployEnv}
 }
 
+/** The remote deploy: dispatch the router with the vpn target, so only the vpn job runs. */
+export function getVpnRemoteDispatchCommand(): string[] {
+  return ['gh', 'workflow', 'run', ROUTER_WORKFLOW, '--repo', REPO, '-f', 'app=vpn']
+}
+
 export function validateVpnRemotePreconditions(): void {
   if (!Bun.which('gh')) {
     throw new Error('gh CLI is required for remote deploy. Install gh and run `gh auth login`.')
@@ -65,7 +72,7 @@ export function registerVpnDeploy(cli: CliInstance): void {
   cli
     .command(
       'vpn deploy',
-      'Deploy the VPN. Default mode triggers the GitHub Deploy VPN workflow, while --local runs apps/vpn deploy directly with Bun.',
+      'Deploy the VPN. Default mode dispatches the GitHub Deploy router for vpn only (the job reads its inputs from the store), while --local runs apps/vpn deploy directly with Bun, its inputs read from the store with your session.',
     )
     .option(
       '--local',
@@ -92,7 +99,7 @@ export function registerVpnDeploy(cli: CliInstance): void {
           'Force regeneration of the server WireGuard keypair. WARNING: invalidates all existing client configs.',
         ),
     )
-    .example('# Trigger remote GitHub Actions deploy (default mode)')
+    .example('# Dispatch the Deploy router for vpn (default mode); the store must be unsealed')
     .example('infra vpn deploy')
     .example('# Validate local deploy preconditions and planned command')
     .example('infra vpn deploy --local --dry-run')
@@ -119,22 +126,23 @@ export function registerVpnDeploy(cli: CliInstance): void {
 
       if (options.dryRun) {
         console.log('Dry run: remote vpn deploy')
-        console.log(`- command: gh workflow run "${WORKFLOW_NAME}" --repo ${REPO}`)
+        console.log(`- command: ${getVpnRemoteDispatchCommand().join(' ')}`)
         console.log(`- workflow URL: ${WORKFLOW_URL}`)
         return
       }
 
-      const child = Bun.spawn(['gh', 'workflow', 'run', WORKFLOW_NAME, '--repo', REPO], {
+      const child = Bun.spawn(getVpnRemoteDispatchCommand(), {
         stdout: 'inherit',
         stderr: 'inherit',
       })
 
       const exitCode = await child.exited
       if (exitCode !== 0) {
-        throw new Error(`Failed to trigger "${WORKFLOW_NAME}" workflow (exit code ${exitCode})`)
+        throw new Error(`Failed to dispatch the Deploy router for vpn (exit code ${exitCode})`)
       }
 
       console.log(`Workflow triggered: ${WORKFLOW_URL}`)
       console.log('Approve the vpn environment deployment in GitHub Actions to continue.')
+      console.log('The deploy reads its inputs from the store: it stops before any host change if the store is sealed.')
     })
 }

@@ -329,44 +329,63 @@ describe('auth/github-actions.json', () => {
     expect(JSON.stringify(config)).not.toMatch(/secret/)
   })
 
-  it('ships the umami CI role only, and never a CI policy file: a role comes only from claims captured on a protected run, its policy is generated', async () => {
+  // The apps whose deploy reads the store in CI, each with the claims a router run of its deploy job carried
+  // (2026-12-15), and the records the generated policy reads: one use each, and one reserved for revoke-self.
+  const CI_ROLES = {
+    umami: ['config/hosts', 'umami/deploy'],
+    vpn: ['vpn/address', 'vpn/deploy'],
+    traces: ['config/hosts', 'traces/deploy'],
+    dashboard: ['config/hosts', 'dashboard/deploy', 'shared/gateway-vpc'],
+    broker: ['broker/deploy', 'config/hosts', 'shared/cliproxy-management'],
+    cliproxy: ['cliproxy/deploy', 'config/hosts', 'shared/cliproxy-management'],
+  } as const
+
+  it('ships the CI role of each migrated app only, and never a CI policy file: a role binds claims a protected run carried, its policy is generated', async () => {
     const {readdirSync} = await import('node:fs')
     const dir = (name: string): string[] => readdirSync(new URL(name, import.meta.url).pathname)
-    expect(dir('roles').filter(name => name.startsWith('ci-'))).toEqual(['ci-umami.json'])
+    expect(
+      dir('roles')
+        .filter(name => name.startsWith('ci-'))
+        .toSorted(),
+    ).toEqual(
+      Object.keys(CI_ROLES)
+        .map(app => `ci-${app}.json`)
+        .toSorted(),
+    )
     expect(dir('policies').filter(name => name.startsWith('ci-'))).toEqual([])
   })
 
-  it('binds the umami role to the claims a router run of the umami deploy job carried, and meets every rule unchanged', async () => {
-    const manifest = parseInputManifest(await readJson('inputs.json'))
-    const {audience} = await file()
-    const role = await readJson('roles/ci-umami.json')
-    expect(ciRoleProblems('umami', role, String(audience), manifest)).toEqual([])
-    // The values a run of the router (push and manual dispatch) was captured with, 2026-12-15, never the token.
-    expect(role.bound_claims).toEqual({
-      repository_id: '1200110668',
-      repository_owner_id: '831617',
-      environment: 'umami',
-      ref: 'refs/heads/main',
-      ref_protected: 'true',
-      job_workflow_ref: 'marcusrbrown/infra/.github/workflows/deploy-umami.yaml@refs/heads/main',
-      workflow_ref: 'marcusrbrown/infra/.github/workflows/deploy.yaml@refs/heads/main',
-      event_name: ['push', 'workflow_dispatch'],
+  for (const [app, records] of Object.entries(CI_ROLES)) {
+    it(`binds the ${app} role to the claims a router run of the ${app} deploy job carried, and meets every rule unchanged`, async () => {
+      const manifest = parseInputManifest(await readJson('inputs.json'))
+      const {audience} = await file()
+      const role = await readJson(`roles/ci-${app}.json`)
+      expect(ciRoleProblems(app, role, String(audience), manifest)).toEqual([])
+      expect(role.bound_claims).toEqual({
+        repository_id: '1200110668',
+        repository_owner_id: '831617',
+        environment: app,
+        ref: 'refs/heads/main',
+        ref_protected: 'true',
+        job_workflow_ref: `marcusrbrown/infra/.github/workflows/deploy-${app}.yaml@refs/heads/main`,
+        workflow_ref: 'marcusrbrown/infra/.github/workflows/deploy.yaml@refs/heads/main',
+        event_name: ['push', 'workflow_dispatch'],
+      })
+      expect(role.bound_audiences).toEqual(['https://vault.fro.bot/github-actions'])
+      expect(role.token_policies).toEqual([`ci-${app}`])
     })
-    expect(role.bound_audiences).toEqual(['https://vault.fro.bot/github-actions'])
-  })
 
-  it('generates the ci-umami policy from the manifest: the deploy record, the host names, and revoke-self', async () => {
-    const manifest = parseInputManifest(await readJson('inputs.json'))
-    expect(ciRecordsFor(manifest, 'umami')).toEqual(['config/hosts', 'umami/deploy'])
-    const paths = policyPaths(renderCiPolicy(manifest, 'umami'))
-    expect(paths.map(entry => entry.path).toSorted()).toEqual([
-      'auth/token/revoke-self',
-      'kv/data/config/hosts',
-      'kv/data/umami/deploy',
-    ])
-    // One use per record read, and one reserved for revoke-self.
-    expect((await readJson('roles/ci-umami.json')).token_num_uses).toBe(3)
-  })
+    it(`generates the ci-${app} policy from the manifest: ${records.join(', ')} and revoke-self`, async () => {
+      const manifest = parseInputManifest(await readJson('inputs.json'))
+      expect(ciRecordsFor(manifest, app)).toEqual([...records])
+      const paths = policyPaths(renderCiPolicy(manifest, app))
+      expect(paths.map(entry => entry.path).toSorted()).toEqual(
+        [...records.map(record => `kv/data/${record}`), 'auth/token/revoke-self'].toSorted(),
+      )
+      // One use per record read, and one reserved for revoke-self.
+      expect((await readJson(`roles/ci-${app}.json`)).token_num_uses).toBe(records.length + 1)
+    })
+  }
 
   it('names the CI readers the manifest gives each record, and no app a role could not read', async () => {
     const manifest = parseInputManifest(await readJson('inputs.json'))

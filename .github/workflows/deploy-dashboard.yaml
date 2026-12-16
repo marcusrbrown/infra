@@ -16,21 +16,10 @@
 
 name: Deploy Dashboard
 
-run-name: Deploy dashboard ${{ inputs.version || 'latest pin' }}
-
+# Called by the router (deploy.yaml) only: the store's role for dashboard accepts a run of this file through that caller.
+# A release dispatch is `gh workflow run deploy.yaml -f app=dashboard -f version=... -f digest=...` (`infra dashboard deploy
+# --image-version ... --digest ...`); the router passes both inputs to this workflow and to no other.
 on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: CalVer version to deploy (e.g. 2026.06.47). Leave empty to use committed pin.
-        required: false
-        type: string
-        default: ''
-      digest:
-        description: Expected sha256 digest (e.g. sha256:abc...). Leave empty to skip cross-check.
-        required: false
-        type: string
-        default: ''
   workflow_call:
     inputs:
       version:
@@ -44,28 +33,6 @@ on:
         type: string
         default: ''
     secrets:
-      DASHBOARD_SSH_KEY:
-        required: true
-      DASHBOARD_DOMAIN:
-        required: true
-      DASHBOARD_GITHUB_APP_ID:
-        required: true
-      DASHBOARD_GITHUB_APP_KEY:
-        required: true
-      DASHBOARD_FRO_BOT_APP_ID:
-        required: true
-      DASHBOARD_FRO_BOT_APP_KEY:
-        required: true
-      DASHBOARD_OAUTH_CLIENT_ID:
-        required: true
-      DASHBOARD_OAUTH_CLIENT_SECRET:
-        required: true
-      DASHBOARD_OPERATOR_LOGIN:
-        required: true
-      DASHBOARD_COOKIE_KEY:
-        required: true
-      GATEWAY_VPC_IP:
-        required: false
       APPLICATION_ID:
         required: true
       APPLICATION_PRIVATE_KEY:
@@ -139,10 +106,12 @@ jobs:
 
           if ! newer_runs="$(gh run list \
             --repo "${GITHUB_REPOSITORY}" \
-            --workflow deploy-dashboard.yaml \
+            --workflow deploy.yaml \
+            --event workflow_dispatch \
+            --branch "${GITHUB_REF_NAME}" \
             --limit 1000 \
-            --json databaseId \
-            --jq ".[] | select(.databaseId > ${CURRENT_RUN_ID}) | .databaseId")"; then
+            --json databaseId,displayTitle \
+            --jq ".[] | select(.databaseId > ${CURRENT_RUN_ID} and (.displayTitle | startswith(\"Deploy dashboard\"))) | .databaseId")"; then
             echo "Unable to list newer dashboard runs." >&2
             exit 1
           fi
@@ -187,6 +156,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      id-token: write
     timeout-minutes: 30
     environment: dashboard
     steps:
@@ -201,10 +171,12 @@ jobs:
 
           if ! newer_runs="$(gh run list \
             --repo "${GITHUB_REPOSITORY}" \
-            --workflow deploy-dashboard.yaml \
+            --workflow deploy.yaml \
+            --event workflow_dispatch \
+            --branch "${GITHUB_REF_NAME}" \
             --limit 1000 \
-            --json databaseId \
-            --jq ".[] | select(.databaseId > ${CURRENT_RUN_ID}) | .databaseId")"; then
+            --json databaseId,displayTitle \
+            --jq ".[] | select(.databaseId > ${CURRENT_RUN_ID} and (.displayTitle | startswith(\"Deploy dashboard\"))) | .databaseId")"; then
             echo "Unable to list newer dashboard runs." >&2
             exit 1
           fi
@@ -237,60 +209,21 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile --ignore-scripts
 
-      - name: Validate required secrets
-        env:
-          DASHBOARD_SSH_KEY: ${{ secrets.DASHBOARD_SSH_KEY }}
-          DASHBOARD_DOMAIN: ${{ secrets.DASHBOARD_DOMAIN }}
-          DASHBOARD_GITHUB_APP_ID: ${{ secrets.DASHBOARD_GITHUB_APP_ID }}
-          DASHBOARD_GITHUB_APP_KEY: ${{ secrets.DASHBOARD_GITHUB_APP_KEY }}
-          DASHBOARD_FRO_BOT_APP_ID: ${{ secrets.DASHBOARD_FRO_BOT_APP_ID }}
-          DASHBOARD_FRO_BOT_APP_KEY: ${{ secrets.DASHBOARD_FRO_BOT_APP_KEY }}
-          DASHBOARD_OAUTH_CLIENT_ID: ${{ secrets.DASHBOARD_OAUTH_CLIENT_ID }}
-          DASHBOARD_OAUTH_CLIENT_SECRET: ${{ secrets.DASHBOARD_OAUTH_CLIENT_SECRET }}
-          DASHBOARD_OPERATOR_LOGIN: ${{ secrets.DASHBOARD_OPERATOR_LOGIN }}
-          DASHBOARD_COOKIE_KEY: ${{ secrets.DASHBOARD_COOKIE_KEY }}
-          APPLICATION_ID: ${{ secrets.APPLICATION_ID }}
-          APPLICATION_PRIVATE_KEY: ${{ secrets.APPLICATION_PRIVATE_KEY }}
-        run: |
-          missing=()
-          [[ -n "${DASHBOARD_SSH_KEY}" ]] || missing+=("DASHBOARD_SSH_KEY")
-          [[ -n "${DASHBOARD_DOMAIN}" ]] || missing+=("DASHBOARD_DOMAIN")
-          [[ -n "${DASHBOARD_GITHUB_APP_ID}" ]] || missing+=("DASHBOARD_GITHUB_APP_ID")
-          [[ -n "${DASHBOARD_GITHUB_APP_KEY}" ]] || missing+=("DASHBOARD_GITHUB_APP_KEY")
-          [[ -n "${DASHBOARD_FRO_BOT_APP_ID}" ]] || missing+=("DASHBOARD_FRO_BOT_APP_ID")
-          [[ -n "${DASHBOARD_FRO_BOT_APP_KEY}" ]] || missing+=("DASHBOARD_FRO_BOT_APP_KEY")
-          [[ -n "${DASHBOARD_OAUTH_CLIENT_ID}" ]] || missing+=("DASHBOARD_OAUTH_CLIENT_ID")
-          [[ -n "${DASHBOARD_OAUTH_CLIENT_SECRET}" ]] || missing+=("DASHBOARD_OAUTH_CLIENT_SECRET")
-          [[ -n "${DASHBOARD_OPERATOR_LOGIN}" ]] || missing+=("DASHBOARD_OPERATOR_LOGIN")
-          [[ -n "${DASHBOARD_COOKIE_KEY}" ]] || missing+=("DASHBOARD_COOKIE_KEY")
-          [[ -n "${APPLICATION_ID}" ]] || missing+=("APPLICATION_ID")
-          [[ -n "${APPLICATION_PRIVATE_KEY}" ]] || missing+=("APPLICATION_PRIVATE_KEY")
-          if (( ${#missing[@]} > 0 )); then
-            echo "Missing required secret(s): ${missing[*]}"
-            exit 1
-          fi
-
       - name: Configure SSH known_hosts
         run: mkdir -p ~/.ssh && cp .github/known_hosts ~/.ssh/known_hosts
 
-      - name: Deploy
+      # The deploy inputs come from the store: the job logs in with its own GitHub ID token and `ci exec` hands the
+      # deploy exactly the names the manifest declares for it. No DASHBOARD_* secret or variable is passed; the release
+      # inputs and the step-output file are the names `ci exec` passes this app from the step.
+      # No `.env` anywhere in the chain: it runs from the app's directory, and both the CLI and the deploy it starts are told
+      # not to read one (`--no-env-file`; Bun before 1.3.3 ignores it silently, and setup-bun installs the latest).
+      - name: Deploy dashboard
         id: deploy
+        working-directory: apps/dashboard
         env:
-          DASHBOARD_SSH_KEY: ${{ secrets.DASHBOARD_SSH_KEY }}
-          DASHBOARD_DOMAIN: ${{ secrets.DASHBOARD_DOMAIN }}
-          DASHBOARD_GITHUB_APP_ID: ${{ secrets.DASHBOARD_GITHUB_APP_ID }}
-          DASHBOARD_GITHUB_APP_KEY: ${{ secrets.DASHBOARD_GITHUB_APP_KEY }}
-          DASHBOARD_FRO_BOT_APP_ID: ${{ secrets.DASHBOARD_FRO_BOT_APP_ID }}
-          DASHBOARD_FRO_BOT_APP_KEY: ${{ secrets.DASHBOARD_FRO_BOT_APP_KEY }}
-          DASHBOARD_OAUTH_CLIENT_ID: ${{ secrets.DASHBOARD_OAUTH_CLIENT_ID }}
-          DASHBOARD_OAUTH_CLIENT_SECRET: ${{ secrets.DASHBOARD_OAUTH_CLIENT_SECRET }}
-          DASHBOARD_OPERATOR_LOGIN: ${{ secrets.DASHBOARD_OPERATOR_LOGIN }}
-          DASHBOARD_COOKIE_KEY: ${{ secrets.DASHBOARD_COOKIE_KEY }}
-          GATEWAY_VPC_IP: ${{ secrets.GATEWAY_VPC_IP }}
-          DASHBOARD_OPERATOR_PUSH_ENABLED: ${{ vars.DASHBOARD_OPERATOR_PUSH_ENABLED }}
           DEPLOY_VERSION: ${{ inputs.version }}
           DEPLOY_DIGEST: ${{ inputs.digest }}
-        run: bun run --cwd apps/dashboard deploy
+        run: bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app dashboard -- bun --no-env-file src/deploy.ts
 
       - name: Get audit PR app token
         id: get-audit-app-token

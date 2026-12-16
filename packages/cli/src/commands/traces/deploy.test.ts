@@ -145,15 +145,19 @@ describe('validateRemotePreconditions', () => {
 })
 
 describe('tracesDeployAction: remote (default)', () => {
-  it('dispatches the Deploy Traces workflow with gh and says to approve the environment', async () => {
+  it('dispatches the Deploy router for traces with gh and says to approve the environment', async () => {
     const {deps, spawned, lines} = makeDeps()
 
     await tracesDeployAction({local: false, dryRun: false}, deps)
 
     expect(spawned).toEqual([
-      {command: ['gh', 'workflow', 'run', 'Deploy Traces', '--repo', 'marcusrbrown/infra'], env: undefined},
+      {
+        command: ['gh', 'workflow', 'run', 'deploy.yaml', '--repo', 'marcusrbrown/infra', '-f', 'app=traces'],
+        env: undefined,
+      },
     ])
-    expect(lines.join('\n')).toContain('deploy-traces.yaml')
+    // The callee has no trigger of its own: it is never named as the workflow to run.
+    expect(lines.join('\n')).not.toContain('deploy-traces.yaml')
     expect(lines.join('\n')).toContain('Approve the traces environment')
   })
 
@@ -172,7 +176,7 @@ describe('tracesDeployAction: remote (default)', () => {
 
     expect(spawned).toEqual([])
     expect(lines.join('\n')).toContain('Dry run: remote traces deploy')
-    expect(lines.join('\n')).toContain('gh workflow run "Deploy Traces"')
+    expect(lines.join('\n')).toContain('gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=traces')
   })
 
   it('fails before dispatching when gh is missing', async () => {
@@ -185,7 +189,9 @@ describe('tracesDeployAction: remote (default)', () => {
   it('fails when the dispatch exits non-zero', async () => {
     const {deps} = makeDeps({}, 1)
 
-    await expect(tracesDeployAction({local: false, dryRun: false}, deps)).rejects.toThrow('Failed to trigger')
+    await expect(tracesDeployAction({local: false, dryRun: false}, deps)).rejects.toThrow(
+      'Failed to dispatch the Deploy router for traces',
+    )
   })
 })
 

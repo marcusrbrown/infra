@@ -37,7 +37,7 @@ Images are pinned to numbered tags by digest in `docker-compose.yaml` (the sourc
 14. Refreshes only an existing active/enabled timer: an active timer is restarted; an enabled but inactive timer is started; a disabled/inactive timer is left disabled/inactive. First install therefore remains unarmed. Because no prior timer stamp exists, `Persistent=true` does not guarantee a catch-up on first-ever enable; the next scheduled run may be the first timer edge.
 15. **Bounded public-HTTPS probe** — retries `https://$UMAMI_DOMAIN/api/heartbeat` for `{"ok":true}`. On first-deploy Caddy ACME issuance lag it emits a WARNING and still succeeds (containers are already healthy); `compose up` is idempotent, so re-running once the cert lands is safe.
 
-In CI the SSH key (`UMAMI_SSH_KEY`, from the store) is materialized to a temp file with a trailing newline and `chmod 600`; locally it uses the ssh-agent. The five GitHub Environment secrets that used to feed it are kept only until the pilot checks have passed, then deleted; until then a rotation is written to the store and to GitHub.
+In CI the SSH key (`UMAMI_SSH_KEY`, from the store) is materialized to a temp file with a trailing newline and `chmod 600`; locally it uses the ssh-agent. The five GitHub Environment secrets that used to feed it are kept only until the first router-dispatched store deploy has passed, then deleted; until then a rotation is written to the store and to GitHub.
 
 ## Automated admin-password rotation
 

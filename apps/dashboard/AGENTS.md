@@ -20,7 +20,7 @@ Caddy depends on the `dashboard` service being healthy before starting.
 
 ## Deploy flow
 
-`bun run deploy:dashboard` from the repository root (loads the root `.env`), or the **Deploy Dashboard** GitHub workflow. Both entry paths use the same deploy engine. The deploy:
+`bun run deploy:dashboard` from the repository root (inputs from the secret store, one Touch ID), or the **Deploy Dashboard** GitHub workflow, reached only through the deploy router (`deploy.yaml` with `app=dashboard`; the callee has no trigger of its own). In CI the deploy job reads its inputs from the store (`infra ci exec --app dashboard`, GitHub OIDC role `dashboard`, records `dashboard/deploy`, `config/hosts` and `shared/gateway-vpc`); the workflow passes no `DASHBOARD_*` secret or variable, only the release inputs `DEPLOY_VERSION` and `DEPLOY_DIGEST`, which `ci exec` hands this app from the step along with the runner's `GITHUB_OUTPUT` file. `APPLICATION_ID` and `APPLICATION_PRIVATE_KEY` (the mrbro-bot App behind the checkout and the audit PR) are the workflow's own and stay secrets. Both entry paths use the same deploy engine. The deploy:
 
 1. Validates env (`DASHBOARD_DOMAIN`, `DASHBOARD_GITHUB_APP_ID`, `DASHBOARD_GITHUB_APP_KEY`,
    `DASHBOARD_FRO_BOT_APP_ID` (positive integer), `DASHBOARD_FRO_BOT_APP_KEY` (PEM private key),
@@ -68,8 +68,10 @@ In CI the SSH key is materialized from `DASHBOARD_SSH_KEY` to a temp file with a
 ### Staleness guard
 
 - The first `deploy-dashboard` step, `Reject stale dashboard dispatch`, runs before app-token minting
-  and checkout. On `workflow_dispatch`, it lists `deploy-dashboard.yaml` runs with a `databaseId`
-  greater than the current run's and fails if any exist.
+  and checkout. On `workflow_dispatch`, it lists the router's (`deploy.yaml`) dispatched runs named
+  `Deploy dashboard …` (the router's `run-name` for `app=dashboard`) with a `databaseId` greater than
+  the current run's, on the run's own branch only (`--branch "${GITHUB_REF_NAME}"`, matching the branch-scoped
+  concurrency group), and fails if any exist.
 - It is scoped to `workflow_dispatch` only. Under `workflow_call` from the deploy router, the callee
   has no run of its own and `github.run_id` belongs to the router, so the comparison is meaningless.
 - The job declares `contents: read` and `actions: read`; a job-level `permissions:` block replaces the
@@ -83,7 +85,7 @@ In CI the SSH key is materialized from `DASHBOARD_SSH_KEY` to a temp file with a
   refuses to deploy; dispatch a fresh run rather than approving the original. A transient `gh run list`
   API failure hard-fails before deployment secrets are touched — deliberate fail-closed behavior that
   costs one approval click.
-- `cancel-superseded-dashboard-deploys.yaml` cancels older waiting `workflow_dispatch` runs on `main` when a newer `Deploy Dashboard` run is requested (it fails open and reads back each run's status); router-dispatched runs (`Deploy` via `workflow_call`) are not cancelled.
+- `cancel-superseded-dashboard-deploys.yaml` cancels older waiting `workflow_dispatch` runs on `main` when a newer router run named `Deploy dashboard …` is requested (it fails open and reads back each run's status); a router run for another app, and a push run, are not touched.
 
 ### Retention and failure handling
 
@@ -229,8 +231,9 @@ The Fro Bot App is not the mrbro-bot App behind the repo secrets `APPLICATION_ID
 
 ## Upgrade flow
 
-Dispatch **Deploy Dashboard** on `main` with the release's CalVer `version` and, optionally, its
-expected `digest`, or use `infra dashboard deploy --image-version <calver> [--digest <sha256>]`.
+Dispatch **Deploy** on `main` with `app=dashboard`, the release's CalVer `version` and, optionally, its
+expected `digest`, or use `infra dashboard deploy --image-version <calver> [--digest <sha256>]`. The router
+hands `version` and `digest` to the dashboard job only.
 The pre-gate job validates the inputs; approve the `dashboard` environment gate to deploy. After a
 successful versioned deploy, review and merge the `dashboard-pin` audit PR to record the deployed
 image in `main`. Merging that audit PR does not trigger another dashboard deployment.
@@ -245,7 +248,7 @@ For rollback procedures, see [`docs/runbooks/dashboard-released-image-rollback.m
 | Command                                    | Purpose                                                                    |
 | ------------------------------------------ | -------------------------------------------------------------------------- |
 | `infra dashboard status`                   | SSH `docker compose ps` → service/state/health rows (MCP-exposed)          |
-| `infra dashboard deploy [--image-version <calver>] [--digest <sha256>]` | Dispatch the Deploy Dashboard workflow (default), optionally with explicit image inputs, or `--local`; image flags are remote-only and `--digest` requires `--image-version` |
+| `infra dashboard deploy [--image-version <calver>] [--digest <sha256>]` | Dispatch the Deploy router with `app=dashboard` (default), optionally with explicit image inputs, or `--local`; image flags are remote-only and `--digest` requires `--image-version` |
 | `infra dashboard logs [service] [--tail N]`| Stream container logs via SSH (CI-guarded; emits a sensitive-data warning) |
 
 `infra status` includes a `dashboard` row. With `--json`, the schema-versioned envelope's `apps` array contains an entry with `app: 'dashboard'`, typed `observations`, and `facts`.

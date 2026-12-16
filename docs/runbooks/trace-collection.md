@@ -133,7 +133,7 @@ The alert text carries nothing the endpoint said. The exact reason is in the pro
 1. Start a deploy. All three paths run the same workflow:
 
    - Merge to `main` a change under `apps/traces/` that is not Markdown, a test, a fixture or a snapshot. The `Deploy` router triggers `deploy-traces`.
-   - Dispatch it directly: `bunx @marcusrbrown/infra traces deploy` runs `gh workflow run "Deploy Traces"`. `--dry-run` prints the plan.
+   - Dispatch it directly: `bunx @marcusrbrown/infra traces deploy` runs `gh workflow run deploy.yaml -f app=traces` (the router; `deploy-traces.yaml` has no trigger of its own). `--dry-run` prints the plan.
    - Dispatching the `Deploy` router itself runs every app's deploy. Use the command above instead.
 
 2. Wait for the run to reach the `traces` Environment gate. The `build-collector` job (`main` only) pushes the collector image to GHCR first, and the `notify` job posts one Discord message when the deploy reaches the gate (`DEPLOY_GATE_DISCORD_WEBHOOK`, see [Deploy-Gate Notifications](deploy-gate-notifications.md)). Before approving a deploy that bumps the collector or Tempo image, confirm that every metric name the loss alert rules use (`otelcol_exporter_send_failed_spans`, `otelcol_exporter_enqueue_failed_spans`, `http_server_request_duration_count`, `tempo_discarded_spans`, `tempo_distributor_attributes_truncated`) still exists in the new collector's and Tempo's `/metrics` (a counter that has never risen is not exported, so check the release notes or source for it); the rules use `noDataState: OK`, so a renamed metric silences them without any alert. Approve the gate. A dispatch from another branch builds no image and runs no deploy.
@@ -214,7 +214,7 @@ A missing `TRACES_DISCORD_WEBHOOK_URL` never gets this far: the deploy refuses i
 
    The host uses certificate SSH, so this signs an operator certificate (Touch ID, store unsealed) and hands the deploy the issued key and certificate. `bun run deploy:traces` runs the app script directly, without a certificate: that is the path CI takes with its Actions-injected key, and a workstation has no key for it once the static keys are retired.
 
-2. The `.env` must hold the inputs listed in `TRACES_DEPLOY_SECRETS`, `TRACES_DEPLOY_VARS` and `TRACES_DEPLOY_BUILD_INPUTS` in `apps/traces/src/deploy.ts`. No SSH key or agent is needed. `TRACES_COLLECTOR_IMAGE` must be a GHCR reference pinned to a digest that a `build-collector` run pushed. No sender token, `TRACES_SNAPSHOT_DO_TOKEN` or `DIGITALOCEAN_ACCESS_TOKEN` is read.
+2. The store must hold the inputs listed in `TRACES_DEPLOY_SECRETS`, `TRACES_DEPLOY_VARS` and `TRACES_DEPLOY_BUILD_INPUTS` in `apps/traces/src/deploy.ts` (`vault inputs status` shows what is missing; the command reads them through the operator session, with no `.env`). No SSH key or agent is needed. `TRACES_COLLECTOR_IMAGE` must be a GHCR reference pinned to a digest that a `build-collector` run pushed. No sender token, `TRACES_SNAPSHOT_DO_TOKEN` or `DIGITALOCEAN_ACCESS_TOKEN` is read.
 3. `bunx @marcusrbrown/infra traces deploy --local --dry-run` validates the preconditions and prints the planned command and the input names that are set, never their values.
 4. Never run a local deploy while the workflow's run is in flight. The second deploy waits up to 15 minutes for the first one's step, then takes the host, and the first stops at its next step.
 
@@ -242,12 +242,14 @@ So a hold lasts only if no deploy can reach its final step. In an emergency, in 
 
    ```bash
    gh variable set TRACES_INGEST_OPEN --body false --repo marcusrbrown/infra
+   bunx @marcusrbrown/infra vault inputs set TRACES_INGEST_OPEN   # type false at the hidden prompt
    ```
 
-3. Find and stop any traces deploy. The router run `deploy.yaml` calls the same workflow, so list both:
+   A CI deploy reads the value from the store, the monitor reads the repository variable: set both, or a deploy can open what the variable says is closed.
+
+3. Find and stop any traces deploy. The router run `deploy.yaml` is the only way in (`deploy-traces.yaml` has no trigger of its own), so list its runs:
 
    ```bash
-   gh run list --workflow deploy-traces.yaml --repo marcusrbrown/infra --limit 5
    gh run list --workflow deploy.yaml --repo marcusrbrown/infra --limit 5
    ```
 
@@ -301,6 +303,7 @@ Success: `Ingest is open: every ingest path reached the collector and asked for 
 
    ```bash
    gh variable set TRACES_INGEST_OPEN --body true --repo marcusrbrown/infra
+   bunx @marcusrbrown/infra vault inputs set TRACES_INGEST_OPEN   # type true at the hidden prompt
    ```
 
 4. Deploy: `bunx @marcusrbrown/infra traces deploy`, and approve the `traces` gate.
@@ -1185,7 +1188,7 @@ There are two alert paths, and they do not depend on each other.
 | `RootSpace` | critical | the root disk is 0.85 full | `docker system df`; the logs and image layers |
 | `DataOlderThan31d` | critical | a store holds data older than 31 days (the `store` label) | retention is 30 days: check the TTL and the lifecycle rule, then the next deploy's retention step |
 
-Where they go: one Discord channel, through the webhook in the `traces` Environment secret `TRACES_DISCORD_WEBHOOK_URL`. Grafana groups alerts by rule name, sends the first message 30 s after the first alert, repeats a still-firing alert every 4 hours and sends a resolution message. A message is fixed text, the rule name, its labels and numbers: never a span, a log line or a body. The deploy writes the address into the host `.env` (mode 0600, on the encrypted volume), and only Grafana's container receives it.
+Where they go: one Discord channel, through the webhook held in the store as `TRACES_DISCORD_WEBHOOK_URL`. Grafana groups alerts by rule name, sends the first message 30 s after the first alert, repeats a still-firing alert every 4 hours and sends a resolution message. A message is fixed text, the rule name, its labels and numbers: never a span, a log line or a body. The deploy writes the address into the host `.env` (mode 0600, on the encrypted volume), and only Grafana's container receives it.
 
 **Absent data.** The failure counters are not exported until their first failure, so an absent counter is "no failure" and never alerts. That also means `increase()` cannot see the first failure on a new series (absent, then 1, then 1 is no increase), so each loss rule also fires on a series that is present now and was absent 5 minutes ago, when the target was scraped then. The first failure of a new exporter, a new Tempo discard reason or a first ingest 503 therefore alerts within minutes of the first scrape that shows it, and that alert resolves after 5 minutes (a rise after that is the 30 minute `increase()` half's). Two limits come with it: on the first scrape after a start (Prometheus just started, or the target was down 5 minutes ago) an old count does not page, and a series that first appears with less than 5 minutes of the target's history is not alerted. `TracesTargetDown` and `ReporterStale` alert on no data, because they read series that always exist.
 
@@ -1193,9 +1196,9 @@ Where they go: one Discord channel, through the webhook in the `traces` Environm
 
 **Monitoring never holds ingest.** `traces status` and `/detail` show two verdicts: the ingest verdict (the collector, Tempo, Langfuse, disk and data age) and the monitoring verdict (`grafana-health`, `prometheus-health`, `embedder-health` and `reader-health`). `/healthz` fails when any does. `traces ingest open` and the deploy's `reporter-verdict` gate read the ingest verdict only, so a dead Grafana or Prometheus does not stop an open, and does not make a deploy hold an open route. Prometheus and Grafana are pulled and started after the route is decided, never in the route-critical pull or start: a failed pull or start fails the run with `prometheus-ready` or `grafana-ready`, and the route is untouched. To bring monitoring back, fix the service (`traces logs prometheus`, `traces logs grafana`) and deploy again.
 
-**Set up the webhook once.** In the Discord channel: Edit Channel, Integrations, Webhooks, New Webhook, Copy Webhook URL. Set it as the `traces` Environment secret (`gh secret set TRACES_DISCORD_WEBHOOK_URL --env traces --repo marcusrbrown/infra`, pasting at the prompt; never as an argument) and as `TRACES_DISCORD_WEBHOOK_URL` in the repo-root `.env` for a local deploy. Then deploy. The deploy checks that Grafana loaded the contact point; it sends no message. To see one arrive, open Grafana through the tunnel (`traces open`, then `http://localhost:3001`), go to Alerting, Contact points, `Traces Discord`, Test. That is the one place a test message is sent, and only by you.
+**Set up the webhook once.** In the Discord channel: Edit Channel, Integrations, Webhooks, New Webhook, Copy Webhook URL. Put it in the store: `bunx @marcusrbrown/infra vault inputs set TRACES_DISCORD_WEBHOOK_URL`, pasting at the hidden prompt (never as an argument). Both the CI deploy and a local one read it from there; there is no GitHub Environment copy to set. Then deploy. The deploy checks that Grafana loaded the contact point; it sends no message. To see one arrive, open Grafana through the tunnel (`traces open`, then `http://localhost:3001`), go to Alerting, Contact points, `Traces Discord`, Test. That is the one place a test message is sent, and only by you.
 
-**Rotate or revoke the webhook.** Delete the webhook in Discord (revokes it at once), create a new one, set the secret and deploy. The deploy rewrites `.env` and recreates Grafana; as for any `.env` change on an open route, it holds ingest while it does.
+**Rotate or revoke the webhook.** Delete the webhook in Discord (revokes it at once), create a new one, set it with `vault inputs set TRACES_DISCORD_WEBHOOK_URL` and deploy. A copy left in the `traces` GitHub Environment from before the move is not read; delete it. The deploy rewrites `.env` and recreates Grafana; as for any `.env` change on an open route, it holds ingest while it does.
 
 **Silence an alert.** Open Grafana through the tunnel (`traces open`, `http://localhost:3001`, sign in as `admin`), then Alerting, Silences, New silence. Match on `alertname` (for example `VolumeSpaceWarning`), set an end time, and add a comment. A silence stops the notification and not the evaluation, so the alert still shows as firing in Alerting, Alert rules, and the message returns when the silence ends. Silences live in Grafana's database, and survive a deploy. Rules are provisioned from files and cannot be edited in the UI; to change a threshold, edit `config/grafana/alerting/rules.yaml` and deploy.
 
@@ -1240,9 +1243,9 @@ A rebuild creates a new droplet, volume and firewall. Every token file is new, s
 
 4. Reboot the droplet once with the volume detached and once attached. With it detached, Docker must be stopped and SSH must work.
 
-5. Prepare GitHub. Create the `traces` Environment with the same protections as the other app Environments (required reviewer, `main`-only deployment branches). Set these in it: `TRACES_SSH_KEY`, `TRACES_HOST`, the store and Grafana secrets, `TRACES_LANGFUSE_USER_EMAIL`, `TRACES_LANGFUSE_USER_PASSWORD`, and the bootstrap pair `TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY` and `TRACES_LANGFUSE_BOOTSTRAP_SECRET_KEY`. Leave `TRACES_LANGFUSE_PUBLIC_KEY` and `TRACES_LANGFUSE_SECRET_KEY` unset. Names, lengths and formats are in [Secrets and tokens](../../apps/traces/AGENTS.md#secrets-and-tokens). Set each secret with `gh secret set <NAME> --env traces --repo marcusrbrown/infra` and paste the value at the prompt; never pass it as an argument. Never regenerate `SALT`, `ENCRYPTION_KEY`, `NEXTAUTH_SECRET` or a store password for a volume that holds data.
+5. Prepare the store and GitHub. Create the `traces` GitHub Environment with the same protections as the other app Environments (required reviewer, `main`-only deployment branches): the deploy job signs in to the store from it, and it holds no deploy input. Put the deploy inputs in the store, not in GitHub: `TRACES_SSH_KEY`, the store and Grafana secrets, `TRACES_DISCORD_WEBHOOK_URL`, `TRACES_LANGFUSE_USER_EMAIL`, `TRACES_LANGFUSE_USER_PASSWORD`, and the bootstrap pair `TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY` and `TRACES_LANGFUSE_BOOTSTRAP_SECRET_KEY`. `TRACES_HOST` and `TRACES_DOMAIN` are host names in `config/hosts` (`vault configure` writes them). Set each with `bunx @marcusrbrown/infra vault inputs set <NAME>` and paste the value at the hidden prompt; never pass it as an argument. A value that spans lines (the SSH private key) goes in with `--stdin`: `vault inputs set TRACES_SSH_KEY --stdin < keyfile` stores it byte for byte. Check with `vault inputs status`. Leave `TRACES_LANGFUSE_PUBLIC_KEY` and `TRACES_LANGFUSE_SECRET_KEY` unset. Names, lengths and formats are in [Secrets and tokens](../../apps/traces/AGENTS.md#secrets-and-tokens). Never regenerate `SALT`, `ENCRYPTION_KEY`, `NEXTAUTH_SECRET` or a store password for a volume that holds data.
 
-   Then set the repository secret `TRACES_SNAPSHOT_DO_TOKEN`, and last the repository variable `TRACES_DOMAIN` (`traces.fro.bot`). Setting the variable starts the monitor and the backup. Leave `TRACES_INGEST_OPEN` unset. The monitor alerts if the host does not answer for two runs, so expect one issue if the first deploy takes longer than that. It closes itself.
+   Then set the repository secret `TRACES_SNAPSHOT_DO_TOKEN` (the backup workflow reads it, so it stays in GitHub), and last the repository variable `TRACES_DOMAIN` (`traces.fro.bot`; the monitor and the backup read this copy, the deploy reads the one in the store). Setting the variable starts the monitor and the backup. Leave `TRACES_INGEST_OPEN` unset. The monitor alerts if the host does not answer for two runs, so expect one issue if the first deploy takes longer than that. It closes itself.
 
 6. First deploy: `bunx @marcusrbrown/infra traces deploy`, and approve the gate. Success: the stack is up, retention is asserted, and the log ends `Ingest is OFF. Gates not met:` with `langfuse-key` unmet. Langfuse has created its organisation, project, user and the bootstrap key.
 
@@ -1252,14 +1255,15 @@ A rebuild creates a new droplet, volume and firewall. Every token file is new, s
    bunx @marcusrbrown/infra traces open
    ```
 
-   In Langfuse at `http://localhost:3000`, sign in with the `TRACES_LANGFUSE_USER_*` credentials. In the project's settings, API keys, create a key with the Application role. Then delete the bootstrap key in the same list. Set `TRACES_LANGFUSE_PUBLIC_KEY` and `TRACES_LANGFUSE_SECRET_KEY` in the `traces` Environment, and delete the bootstrap secrets:
+   In Langfuse at `http://localhost:3000`, sign in with the `TRACES_LANGFUSE_USER_*` credentials. In the project's settings, API keys, create a key with the Application role. Then delete the bootstrap key in the same list. Put the new pair in the store, and remove the bootstrap pair from it:
 
    ```bash
-   gh secret delete TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY --env traces --repo marcusrbrown/infra
-   gh secret delete TRACES_LANGFUSE_BOOTSTRAP_SECRET_KEY --env traces --repo marcusrbrown/infra
+   bunx @marcusrbrown/infra vault inputs set TRACES_LANGFUSE_PUBLIC_KEY
+   bunx @marcusrbrown/infra vault inputs set TRACES_LANGFUSE_SECRET_KEY
+   bunx @marcusrbrown/infra vault inputs unset TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY TRACES_LANGFUSE_BOOTSTRAP_SECRET_KEY
    ```
 
-   Langfuse recreates a deleted key on its next boot while the bootstrap variables are present, so both deletions are required.
+   Langfuse recreates a deleted key on its next boot while the bootstrap variables are present, so both removals are required. A bootstrap pair still in the `traces` GitHub Environment is not read, but delete it there too.
 
 8. Publish the privacy page and set `TRACES_INGEST_OPEN` ([Opening ingest for the first time](#opening-ingest-for-the-first-time)), then deploy again. The deploy removes the bootstrap variables from the host `.env`, sets the old pair aside and probes Langfuse with it. A 401 means the key is dead, the record is removed and, if every other gate passes, the route opens. A 200 fails the deploy with ingest off and says to delete the key in the UI: delete it, then deploy again. Deploy this way until `bootstrap-key` and `bootstrap-variables` pass.
 

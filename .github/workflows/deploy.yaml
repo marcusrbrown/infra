@@ -1,5 +1,10 @@
 name: Deploy
 
+# A dashboard dispatch is named for its release, so a newer one can be told from an older one that still waits at the
+# approval gate (`cancel-superseded-dashboard-deploys.yaml`, and the stale-dispatch guard in `deploy-dashboard.yaml`). Any
+# other run keeps the default name: an empty result falls back to it.
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.app == 'dashboard' && format('Deploy dashboard {0}', inputs.version || 'latest pin') || '' }}
+
 permissions:
   contents: read
 
@@ -10,6 +15,16 @@ on:
     inputs:
       app:
         description: Deploy only this app (keeweb, cliproxy, gateway, umami, vpn, dashboard, broker, traces or vault). Empty deploys every app.
+        type: string
+        required: false
+        default: ''
+      version:
+        description: Dashboard release only (app=dashboard). CalVer version to deploy (e.g. 2026.06.47); empty uses the committed pin.
+        type: string
+        required: false
+        default: ''
+      digest:
+        description: Dashboard release only (app=dashboard). Expected sha256 digest, cross-checked against the resolved image; empty skips the check.
         type: string
         required: false
         default: ''
@@ -36,12 +51,20 @@ jobs:
 
       # A typo would skip every app and still go green: refuse a target no job below is named for. The same goes for
       # `vault` while the store deploy is switched off (VAULT_DEPLOY_ENABLED), which would also skip it and go green.
+      # `version` and `digest` are the dashboard release's: with any other target, or none, they would be dropped without
+      # a word and the run would go green, so they are refused here, before a deploy job is picked.
       - name: Validate the deploy target
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.app != '' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && !(inputs.app == '' && inputs.version == '' && inputs.digest == '') }}
         env:
           DEPLOY_APP: ${{ inputs.app }}
+          DEPLOY_VERSION: ${{ inputs.version }}
+          DEPLOY_DIGEST: ${{ inputs.digest }}
           VAULT_DEPLOY_ENABLED: ${{ vars.VAULT_DEPLOY_ENABLED }}
         run: |
+          if [[ -n "${DEPLOY_VERSION}" || -n "${DEPLOY_DIGEST}" ]] && [[ "${DEPLOY_APP}" != 'dashboard' ]]; then
+            echo "::error::The version and digest inputs are the dashboard release's: set app=dashboard to use them. They are not accepted with another target or an empty one, which would drop them and still go green."
+            exit 1
+          fi
           case "${DEPLOY_APP}" in
             keeweb|cliproxy|gateway|umami|vpn|dashboard|broker|traces) ;;
             vault)
@@ -135,13 +158,12 @@ jobs:
     if: >-
       (github.event_name == 'workflow_dispatch' && (inputs.app == '' || inputs.app == 'cliproxy')) ||
       (github.event_name == 'push' && needs.detect-changes.outputs.cliproxy == 'true')
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/deploy-cliproxy.yaml
+    # The deploy inputs come from the store (`infra ci exec`), not from GitHub secrets.
     secrets:
-      CLIPROXY_SSH_KEY: ${{ secrets.CLIPROXY_SSH_KEY }}
-      CLIPROXY_MANAGEMENT_KEY: ${{ secrets.CLIPROXY_MANAGEMENT_KEY }}
-      CLIPROXY_DOMAIN: ${{ secrets.CLIPROXY_DOMAIN }}
-      CLIPROXY_OPENCODE_GO_KEY: ${{ secrets.CLIPROXY_OPENCODE_GO_KEY }}
-      CLIPROXY_API_KEY: ${{ secrets.CLIPROXY_API_KEY }}
       DEPLOY_GATE_DISCORD_WEBHOOK: ${{ secrets.DEPLOY_GATE_DISCORD_WEBHOOK }}
 
   deploy-gateway:
@@ -210,10 +232,12 @@ jobs:
     if: >-
       (github.event_name == 'workflow_dispatch' && (inputs.app == '' || inputs.app == 'vpn')) ||
       (github.event_name == 'push' && needs.detect-changes.outputs.vpn == 'true')
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/deploy-vpn.yaml
+    # The deploy inputs come from the store (`infra ci exec`); the roster is not one of them.
     secrets:
-      VPN_SSH_KEY: ${{ secrets.VPN_SSH_KEY }}
-      VPN_HOST: ${{ secrets.VPN_HOST }}
       VPN_PEERS: ${{ secrets.VPN_PEERS }}
       DEPLOY_GATE_DISCORD_WEBHOOK: ${{ secrets.DEPLOY_GATE_DISCORD_WEBHOOK }}
 
@@ -227,19 +251,14 @@ jobs:
     permissions:
       contents: read
       actions: read
+      id-token: write
     uses: ./.github/workflows/deploy-dashboard.yaml
+    # The release inputs go to the dashboard only. The deploy inputs come from the store (`infra ci exec`); the App
+    # credential below is the workflow's own (checkout and the audit PR), not a deploy input.
+    with:
+      version: ${{ inputs.version }}
+      digest: ${{ inputs.digest }}
     secrets:
-      DASHBOARD_SSH_KEY: ${{ secrets.DASHBOARD_SSH_KEY }}
-      DASHBOARD_DOMAIN: ${{ secrets.DASHBOARD_DOMAIN }}
-      DASHBOARD_GITHUB_APP_ID: ${{ secrets.DASHBOARD_GITHUB_APP_ID }}
-      DASHBOARD_GITHUB_APP_KEY: ${{ secrets.DASHBOARD_GITHUB_APP_KEY }}
-      DASHBOARD_FRO_BOT_APP_ID: ${{ secrets.DASHBOARD_FRO_BOT_APP_ID }}
-      DASHBOARD_FRO_BOT_APP_KEY: ${{ secrets.DASHBOARD_FRO_BOT_APP_KEY }}
-      DASHBOARD_OAUTH_CLIENT_ID: ${{ secrets.DASHBOARD_OAUTH_CLIENT_ID }}
-      DASHBOARD_OAUTH_CLIENT_SECRET: ${{ secrets.DASHBOARD_OAUTH_CLIENT_SECRET }}
-      DASHBOARD_OPERATOR_LOGIN: ${{ secrets.DASHBOARD_OPERATOR_LOGIN }}
-      DASHBOARD_COOKIE_KEY: ${{ secrets.DASHBOARD_COOKIE_KEY }}
-      GATEWAY_VPC_IP: ${{ secrets.GATEWAY_VPC_IP }}
       APPLICATION_ID: ${{ secrets.APPLICATION_ID }}
       APPLICATION_PRIVATE_KEY: ${{ secrets.APPLICATION_PRIVATE_KEY }}
       DEPLOY_GATE_DISCORD_WEBHOOK: ${{ secrets.DEPLOY_GATE_DISCORD_WEBHOOK }}
@@ -249,13 +268,12 @@ jobs:
     if: >-
       (github.event_name == 'workflow_dispatch' && (inputs.app == '' || inputs.app == 'broker')) ||
       (github.event_name == 'push' && needs.detect-changes.outputs.broker == 'true')
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/deploy-broker.yaml
-    with:
-      broker_aud: ${{ vars.BROKER_AUD }}
+    # The deploy inputs come from the store (`infra ci exec`), not from GitHub secrets or variables.
     secrets:
-      BROKER_SSH_KEY: ${{ secrets.BROKER_SSH_KEY }}
-      BROKER_HOST: ${{ secrets.BROKER_HOST }}
-      CLIPROXY_MANAGEMENT_KEY: ${{ secrets.CLIPROXY_MANAGEMENT_KEY }}
       DEPLOY_GATE_DISCORD_WEBHOOK: ${{ secrets.DEPLOY_GATE_DISCORD_WEBHOOK }}
 
   deploy-traces:
@@ -263,31 +281,14 @@ jobs:
     if: >-
       (github.event_name == 'workflow_dispatch' && (inputs.app == '' || inputs.app == 'traces')) ||
       (github.event_name == 'push' && needs.detect-changes.outputs.traces == 'true')
-    # The callee's build-collector job pushes the collector image to GHCR.
+    # The callee's build-collector job pushes the collector image to GHCR; its deploy job reads the store.
     permissions:
       contents: read
       packages: write
+      id-token: write
     uses: ./.github/workflows/deploy-traces.yaml
+    # The deploy inputs come from the store (`infra ci exec`), not from GitHub secrets or variables.
     secrets:
-      TRACES_SSH_KEY: ${{ secrets.TRACES_SSH_KEY }}
-      TRACES_HOST: ${{ secrets.TRACES_HOST }}
-      TRACES_POSTGRES_PASSWORD: ${{ secrets.TRACES_POSTGRES_PASSWORD }}
-      TRACES_CLICKHOUSE_PASSWORD: ${{ secrets.TRACES_CLICKHOUSE_PASSWORD }}
-      TRACES_CLICKHOUSE_READER_PASSWORD: ${{ secrets.TRACES_CLICKHOUSE_READER_PASSWORD }}
-      TRACES_REDIS_PASSWORD: ${{ secrets.TRACES_REDIS_PASSWORD }}
-      TRACES_MINIO_PASSWORD: ${{ secrets.TRACES_MINIO_PASSWORD }}
-      TRACES_NEXTAUTH_SECRET: ${{ secrets.TRACES_NEXTAUTH_SECRET }}
-      TRACES_SALT: ${{ secrets.TRACES_SALT }}
-      TRACES_ENCRYPTION_KEY: ${{ secrets.TRACES_ENCRYPTION_KEY }}
-      TRACES_GRAFANA_ADMIN_PASSWORD: ${{ secrets.TRACES_GRAFANA_ADMIN_PASSWORD }}
-      TRACES_GRAFANA_SECRET_KEY: ${{ secrets.TRACES_GRAFANA_SECRET_KEY }}
-      TRACES_DISCORD_WEBHOOK_URL: ${{ secrets.TRACES_DISCORD_WEBHOOK_URL }}
-      TRACES_LANGFUSE_USER_EMAIL: ${{ secrets.TRACES_LANGFUSE_USER_EMAIL }}
-      TRACES_LANGFUSE_USER_PASSWORD: ${{ secrets.TRACES_LANGFUSE_USER_PASSWORD }}
-      TRACES_LANGFUSE_PUBLIC_KEY: ${{ secrets.TRACES_LANGFUSE_PUBLIC_KEY }}
-      TRACES_LANGFUSE_SECRET_KEY: ${{ secrets.TRACES_LANGFUSE_SECRET_KEY }}
-      TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY: ${{ secrets.TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY }}
-      TRACES_LANGFUSE_BOOTSTRAP_SECRET_KEY: ${{ secrets.TRACES_LANGFUSE_BOOTSTRAP_SECRET_KEY }}
       DEPLOY_GATE_DISCORD_WEBHOOK: ${{ secrets.DEPLOY_GATE_DISCORD_WEBHOOK }}
 
   # Gated on the repository variable VAULT_DEPLOY_ENABLED: until the host exists and has been provisioned, a change under

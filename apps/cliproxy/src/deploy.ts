@@ -2,7 +2,7 @@
 
 import type {OpenAICompatEntry} from '@marcusrbrown/infra-shared/cliproxy/management'
 import type {Exclusion, OpenCodeGoSettings, ParsedSnapshot} from '@marcusrbrown/infra-shared/opencode-go/eligibility'
-import {existsSync, mkdtempSync, rmSync} from 'node:fs'
+import {chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 import {
@@ -108,9 +108,12 @@ function getDeployEnv(): DeployEnv {
     throw new Error('HOME is required for deploy')
   }
 
-  // A certificate run carries its identity in the issued key and certificate: it needs no agent.
-  if (!certModeActive() && !sshAuthSock) {
-    throw new Error('SSH_AUTH_SOCK is required for deploy. Start ssh-agent and load your key first.')
+  // A certificate run carries its identity in the issued key and certificate: it needs no agent. A CI run carries the
+  // key itself (`CLIPROXY_SSH_KEY`, from the store): `deploy()` writes it to a file for the run and it is never passed on.
+  if (!certModeActive() && !sshAuthSock && !process.env.CLIPROXY_SSH_KEY) {
+    throw new Error(
+      'SSH_AUTH_SOCK or CLIPROXY_SSH_KEY is required for deploy. Start ssh-agent and load your key first (SSH_AUTH_SOCK is required for a local run).',
+    )
   }
 
   if (!host) {
@@ -125,13 +128,19 @@ function getDeployEnv(): DeployEnv {
     CLIPROXY_MANAGEMENT_KEY: process.env.CLIPROXY_MANAGEMENT_KEY ?? '',
     CLIPROXY_OPENCODE_GO_KEY: process.env.CLIPROXY_OPENCODE_GO_KEY ?? '',
     CLIPROXY_API_KEY: process.env.CLIPROXY_API_KEY ?? '',
+    ...(process.env.CLIPROXY_SSH_KEY ? {CLIPROXY_SSH_KEY: process.env.CLIPROXY_SSH_KEY} : {}),
   }
 }
 
 /** Keys that exist only for this process's own HTTP calls. */
-const HTTP_ONLY_ENV_KEYS: ReadonlySet<string> = new Set(['CLIPROXY_OPENCODE_GO_KEY', 'CLIPROXY_API_KEY'])
+const HTTP_ONLY_ENV_KEYS: ReadonlySet<string> = new Set([
+  'CLIPROXY_OPENCODE_GO_KEY',
+  'CLIPROXY_API_KEY',
+  // The SSH key of a CI run is a file for ssh's `-i`, never an environment variable of a child.
+  'CLIPROXY_SSH_KEY',
+])
 
-/** The environment handed to `ssh`/`scp` children: the deploy env without the Go and downstream keys. */
+/** The environment handed to `ssh`/`scp` children: the deploy env without the Go and downstream keys and the SSH key. */
 function childProcessEnv(env: DeployEnv): Record<string, string> {
   return Object.fromEntries(Object.entries(env).filter(([name]) => !HTTP_ONLY_ENV_KEYS.has(name)))
 }
@@ -197,10 +206,10 @@ function controlOptions(controlPath: string): string[] {
   ]
 }
 
-function sshCommand(host: string, command: string, controlPath: string): string[] {
+function sshCommand(host: string, command: string, controlPath: string, keyPath?: string): string[] {
   return [
     'ssh',
-    ...sshIdentityArgs(undefined),
+    ...sshIdentityArgs(keyPath),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -211,10 +220,16 @@ function sshCommand(host: string, command: string, controlPath: string): string[
   ]
 }
 
-function scpCommand(host: string, source: string, destination: string, controlPath: string): string[] {
+function scpCommand(
+  host: string,
+  source: string,
+  destination: string,
+  controlPath: string,
+  keyPath?: string,
+): string[] {
   return [
     'scp',
-    ...sshIdentityArgs(undefined),
+    ...sshIdentityArgs(keyPath),
     '-o',
     'BatchMode=yes',
     '-o',
@@ -243,8 +258,9 @@ async function remoteFileExists(
   env: Record<string, string>,
   controlPath: string,
   spawnFn: typeof Bun.spawn = Bun.spawn,
+  keyPath?: string,
 ): Promise<boolean> {
-  const proc = spawnFn(sshCommand(host, `test -f '${path}' && echo EXISTS || echo MISSING`, controlPath), {
+  const proc = spawnFn(sshCommand(host, `test -f '${path}' && echo EXISTS || echo MISSING`, controlPath, keyPath), {
     env,
     stdout: 'pipe',
     stderr: 'pipe',
@@ -967,6 +983,7 @@ async function runDeploy(opts: DeployOptions): Promise<void> {
 
   let tmpDir: string | undefined
   let closePath: string | undefined
+  let sshKeyPath: string | undefined
 
   try {
     // Control socket lives in a per-deploy temp dir; a short fixed name keeps the path under the unix socket limit.
@@ -974,22 +991,33 @@ async function runDeploy(opts: DeployOptions): Promise<void> {
     const controlPath = join(tmpDir, 'cm')
     closePath = controlPath
 
+    // A CI run (no agent, no certificate) writes the key from the store to a 0600 file in the run's directory; it goes
+    // with the directory. The key is in no argv and no child's environment.
+    const keyText = certModeActive() ? undefined : env.CLIPROXY_SSH_KEY
+    const keyPath = keyText ? join(tmpDir, 'id') : undefined
+    if (keyPath !== undefined && keyText) {
+      writeFileSync(keyPath, keyText.endsWith('\n') ? keyText : `${keyText}\n`, {mode: 0o600})
+      // In case a umask narrowed the mode it was created with.
+      chmodSync(keyPath, 0o600)
+    }
+    sshKeyPath = keyPath
+
     await runCommand(
       'Creating remote directories',
-      sshCommand(host, `mkdir -p ${REMOTE_DIR}/config`, controlPath),
+      sshCommand(host, `mkdir -p ${REMOTE_DIR}/config`, controlPath, keyPath),
       childEnv,
       spawnFn,
     )
 
     await runCommand(
       'Uploading docker-compose.yaml',
-      scpCommand(host, files.compose, `${REMOTE_DIR}/docker-compose.yaml`, controlPath),
+      scpCommand(host, files.compose, `${REMOTE_DIR}/docker-compose.yaml`, controlPath, keyPath),
       childEnv,
       spawnFn,
     )
     await runCommand(
       'Uploading config/Caddyfile',
-      scpCommand(host, files.caddy, `${REMOTE_DIR}/config/Caddyfile`, controlPath),
+      scpCommand(host, files.caddy, `${REMOTE_DIR}/config/Caddyfile`, controlPath, keyPath),
       childEnv,
       spawnFn,
     )
@@ -1002,6 +1030,7 @@ async function runDeploy(opts: DeployOptions): Promise<void> {
       childEnv,
       controlPath,
       spawnFn,
+      keyPath,
     )
     const trackedConfigUploaded = !configExists || forceConfig
     if (trackedConfigUploaded) {
@@ -1010,7 +1039,7 @@ async function runDeploy(opts: DeployOptions): Promise<void> {
         : 'Uploading config/config.yaml (first deploy)'
       await runCommand(
         label,
-        scpCommand(host, files.config, `${REMOTE_DIR}/config/config.yaml`, controlPath),
+        scpCommand(host, files.config, `${REMOTE_DIR}/config/config.yaml`, controlPath, keyPath),
         childEnv,
         spawnFn,
       )
@@ -1024,7 +1053,7 @@ async function runDeploy(opts: DeployOptions): Promise<void> {
     try {
       await runCommand(
         'Pruning unused images (disk reclaim)',
-        sshCommand(host, 'docker image prune -af', controlPath),
+        sshCommand(host, 'docker image prune -af', controlPath, keyPath),
         childEnv,
         spawnFn,
       )
@@ -1044,6 +1073,7 @@ async function runDeploy(opts: DeployOptions): Promise<void> {
         host,
         `cd ${REMOTE_DIR} && docker compose pull && docker compose up -d --wait --wait-timeout 90`,
         controlPath,
+        keyPath,
       ),
       childEnv,
       spawnFn,
@@ -1069,7 +1099,7 @@ async function runDeploy(opts: DeployOptions): Promise<void> {
         log: message => console.warn(message),
         run: (command, stdin) =>
           collectRun(
-            spawnFn(sshCommand(host, command, controlPath), {
+            spawnFn(sshCommand(host, command, controlPath, keyPath), {
               env: childEnv,
               stdin: 'pipe',
               stdout: 'pipe',
@@ -1085,7 +1115,7 @@ async function runDeploy(opts: DeployOptions): Promise<void> {
       controlPath: sshUse.used() ? closePath : undefined,
       user: DEFAULT_REMOTE_USER,
       host,
-      identityArgs: sshIdentityArgs(undefined),
+      identityArgs: sshIdentityArgs(sshKeyPath),
       run: async argv => {
         const proc = rawSpawn(argv, {env: childEnv, stdout: 'pipe', stderr: 'pipe'})
         await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])

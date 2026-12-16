@@ -347,8 +347,23 @@ env:
          error, or a timeout. A 5xx or transport failure means the
          proxy is down. Do not interpret 401 as a failure — it confirms
          the proxy is up and enforcing auth.
-       - Verify the cliproxy environment exists with CLIPROXY_SSH_KEY,
-         CLIPROXY_MANAGEMENT_KEY, and CLIPROXY_DOMAIN configured.
+       - Check that the last cliproxy deploy ran from the store: the log
+         of its deploy job (the run its status links) holds the line
+         `ci exec: logged in to the store as role cliproxy` and, after it,
+         `ci exec: deploy:cliproxy:` with its input count. Report the
+         source as "from the store" only when both are there. A deploy
+         from before the store migration has neither line: report
+         "not from the store" in the table row, with no issue. A deploy
+         that failed at `ci exec` before either line (the store sealed,
+         unreachable or refusing, or an input missing) is the deploy
+         failure above: diagnose it from the step's message, which names
+         the cause and never a value. Do not look for CLIPROXY_SSH_KEY, CLIPROXY_MANAGEMENT_KEY or CLIPROXY_DOMAIN in
+         the cliproxy environment: the deploy no longer reads them, and
+         their GitHub copies are deleted once the first store deploy
+         passes. CLIPROXY_API_KEY is the exception: it is also a repository
+         secret, because the auth monitor below reads it, and it is not an
+         environment secret to check here. The cliproxy environment itself must still exist (it
+         holds the approval gate). Never print or paste a value from the log.
        - Check .github/known_hosts contains host keys for
          cliproxy.fro.bot (both domain and droplet IP entries).
        - CLIProxy auth monitor (authoritative for auth state): inspect the
@@ -455,11 +470,23 @@ env:
          dashboard app is down. (Note: /operator/* is auth-gated; do not
          treat a 302/401/404 on operator routes as a deploy-health
          failure — only /api/healthz is the public health surface.)
-       - Verify the dashboard environment exists with DASHBOARD_SSH_KEY,
-         DASHBOARD_DOMAIN, DASHBOARD_GITHUB_APP_ID, DASHBOARD_GITHUB_APP_KEY,
-         DASHBOARD_FRO_BOT_APP_ID, DASHBOARD_FRO_BOT_APP_KEY,
-         DASHBOARD_OAUTH_CLIENT_ID, DASHBOARD_OAUTH_CLIENT_SECRET,
-         DASHBOARD_OPERATOR_LOGIN, and DASHBOARD_COOKIE_KEY configured.
+       - Check that the last dashboard deploy ran from the store: the log
+         of its deploy job (the run its status links) holds the line
+         `ci exec: logged in to the store as role dashboard` and, after it,
+         `ci exec: deploy:dashboard:` with its input count. Report the
+         source as "from the store" only when both are there. A deploy
+         from before the store migration has neither line: report
+         "not from the store" in the table row, with no issue. A deploy
+         that failed at `ci exec` before either line (the store sealed,
+         unreachable or refusing, or an input missing) is the deploy
+         failure above: diagnose it from the step's message, which names
+         the cause and never a value. Do not look for the DASHBOARD_* secrets and variables in
+         the dashboard environment: the deploy no longer reads them, and
+         their GitHub copies are deleted once the first store deploy
+         passes. The workflow's own App credential (APPLICATION_ID and
+         APPLICATION_PRIVATE_KEY, repository-level) is not a deploy input and
+         stays a secret. The dashboard environment itself must still exist (it
+         holds the approval gate). Never print or paste a value from the log.
        - Check .github/known_hosts contains host keys for dashboard.fro.bot
          (both domain and droplet IP entries).
 
@@ -475,9 +502,23 @@ env:
          WireGuard over UDP 51820 only. The deploy verifies wg-quick@wg0 is
          active, so a successful deploy run IS the health signal; there is
          no URL to curl.
-       - Verify the vpn environment exists with VPN_SSH_KEY, VPN_HOST, and
-         VPN_PEERS configured. AWS provisioning credentials are
-         operator-local only — they are NOT in the vpn environment.
+       - Check that the last vpn deploy ran from the store: the log
+         of its deploy job (the run its status links) holds the line
+         `ci exec: logged in to the store as role vpn` and, after it,
+         `ci exec: deploy:vpn:` with its input count. Report the
+         source as "from the store" only when both are there. A deploy
+         from before the store migration has neither line: report
+         "not from the store" in the table row, with no issue. A deploy
+         that failed at `ci exec` before either line (the store sealed,
+         unreachable or refusing, or an input missing) is the deploy
+         failure above: diagnose it from the step's message, which names
+         the cause and never a value. Do not look for VPN_SSH_KEY or VPN_HOST in
+         the vpn environment: the deploy no longer reads them, and
+         their GitHub copies are deleted once the first store deploy
+         passes. VPN_PEERS (the roster, which is not a store input) is still an environment
+         secret and must be configured. AWS provisioning credentials are
+         operator-local only and are not in the vpn environment. The vpn environment itself must still exist (it
+         holds the approval gate). Never print or paste a value from the log.
        - Check .github/known_hosts contains host keys for the VPN box
          (hashed static-IP entries).
 
@@ -494,10 +535,22 @@ env:
        - Verify broker.fro.bot is reachable: `curl -sf -o /dev/null -w
          "%{http_code}" https://broker.fro.bot/healthz` should return 200.
          A 5xx, connection error, or timeout means the broker is down.
-       - Verify the broker environment exists with BROKER_SSH_KEY,
-         BROKER_HOST, and CLIPROXY_MANAGEMENT_KEY configured (secrets), and
-         BROKER_AUD configured as an Environment VARIABLE (not a secret —
-         do not flag it as missing if absent from secrets listings).
+       - Check that the last broker deploy ran from the store: the log
+         of its deploy job (the run its status links) holds the line
+         `ci exec: logged in to the store as role broker` and, after it,
+         `ci exec: deploy:broker:` with its input count. Report the
+         source as "from the store" only when both are there. A deploy
+         from before the store migration has neither line: report
+         "not from the store" in the table row, with no issue. A deploy
+         that failed at `ci exec` before either line (the store sealed,
+         unreachable or refusing, or an input missing) is the deploy
+         failure above: diagnose it from the step's message, which names
+         the cause and never a value. Do not look for BROKER_SSH_KEY, BROKER_HOST, CLIPROXY_MANAGEMENT_KEY or BROKER_AUD in
+         the broker environment: the deploy no longer reads them, and
+         their GitHub copies are deleted once the first store deploy
+         passes. BROKER_AUD is read from the store too, so a
+         missing Environment variable of that name is not a finding. The broker environment itself must still exist (it
+         holds the approval gate). Never print or paste a value from the log.
        - Check .github/known_hosts contains host keys for broker.fro.bot
          (both domain and droplet IP entries).
 
@@ -636,24 +689,31 @@ env:
          be).
          Langfuse and Grafana are loopback-only with no hostname: do not
          probe them, and do not treat their absence as a failure.
-       - Verify the traces environment exists with TRACES_SSH_KEY,
-         TRACES_HOST, TRACES_POSTGRES_PASSWORD,
-         TRACES_CLICKHOUSE_PASSWORD, TRACES_CLICKHOUSE_READER_PASSWORD,
-         TRACES_REDIS_PASSWORD, TRACES_MINIO_PASSWORD,
-         TRACES_NEXTAUTH_SECRET, TRACES_SALT, TRACES_ENCRYPTION_KEY,
-         TRACES_GRAFANA_ADMIN_PASSWORD, TRACES_GRAFANA_SECRET_KEY,
-         TRACES_DISCORD_WEBHOOK_URL, TRACES_LANGFUSE_USER_EMAIL, and
-         TRACES_LANGFUSE_USER_PASSWORD configured.
-         TRACES_LANGFUSE_PUBLIC_KEY and TRACES_LANGFUSE_SECRET_KEY (the
-         collector's Application-role key) are set by the operator after
-         the first deploy; report them missing only as a warning.
-         TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY
-         and TRACES_LANGFUSE_BOOTSTRAP_SECRET_KEY must be ABSENT after
-         bootstrap: their presence is a finding. TRACES_DOMAIN and
-         TRACES_INGEST_OPEN are repository variables, and
-         TRACES_SNAPSHOT_DO_TOKEN is a repository secret; none of them is
-         an environment secret, so do not flag them as missing from the
-         environment.
+       - Check that the last traces deploy ran from the store: the log
+         of its deploy job (the run its status links) holds the line
+         `ci exec: logged in to the store as role traces` and, after it,
+         `ci exec: deploy:traces:` with its input count. Report the
+         source as "from the store" only when both are there. A deploy
+         from before the store migration has neither line: report
+         "not from the store" in the table row, with no issue. A deploy
+         that failed at `ci exec` before either line (the store sealed,
+         unreachable or refusing, or an input missing) is the deploy
+         failure above: diagnose it from the step's message, which names
+         the cause and never a value. Do not look for the TRACES_* secrets in
+         the traces environment: the deploy no longer reads them, and
+         their GitHub copies are deleted once the first store deploy
+         passes. The second line names the inputs it read: the first deploy
+         leaves TRACES_LANGFUSE_PUBLIC_KEY and TRACES_LANGFUSE_SECRET_KEY out
+         until the operator sets them (report that only as a warning), and
+         TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY or
+         TRACES_LANGFUSE_BOOTSTRAP_SECRET_KEY in that list is a finding: they
+         must be absent after bootstrap. TRACES_INGEST_OPEN and TRACES_DOMAIN
+         are read from the store by the deploy, while the monitor and this
+         report still read the repository variable TRACES_INGEST_OPEN, and
+         TRACES_SNAPSHOT_DO_TOKEN is a repository secret; none of them is an
+         environment secret, so do not flag them as missing from the
+         environment. The traces environment itself must still exist (it
+         holds the approval gate). Never print or paste a value from the log.
        - Check .github/known_hosts contains host keys for traces.fro.bot
          (both domain and droplet IP entries).
        - Traces monitor and backup (reporting only — never remediate):
@@ -1058,7 +1118,7 @@ env:
     | keeweb | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | cliproxy | Last deploy-cliproxy run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
     | cliproxy | cliproxy.fro.bot reachable | ✅ 401/200 / ❌ 5xx/timeout | [HTTP status] |
-    | cliproxy | Env secrets | ✅ Set / ⚠️ Missing | [details] |
+    | cliproxy | Last deploy ran from the store | ✅ Yes / ⚠️ No (<reason>) / ❔ Unknown | [run link] |
     | cliproxy | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | cliproxy | Auth monitor scheduled run | ✅ Healthy / ❌ Auth dead / ⚠️ Unknown / ⚠️ Monitor failing / — Missing | [run link + summary] |
     | gateway | Last deploy-gateway run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
@@ -1070,14 +1130,14 @@ env:
     | umami | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | dashboard | Last deploy-dashboard run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
     | dashboard | dashboard.fro.bot/api/healthz reachable | ✅ 200 / ❌ 5xx/timeout | [HTTP status] |
-    | dashboard | Env secrets | ✅ Set / ⚠️ Missing | [details] |
+    | dashboard | Last deploy ran from the store | ✅ Yes / ⚠️ No (<reason>) / ❔ Unknown | [run link] |
     | dashboard | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | vpn | Last deploy-vpn run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
-    | vpn | Env secrets | ✅ Set / ⚠️ Missing | [details] |
+    | vpn | Last deploy ran from the store | ✅ Yes / ⚠️ No (<reason>) / ❔ Unknown | [run link] |
     | vpn | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | broker | Last deploy-broker run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
     | broker | broker.fro.bot/healthz reachable | ✅ 200 / ❌ 5xx/timeout | [HTTP status] |
-    | broker | Env secrets/variable | ✅ Set / ⚠️ Missing | [details] |
+    | broker | Last deploy ran from the store | ✅ Yes / ⚠️ No (<reason>) / ❔ Unknown | [run link] |
     | broker | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | vault | Last deploy-vault run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
     | vault | vault.fro.bot seal state | ✅ Unsealed / ❌ Sealed / ❌ Uninitialized / ❌ Inconclusive / ❌ 5xx/timeout | [HTTP status] |
@@ -1088,7 +1148,7 @@ env:
     | traces | Last deploy-traces run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
     | traces | traces.fro.bot/healthz reachable | ✅ 200 / ❌ 5xx/timeout | [HTTP status] |
     | traces | Ingest route | ✅ As expected / ❌ Unexpected | [HTTP status, TRACES_INGEST_OPEN] |
-    | traces | Env secrets | ✅ Set / ⚠️ Missing / ❌ Bootstrap keys present | [details] |
+    | traces | Last deploy ran from the store | ✅ Yes / ⚠️ No (<reason>) / ❌ Bootstrap keys present / ❔ Unknown | [run link] |
     | traces | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | traces | Monitor scheduled run | ✅ Healthy / ⚠️ Pending / ❌ Failing / ⚠️ No-op (not configured) / ⚠️ Unknown (log unreadable) / — Missing | [run link] |
     | traces | Backup scheduled run | ✅ Healthy / ⚠️ Pending / ❌ Failing / ⚠️ No-op (not configured) / ⚠️ Unknown (log unreadable) / — Missing | [run link] |

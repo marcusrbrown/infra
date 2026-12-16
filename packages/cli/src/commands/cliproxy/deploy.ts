@@ -8,8 +8,15 @@ import {runLocalDeploy, type LocalDeployPlan} from '../../lib/local-deploy-run'
 import {findRepoRoot} from '../../lib/repo-root'
 
 const REPO = 'marcusrbrown/infra'
-const WORKFLOW_NAME = 'Deploy CLIProxy'
-const WORKFLOW_URL = 'https://github.com/marcusrbrown/infra/actions/workflows/deploy-cliproxy.yaml'
+// The router is the only way into the cliproxy deploy: the store's role for cliproxy accepts a run of `deploy-cliproxy.yaml`
+// through `deploy.yaml` as its caller, and the callee has no trigger of its own. A dispatch with `app=cliproxy` runs only it.
+const ROUTER_WORKFLOW = 'deploy.yaml'
+const WORKFLOW_URL = 'https://github.com/marcusrbrown/infra/actions/workflows/deploy.yaml'
+
+/** The remote deploy: dispatch the router with the cliproxy target, so only the cliproxy job runs. */
+export function getRemoteDispatchCommand(): string[] {
+  return ['gh', 'workflow', 'run', ROUTER_WORKFLOW, '--repo', REPO, '-f', 'app=cliproxy']
+}
 
 type CliInstance = ReturnType<typeof goke>
 
@@ -85,7 +92,7 @@ export function registerCliproxyDeploy(cli: CliInstance): void {
   cli
     .command(
       'cliproxy deploy',
-      'Deploy CLIProxyAPI. Default mode triggers the GitHub Deploy CLIProxy workflow, while --local runs apps/cliproxy/src/deploy.ts directly with Bun.',
+      'Deploy CLIProxyAPI. Default mode dispatches the GitHub Deploy router for cliproxy only (the job reads its inputs from the store), while --local runs apps/cliproxy/src/deploy.ts directly with Bun.',
     )
     .option(
       '--local',
@@ -114,7 +121,7 @@ export function registerCliproxyDeploy(cli: CliInstance): void {
           'Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow.',
         ),
     )
-    .example('# Trigger remote GitHub Actions deploy (default mode)')
+    .example('# Dispatch the Deploy router for cliproxy (default mode); the store must be unsealed')
     .example('infra cliproxy deploy')
     .example('# Validate local deploy preconditions and planned command')
     .example('infra cliproxy deploy --local --dry-run')
@@ -148,22 +155,23 @@ export function registerCliproxyDeploy(cli: CliInstance): void {
 
       if (options.dryRun) {
         console.log('Dry run: remote CLIProxyAPI deploy')
-        console.log(`- command: gh workflow run ${WORKFLOW_NAME} --repo ${REPO}`)
+        console.log(`- command: ${getRemoteDispatchCommand().join(' ')}`)
         console.log(`- workflow URL: ${WORKFLOW_URL}`)
         return
       }
 
-      const child = Bun.spawn(['gh', 'workflow', 'run', WORKFLOW_NAME, '--repo', REPO], {
+      const child = Bun.spawn(getRemoteDispatchCommand(), {
         stdout: 'inherit',
         stderr: 'inherit',
       })
 
       const exitCode = await child.exited
       if (exitCode !== 0) {
-        throw new Error(`Failed to trigger ${WORKFLOW_NAME} workflow (exit code ${exitCode})`)
+        throw new Error(`Failed to dispatch the Deploy router for cliproxy (exit code ${exitCode})`)
       }
 
       console.log(`Workflow triggered: ${WORKFLOW_URL}`)
       console.log('Approve the cliproxy environment deployment in GitHub Actions to continue.')
+      console.log('The deploy reads its inputs from the store: it stops before any host change if the store is sealed.')
     })
 }

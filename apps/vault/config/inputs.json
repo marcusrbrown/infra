@@ -18,7 +18,7 @@
       "readers": ["operator"]
     },
     "config/hosts": {
-      "readers": ["operator", "status", "ci:umami"]
+      "readers": ["operator", "status", "ci:broker", "ci:cliproxy", "ci:dashboard", "ci:traces", "ci:umami"]
     },
     "dashboard/deploy": {
       "readers": ["operator", "ci:dashboard"]
@@ -191,7 +191,7 @@
       "record": "broker/deploy",
       "requirement": "optional",
       "recovery": "env-import",
-      "uses": ["provision:broker"]
+      "uses": ["deploy:broker", "provision:broker"]
     },
     "BROKER_SSH_KEY_NAME": {
       "record": "broker/provision",
@@ -239,7 +239,7 @@
       "record": "cliproxy/deploy",
       "requirement": "optional",
       "recovery": "env-import",
-      "uses": ["provision:cliproxy", "daily:cliproxy"]
+      "uses": ["deploy:cliproxy", "provision:cliproxy", "daily:cliproxy"]
     },
     "CLIPROXY_SSH_KEY_NAME": {
       "record": "cliproxy/provision",

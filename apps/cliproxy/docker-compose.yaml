@@ -33,7 +33,7 @@ services:
       start_period: 10s
 
   cli-proxy-api:
-    image: eceasy/cli-proxy-api:v8.1.27@sha256:e3f99bc030c78a8300dfa2ec0e408a3c7afd8e4d94ab8c0ee7f0012802089663
+    image: eceasy/cli-proxy-api:v8.1.28@sha256:b34fa1e681b027bf58f177e16043fcb6909d895c01cabe10ff70786ce2e4dfd2
     restart: unless-stopped
     env_file:
       - path: .env

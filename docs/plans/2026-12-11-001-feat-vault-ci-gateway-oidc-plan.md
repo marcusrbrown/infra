@@ -249,7 +249,7 @@ sequenceDiagram
 **Verification:**
 - Umami deploys from the store on both router paths, every denial case is refused, the revert rehearsal passed, and the umami GitHub copies are deleted.
 
-- [ ] **Unit 3: App-by-app rollout**
+- [x] **Unit 3: App-by-app rollout**
 
 **Goal:** cliproxy, broker, vpn, keeweb, dashboard and traces deploy from the store, and their GitHub deploy copies are gone except the named exceptions.
 

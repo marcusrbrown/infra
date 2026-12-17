@@ -3,7 +3,7 @@ import type {SetupOptions} from './index'
 import {fetchWithKey} from '@marcusrbrown/infra-shared/cliproxy/management'
 import {z} from 'zod'
 
-import {parseProviders, type ProviderId} from './providers'
+import {parseProviders, PROVIDER_DEFAULTS, type ProviderId} from './providers'
 
 // Permissive schema: unknown fields preserved via passthrough().
 // owned_by is optional — CLIProxyAPI v7 may omit it; provider is inferred from id instead.
@@ -173,19 +173,25 @@ export function validateSetupOptions(options: SetupOptions, isInteractive: boole
 /**
  * Verifies that the required models are available on the proxy.
  *
- * Short-circuits immediately for anthropic-only setups — no fetch is made.
+ * `model` is the model the operator supplied (`--model`, or chosen at the prompt among several providers);
+ * `undefined` means none was supplied and the provider's built-in default applies. An Anthropic-only setup with no
+ * supplied model trusts that default and makes no fetch. Any supplied model is checked against `/v1/models`,
+ * Anthropic's included: the catalog lists bare ids (`claude-sonnet-4-6`), so a `provider/` prefix is stripped before
+ * the comparison, as it is for every provider.
+ *
  * Never echoes the Authorization header in any error message.
  */
 export async function verifyModelsAvailable(
   baseUrl: string,
   key: string,
   providers: ProviderId[],
-  model: string,
+  suppliedModel: string | undefined,
 ): Promise<void> {
-  // Anthropic-only: no fetch needed
-  if (providers.length === 1 && providers[0] === 'anthropic') {
+  const anthropicOnly = providers.length === 1 && providers[0] === 'anthropic'
+  if (anthropicOnly && suppliedModel === undefined) {
     return
   }
+  const model = suppliedModel ?? PROVIDER_DEFAULTS[providers[0] as ProviderId]
 
   const endpoint = `${baseUrl}/v1/models`
   const response = await fetchWithKey(endpoint, {

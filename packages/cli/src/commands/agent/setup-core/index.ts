@@ -106,8 +106,11 @@ interface SetupPlan {
   template: HarnessTemplate
   /** Providers the interactive wizard is installing (OpenCode harness only). */
   providers?: ProviderId[]
-  /** The model the interactive wizard is installing (OpenCode harness only). */
-  model?: string
+  /**
+   * The model to check against the proxy catalog: the one given by `--model` or chosen among several providers.
+   * `undefined` when the provider's built-in default applies (see `verifyModelsAvailable`). OpenCode harness only.
+   */
+  suppliedModel?: string
 }
 
 // Internal: test-only DI surface. Not part of the published API.
@@ -355,6 +358,10 @@ async function buildInteractivePlan(
     }
   }
 
+  // A single provider's model is its built-in default unless `--model` said otherwise; with several providers the
+  // operator chose it at the prompt. Only a model the operator named is checked for an Anthropic-only setup.
+  const suppliedModel = options.model || (providers !== undefined && providers.length > 1 ? model : undefined)
+
   const keyValue = options.key ?? buildApiKeyValue(keyName ?? 'cliproxy')
   const genericSecretNames = harness === 'generic' ? await promptGenericSecretNames() : undefined
 
@@ -366,7 +373,7 @@ async function buildInteractivePlan(
     createKey,
     template: getHarnessTemplate(harness, {keyValue, baseUrl, genericSecretNames, providers, model}),
     ...(providers === undefined ? {} : {providers}),
-    ...(model === undefined ? {} : {model}),
+    ...(suppliedModel === undefined ? {} : {suppliedModel}),
   }
 }
 
@@ -801,7 +808,8 @@ export async function buildNonInteractivePlan(
     )
   }
 
-  await verifyModels(baseUrl, keyValue, providers, model)
+  // Only a model the operator named is checked for an Anthropic-only setup; its default is trusted.
+  await verifyModels(baseUrl, keyValue, providers, options.model || undefined)
 
   return {
     repo,
@@ -942,10 +950,10 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
     // here, before the plan is shown, when the key is the operator's own. A key this run mints is checked right after
     // minting (below), so a failure there can remove it.
     const checkCatalog = async (keyValue: string): Promise<void> => {
-      if (plan.providers === undefined || plan.model === undefined) return
-      const {providers, model} = plan
+      if (plan.providers === undefined) return
+      const {providers, suppliedModel} = plan
       await withSpinner('Checking the model is available on the proxy', async () => {
-        await validation.verifyModelsAvailable(baseUrl, keyValue, providers, model)
+        await validation.verifyModelsAvailable(baseUrl, keyValue, providers, suppliedModel)
       })
     }
     if (interactive && options.key) {

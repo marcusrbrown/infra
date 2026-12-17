@@ -176,8 +176,13 @@ function makeDeps(world: Harness, interactive: boolean): RunSetupDeps {
     validation: {
       assertProxyReachable: async () => touch(undefined),
       assertProxyKeyWorks: async () => {},
-      verifyModelsAvailable: async (_baseUrl: string, _key: string, _providers: string[], model: string) => {
-        world.verifiedModels.push(model)
+      verifyModelsAvailable: async (
+        _baseUrl: string,
+        _key: string,
+        _providers: string[],
+        model: string | undefined,
+      ) => {
+        world.verifiedModels.push(model ?? '(provider default)')
       },
     },
     workflow: {checkFroBotWorkflow: async () => ({kind: 'analyzed' as const, stepsWithGaps: []})},
@@ -395,28 +400,28 @@ describe('agent setup flags: interactive (TTY)', () => {
   })
 })
 
-describe('agent setup flags: non-interactive (no TTY)', () => {
-  /** Any prompt in a non-TTY run would hang a pipe: make it a failure instead. */
-  const forbidPrompts = (deps: RunSetupDeps): RunSetupDeps => ({
-    ...deps,
-    prompts: {
-      promptValue: () => Promise.reject(new Error('prompted without a TTY')),
-      confirm: () => Promise.reject(new Error('prompted without a TTY')),
-      intro: () => {
-        throw new Error('prompted without a TTY')
-      },
-      note: () => {
-        throw new Error('prompted without a TTY')
-      },
-      outro: () => {
-        throw new Error('prompted without a TTY')
-      },
-      promptForProviders: () => Promise.reject(new Error('prompted without a TTY')),
-      promptForModel: () => Promise.reject(new Error('prompted without a TTY')),
-      promptForProfile: () => Promise.reject(new Error('prompted without a TTY')),
+/** Any prompt in a non-TTY run would hang a pipe: make it a failure instead. */
+const forbidPrompts = (deps: RunSetupDeps): RunSetupDeps => ({
+  ...deps,
+  prompts: {
+    promptValue: () => Promise.reject(new Error('prompted without a TTY')),
+    confirm: () => Promise.reject(new Error('prompted without a TTY')),
+    intro: () => {
+      throw new Error('prompted without a TTY')
     },
-  })
+    note: () => {
+      throw new Error('prompted without a TTY')
+    },
+    outro: () => {
+      throw new Error('prompted without a TTY')
+    },
+    promptForProviders: () => Promise.reject(new Error('prompted without a TTY')),
+    promptForModel: () => Promise.reject(new Error('prompted without a TTY')),
+    promptForProfile: () => Promise.reject(new Error('prompted without a TTY')),
+  },
+})
 
+describe('agent setup flags: non-interactive (no TTY)', () => {
   it('runs with every flag given and prompts for nothing', async () => {
     await run(ALL_FLAGS, false, forbidPrompts)
     expect(world.prompts).toEqual([])
@@ -925,4 +930,95 @@ describe('agent setup flags: --dry-run', () => {
       /only available on `infra agent setup`/,
     )
   })
+})
+
+// ─── An explicit Anthropic model is checked against the catalog too ───────────
+
+describe('agent setup flags: explicit anthropic model against the catalog', () => {
+  let fetchSpy: ReturnType<typeof spyOn<typeof globalThis, 'fetch'>>
+  let catalog: {id: string; owned_by: string}[]
+  let requests: {authorization: string | undefined}[]
+
+  const realCheck = (deps: RunSetupDeps): RunSetupDeps => ({
+    ...deps,
+    validation: {assertProxyReachable: async () => {}, assertProxyKeyWorks: async () => {}, verifyModelsAvailable},
+  })
+  /** No prompts and the real catalog check: what a run without a terminal does. */
+  const noPromptsRealCheck = (deps: RunSetupDeps): RunSetupDeps => realCheck(forbidPrompts(deps))
+
+  beforeEach(() => {
+    catalog = [
+      {id: 'claude-sonnet-4-6', owned_by: 'anthropic'},
+      {id: 'gpt-5.4-mini', owned_by: 'openai'},
+    ]
+    requests = []
+    fetchSpy = spyOn(globalThis, 'fetch').mockImplementation((async (_url: string, init?: RequestInit) => {
+      requests.push({authorization: new Headers(init?.headers).get('authorization') ?? undefined})
+      return Response.json({data: catalog})
+    }) as unknown as typeof fetch)
+  })
+
+  afterEach(() => {
+    fetchSpy.mockRestore()
+  })
+
+  const MISSING = 'anthropic/claude-not-in-catalog'
+  const anthropicOnly: SetupOptions = {...ALL_FLAGS, providers: 'anthropic', profile: 'none', yes: true}
+  const newKey: SetupOptions = {...anthropicOnly, key: undefined, ackKeyReuse: undefined, keyName: 'my-ci'}
+
+  it('TTY with --key: refuses a model missing from the catalog before any write', async () => {
+    await expect(run({...anthropicOnly, model: MISSING}, true, realCheck)).rejects.toThrow(
+      /Model "claude-not-in-catalog" not found on proxy/,
+    )
+    expect(world.writes).toEqual([])
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.authorization).toBe(`Bearer ${KEY}`)
+  })
+
+  it('TTY with a minted key: removes the key and writes nothing', async () => {
+    await expect(run({...newKey, model: MISSING}, true, realCheck)).rejects.toThrow(/not found on proxy/)
+    expect(world.createdKeys).toHaveLength(1)
+    expect(world.deletedKeys).toEqual(world.createdKeys)
+    expect(world.writes).toEqual([])
+    expect(requests[0]?.authorization).toBe(`Bearer ${world.createdKeys[0]}`)
+  })
+
+  it('no TTY: refuses a model missing from the catalog before any write', async () => {
+    await expect(run({...anthropicOnly, model: MISSING}, false, noPromptsRealCheck)).rejects.toThrow(
+      /not found on proxy/,
+    )
+    expect(world.writes).toEqual([])
+    expect(requests).toHaveLength(1)
+  })
+
+  it.each([
+    ['TTY with --key', {...anthropicOnly}, true],
+    ['TTY with a minted key', {...newKey}, true],
+    ['no TTY', {...anthropicOnly}, false],
+  ] satisfies [string, SetupOptions, boolean][])(
+    '%s: an explicit model that is present proceeds',
+    async (_label, options, interactive) => {
+      await run(
+        {...options, model: 'anthropic/claude-sonnet-4-6'},
+        interactive,
+        interactive ? realCheck : noPromptsRealCheck,
+      )
+      expect(requests).toHaveLength(1)
+      expect(writtenModel(world)).toBe('FRO_BOT_MODEL=anthropic/claude-sonnet-4-6')
+      expect(world.deletedKeys).toEqual([])
+    },
+  )
+
+  it.each([
+    ['TTY with --key', {...anthropicOnly}, true],
+    ['TTY with a minted key', {...newKey}, true],
+    ['no TTY', {...anthropicOnly}, false],
+  ] satisfies [string, SetupOptions, boolean][])(
+    '%s: the default with no --model makes no request',
+    async (_label, options, interactive) => {
+      await run({...options, model: undefined}, interactive, interactive ? realCheck : noPromptsRealCheck)
+      expect(requests).toEqual([])
+      expect(writtenModel(world)).toBeDefined()
+    },
+  )
 })

@@ -96,47 +96,103 @@ function ssh(command: string): string[] {
   return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', `${REMOTE_USER}@${HOST}`, command]
 }
 
-async function run(label: string, command: string) {
-  console.log(`\u001B[1;34m==>\u001B[0m ${label}`)
+export interface ExecResult {
+  code: number
+  stdout: string
+  stderr: string
+}
+
+export interface SetupDeps {
+  /** Runs one command on the host as root. Default: ssh. Tests inject a fake host. */
+  exec?: (command: string) => Promise<ExecResult>
+  log?: (line: string) => void
+  logError?: (line: string) => void
+}
+
+async function sshExec(command: string): Promise<ExecResult> {
   const proc = Bun.spawn(ssh(command), {stdout: 'pipe', stderr: 'pipe'})
-  const stdout = await new Response(proc.stdout).text()
-  const stderr = await new Response(proc.stderr).text()
-  const code = await proc.exited
-  if (stdout.trim()) console.log(stdout.trim())
-  if (code !== 0) {
-    console.error(`\u001B[1;31mFAILED:\u001B[0m ${label}`)
-    if (stderr.trim()) console.error(stderr.trim())
-    process.exit(1)
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ])
+  return {code, stdout, stderr}
+}
+
+/** The one-line checks below answer with one of these words and exit 0. Anything else is not an answer. */
+const SENTINELS = {
+  site: ['SITE_PRESENT', 'SITE_ABSENT'],
+  user: ['USER_PRESENT', 'USER_ABSENT'],
+  key: ['KEY_PRESENT', 'KEY_ABSENT'],
+  authorizedKeys: ['AUTHKEYS_PRESENT', 'AUTHKEYS_EMPTY', 'AUTHKEYS_MISSING'],
+} as const
+
+const AUTHORIZED_KEYS = `/home/${DEPLOY_USER}/.ssh/authorized_keys`
+
+/**
+ * Provisions the deploy user. Safe to run again, after a key rotation included: the bootstrap key pair is installed into
+ * `authorized_keys` only when that file is missing or holds no entry (first setup). A file with any entry is left exactly
+ * as it is, and no entry is ever removed: a rotation (docs/runbooks/vault.md, "KeeWeb deploy key") puts the key CI reads
+ * there, and the old bootstrap key may be retired from it by hand.
+ */
+export async function provision(deps: SetupDeps = {}): Promise<void> {
+  const exec = deps.exec ?? sshExec
+  const log = deps.log ?? ((line: string) => console.log(line))
+  const logError = deps.logError ?? ((line: string) => console.error(line))
+
+  async function run(label: string, command: string): Promise<void> {
+    log(`\u001B[1;34m==>\u001B[0m ${label}`)
+    const {code, stdout, stderr} = await exec(command)
+    if (stdout.trim()) log(stdout.trim())
+    if (code !== 0) {
+      logError(`\u001B[1;31mFAILED:\u001B[0m ${label}`)
+      if (stderr.trim()) logError(stderr.trim())
+      throw new Error(`FAILED: ${label}`)
+    }
   }
-}
 
-async function runCapture(command: string): Promise<string> {
-  const proc = Bun.spawn(ssh(command), {stdout: 'pipe', stderr: 'pipe'})
-  const stdout = await new Response(proc.stdout).text()
-  const code = await proc.exited
-  if (code !== 0) throw new Error(`Command failed: ${command}`)
-  return stdout.trim()
-}
+  /** Fails closed: the check must exit 0 and answer one of `words`; anything else (ssh down, a shell error) stops the run. */
+  async function probe<T extends string>(label: string, command: string, words: readonly T[]): Promise<T> {
+    const {code, stdout} = await exec(command)
+    const answer = stdout.trim()
+    const word = words.find(candidate => candidate === answer)
+    if (code !== 0 || word === undefined) {
+      throw new Error(
+        `${label} was inconclusive (exit ${code}, not one of ${words.join(', ')}). Nothing was changed after it.`,
+      )
+    }
+    return word
+  }
 
-async function writeRemoteFile(path: string, content: string, mode: string) {
-  await run(`Writing ${path}`, `cat > ${path} << 'FILECONTENT'\n${content}\nFILECONTENT\nchmod ${mode} ${path}`)
-}
+  async function capture(command: string): Promise<string> {
+    const {code, stdout} = await exec(command)
+    if (code !== 0) throw new Error(`Command failed: ${command}`)
+    return stdout.trim()
+  }
 
-async function provision() {
-  console.log(`\nProvisioning ${DEPLOY_USER} on ${HOST}\n`)
+  async function writeRemoteFile(path: string, content: string, mode: string): Promise<void> {
+    await run(`Writing ${path}`, `cat > ${path} << 'FILECONTENT'\n${content}\nFILECONTENT\nchmod ${mode} ${path}`)
+  }
+
+  log(`\nProvisioning ${DEPLOY_USER} on ${HOST}\n`)
 
   // Preflight
   await run('Testing SSH connectivity', 'echo ok')
-  const siteExists = await runCapture(`test -d ${SITE_DIR} && echo yes || echo no`)
-  if (siteExists !== 'yes') {
-    console.error(`Site directory ${SITE_DIR} does not exist on ${HOST}`)
-    process.exit(1)
-  }
+  const site = await probe(
+    'Checking the site directory',
+    `if test -d ${SITE_DIR}; then echo SITE_PRESENT; else echo SITE_ABSENT; fi`,
+    SENTINELS.site,
+  )
+  if (site !== 'SITE_PRESENT') throw new Error(`Site directory ${SITE_DIR} does not exist on ${HOST}`)
 
   // 1. Create user
-  const userExists = await runCapture(`id ${DEPLOY_USER} &>/dev/null && echo yes || echo no`)
-  if (userExists === 'yes') {
-    console.log(`  User ${DEPLOY_USER} already exists — skipping creation`)
+  const user = await probe(
+    `Checking for the ${DEPLOY_USER} user`,
+    `if id ${DEPLOY_USER} >/dev/null 2>&1; then echo USER_PRESENT; else echo USER_ABSENT; fi`,
+    SENTINELS.user,
+  )
+  if (user === 'USER_PRESENT') {
+    log(`  User ${DEPLOY_USER} already exists — skipping creation`)
   } else {
     await run(
       'Creating deploy user',
@@ -145,10 +201,16 @@ async function provision() {
   }
   await run('Adding to www-data group', `usermod -aG www-data ${DEPLOY_USER}`)
 
-  // 2. SSH key
-  const keyExists = await runCapture(`test -f /home/${DEPLOY_USER}/.ssh/id_ed25519 && echo yes || echo no`)
-  if (keyExists === 'yes') {
-    console.log('  SSH key already exists — skipping generation')
+  // 2. SSH key. A key pair this run generates is the only one it tells the operator to store: an existing pair may be a
+  // bootstrap key a rotation has retired.
+  const key = await probe(
+    'Checking for the bootstrap key pair',
+    `if test -f /home/${DEPLOY_USER}/.ssh/id_ed25519; then echo KEY_PRESENT; else echo KEY_ABSENT; fi`,
+    SENTINELS.key,
+  )
+  let generated = false
+  if (key === 'KEY_PRESENT') {
+    log('  SSH key already exists — skipping generation')
   } else {
     await run(
       'Setting up SSH directory',
@@ -162,15 +224,27 @@ async function provision() {
       'Generating ed25519 SSH key',
       `sudo -u ${DEPLOY_USER} ssh-keygen -t ed25519 -f /home/${DEPLOY_USER}/.ssh/id_ed25519 -N "" -C "${DEPLOY_USER}@$(hostname)"`,
     )
+    generated = true
   }
-  await run(
-    'Installing authorized_keys',
-    [
-      `cp /home/${DEPLOY_USER}/.ssh/id_ed25519.pub /home/${DEPLOY_USER}/.ssh/authorized_keys`,
-      `chmod 600 /home/${DEPLOY_USER}/.ssh/authorized_keys`,
-      `chown -R ${DEPLOY_USER}:${DEPLOY_USER} /home/${DEPLOY_USER}/.ssh`,
-    ].join(' && '),
+  const authorized = await probe(
+    'Checking authorized_keys',
+    `f=${AUTHORIZED_KEYS}; if [ ! -e "$f" ]; then echo AUTHKEYS_MISSING; else grep -Eq '^[[:space:]]*[^#[:space:]]' "$f"; case $? in 0) echo AUTHKEYS_PRESENT;; 1) echo AUTHKEYS_EMPTY;; *) echo AUTHKEYS_UNREADABLE;; esac; fi`,
+    SENTINELS.authorizedKeys,
   )
+  const install = authorized !== 'AUTHKEYS_PRESENT'
+  if (install) {
+    await run(
+      'Installing authorized_keys (first setup: the file had no entry)',
+      [
+        `mkdir -p /home/${DEPLOY_USER}/.ssh`,
+        `cp /home/${DEPLOY_USER}/.ssh/id_ed25519.pub ${AUTHORIZED_KEYS}`,
+        `chmod 600 ${AUTHORIZED_KEYS}`,
+        `chown -R ${DEPLOY_USER}:${DEPLOY_USER} /home/${DEPLOY_USER}/.ssh`,
+      ].join(' && '),
+    )
+  } else {
+    log('  authorized_keys already holds entries — leaving them untouched (none is added, none removed)')
+  }
 
   // 3. Site directory permissions
   await run(
@@ -194,7 +268,7 @@ async function provision() {
   await run('Validating sudoers', `visudo -cf /etc/sudoers.d/${DEPLOY_USER}`)
 
   // Verification
-  console.log('\n\u001B[1;34m==>\u001B[0m Running verification tests\n')
+  log('\n\u001B[1;34m==>\u001B[0m Running verification tests\n')
 
   await run(
     'deploy-kw can write to site dir',
@@ -206,29 +280,41 @@ async function provision() {
     `sudo -u ${DEPLOY_USER} cat /etc/shadow 2>/dev/null && exit 1 || echo "Access denied (expected)"`,
   )
 
-  // Output key info
-  const fingerprint = await runCapture(`ssh-keygen -lf /home/${DEPLOY_USER}/.ssh/id_ed25519.pub`)
-  const identity = await runCapture(`id ${DEPLOY_USER}`)
+  const identity = await capture(`id ${DEPLOY_USER}`)
 
-  console.log(`\n\u001B[1;32m✓\u001B[0m Setup complete!\n`)
-  console.log(`  User:        ${identity}`)
-  console.log(`  Key:         ${fingerprint}`)
-  console.log(`  Site dir:    ${SITE_DIR} (setgid, group-writable)`)
-  console.log(`  Staging:     /home/${DEPLOY_USER}/staging`)
-  console.log(`  Activate:    sudo ${ACTIVATE_SCRIPT_PATH} [--nginx]`)
-  console.log(`  Sudoers:     /etc/sudoers.d/${DEPLOY_USER}`)
-  console.log()
-  console.log('  Next steps:')
-  console.log(
-    "    1. Retrieve the private key and store it in the secret store in one step: ssh root@%s 'cat /home/%s/.ssh/id_ed25519' | bunx @marcusrbrown/infra vault inputs set KEEWEB_SSH_KEY --stdin",
-    HOST,
-    DEPLOY_USER,
-  )
-  console.log('    2. The CI deploy reads KEEWEB_SSH_KEY from the store (keeweb/deploy); no GitHub secret holds it')
-  console.log("    3. Verify: ssh %s@%s 'id'", DEPLOY_USER, HOST)
+  log(`\n\u001B[1;32m✓\u001B[0m Setup complete!\n`)
+  log(`  User:        ${identity}`)
+  if (install) {
+    const fingerprint = await capture(`ssh-keygen -lf /home/${DEPLOY_USER}/.ssh/id_ed25519.pub`)
+    log(`  Key:         ${fingerprint} (installed into authorized_keys by this run)`)
+  } else {
+    log('  Key:         authorized_keys left untouched (it holds entries: a rotated key stays authorized)')
+  }
+  log(`  Site dir:    ${SITE_DIR} (setgid, group-writable)`)
+  log(`  Staging:     /home/${DEPLOY_USER}/staging`)
+  log(`  Activate:    sudo ${ACTIVATE_SCRIPT_PATH} [--nginx]`)
+  log(`  Sudoers:     /etc/sudoers.d/${DEPLOY_USER}`)
+  log('')
+  log('  Next steps:')
+  if (generated) {
+    // Only a pair this run generated: an existing one may be retired. The checkout CLI knows KEEWEB_SSH_KEY before the CLI
+    // release that carries the input ships; the published CLI works once it is out.
+    log(
+      `    1. Store the new private key (from the repository root): ssh root@${HOST} 'cat /home/${DEPLOY_USER}/.ssh/id_ed25519' | bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs set KEEWEB_SSH_KEY --stdin`,
+    )
+    log(
+      '       Check it with: bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs status (the published CLI does the same once the release that carries KEEWEB_SSH_KEY is out)',
+    )
+    log('    2. The CI deploy reads KEEWEB_SSH_KEY from the store (keeweb/deploy); no GitHub secret holds it')
+    log(`    3. Verify: ssh ${DEPLOY_USER}@${HOST} 'id'`)
+  } else {
+    log(`    - Nothing to store: this run generated no key. Verify: ssh ${DEPLOY_USER}@${HOST} 'id'`)
+  }
 }
 
-provision().catch((error: unknown) => {
-  console.error(error)
-  process.exit(1)
-})
+if (import.meta.main) {
+  provision().catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : error)
+    process.exit(1)
+  })
+}

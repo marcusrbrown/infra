@@ -1,7 +1,7 @@
 ---
 title: "feat: CI deploys and the gateway read their inputs from the vault over GitHub OIDC"
 type: feat
-status: active
+status: completed
 date: 2026-12-11
 origin: docs/brainstorms/2026-12-04-cli-signin-secret-store-requirements.md
 ---
@@ -179,7 +179,7 @@ sequenceDiagram
 
 ## Implementation Units
 
-- [ ] **Unit 1: The JWT mount and the CI role rules**
+- [x] **Unit 1: The JWT mount and the CI role rules**
 
 **Goal:** The store has a GitHub Actions JWT mount and checked-in rules that every CI role and policy must meet. No role exists yet.
 
@@ -210,7 +210,7 @@ sequenceDiagram
 **Verification:**
 - The live store has the mount and no CI role.
 
-- [ ] **Unit 2: The umami pilot**
+- [x] **Unit 2: The umami pilot**
 
 **Goal:** The umami deploy reads its inputs from the store through the router, and every failure mode stops before the host changes.
 
@@ -286,7 +286,7 @@ sequenceDiagram
 **Verification:**
 - Each app's GitHub deploy copies are deleted after its first store-sourced deploy; the daily report shows no missing-secret findings for migrated apps.
 
-- [ ] **Unit 4: Gateway deploy inputs from the store**
+- [x] **Unit 4: Gateway deploy inputs from the store**
 
 **Goal:** The gateway deploy reads its inputs from the store, the host files are byte-identical to the stored values, and the workspace has no store credential or route.
 

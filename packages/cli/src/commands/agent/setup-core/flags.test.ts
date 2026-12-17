@@ -829,3 +829,100 @@ describe('agent setup flags: model catalog check on a TTY', () => {
     })
   })
 })
+
+// ─── --dry-run validates what it is given ─────────────────────────────────────
+
+describe('agent setup flags: --dry-run', () => {
+  let output: string[]
+
+  async function dryRun(options: SetupOptions, interactive: boolean, commandLabel = 'agent setup') {
+    output = []
+    const deps = makeDeps(world, interactive)
+    await runSetupCommand(
+      {dryRun: true, ...options},
+      {
+        ...deps,
+        commandLabel,
+        ctx: {
+          console: {
+            log: (...args: unknown[]) => {
+              output.push(args.join(' '))
+            },
+            error: () => {},
+          },
+          process: {stdout: {write: () => true}, stderr: {write: () => true}, exit: () => undefined as never},
+        },
+      },
+    )
+  }
+
+  it.each([true, false])('with no flags still prints a preview (interactive: %s)', async interactive => {
+    await dryRun({}, interactive)
+    expect(output.join('\n')).toContain('No mutations will be performed.')
+    expect(output.join('\n')).not.toContain('Systematic profile')
+    expect(world.ghCalls).toBe(0)
+  })
+
+  it.each([true, false])('refuses --key-name together with --key (interactive: %s)', async interactive => {
+    await expect(dryRun({key: KEY, keyName: 'my-ci'}, interactive)).rejects.toThrow(/--key-name.*--key/)
+    expect(output).toEqual([])
+  })
+
+  it('refuses a blank --key-name', async () => {
+    await expect(dryRun({keyName: '  '}, true)).rejects.toThrow('Key name is required.')
+  })
+
+  it('accepts --key-name on its own on a terminal', async () => {
+    await dryRun({keyName: 'my-ci'}, true)
+    expect(output.join('\n')).toContain('No mutations will be performed.')
+  })
+
+  it.each([true, false])('applies the provider and model checks (interactive: %s)', async interactive => {
+    await expect(dryRun({providers: 'anthropic', model: 'openai/gpt-5.4-mini'}, interactive)).rejects.toThrow(
+      /does not match selected providers/,
+    )
+    await expect(dryRun({providers: 'claude'}, interactive)).rejects.toThrow(/Unknown provider/)
+  })
+
+  it('lists the requested profile as unverified: the preview stays offline', async () => {
+    await dryRun({profile: 'mixed', harness: 'opencode'}, true)
+    expect(output.join('\n')).toContain(
+      'Systematic profile: mixed (not verified: a dry run does not read your Systematic config)',
+    )
+    expect(world.ghCalls).toBe(0)
+  })
+
+  it('lists --profile none as skipped', async () => {
+    await dryRun({profile: 'none'}, true)
+    expect(output.join('\n')).toContain('Systematic profile: none (skipped)')
+  })
+
+  it('does not read the Systematic config or the schema', async () => {
+    world.userConfig = undefined
+    await dryRun({profile: 'does-not-exist'}, true)
+    expect(output.join('\n')).toContain('Systematic profile: does-not-exist (not verified')
+  })
+
+  it.each([
+    ['an empty profile', {profile: ''}, true, /must not be empty/],
+    [
+      'a profile with the claude-code harness',
+      {profile: 'mixed', harness: 'claude-code' as const},
+      true,
+      /opencode harness/,
+    ],
+    ['a named profile without a terminal', {profile: 'mixed'}, false, /interactive terminal/],
+  ] satisfies [string, SetupOptions, boolean, RegExp][])(
+    'refuses %s',
+    async (_label, options, interactive, message) => {
+      await expect(dryRun(options, interactive)).rejects.toThrow(message)
+      expect(output).toEqual([])
+    },
+  )
+
+  it('refuses --profile on cliproxy setup, which has no profile offer', async () => {
+    await expect(dryRun({profile: 'mixed'}, true, 'cliproxy setup')).rejects.toThrow(
+      /only available on `infra agent setup`/,
+    )
+  })
+})

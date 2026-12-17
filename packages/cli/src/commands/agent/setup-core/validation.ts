@@ -81,15 +81,14 @@ export function keyNameProblem(value: string | undefined): string | undefined {
 }
 
 /**
- * Validates the flags before any network or GitHub call.
+ * Checks the flags that were supplied, and the combinations of them, without requiring any to be present. Offline:
+ * `--dry-run` runs exactly this, so a preview refuses what the real run would.
  *
  * `--key-name`, `--profile` and `--yes` are checked here for usage only; whether a named profile exists is checked
- * next, by the caller, because it reads the operator's config.
- *
- * `--providers` and `--model` are checked in both modes, so a bad value fails the same way on a TTY. Interactive runs
- * prompt for whatever is missing; non-interactive runs have nobody to ask, so every required flag must be present.
+ * next, by the caller, because it reads the operator's config. `--providers` and `--model` are checked in both modes,
+ * so a bad value fails the same way on a TTY.
  */
-export function validateSetupOptions(options: SetupOptions, isInteractive: boolean): void {
+export function validateSuppliedFlags(options: SetupOptions, isInteractive: boolean): void {
   if (options.keyName !== undefined) {
     if (options.key) {
       throw new Error(
@@ -140,6 +139,15 @@ export function validateSetupOptions(options: SetupOptions, isInteractive: boole
       assertModelMatchesProviders(options.model, providers)
     }
   }
+}
+
+/**
+ * Validates the flags before any network or GitHub call: the supplied ones (`validateSuppliedFlags`), then, without a
+ * terminal, the required ones. Interactive runs prompt for whatever is missing; non-interactive runs have nobody to
+ * ask, so every required flag must be present.
+ */
+export function validateSetupOptions(options: SetupOptions, isInteractive: boolean): void {
+  validateSuppliedFlags(options, isInteractive)
 
   if (isInteractive) {
     return

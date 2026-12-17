@@ -68,6 +68,7 @@ import {
   MODEL_ID_RE,
   PROFILE_NONE,
   validateSetupOptions,
+  validateSuppliedFlags,
   verifyModelsAvailable,
 } from './validation'
 import {checkFroBotWorkflow, formatWorkflowSnippet} from './workflow-analyzer'
@@ -860,6 +861,12 @@ const realCtx: ActionCtx = {
   },
 }
 
+function assertProfileFlagAllowed(options: SetupOptions, commandLabel: string): void {
+  if (options.profile !== undefined && commandLabel !== 'agent setup') {
+    throw new Error('--profile is only available on `infra agent setup`.')
+  }
+}
+
 // Internal: test-only DI surface. Not part of the published API.
 export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps = {}): Promise<void> {
   const interactive = deps.interactive ?? Boolean(process.stdin.isTTY)
@@ -881,6 +888,9 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
   // --dry-run: short-circuit before validation so it works with no flags.
   // Never blocks on stdin — safe to run anywhere.
   if (options.dryRun) {
+    // The preview refuses what the real run would: the supplied flags and their combinations are checked, nothing else.
+    assertProfileFlagAllowed(options, commandLabel)
+    validateSuppliedFlags(options, interactive)
     const providers: ProviderId[] = options.providers ? parseProviders(options.providers) : ['anthropic']
     const model = options.model ?? PROVIDER_DEFAULTS[providers[0] as ProviderId]
     const harness = options.harness ?? 'opencode'
@@ -893,6 +903,7 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
         providers,
         model,
         commandLabel,
+        ...(options.profile === undefined ? {} : {profile: options.profile.trim()}),
         template: getHarnessTemplate(harness, {keyValue, baseUrl, providers, model}),
       }),
     )
@@ -903,9 +914,7 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
 
   const requestedProfile = options.profile?.trim()
   if (requestedProfile !== undefined) {
-    if (commandLabel !== 'agent setup') {
-      throw new Error('--profile is only available on `infra agent setup`.')
-    }
+    assertProfileFlagAllowed(options, commandLabel)
     if (requestedProfile !== PROFILE_NONE) {
       await assertRequestedProfileUsable(requestedProfile, options.providers, options.repo ?? '<repo>', deps.systematic)
     }

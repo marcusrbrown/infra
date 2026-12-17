@@ -2446,6 +2446,63 @@ describe('deploy-keeweb.yaml: nginx step condition', () => {
   })
 })
 
+// KeeWeb is store-fed like the others, with one difference: the Dropbox secret goes into `dist/config.json` at build time,
+// so the build is its own `ci exec` step (`--command build`, the names declared for `build:keeweb`) and the deploy step,
+// which holds the SSH key, comes after it. Neither step takes a GitHub secret.
+describe('deploy-keeweb.yaml: the build and the deploy each read the store', () => {
+  const WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy-keeweb.yaml')
+  const EXEC = 'bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app keeweb'
+
+  async function loadSteps(): Promise<Record<string, unknown>[]> {
+    const parsed: unknown = parseYaml(await Bun.file(WORKFLOW).text())
+    const job = isRecord(parsed) && isRecord(parsed.jobs) ? parsed.jobs['deploy-keeweb'] : undefined
+    return stepsOf(job)
+  }
+
+  it('names neither DEPLOY_SSH_KEY nor DROPBOX_APP_SECRET anywhere in the callee, or in the router job that calls it', async () => {
+    const callee = await Bun.file(WORKFLOW).text()
+    const router = parseYaml(await Bun.file(resolve(REPO_ROOT, '.github/workflows/deploy.yaml')).text())
+    const caller = isRecord(router) && isRecord(router.jobs) ? JSON.stringify(router.jobs['deploy-keeweb']) : ''
+    expect(caller).toContain('deploy-keeweb.yaml')
+    for (const name of ['DEPLOY_SSH_KEY', 'DROPBOX_APP_SECRET']) {
+      expect(callee, name).not.toContain(name)
+      expect(caller, name).not.toContain(name)
+    }
+    // No workflow reads either as a secret: the GitHub copies are leftovers kept for a revert, not an input.
+    for (const file of readdirSync(resolve(REPO_ROOT, '.github/workflows')).filter(name => name.endsWith('.yaml'))) {
+      const text = await Bun.file(resolve(REPO_ROOT, '.github/workflows', file)).text()
+      expect(text, file).not.toMatch(/secrets\.(?:DEPLOY_SSH_KEY|DROPBOX_APP_SECRET)\b/)
+    }
+  })
+
+  it('builds, then deploys content, then the nginx config, each through its own ci exec, from the app directory', async () => {
+    const steps = await loadSteps()
+    const names = steps.map(step => step.name)
+    const at = (name: string): number => names.indexOf(name)
+    expect(at('Install dependencies')).toBeGreaterThan(-1)
+    expect(at('Configure SSH known_hosts')).toBeGreaterThan(-1)
+    expect(at('Build KeeWeb dist')).toBeGreaterThan(at('Install dependencies'))
+    expect(at('Deploy keeweb')).toBeGreaterThan(at('Build KeeWeb dist'))
+    expect(at('Deploy nginx config')).toBeGreaterThan(at('Deploy keeweb'))
+    expect(at('Post-deploy health check')).toBeGreaterThan(at('Deploy nginx config'))
+
+    const byName = (name: string) => steps[at(name)] ?? {}
+    expect(byName('Build KeeWeb dist').run).toBe(`${EXEC} --command build -- bun --no-env-file src/build.ts`)
+    expect(byName('Deploy keeweb').run).toBe(`${EXEC} -- bun --no-env-file src/deploy.ts`)
+    expect(byName('Deploy nginx config').run).toBe(`${EXEC} -- bun --no-env-file src/deploy.ts --nginx`)
+    for (const name of ['Build KeeWeb dist', 'Deploy keeweb', 'Deploy nginx config']) {
+      expect(byName(name)['working-directory'], name).toBe('apps/keeweb')
+      // Nothing of the store, and nothing of the runner's secrets, goes in through the step.
+      expect(byName(name).env, name).toBeUndefined()
+    }
+  })
+
+  it('keeps the nginx step on the build’s output: it deploys the dist the build wrote, not a second build', async () => {
+    const steps = await loadSteps()
+    expect(steps.filter(step => String(step.run).includes('src/build.ts'))).toHaveLength(1)
+  })
+})
+
 describe('deploy-gateway.yaml: concurrency is workflow-scoped, with unchanged gateway gating', () => {
   const DEPLOY_GATEWAY_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy-gateway.yaml')
 
@@ -3270,10 +3327,12 @@ interface StoreFedSpec {
 }
 
 const STORE_FED_SPECS: Record<
-  'umami' | 'vpn' | 'traces' | 'dashboard' | 'broker' | 'cliproxy' | 'gateway',
+  'umami' | 'vpn' | 'traces' | 'dashboard' | 'broker' | 'cliproxy' | 'gateway' | 'keeweb',
   StoreFedSpec
 > = {
   umami: {secrets: [], inputs: [], stepEnv: []},
+  // The build step reads the store too (`ci exec --command build`), apart from the deploy step: the next describe pins it.
+  keeweb: {secrets: [], inputs: ['deploy_nginx'], stepEnv: []},
   vpn: {secrets: ['VPN_PEERS'], inputs: [], stepEnv: ['VPN_PEERS']},
   traces: {secrets: [], inputs: [], stepEnv: ['TRACES_COLLECTOR_IMAGE']},
   dashboard: {
@@ -3479,8 +3538,7 @@ describe('STORE_FED_APPS: the apps whose deploy runs `ci exec`', () => {
       // The deploy itself declares the key, so `ci exec` reads it for the job (it has no agent and no certificate).
       expect(loadInputManifest().inputs[`${app.toUpperCase()}_SSH_KEY`]?.uses, app).toContain(`deploy:${app}`)
     }
-    // keeweb has not moved, and the vault deploys from the offline kit: neither is store-fed.
-    expect(isStoreFedApp('keeweb')).toBe(false)
+    // The vault deploys from the offline kit: it is not store-fed.
     expect(isStoreFedApp('vault')).toBe(false)
   })
 })
@@ -3489,6 +3547,7 @@ describe('fro-bot.yaml: the daily report checks that the last deploy of each sto
   it('names the two log lines `ci exec` prints, and no longer asks for the app’s environment secrets', async () => {
     const text = await Bun.file(resolve(REPO_ROOT, '.github/workflows/fro-bot.yaml')).text()
     const headings: Record<string, [string, string]> = {
+      keeweb: ['       KeeWeb:\n', '       CLIProxy:\n'],
       umami: ['       Umami:\n', '       Dashboard:\n'],
       vpn: ['       VPN:\n', '       Broker:\n'],
       broker: ['       Broker:\n', '       Vault:\n'],
@@ -3547,6 +3606,7 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
       app?: string
       version?: string
       digest?: string
+      deployNginx?: boolean
       changed?: string[]
       message?: string
       vaultEnabled?: boolean
@@ -3556,7 +3616,12 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
       github: {event_name: context.event, event: {head_commit: {message: context.message ?? 'feat: change'}}},
       inputs:
         context.event === 'workflow_dispatch'
-          ? {app: context.app ?? '', version: context.version ?? '', digest: context.digest ?? ''}
+          ? {
+              app: context.app ?? '',
+              version: context.version ?? '',
+              digest: context.digest ?? '',
+              deploy_nginx: context.deployNginx === true,
+            }
           : {},
       needs: {
         'detect-changes': {
@@ -3649,6 +3714,7 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
       DEPLOY_APP: ghaExpression('inputs.app'),
       DEPLOY_VERSION: ghaExpression('inputs.version'),
       DEPLOY_DIGEST: ghaExpression('inputs.digest'),
+      DEPLOY_NGINX: ghaExpression('inputs.deploy_nginx'),
       VAULT_DEPLOY_ENABLED: ghaExpression('vars.VAULT_DEPLOY_ENABLED'),
     })
     // Eight apps in one pattern, and `vault` apart: it is let through only while VAULT_DEPLOY_ENABLED is true.
@@ -3661,7 +3727,7 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
   async function validate(
     app: string,
     vaultEnabled: string,
-    release: {version?: string; digest?: string} = {},
+    release: {version?: string; digest?: string; nginx?: boolean} = {},
   ): Promise<{exitCode: number; output: string}> {
     const {jobs} = await loadRouter()
     const step = jobs['detect-changes']?.steps?.find(entry => entry.name === 'Validate the deploy target')
@@ -3671,6 +3737,7 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
         DEPLOY_APP: app,
         DEPLOY_VERSION: release.version ?? '',
         DEPLOY_DIGEST: release.digest ?? '',
+        DEPLOY_NGINX: String(release.nginx === true),
         VAULT_DEPLOY_ENABLED: vaultEnabled,
       },
       stdout: 'pipe',
@@ -3699,12 +3766,40 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
     const {jobs} = await loadRouter()
     const check = jobs['detect-changes']?.steps?.find(step => step.name === 'Validate the deploy target')
     const condition = check?.if ?? ''
-    const evaluate = (inputs: {app?: string; version?: string; digest?: string}): boolean =>
+    const evaluate = (inputs: {app?: string; version?: string; digest?: string; deployNginx?: boolean}): boolean =>
       runs(condition, {event: 'workflow_dispatch', ...inputs})
     expect(evaluate({}), 'no inputs').toBe(false)
     expect(evaluate({app: 'umami'}), 'a target').toBe(true)
     expect(evaluate({version: '2026.06.47'}), 'a version and no target').toBe(true)
     expect(evaluate({digest: 'sha256:abc'}), 'a digest and no target').toBe(true)
+    expect(evaluate({deployNginx: true}), 'deploy_nginx and no target').toBe(true)
+    // A push carries no inputs: the step never runs for it.
+    expect(runs(condition, {event: 'push'}), 'a push').toBe(false)
+  })
+
+  // `deploy_nginx` is KeeWeb's. With any other target, or none, it would be dropped without a word and the run would go
+  // green, so it is refused before a deploy job is picked, the way a release input is.
+  it('adds a boolean input `deploy_nginx`, false by default, to the router dispatch', async () => {
+    const {on} = await loadRouter()
+    expect(on.workflow_dispatch?.inputs?.deploy_nginx).toMatchObject({type: 'boolean', default: false})
+  })
+
+  it.each(['', 'umami', 'dashboard', 'vault', 'vpn', 'keewebs'])(
+    'refuses deploy_nginx for target [%s], naming the fix',
+    async app => {
+      const result = await validate(app, 'true', {nginx: true})
+      expect(result.exitCode).toBe(1)
+      expect(result.output).toContain('deploy_nginx')
+      expect(result.output).toContain('app=keeweb')
+    },
+  )
+
+  it('lets keeweb take deploy_nginx, or not, and no other app is held to it when it is off', async () => {
+    expect((await validate('keeweb', '', {nginx: true})).exitCode).toBe(0)
+    expect((await validate('keeweb', '')).exitCode).toBe(0)
+    for (const app of APPS.filter(name => name !== 'keeweb' && name !== 'vault')) {
+      expect((await validate(app, '')).exitCode, app).toBe(0)
+    }
   })
 
   it.each([

@@ -1,11 +1,12 @@
 import type {Configuration, ConfigureDeps, ConfigureInputs, TokenKind} from './configure'
 
+import {policyPaths} from '@marcusrbrown/infra-shared/vault/input-manifest'
 import {describe, expect, it} from 'bun:test'
 
 import {sampleCiRole} from './__fixtures__/ci-sample'
 import {FakeOpenBao, SECRET_SEED} from './__fixtures__/fake-openbao'
 import {withCiSet} from './__fixtures__/record-openbao'
-import {renderCiPolicy} from './ci-auth'
+import {ciPolicies, renderCiPolicy} from './ci-auth'
 import {
   applyConfiguration,
   CiMountPendingError,
@@ -184,10 +185,22 @@ describe('validateConfiguration: refused before any request', () => {
       'cliproxy',
       'dashboard',
       'gateway',
+      'keeweb',
       'traces',
       'umami',
       'vpn',
     ])
+  })
+
+  it('generates the ci-keeweb policy from the manifest: its one record and revoke-self, and its role covers one step', () => {
+    const {ci, inputs} = loadConfiguration()
+    expect(Object.keys(ciPolicies(ci, inputs))).toContain('keeweb')
+    expect(policyPaths(ciPolicies(ci, inputs).keeweb ?? '').map(entry => entry.path)).toEqual([
+      'kv/data/keeweb/deploy',
+      'auth/token/revoke-self',
+    ])
+    // Each `ci exec` step (the build, the deploy, the nginx deploy) logs in on its own: one read of the record, then revoke-self.
+    expect(ci.roles.keeweb?.token_num_uses).toBe(2)
   })
 })
 

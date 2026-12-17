@@ -1,7 +1,13 @@
 import {resolve} from 'node:path'
 import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test'
 
-import {getLocalDeployEnv, resolveDeployScriptPath, resolveDistIndexPath, validateRemotePreconditions} from './deploy'
+import {
+  getKewebRemoteDispatchCommand,
+  getLocalDeployEnv,
+  resolveDeployScriptPath,
+  resolveDistIndexPath,
+  validateRemotePreconditions,
+} from './deploy'
 
 const cliDir = resolve(import.meta.dir, '../../..')
 
@@ -138,6 +144,25 @@ describe('keeweb deploy', () => {
     })
   })
 
+  describe('getKewebRemoteDispatchCommand', () => {
+    it('dispatches the router for keeweb only, never the callee, which has no trigger of its own', () => {
+      expect(getKewebRemoteDispatchCommand()).toEqual([
+        'gh',
+        'workflow',
+        'run',
+        'deploy.yaml',
+        '--repo',
+        'marcusrbrown/infra',
+        '-f',
+        'app=keeweb',
+        '-f',
+        'deploy_nginx=true',
+      ])
+      expect(getKewebRemoteDispatchCommand().join(' ')).not.toContain('Deploy KeeWeb')
+      expect(getKewebRemoteDispatchCommand().join(' ')).not.toContain('deploy-keeweb.yaml')
+    })
+  })
+
   describe('validateRemotePreconditions', () => {
     it('does not throw when gh is available', () => {
       const whichSpy = spyOn(Bun, 'which').mockReturnValue('/opt/homebrew/bin/gh')
@@ -162,6 +187,16 @@ describe('keeweb deploy', () => {
 
       expect(exitCode).not.toBe(0)
       expect(`${stdout}${stderr}`).toContain('only valid with --local')
+    })
+
+    it('prints the remote dry-run plan: the router dispatch with the keeweb target, and runs nothing', async () => {
+      const {stdout, stderr, exitCode} = await runDeployCommand(['--dry-run'])
+
+      expect(exitCode).toBe(0)
+      expect(stderr).toBe('')
+      expect(stdout).toContain('Dry run: remote KeeWeb deploy')
+      expect(stdout).toContain(`- command: ${getKewebRemoteDispatchCommand().join(' ')}`)
+      expect(stdout).toContain('actions/workflows/deploy.yaml')
     })
 
     it('prints the local dry-run plan without executing deploy.sh', async () => {

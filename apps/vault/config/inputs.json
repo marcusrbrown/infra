@@ -41,6 +41,9 @@
     "gateway/provision": {
       "readers": ["operator"]
     },
+    "keeweb/deploy": {
+      "readers": ["operator", "ci:keeweb"]
+    },
     "mcp/discord": {
       "readers": ["operator", "service:mcp-discord"]
     },
@@ -365,6 +368,12 @@
       "recovery": "host-file",
       "uses": ["deploy:gateway"]
     },
+    "DROPBOX_APP_SECRET": {
+      "record": "keeweb/deploy",
+      "requirement": "required",
+      "recovery": "re-entry",
+      "uses": ["build:keeweb"]
+    },
     "GATEWAY_BINDER_ALLOWLIST": {
       "record": "gateway/deploy",
       "requirement": "optional",
@@ -514,6 +523,12 @@
       "requirement": "required",
       "recovery": "host-file",
       "uses": ["deploy:gateway"]
+    },
+    "KEEWEB_SSH_KEY": {
+      "record": "keeweb/deploy",
+      "requirement": "required",
+      "recovery": "re-entry",
+      "uses": ["deploy:keeweb"]
     },
     "MCP_DISCORD_GUILD_ID": {
       "record": "mcp/discord",

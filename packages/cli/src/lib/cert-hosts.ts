@@ -16,8 +16,21 @@ export type CertApp = (typeof CERT_APPS)[number]
  * `deploy-<app>.yaml` workflows that run it. `rotate-deploy-key` writes the store for these and sets the GitHub secret only
  * with `--github-copy`, the rollback window while the GitHub copy still exists. A conventions test keeps this list equal to
  * the workflows that run `ci exec`, so an app joins it in the change that migrates its workflow.
+ *
+ * `keeweb` is on this list and not on `CERT_APPS`: its host is a Mail-in-a-Box server with no store certificate, so its
+ * `deploy-kw` key is a static key the store holds in `keeweb/deploy`, and `rotate-deploy-key` (which signs for a
+ * `CertApp`) does not rotate it. The rotation is manual (docs/runbooks/vault.md, "KeeWeb deploy key").
  */
-export const STORE_FED_APPS = ['umami', 'vpn', 'traces', 'dashboard', 'broker', 'cliproxy', 'gateway'] as const
+export const STORE_FED_APPS = [
+  'umami',
+  'vpn',
+  'traces',
+  'dashboard',
+  'broker',
+  'cliproxy',
+  'gateway',
+  'keeweb',
+] as const
 export type StoreFedApp = (typeof STORE_FED_APPS)[number]
 
 export function isStoreFedApp(app: string): app is StoreFedApp {

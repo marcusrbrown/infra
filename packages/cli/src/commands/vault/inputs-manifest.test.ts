@@ -104,7 +104,9 @@ const SOURCES: Record<string, Set<string>> = {
   ),
   'deploy:vault': union(VAULT_LOCAL_DEPLOY_ENV, VAULT_DEPLOY_SECRETS),
   'configure:vault': new Set(VAULT_CONFIGURE_ENV),
-  'deploy:keeweb': reads(cli('keeweb/deploy.ts')),
+  // The CI deploy's two steps read the store apart: the build's secret, then the deploy's key (apps/keeweb/src/*.ts).
+  'build:keeweb': reads('apps/keeweb/src/build.ts'),
+  'deploy:keeweb': reads(cli('keeweb/deploy.ts'), 'apps/keeweb/src/deploy.ts'),
   'provision:broker': reads('apps/broker/server/provision-droplet.ts'),
   'provision:cliproxy': reads('apps/cliproxy/server/provision-droplet.ts'),
   'provision:dashboard': union(reads('apps/dashboard/server/provision-droplet.ts'), ['DIGITALOCEAN_ACCESS_TOKEN']),

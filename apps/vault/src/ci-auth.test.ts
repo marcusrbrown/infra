@@ -25,7 +25,7 @@ import {loadConfiguration} from './configure'
 type Rec = Record<string, unknown>
 
 /** The apps with a shipped CI role: each joins in the change that moves its deploy to the store. */
-const MIGRATED = ['broker', 'cliproxy', 'dashboard', 'gateway', 'traces', 'umami', 'vpn']
+const MIGRATED = ['broker', 'cliproxy', 'dashboard', 'gateway', 'keeweb', 'traces', 'umami', 'vpn']
 const base = loadConfiguration()
 const manifest = base.inputs
 const shipped = loadCiConfiguration(new URL('../config', import.meta.url).pathname)
@@ -250,7 +250,7 @@ describe('a CI role', () => {
   })
 
   it('refuses a role for an app no manifest record names as a CI reader', () => {
-    expect(ciRoleProblems('keeweb', role(), ci.audience, manifest).join('\n')).toContain('ci:keeweb')
+    expect(ciRoleProblems('vault', role(), ci.audience, manifest).join('\n')).toContain('ci:vault')
   })
 
   it('is refused by validateCiConfiguration when its audience or claims are wrong, and passes when they are right', () => {
@@ -282,7 +282,7 @@ describe('a generated CI policy', () => {
       'kv/data/shared/cliproxy-management',
       'auth/token/revoke-self',
     ])
-    for (const app of ['umami', 'broker', 'dashboard', 'gateway', 'traces', 'vpn', 'cliproxy']) {
+    for (const app of ['umami', 'broker', 'dashboard', 'gateway', 'traces', 'vpn', 'cliproxy', 'keeweb']) {
       const paths = policyPaths(renderCiPolicy(manifest, app)).map(entry => entry.path)
       expect(
         paths.filter(path => path.endsWith('/provision')),

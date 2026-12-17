@@ -76,7 +76,7 @@ bunx @marcusrbrown/infra mcp             # stdio MCP server for coding agents
 | --- | --- | --- |
 | **CI** | PRs to `main` | Lint, type check, and test |
 | **CodeQL** | Push to `main`, PRs, weekly schedule | Static security analysis |
-| **Deploy KeeWeb** | Push to `main`, `workflow_dispatch` | Build and deploy KeeWeb (path-filtered) |
+| **Deploy KeeWeb** | Called by **Deploy** only | Build and deploy KeeWeb; reads its inputs from the secret store with the job's own GitHub ID token (`infra ci exec`: the build and the deploy each log in on their own) |
 | **Deploy CLIProxy** | Called by **Deploy** only | Deploy CLIProxyAPI; reads its inputs from the secret store with the job's own GitHub ID token (`infra ci exec`) |
 | **Deploy Gateway** | Push to `main`, `workflow_dispatch` | Deploy gateway stack (path-filtered) |
 | **Deploy Umami** | Called by **Deploy** only | Deploy Umami analytics stack; reads its inputs from the secret store with the job's own GitHub ID token (`infra ci exec`) |
@@ -117,12 +117,7 @@ Manual deploys are available either per-app (`workflow_dispatch` on each dedicat
 
 ### Required Secrets
 
-**`keeweb` environment:**
-
-| Secret               | Description                                           |
-| -------------------- | ----------------------------------------------------- |
-| `DEPLOY_SSH_KEY`     | Ed25519 private key for `deploy-kw@box.heatvision.co` |
-| `DROPBOX_APP_SECRET` | Dropbox app client credential for KeeWeb config       |
+**`keeweb` environment:** holds the approval gate only. The deploy reads `DROPBOX_APP_SECRET` (the build) and `KEEWEB_SSH_KEY` (the `deploy-kw@box.heatvision.co` key, the deploy) from the secret store (`keeweb/deploy`); the Environment's old `DEPLOY_SSH_KEY` and `DROPBOX_APP_SECRET` secrets are leftovers kept for a revert and deleted once the first router-dispatched store deploy passes. See [`apps/keeweb/AGENTS.md`](apps/keeweb/AGENTS.md).
 
 **`cliproxy` environment:**
 

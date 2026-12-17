@@ -1153,11 +1153,19 @@ Until the CLI release that carries this change, the published `infra <app> deplo
 
 `rotate-deploy-key` does not rotate this key: it connects with a store certificate, and the Mail-in-a-Box host has none. The key is the `deploy-kw` user's, stored as `KEEWEB_SSH_KEY` in `keeweb/deploy`. Rotate it by hand, with the old key still authorized until the new one has deployed:
 
-1. Generate a key: `ssh-keygen -q -t ed25519 -N "" -C "deploy-kw $(date +%Y-%m-%d)" -f "$(mktemp -d)/id"` (note the directory it prints; it holds the private key).
-2. Append the public key to `/home/deploy-kw/.ssh/authorized_keys` on `box.heatvision.co` with your own access to that box (the old line stays).
-3. Store the private key, from the repository root: `bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs set KEEWEB_SSH_KEY --stdin < <the new id file>` (the published CLI, `bunx @marcusrbrown/infra vault inputs set …`, does the same once the release that carries `KEEWEB_SSH_KEY` is out; before that it rejects the name). It is written version-checked, byte for byte, and never printed.
+Run steps 1 to 5 in one shell: `KDIR` carries the directory from one step to the next.
+
+1. Generate a key in a private directory, and keep the directory in a variable (`mktemp -d` makes it `0700`):
+
+   ```bash
+   KDIR=$(mktemp -d) && echo "key directory: $KDIR"
+   ssh-keygen -q -t ed25519 -N "" -C "deploy-kw $(date +%Y-%m-%d)" -f "$KDIR/id"
+   ```
+
+2. Append the public key to `/home/deploy-kw/.ssh/authorized_keys` on `box.heatvision.co` with your own access to that box, for example `ssh root@box.heatvision.co 'cat >> /home/deploy-kw/.ssh/authorized_keys' < "$KDIR/id.pub"` (the old line stays). Then prove the new key before storing it: `ssh -i "$KDIR/id" -o IdentitiesOnly=yes deploy-kw@box.heatvision.co true`.
+3. Store the private key, from the repository root: `bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs set KEEWEB_SSH_KEY --stdin < "$KDIR/id"` (the published CLI, `bunx @marcusrbrown/infra vault inputs set …`, does the same once the release that carries `KEEWEB_SSH_KEY` is out; before that it rejects the name). It is written version-checked, byte for byte, and never printed.
 4. Dispatch a deploy and approve the `keeweb` Environment: `gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=keeweb` (`bunx @marcusrbrown/infra keeweb deploy` sends the same dispatch once the release is out; before it, the published command still dispatches the old workflow, which no longer accepts one). The log must show `ci exec: deploy:keeweb:` and the health check must pass.
-5. Remove the old line from `authorized_keys`, then delete the local private key file.
+5. Remove the old line from `authorized_keys` (the one whose comment is not today's date), then delete the local key directory: `rm -rf "$KDIR"` (and `unset KDIR`).
 
 If step 4 fails, nothing is lost: the old line is still authorized, and `vault inputs set` can write the old key back.
 

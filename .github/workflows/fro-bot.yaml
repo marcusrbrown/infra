@@ -34,6 +34,9 @@ concurrency:
       github.run_id
     }}
   cancel-in-progress: false
+  # Queue (not replace) a pending run, so a second @fro-bot mention on the same PR waits instead of replacing the
+  # first. Needs cancel-in-progress: false.
+  queue: max
 
 env:
   PR_REVIEW_PROMPT: |
@@ -1218,41 +1221,74 @@ env:
     Human Attention".
 
 jobs:
-  fro-bot-content:
+  fro-bot:
     name: Fro Bot
     runs-on: ubuntu-latest
+    # The one agent job: the daily pass (schedule, main-branch dispatch) and every reactive event (PR review, comments,
+    # issues). One job lets an @fro-bot mention continue the session a PR review started: both keep their sessions in
+    # the S3 store. The group serializes access to the store; queue: max waits instead of dropping a run (needs
+    # cancel-in-progress: false).
+    concurrency:
+      group: fro-bot-action-session-store
+      cancel-in-progress: false
+      queue: max
     if: >-
       (
-        github.event.pull_request == null ||
+        github.event_name == 'schedule' ||
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+      ) || (
         (
-          !github.event.pull_request.head.repo.fork &&
-          !endsWith(github.event.pull_request.user.login || '', '[bot]')
-        )
-      ) && (
-        (
-          github.event_name == 'issues' &&
-          !endsWith(github.event.issue.user.login || '', '[bot]') &&
-          (github.event.issue.user.login || '') != 'fro-bot' &&
-          contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.issue.author_association || '')
-        ) ||
-        (
-          github.event_name == 'pull_request' &&
-          !endsWith(github.event.pull_request.user.login || '', '[bot]') &&
-          (github.event.pull_request.user.login || '') != 'fro-bot'
-        ) ||
-        (
-          (github.event_name == 'issue_comment' ||
-           github.event_name == 'pull_request_review_comment' ||
-           github.event_name == 'discussion_comment') &&
-          contains(github.event.comment.body || '', '@fro-bot') &&
-          (github.event.comment.user.login || '') != 'fro-bot' &&
-          contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association || '')
+          github.event.pull_request == null ||
+          (
+            !github.event.pull_request.head.repo.fork &&
+            !endsWith(github.event.pull_request.user.login || '', '[bot]')
+          )
+        ) && (
+          (
+            github.event_name == 'issues' &&
+            !endsWith(github.event.issue.user.login || '', '[bot]') &&
+            (github.event.issue.user.login || '') != 'fro-bot' &&
+            contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.issue.author_association || '')
+          ) ||
+          (
+            github.event_name == 'pull_request' &&
+            !endsWith(github.event.pull_request.user.login || '', '[bot]') &&
+            (github.event.pull_request.user.login || '') != 'fro-bot'
+          ) ||
+          (
+            (github.event_name == 'issue_comment' ||
+             github.event_name == 'pull_request_review_comment' ||
+             github.event_name == 'discussion_comment') &&
+            contains(github.event.comment.body || '', '@fro-bot') &&
+            (github.event.comment.user.login || '') != 'fro-bot' &&
+            contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association || '')
+          )
         )
       )
+    # The daily pass reads no pull requests; the reactive events need the read, so the job asks for it.
     permissions:
       contents: read
       pull-requests: read
+    # Whole-job backstop for the daily pass, the longest run. Time spent queued does not count.
+    timeout-minutes: 90
     steps:
+      # The daily pass blocks egress to the allowlist below. The reactive events ran with no egress policy before the
+      # merge, so they only audit: blocking them would be a behavior change nobody has tested.
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'block' || 'audit' }}
+          disable-telemetry: true
+          allowed-endpoints: >-
+            api.github.com:443 github.com:443 *.githubusercontent.com:443
+            *.actions.githubusercontent.com:443 nodejs.org:443 registry.npmjs.org:443
+            cliproxy.fro.bot:443 models.opencode.ai:443 sts.amazonaws.com:443
+            sts.${{ vars.FRO_BOT_S3_REGION }}.amazonaws.com:443 s3.amazonaws.com:443
+            s3.${{ vars.FRO_BOT_S3_REGION }}.amazonaws.com:443
+            ${{ vars.FRO_BOT_S3_BUCKET }}.s3.${{ vars.FRO_BOT_S3_REGION }}.amazonaws.com:443
+            kw.igg.ms:443 metrics.fro.bot:443 dashboard.fro.bot:443 broker.fro.bot:443
+            traces.fro.bot:443 vault.fro.bot:443
+
       - name: Resolve same-repo PR-head ref
         id: prehead
         env:
@@ -1312,93 +1348,18 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile --ignore-scripts
 
-      - name: Run Fro Bot
-        uses: fro-bot/agent@d2a51a03d7c22b64e0a83d26bda19e72a6bdd710 # v0.167.1
-        env:
-          OPENCODE_PROMPT_ARTIFACT: 'true'
-          PROMPT: >-
-            ${{
-              (github.event_name == 'pull_request' && env.PR_REVIEW_PROMPT) || ''
-            }}
-        with:
-          github-token: ${{ secrets.FRO_BOT_PAT }}
-          auth-json: ${{ secrets.OPENCODE_AUTH_JSON }}
-          model: ${{ vars.FRO_BOT_MODEL }}
-          opencode-config: ${{ secrets.OPENCODE_CONFIG }}
-          systematic-config: ${{ vars.FRO_BOT_SYSTEMATIC_CONFIG }}
-          prompt: ${{ env.PROMPT }}
-          repo-skills: 'true'
-          isolate-agent: 'true'
-          trace-endpoint: https://traces.fro.bot/marcusrbrown/v1/traces
-          trace-headers: 'Authorization: Bearer ${{ secrets.FRO_BOT_TRACE_TOKEN }}'
-          trusted-head-sha: ${{ steps.prehead.outputs.ref }}
-          timeout: 0
-          # Mirror upstream's `packages/*/src` convention; deploy-critical files under `apps/` remain intentionally excluded.
-          # Root AGENTS.md joins the per-app ones — upstream's default covers README/ARCHITECTURE/STRUCTURE only.
-          brokered-push-extra-paths: >-
-            AGENTS.md,
-            apps/agent/src, apps/agent/AGENTS.md,
-            apps/broker/src, apps/broker/AGENTS.md,
-            apps/cliproxy/src, apps/cliproxy/AGENTS.md,
-            apps/dashboard/src, apps/dashboard/AGENTS.md,
-            apps/gateway/src, apps/gateway/AGENTS.md,
-            apps/keeweb/src, apps/keeweb/AGENTS.md,
-            apps/traces/src, apps/traces/AGENTS.md,
-            apps/umami/src, apps/umami/AGENTS.md,
-            apps/vault/src, apps/vault/AGENTS.md,
-            apps/vpn/src, apps/vpn/AGENTS.md
-  fro-bot-storage:
-    name: Fro Bot (storage)
-    runs-on: ubuntu-latest
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
-    environment: fro-bot-storage
-    permissions:
-      contents: read
-      id-token: write
-    timeout-minutes: 90
-    steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
-        with:
-          egress-policy: block
-          disable-telemetry: true
-          allowed-endpoints: >-
-            api.github.com:443 github.com:443 *.githubusercontent.com:443
-            *.actions.githubusercontent.com:443 nodejs.org:443 registry.npmjs.org:443
-            cliproxy.fro.bot:443 models.opencode.ai:443 sts.amazonaws.com:443
-            sts.${{ vars.FRO_BOT_S3_REGION }}.amazonaws.com:443 s3.amazonaws.com:443
-            s3.${{ vars.FRO_BOT_S3_REGION }}.amazonaws.com:443
-            ${{ vars.FRO_BOT_S3_BUCKET }}.s3.${{ vars.FRO_BOT_S3_REGION }}.amazonaws.com:443
-            kw.igg.ms:443 metrics.fro.bot:443 dashboard.fro.bot:443 broker.fro.bot:443
-            traces.fro.bot:443 vault.fro.bot:443
-
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-          token: ${{ secrets.FRO_BOT_PAT }}
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 26
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile --ignore-scripts
-
-      # Data file only: an upstream checkout would put its tests where `bun test --recursive` runs them.
+      # Data file only: an upstream checkout would put its tests where `bun test --recursive` runs them. Daily pass
+      # only (the one that runs the tests): on a reactive event this would run the PR head's script as the runner
+      # before the S3-key step, and a failed download would block a review or a mention reply.
       - name: Download upstream gateway compose
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
         run: bun run fetch:upstream-compose
 
       # One pre-agent classification output drives prompt selection, cache
       # behavior, and the reconciler guard. `daily-equivalent` is `schedule` or
       # `workflow_dispatch` with an omitted or exactly empty raw prompt; every
-      # non-empty string (including whitespace-only) is `custom`. The raw prompt
-      # is never trimmed.
+      # non-empty string (including whitespace-only) is `custom`, and so is every
+      # reactive event. The raw prompt is never trimmed.
       - name: Classify run
         id: classify
         env:
@@ -1441,23 +1402,21 @@ jobs:
             echo "FRO_BOT_DAILY_PROMPT_EOF"
           } >> "${GITHUB_OUTPUT}"
 
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: ${{ vars.FRO_BOT_S3_ROLE_TO_ASSUME }}
-          aws-region: ${{ vars.FRO_BOT_S3_REGION }}
-          role-duration-seconds: 7200
-          role-session-name: fro-bot-${{ github.run_id }}
-
       - name: Run Fro Bot
         uses: fro-bot/agent@d2a51a03d7c22b64e0a83d26bda19e72a6bdd710 # v0.167.1
         env:
+          # Session-store keys: this step only. isolate-agent keeps them from the agent process.
+          AWS_ACCESS_KEY_ID: ${{ secrets.FRO_BOT_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.FRO_BOT_S3_SECRET_ACCESS_KEY }}
           OPENCODE_PROMPT_ARTIFACT: 'true'
+          # A pull request gets the review prompt; a custom dispatch gets its own prompt; the daily pass gets the
+          # frozen prompt; the other reactive events get none and the agent builds the task from the event.
           PROMPT: >-
             ${{
-              steps.classify.outputs.mode == 'custom'
-                && github.event.inputs.prompt
-                || steps.freeze.outputs.daily_prompt
+              (github.event_name == 'pull_request' && env.PR_REVIEW_PROMPT)
+              || (steps.classify.outputs.mode == 'custom' && github.event.inputs.prompt)
+              || steps.freeze.outputs.daily_prompt
+              || ''
             }}
         with:
           github-token: ${{ secrets.FRO_BOT_PAT }}
@@ -1470,20 +1429,37 @@ jobs:
           isolate-agent: 'true'
           trace-endpoint: https://traces.fro.bot/marcusrbrown/v1/traces
           trace-headers: 'Authorization: Bearer ${{ secrets.FRO_BOT_TRACE_TOKEN }}'
+          trusted-head-sha: ${{ steps.prehead.outputs.ref }}
           timeout: 0
+          # Applies to schedule and workflow_dispatch runs only; the agent ignores it for the reactive events.
           output-mode: branch-pr
           skip-cache: ${{ steps.classify.outputs.mode == 'daily-equivalent' }}
-          s3-backup: true
+          s3-backup: 'true'
           s3-bucket: ${{ vars.FRO_BOT_S3_BUCKET }}
           aws-region: ${{ vars.FRO_BOT_S3_REGION }}
           s3-prefix: ${{ vars.FRO_BOT_S3_PREFIX }}
           s3-expected-bucket-owner: ${{ vars.FRO_BOT_S3_EXPECTED_BUCKET_OWNER }}
           s3-sse-encryption: AES256
+          # Mirror upstream's `packages/*/src` convention; deploy-critical files under `apps/` remain intentionally excluded.
+          # Root AGENTS.md joins the per-app ones — upstream's default covers README/ARCHITECTURE/STRUCTURE only.
+          brokered-push-extra-paths: >-
+            AGENTS.md,
+            apps/agent/src, apps/agent/AGENTS.md,
+            apps/broker/src, apps/broker/AGENTS.md,
+            apps/cliproxy/src, apps/cliproxy/AGENTS.md,
+            apps/dashboard/src, apps/dashboard/AGENTS.md,
+            apps/gateway/src, apps/gateway/AGENTS.md,
+            apps/keeweb/src, apps/keeweb/AGENTS.md,
+            apps/traces/src, apps/traces/AGENTS.md,
+            apps/umami/src, apps/umami/AGENTS.md,
+            apps/vault/src, apps/vault/AGENTS.md,
+            apps/vpn/src, apps/vpn/AGENTS.md
 
       # Deterministic post-agent gate. Runs only after a successful
       # daily-equivalent agent step (implicit success condition) and never for a
-      # custom dispatch. The PAT reaches this step only through its own env; the
-      # existing checkout and agent PAT wiring above is unchanged.
+      # custom dispatch or a reactive event. The PAT reaches this step only
+      # through its own env; the checkout and agent PAT wiring above is unchanged. It sets no session-store
+      # credential: those exist in the agent step's env only, and the agent verifier refuses them anywhere else.
       - name: Reconcile daily autoheal reports
         if: steps.classify.outputs.mode == 'daily-equivalent'
         env:
@@ -1491,11 +1467,4 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           AUTOHEAL_DATE: ${{ steps.freeze.outputs.date }}
           AUTOHEAL_RUN_ID: ${{ github.run_id }}
-          # configure-aws-credentials exports these keys to the job env; blank
-          # them so this step cannot inherit the temporary AWS credentials.
-          AWS_ACCESS_KEY_ID: ''
-          AWS_SECRET_ACCESS_KEY: ''
-          AWS_SESSION_TOKEN: ''
-          AWS_REGION: ''
-          AWS_DEFAULT_REGION: ''
         run: bun run packages/cli/scripts/reconcile-autoheal-reports.ts

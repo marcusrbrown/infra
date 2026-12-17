@@ -244,14 +244,14 @@ Storage for `fro-bot-storage` remains limited to the `fro-bot-storage` environme
 
 ### Daily autoheal reconciliation
 
-`scripts/reconcile-autoheal-reports.ts` is repo-local operational workflow code invoked only by the `fro-bot-storage` job of `.github/workflows/fro-bot.yaml`; it is not a CLI command, MCP tool, package export, or published file. One pre-agent classification selects the run mode:
+`scripts/reconcile-autoheal-reports.ts` is repo-local operational workflow code invoked only by the daily-equivalent path of the `fro-bot` job of `.github/workflows/fro-bot.yaml` (the one agent job; its last step); it is not a CLI command, MCP tool, package export, or published file. One pre-agent classification selects the run mode:
 
 - **daily-equivalent** — a `schedule` run, or a `workflow_dispatch` with an omitted or exactly empty prompt. Freezes the UTC date and run ID into the trusted daily prompt, skips session-cache restore while retaining the S3 backup, and runs the reconciler after a successful agent step.
 - **custom** — every non-empty prompt, including whitespace-only. Retains normal cache restore and never reconciles.
 
 The agent owns report prose, create/update, and untrusted-collision visibility. The reconciler owns identity and state: it authenticates `fro-bot` by numeric actor ID, acts only on exact title/date plus first-line managed-marker candidates, adopts the `autoheal-report` label, dedupes on a stable supersession-comment marker, closes superseded trusted reports, and proves final state by fresh exhaustive discovery. It reads and writes by numeric issue ID/number, excludes pull-request-shaped records, fully paginates, re-reads each mutation target immediately before writing, caps managed/adoptable candidates, and aborts rather than guessing on any ambiguity. Every terminal path emits one body-free machine-readable summary (counts, IDs, status, stable failure code); tokens, report/comment bodies, secrets, and private cross-project text are never emitted.
 
-The reconciler receives the existing `FRO_BOT_PAT` only through its step-local `env`; the step blanks the temporary AWS credentials the preceding OIDC step exports, so it cannot inherit them. `scripts/reconcile-autoheal-reports.test.ts` covers the behavior contract, and `src/conventions.test.ts` locks the workflow classification/concurrency parity, step ordering, package/topology boundaries, and step-local PAT/credential scrubbing.
+The reconciler receives the existing `FRO_BOT_PAT` only through its step-local `env`; the session-store keys exist only in the agent step's env, so the reconciler has none to inherit and the verifier refuses AWS environment on any other step. `scripts/reconcile-autoheal-reports.test.ts` covers the behavior contract, and `src/conventions.test.ts` locks the workflow classification/concurrency parity, step ordering, package/topology boundaries, and step-local PAT scoping and that no step but the agent step sets `AWS_*`.
 
 ## SSH IDENTITY
 

@@ -111,7 +111,7 @@ OpenCode slash commands (Markdown). The `generating-project-docs` skill (`.agent
 
 | File | Role |
 | --- | --- |
-| `packages/cli/scripts/reconcile-autoheal-reports.ts` | Repo-local daily report reconciler; invoked only by the `fro-bot-storage` job, never published |
+| `packages/cli/scripts/reconcile-autoheal-reports.ts` | Repo-local daily report reconciler; invoked only by the daily-equivalent path of the `fro-bot` job, never published |
 | `packages/cli/scripts/reconcile-autoheal-reports.test.ts` | Colocated behavior tests (fake `fetch` boundary, pagination, readback, fail-closed paths) |
 | `packages/cli/scripts/prune-untagged-packages.ts` | Repo-local GHCR untagged-version pruner; dry-run unless `--apply`, invoked only by `prune-packages.yaml`, never published |
 | `packages/cli/scripts/prune-untagged-packages.test.ts` | Colocated behavior tests (fake `fetch` boundary, pagination, manifest-child gates, abort codes) |

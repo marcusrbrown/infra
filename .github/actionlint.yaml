@@ -1,0 +1,5 @@
+# GitHub accepts `concurrency.queue`; actionlint does not know it yet (as of 1.7.12).
+paths:
+  .github/workflows/**/*.{yml,yaml}:
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section'

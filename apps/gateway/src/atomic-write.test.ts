@@ -137,9 +137,29 @@ describe('the atomic write command', () => {
     expect(command).toContain(`trap 'rm -f "$t"' EXIT`)
   })
 
-  test('the temp file is beside the target, so the move is a rename on one filesystem', () => {
+  test('the temp file is made by mktemp beside the target, so the move is a rename on one filesystem', () => {
     const command = buildAtomicWriteCommand(target, 1)
-    expect(command).toContain(`t='${target}.tmp.'$$`)
+    expect(command).toContain(`t=$(mktemp '${join(root, 'deploy')}/.compose.override.yaml.XXXXXX') || exit 1`)
+    // Created private and made private again before any byte is written; a failed creation stops the command.
+    expect(command.indexOf('mktemp')).toBeLessThan(command.indexOf('chmod 600 "$t"'))
+    expect(command.indexOf('chmod 600 "$t"')).toBeLessThan(command.indexOf('cat >'))
+    expect(command).toMatch(/chmod 600 "\$t" \|\| exit 1/)
+    // The traps are armed before the file exists, so no window leaves one behind, and they remove only `$t`.
+    expect(command.indexOf('trap')).toBeLessThan(command.indexOf('mktemp'))
+  })
+
+  test('a path with no directory is refused', () => {
+    expect(() => buildAtomicWriteCommand('compose.override.yaml', 1)).toThrow(/absolute path/)
+  })
+
+  test('a failed mktemp stops the command before it writes, and the old file is untouched', async () => {
+    writeFileSync(target, OLD)
+    // A directory that does not exist: mktemp cannot create the temp file there.
+    const missing = join(root, 'nowhere', 'compose.override.yaml')
+    const result = await run(buildAtomicWriteCommand(missing, 5), 'hello')
+    expect(result.exitCode).not.toBe(0)
+    expect(readFileSync(target, 'utf8')).toBe(OLD)
+    expect(files()).toEqual(['compose.override.yaml'])
   })
 
   test('a path with a single quote is refused, not quoted: the deploy never writes one', () => {
@@ -152,6 +172,99 @@ async function probe(path: string): Promise<string> {
   const [stdout] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
   return stdout.trim()
 }
+
+/** Starts the write, sends part of the bytes, and returns what the directory holds while the write is still open. */
+async function midWrite(
+  command: string,
+  part: string,
+): Promise<{finish: (rest: string) => Promise<void>; temp: string[]}> {
+  const proc = Bun.spawn(['sh', '-c', command], {stdin: 'pipe', stdout: 'pipe', stderr: 'pipe'})
+  proc.stdin.write(new TextEncoder().encode(part))
+  await proc.stdin.flush()
+  for (let waited = 0; waited < 3000; waited += 25) {
+    if (files().some(name => name !== 'compose.override.yaml')) break
+    await Bun.sleep(25)
+  }
+  const finish = async (rest: string): Promise<void> => {
+    proc.stdin.write(new TextEncoder().encode(rest))
+    await proc.stdin.end()
+    await proc.exited
+  }
+  return {finish, temp: files().filter(name => name !== 'compose.override.yaml')}
+}
+
+describe('the temp file is private', () => {
+  test('mid-write, the temp file is a dot-file beside the target with no group or other access, whatever the caller umask', async () => {
+    writeFileSync(target, OLD)
+    const length = new TextEncoder().encode(NEW).length
+    const {finish, temp} = await midWrite(`umask 000; ${buildAtomicWriteCommand(target, length)}`, NEW.slice(0, 10))
+    try {
+      expect(temp).toHaveLength(1)
+      expect(temp[0]).toMatch(/^\.compose\.override\.yaml\.[A-Za-z0-9]{6}$/)
+      expect(statSync(join(root, 'deploy', temp[0] ?? '')).mode & 0o777).toBe(0o600)
+    } finally {
+      await finish(NEW.slice(10))
+    }
+    expect(readFileSync(target, 'utf8')).toBe(NEW)
+    expect(statSync(target).mode & 0o777).toBe(0o600)
+    expect(files()).toEqual(['compose.override.yaml'])
+  })
+
+  test('the final file is 0600 over an old file that was wider', async () => {
+    writeFileSync(target, OLD)
+    chmodSync(target, 0o666)
+    await run(buildAtomicWriteCommand(target, new TextEncoder().encode(NEW).length), NEW)
+    expect(statSync(target).mode & 0o777).toBe(0o600)
+  })
+
+  // A default POSIX ACL on the directory is applied to a new file whatever the umask: a file made with `cat >` under
+  // `umask 077` came out 0664 there. `mktemp` creates the file 0600 and `chmod 600` pins it, so the ACL grants nothing.
+  const acl = (() => {
+    if (Bun.which('setfacl') === null || Bun.which('getfacl') === null) return false
+    const dir = mkdtempSync(join(tmpdir(), 'acl-probe-'))
+    try {
+      const set = Bun.spawnSync(['setfacl', '-d', '-m', 'u::rwx,g::rwx,o::rx', dir])
+      if (set.exitCode !== 0) return false
+      writeFileSync(join(dir, 'f'), 'x')
+      const shown = new TextDecoder().decode(Bun.spawnSync(['getfacl', '-p', join(dir, 'f')]).stdout)
+      return shown.includes('user::')
+    } catch {
+      return false
+    } finally {
+      rmSync(dir, {recursive: true, force: true})
+    }
+  })()
+  const effective = (path: string): string => {
+    const shown = new TextDecoder().decode(Bun.spawnSync(['getfacl', '-p', path]).stdout)
+    return shown
+  }
+
+  test.skipIf(!acl)(
+    'under a default ACL granting group and other access, the temp file and the final file have none',
+    async () => {
+      Bun.spawnSync(['setfacl', '-d', '-m', 'u::rwx,g::rwx,o::rx', join(root, 'deploy')])
+      // The premise: a plain `cat >` under umask 077 is wider here.
+      Bun.spawnSync(['sh', '-c', `umask 077; : > '${join(root, 'deploy', 'plain')}'`])
+      expect(statSync(join(root, 'deploy', 'plain')).mode & 0o077).not.toBe(0)
+      rmSync(join(root, 'deploy', 'plain'))
+
+      writeFileSync(target, OLD)
+      const length = new TextEncoder().encode(NEW).length
+      const {finish, temp} = await midWrite(buildAtomicWriteCommand(target, length), NEW.slice(0, 10))
+      try {
+        const path = join(root, 'deploy', temp[0] ?? '')
+        expect(temp).toHaveLength(1)
+        expect(statSync(path).mode & 0o077).toBe(0)
+        expect(effective(path)).not.toMatch(/^(group|other)::r|^group::.w|^other::.w/m)
+      } finally {
+        await finish(NEW.slice(10))
+      }
+      expect(readFileSync(target, 'utf8')).toBe(NEW)
+      expect(statSync(target).mode & 0o777).toBe(0o600)
+      expect(effective(target)).not.toMatch(/^(group|other)::r|^group::.w|^other::.w/m)
+    },
+  )
+})
 
 describe('the listener probe reads what the atomic write leaves', () => {
   // The probe reads the compose override as the verdict on whether the listener runs. The deploy writes that file with

@@ -2178,23 +2178,36 @@ async function runCommand(
 }
 
 /**
- * The remote command that writes stdin to `remotePath` all at once: it fills a temp file beside the target, checks that it
- * holds exactly `byteLength` bytes, and only then moves it over the target. A write that is cut short (the connection drops,
- * ssh is killed, the disk fills) leaves the old file whole, or no file where there was none, and never an empty or truncated
- * one: the listener probe reads the override as the verdict on whether the listener runs, so a half-written one would read as
- * "no listener". The temp file is the only thing the command removes, on failure or signal; `umask 077` gives it, and so the
- * target, mode 0600. The bytes are not in the command, which carries the path and a length.
+ * The remote command that writes stdin to `remotePath` all at once: it makes a private temp file beside the target, fills it,
+ * checks that it holds exactly `byteLength` bytes, and only then moves it over the target. A write that is cut short (the
+ * connection drops, ssh is killed, the disk fills) leaves the old file whole, or no file where there was none, and never an
+ * empty or truncated one: the listener probe reads the override as the verdict on whether the listener runs, so a half-written
+ * one would read as "no listener".
+ *
+ * The temp file is made by `mktemp` (`<dir>/.<name>.XXXXXX`, a dot-file in the target's directory, so the move is a rename on
+ * one filesystem) and set to 0600 before any byte is written. The mode is not left to `umask`: in a directory with a default
+ * POSIX ACL a file made by `cat >` inherits the ACL's group and other access whatever the umask says, and the move keeps it.
+ * A failed `mktemp` or `chmod` stops the command before anything is written. The traps are armed before the file exists and
+ * remove only that temp file, on failure or signal. The bytes are not in the command, which carries the path and a length.
  *
  * The length check covers the case a move alone does not: when the stream ends early, `cat` stops at end of input and
  * succeeds with what it got.
  */
 export function buildAtomicWriteCommand(remotePath: string, byteLength: number): string {
   if (remotePath.includes("'")) throw new Error('buildAtomicWriteCommand: the path must not contain a single quote')
+  const slash = remotePath.lastIndexOf('/')
+  if (!remotePath.startsWith('/') || slash === remotePath.length - 1) {
+    throw new Error('buildAtomicWriteCommand: the path must be an absolute path to a file')
+  }
+  const dir = slash === 0 ? '' : remotePath.slice(0, slash)
+  const name = remotePath.slice(slash + 1)
   return [
     'umask 077',
-    `t='${remotePath}.tmp.'$$`,
+    "t=''",
     `trap 'rm -f "$t"' EXIT`,
     `trap 'exit 1' HUP INT TERM`,
+    `t=$(mktemp '${dir}/.${name}.XXXXXX') || exit 1`,
+    'chmod 600 "$t" || exit 1',
     `cat > "$t" && [ "$(wc -c < "$t" | tr -d ' ')" = ${byteLength} ] && mv -f "$t" '${remotePath}'`,
   ].join('; ')
 }

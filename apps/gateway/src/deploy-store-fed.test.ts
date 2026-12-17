@@ -493,7 +493,8 @@ describe('gateway deploy through ci exec: the compose override is written atomic
     const command = writes.map(call => call.argv.at(-1) ?? '').find(text => text.includes('mv -f'))
     expect(command).toBeDefined()
     expect(writtenPath(command ?? '')).toBe('/opt/gateway/deploy/compose.override.yaml')
-    expect(command).toContain(`t='/opt/gateway/deploy/compose.override.yaml.tmp.'$$`)
+    expect(command).toContain(`t=$(mktemp '/opt/gateway/deploy/.compose.override.yaml.XXXXXX') || exit 1`)
+    expect(command).toContain('chmod 600 "$t"')
     expect(command?.indexOf('cat > "$t"')).toBeLessThan(command?.indexOf('mv -f') ?? -1)
     // No call writes straight to the final path.
     expect(

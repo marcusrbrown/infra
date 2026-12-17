@@ -75,16 +75,20 @@ jobs:
         working-directory: apps/keeweb
         run: bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app keeweb --command build -- bun --no-env-file src/build.ts
 
+      # One `ci exec`, one login: content and nginx config are not two deploys. A second login for the nginx config
+      # could fail after the content went live and leave new content on the old nginx config, so the choice is made
+      # here, from the input, before anything starts. `deploy.sh --nginx` uploads the content too. Inside a reusable
+      # workflow `github.event_name` is the caller's event, so the input is what the router set (issue #1651).
       - name: Deploy keeweb
         working-directory: apps/keeweb
-        run: bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app keeweb -- bun --no-env-file src/deploy.ts
-
-      - name: Deploy nginx config
-        if: >-
-          inputs.deploy_nginx ||
-          github.event_name == 'workflow_dispatch'
-        working-directory: apps/keeweb
-        run: bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app keeweb -- bun --no-env-file src/deploy.ts --nginx
+        env:
+          DEPLOY_NGINX: ${{ inputs.deploy_nginx || github.event_name == 'workflow_dispatch' }}
+        run: |
+          if [[ "${DEPLOY_NGINX}" == 'true' ]]; then
+            bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app keeweb -- bun --no-env-file src/deploy.ts --nginx
+          else
+            bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app keeweb -- bun --no-env-file src/deploy.ts
+          fi
 
       - name: Post-deploy health check
         run: curl -sf -o /dev/null -w "%{http_code}" https://kw.igg.ms/ | grep -q "^200"

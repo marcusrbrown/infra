@@ -93,9 +93,49 @@ describe('the operator listener probe', () => {
     expect(await probe(override())).toEqual({exitCode: 0, stdout: 'OPERATOR_ABSENT'})
   })
 
-  test('a deploy directory with no override is confirmed absent', async () => {
+  // `git clean -xfd` removes the override while the old container keeps running, so a deploy interrupted after that leaves an
+  // install that has a deploy directory, no override, and possibly a live listener. That is not a fresh host.
+  test('an existing deploy directory with no override is unknown, not absent, and exits non-zero', async () => {
     mkdirSync(join(root, 'deploy'))
+    const result = await probe(override())
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stdout).toBe('OPERATOR_UNKNOWN_EXISTING')
+  })
+
+  test('an existing deploy directory with other files but no override is unknown too', async () => {
+    mkdirSync(join(root, 'deploy', 'secrets'), {recursive: true})
+    writeFileSync(join(root, 'deploy', 'compose.yaml'), 'services: {}\n')
+    const result = await probe(override())
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stdout).toBe('OPERATOR_UNKNOWN_EXISTING')
+  })
+
+  test('an existing deploy directory with an override that carries the listener is present', async () => {
+    write(LIVE)
+    writeFileSync(join(root, 'deploy', 'compose.yaml'), 'services: {}\n')
+    expect(await probe(override())).toEqual({exitCode: 0, stdout: 'OPERATOR_PRESENT'})
+  })
+
+  test('an existing deploy directory with an override that does not is absent', async () => {
+    write(OFF)
+    writeFileSync(join(root, 'deploy', 'compose.yaml'), 'services: {}\n')
     expect(await probe(override())).toEqual({exitCode: 0, stdout: 'OPERATOR_ABSENT'})
+  })
+
+  test.skipIf(isRoot)('an existing deploy directory that cannot be searched is inconclusive, not unknown', async () => {
+    mkdirSync(join(root, 'deploy'))
+    chmodSync(join(root, 'deploy'), 0o000)
+    const result = await probe(override())
+    chmodSync(join(root, 'deploy'), 0o755)
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stdout).toBe('OPERATOR_INCONCLUSIVE')
+  })
+
+  test('a deploy directory that is a dangling symlink is inconclusive', async () => {
+    symlinkSync(join(root, 'nowhere'), join(root, 'deploy'))
+    const result = await probe(override())
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stdout).toBe('OPERATOR_INCONCLUSIVE')
   })
 
   test.skipIf(isRoot)('an override that cannot be read is inconclusive, and exits non-zero', async () => {

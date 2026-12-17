@@ -2340,6 +2340,11 @@ const OPERATOR_LISTENER_INPUTS = [
   'GATEWAY_OPERATOR_PUBLIC_ORIGIN',
 ] as const
 
+/** What to do after the listener guard stops a deploy: the way to keep the listener, and the way to turn it off on purpose. */
+const OPERATOR_LISTENER_STOP_NEXT_STEP =
+  `Either supply all three (${OPERATOR_LISTENER_INPUTS.join(', ')}) and the operator auth inputs: store each with \`infra vault inputs set <NAME>\`, then deploy again; ` +
+  'or, to turn the listener off on purpose, unset them all and run `infra gateway deploy --local --disable-operator` (with both image digest flags).'
+
 /**
  * A read-only POSIX `sh` script, run on the host before anything on it changes, that says whether the host already runs the
  * operator listener. The sign is the listener's env in the compose override the last deploy wrote
@@ -2347,11 +2352,14 @@ const OPERATOR_LISTENER_INPUTS = [
  * sentinel:
  *
  * - `OPERATOR_PRESENT`: the override is a readable file that carries the bind.
- * - `OPERATOR_ABSENT`: it does not, or there is no override and the lookup could really tell: the nearest path that exists
- *   above it is a directory this user can search (a first install has no deploy directory yet).
+ * - `OPERATOR_ABSENT`: it is a readable file that does not, or this is a fresh host: there is no deploy directory, and the
+ *   nearest path that exists above it is a directory this user can search (a first install has no deploy directory yet).
+ * - `OPERATOR_UNKNOWN_EXISTING`, with a non-zero exit: the deploy directory exists, searchable, but the override is missing.
+ *   That is not a fresh host: the deploy removes the override (`git clean -xfd`) while the old container keeps running, so a
+ *   deploy interrupted after that leaves a live listener and no file that says so.
  * - `OPERATOR_INCONCLUSIVE`, with a non-zero exit: anything else: an override that cannot be read, a directory or a dangling
- *   symlink where the file should be, a path component that is a file, an ancestor that cannot be searched, or a `grep` that
- *   failed.
+ *   symlink where the file should be, a deploy directory that cannot be searched, a path component that is a file, an
+ *   ancestor that cannot be searched, or a `grep` that failed.
  *
  * The script writes nothing: no redirect, no file command. A trailing comment carries `OPERATOR_LISTENER_PROBE`, the sentinel
  * the deploy and its tests look for.
@@ -2365,10 +2373,13 @@ export function buildOperatorListenerProbe(overridePath: string): string {
     'elif [ "$rc" = 1 ]; then echo OPERATOR_ABSENT',
     'else echo OPERATOR_INCONCLUSIVE; exit 1; fi',
     'elif [ -e "$f" ] || [ -L "$f" ]; then echo OPERATOR_INCONCLUSIVE; exit 1',
-    'else d="$f"',
+    // eslint-disable-next-line no-template-curly-in-string -- a POSIX parameter expansion in the remote script, not a template
+    'else dp="${f%/*}"; d="$f"',
     // eslint-disable-next-line no-template-curly-in-string -- a POSIX parameter expansion in the remote script, not a template
     'while [ ! -e "$d" ] && [ ! -L "$d" ] && [ "$d" != / ]; do d="${d%/*}"; [ -n "$d" ] || d=/; done',
-    'if [ -d "$d" ] && [ -x "$d" ]; then echo OPERATOR_ABSENT; else echo OPERATOR_INCONCLUSIVE; exit 1; fi',
+    // The deploy directory is there and the override is not: an install whose last deploy may not have finished.
+    'if [ "$d" = "$dp" ]; then if [ -d "$d" ] && [ -x "$d" ]; then echo OPERATOR_UNKNOWN_EXISTING; else echo OPERATOR_INCONCLUSIVE; fi; exit 1',
+    'elif [ -d "$d" ] && [ -x "$d" ]; then echo OPERATOR_ABSENT; else echo OPERATOR_INCONCLUSIVE; exit 1; fi',
     'fi # OPERATOR_LISTENER_PROBE',
   ].join('; ')
 }
@@ -2397,6 +2408,12 @@ async function remoteOperatorListenerLive(
 
   if (exitCode === 0 && stdout === 'OPERATOR_PRESENT') return true
   if (exitCode === 0 && stdout === 'OPERATOR_ABSENT') return false
+  if (exitCode !== 0 && stdout === 'OPERATOR_UNKNOWN_EXISTING') {
+    // Not a fresh host, and nothing says what it runs. Same stop as a live listener, with the reason.
+    throw new Error(
+      `The host has a gateway install but no compose.override.yaml, so the operator listener it runs cannot be read: the previous deploy may have been interrupted after it cleared the working tree. None of the listener inputs was supplied, so this deploy might turn the listener off. Nothing was changed. ${OPERATOR_LISTENER_STOP_NEXT_STEP}`,
+    )
+  }
   // Anything else fails closed, the push probe's way.
   throw new Error(
     `Could not determine whether the host runs the operator listener (exit code: ${exitCode}${
@@ -3181,8 +3198,7 @@ async function runMain(opts: MainOpts): Promise<void> {
       (await remoteOperatorListenerLive(host, deployEnv, spawnFn, keyPath, controlPath))
     ) {
       throw new Error(
-        'The host already runs the operator listener, but none of its inputs was supplied, so this deploy would turn it off. Nothing was changed. ' +
-          `Either supply all three (${OPERATOR_LISTENER_INPUTS.join(', ')}) and the operator auth inputs: store each with \`infra vault inputs set <NAME>\`, then deploy again; or, to turn the listener off on purpose, unset them all and run \`infra gateway deploy --local --disable-operator\`.`,
+        `The host already runs the operator listener, but none of its inputs was supplied, so this deploy would turn it off. Nothing was changed. ${OPERATOR_LISTENER_STOP_NEXT_STEP}`,
       )
     }
 

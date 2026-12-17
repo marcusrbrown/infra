@@ -319,6 +319,41 @@ describe('gateway deploy: a CI run with the key from the store (no CI variable, 
       expect(calls.some(call => call.argv.join(' ').includes('OPERATOR_LISTENER_PROBE'))).toBe(false)
     })
 
+    test('an existing install with no override (a deploy that may have been interrupted) stops before any change, naming the inputs and the flag', async () => {
+      const {spawn, calls} = recorder({
+        operatorProbe: 'OPERATOR_UNKNOWN_EXISTING',
+        exit: argv => (argv.join(' ').includes('OPERATOR_LISTENER_PROBE') ? 1 : 0),
+      })
+      const rejected = run(ciEnv(), spawn, {args: ['--store-backed']})
+      await expect(rejected).rejects.toThrow(/previous deploy may have been interrupted/)
+      await expect(rejected).rejects.toThrow(
+        /GATEWAY_OPERATOR_BIND_HOST, GATEWAY_OPERATOR_BIND_PORT, GATEWAY_OPERATOR_PUBLIC_ORIGIN/,
+      )
+      await expect(rejected).rejects.toThrow(/--disable-operator/)
+
+      const commands = probes(calls)
+      expect(commands.at(-1)).toContain('OPERATOR_LISTENER_PROBE')
+      for (const command of commands) expect(command).not.toMatch(/mkdir|cat >|docker compose|git |rm |mv /)
+      expect(calls.every(call => call.stdin === '')).toBe(true)
+    })
+
+    test('the same install proceeds with --disable-operator, and with the listener trio supplied the probe is not needed', async () => {
+      const unknown = {
+        operatorProbe: 'OPERATOR_UNKNOWN_EXISTING',
+        exit: (argv: string[]) => (argv.join(' ').includes('OPERATOR_LISTENER_PROBE') ? 1 : 0),
+      }
+      const rollback = recorder(unknown)
+      await run(ciEnv(), rollback.spawn, {args: ['--store-backed', '--disable-operator']})
+      expect(rollback.calls.some(call => call.argv.join(' ').includes('OPERATOR_LISTENER_PROBE'))).toBe(false)
+      expect(rollback.calls.some(call => call.argv.join(' ').includes('mkdir -p'))).toBe(true)
+    })
+
+    test('a fresh host (no deploy directory) proceeds', async () => {
+      const {spawn, calls} = recorder({operatorProbe: 'OPERATOR_ABSENT'})
+      await run(ciEnv(), spawn, {args: ['--store-backed']})
+      expect(calls.some(call => call.argv.join(' ').includes('mkdir -p'))).toBe(true)
+    })
+
     test('a host with no live listener proceeds', async () => {
       const {spawn, calls} = recorder({operatorProbe: 'OPERATOR_ABSENT'})
       await run(ciEnv(), spawn, {args: ['--store-backed']})

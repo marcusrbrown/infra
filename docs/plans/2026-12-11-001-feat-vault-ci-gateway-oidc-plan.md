@@ -1,7 +1,7 @@
 ---
 title: "feat: CI deploys and the gateway read their inputs from the vault over GitHub OIDC"
 type: feat
-status: completed
+status: active
 date: 2026-12-11
 origin: docs/brainstorms/2026-12-04-cli-signin-secret-store-requirements.md
 ---
@@ -249,9 +249,9 @@ sequenceDiagram
 **Verification:**
 - Umami deploys from the store on both router paths, every denial case is refused, the revert rehearsal passed, and the umami GitHub copies are deleted.
 
-- [x] **Unit 3: App-by-app rollout**
+- [ ] **Unit 3: App-by-app rollout**
 
-**Goal:** cliproxy, broker, vpn, keeweb, dashboard and traces deploy from the store, and their GitHub deploy copies are gone except the named exceptions.
+**Goal:** cliproxy, broker, vpn, keeweb, dashboard and traces deploy from the store, and their GitHub deploy copies are gone except the named exceptions. Done for cliproxy, broker, vpn, dashboard and traces (#2355); KeeWeb is still open.
 
 **Requirements:** N1–N4, N6, N8.
 

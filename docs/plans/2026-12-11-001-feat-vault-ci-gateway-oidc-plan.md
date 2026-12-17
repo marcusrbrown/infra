@@ -179,7 +179,7 @@ sequenceDiagram
 
 ## Implementation Units
 
-- [ ] **Unit 1: The JWT mount and the CI role rules**
+- [x] **Unit 1: The JWT mount and the CI role rules**
 
 **Goal:** The store has a GitHub Actions JWT mount and checked-in rules that every CI role and policy must meet. No role exists yet.
 
@@ -210,7 +210,7 @@ sequenceDiagram
 **Verification:**
 - The live store has the mount and no CI role.
 
-- [ ] **Unit 2: The umami pilot**
+- [x] **Unit 2: The umami pilot**
 
 **Goal:** The umami deploy reads its inputs from the store through the router, and every failure mode stops before the host changes.
 
@@ -249,9 +249,9 @@ sequenceDiagram
 **Verification:**
 - Umami deploys from the store on both router paths, every denial case is refused, the revert rehearsal passed, and the umami GitHub copies are deleted.
 
-- [x] **Unit 3: App-by-app rollout**
+- [ ] **Unit 3: App-by-app rollout**
 
-**Goal:** cliproxy, broker, vpn, keeweb, dashboard and traces deploy from the store, and their GitHub deploy copies are gone except the named exceptions.
+**Goal:** cliproxy, broker, vpn, keeweb, dashboard and traces deploy from the store, and their GitHub deploy copies are gone except the named exceptions. Done for cliproxy, broker, vpn, dashboard and traces (#2355); KeeWeb is still open.
 
 **Requirements:** N1–N4, N6, N8.
 
@@ -286,7 +286,7 @@ sequenceDiagram
 **Verification:**
 - Each app's GitHub deploy copies are deleted after its first store-sourced deploy; the daily report shows no missing-secret findings for migrated apps.
 
-- [ ] **Unit 4: Gateway deploy inputs from the store**
+- [x] **Unit 4: Gateway deploy inputs from the store**
 
 **Goal:** The gateway deploy reads its inputs from the store, the host files are byte-identical to the stored values, and the workspace has no store credential or route.
 

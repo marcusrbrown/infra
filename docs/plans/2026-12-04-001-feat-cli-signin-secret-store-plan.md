@@ -1,7 +1,7 @@
 ---
 title: "feat: CLI sign-in and OpenBao secret store"
 type: feat
-status: active
+status: completed
 date: 2026-12-04
 origin: docs/brainstorms/2026-12-04-cli-signin-secret-store-requirements.md
 ---
@@ -706,7 +706,7 @@ All eight hosts were cut over by 2026-12-11. The per-host evidence is in the rec
 **Verification:**
 - Each host accepts certificates. No workstation static key remains and CI deploys pass on every host, as recorded per host in `docs/runbooks/cert-ssh-cutover.md`. Local deploys pass on every host whose deploy inputs are local; traces, gateway and dashboard keep their inputs only in the GitHub Environment, so their gate is the operator-certificate login proof plus the CI deploy. The flag and the workstation static-key code are deleted in the follow-up above.
 
-- [ ] **Unit 10a: Operator reads and writes app secrets through the CLI**
+- [x] **Unit 10a: Operator reads and writes app secrets through the CLI**
 
 **Goal:** Every operator-run provision, local deploy and daily command gets its inputs from the store through the CLI, with one Touch ID per command, and nothing reads `.env`.
 

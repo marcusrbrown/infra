@@ -249,7 +249,32 @@ Operator sequence. Do not push the PR until step 2 is done.
 
    The key lands in a new 0600 file (`~/.config/infra/agent-storage/fro-bot-agent-storage-marcusrbrown-infra.key.json`); the manifest has `"profile": "single-workflow"`. Keep the old OIDC manifest (`handoff-oidc.json`) for step 6.
 
-2. **Pre-wire the variables and the two secrets before the PR is pushed.** A pull request runs its own version of the workflow. With S3 on and no secrets it fails with `s3-bucket is required`. `agent storage` cannot do this yet: it verifies the workflow on the default branch, which is still the OIDC one. The four `FRO_BOT_S3_*` variables already exist from the OIDC wiring; check that they equal the single-workflow manifest (`bucket`, `bucket_region`, `s3_prefix`, `expected_bucket_owner`) and change none unless they differ. Set the two secrets from the key file, through stdin, and leave the file in place:
+2. **Pre-wire the variables and the two secrets before the PR is pushed.** A pull request runs its own version of the workflow. With S3 on and no secrets it fails with `s3-bucket is required`. `agent storage` cannot do this yet: it verifies the workflow on the default branch, which is still the OIDC one. Two checks must pass before the secrets are set. Neither is replaced by the post-merge `agent storage` run in step 4: that run checks the default branch after the merge, so it cannot vouch for the workflow the PR's own run executes or for a key that has already been used by that run.
+
+   **a. The exact PR-head workflow revision passes the single-workflow verifier.** Check out the revision you will push, or the PR head if the PR is already open, in a clean checkout and confirm the SHA, then run the local-only plan against it. It needs neither the manifest nor the key file, reads the workflow from disk and writes nothing to GitHub or AWS. It must print `already has the single-workflow shape; nothing to edit`. A `Would edit` diff, or an error listing violations, means fix the workflow first. Repeat it after every push that changes `.github/workflows/fro-bot.yaml`, because the PR head moves.
+
+   ```bash
+   git fetch origin pull/<n>/head && git checkout --detach FETCH_HEAD
+   test "$(git rev-parse HEAD)" = "$(gh pr view <n> --repo marcusrbrown/infra --json headRefOid --jq .headRefOid)" && echo head-matches
+   bunx @marcusrbrown/infra agent storage --repo marcusrbrown/infra --write-workflow "$PWD" --plan
+   ```
+
+   **b. `aws sts get-caller-identity` with the new key returns the manifest's `user_arn`.** Use only the new key, in a subshell, so no ambient AWS profile or the provisioner's own credentials answer for it. The key goes into the subshell's environment, never into argv:
+
+   ```bash
+   KEY=~/.config/infra/agent-storage/<key file>
+   (
+     unset AWS_PROFILE AWS_SESSION_TOKEN AWS_DEFAULT_PROFILE
+     export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true
+     export AWS_ACCESS_KEY_ID="$(jq -r .access_key_id "$KEY")" AWS_SECRET_ACCESS_KEY="$(jq -r .secret_access_key "$KEY")"
+     aws sts get-caller-identity --query Arn --output text
+   )
+   jq -r .user_arn handoff-sw.json   # the two lines must be identical
+   ```
+
+   If the lines differ, or the call is denied, stop: the key file or the manifest is the wrong one, or the key was rotated or deleted. Do not set the secrets.
+
+   The four `FRO_BOT_S3_*` variables already exist from the OIDC wiring; check that they equal the single-workflow manifest (`bucket`, `bucket_region`, `s3_prefix`, `expected_bucket_owner`) and change none unless they differ. When both checks pass, set the two secrets from the key file, through stdin, and leave the file in place:
 
    ```bash
    gh variable list --repo marcusrbrown/infra | grep FRO_BOT_S3_

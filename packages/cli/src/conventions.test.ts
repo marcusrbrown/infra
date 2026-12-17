@@ -5446,7 +5446,7 @@ describe('upstream gateway compose download step', () => {
     const [first, second] = TARGETS.map(({workflow, job}) => requireDownloadStep(workflow, job))
     const {if: guard, ...rest} = second as StepCandidate
     expect(guard).toBe(DAILY_GUARD)
-    expect(rest).toEqual(first)
+    expect(rest).toEqual(first as StepCandidate)
   })
 
   describe('fro-bot.yaml: which events download the fixture', () => {

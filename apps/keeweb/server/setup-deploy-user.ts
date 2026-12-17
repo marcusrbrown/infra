@@ -125,9 +125,24 @@ const SENTINELS = {
   user: ['USER_PRESENT', 'USER_ABSENT'],
   key: ['KEY_PRESENT', 'KEY_ABSENT'],
   authorizedKeys: ['AUTHKEYS_PRESENT', 'AUTHKEYS_EMPTY', 'AUTHKEYS_MISSING'],
+  bootstrap: ['BOOTSTRAP_AUTHORIZED', 'BOOTSTRAP_NOT_AUTHORIZED'],
 } as const
 
 const AUTHORIZED_KEYS = `/home/${DEPLOY_USER}/.ssh/authorized_keys`
+const BOOTSTRAP_PUB = `/home/${DEPLOY_USER}/.ssh/id_ed25519.pub`
+
+/**
+ * Is the bootstrap public key an entry of `authorized_keys`? Matched on the key's base64 field as a fixed string (`grep -F`),
+ * never as a pattern. No public key file means it cannot be authorized. An empty field, or a grep that could not read the
+ * file (exit 2), is not an answer: the script exits 2 and the run stops.
+ */
+export const bootstrapProbe = (pub: string, authorizedKeys: string): string =>
+  [
+    `if [ ! -e ${pub} ]; then echo BOOTSTRAP_NOT_AUTHORIZED; else`,
+    `k=$(awk 'NR==1 {print $2}' ${pub}); if [ -z "$k" ]; then exit 2; fi;`,
+    `grep -qF -- "$k" ${authorizedKeys}; case $? in 0) echo BOOTSTRAP_AUTHORIZED;; 1) echo BOOTSTRAP_NOT_AUTHORIZED;; *) exit 2;; esac; fi`,
+  ].join(' ')
+const BOOTSTRAP_PROBE = bootstrapProbe(BOOTSTRAP_PUB, AUTHORIZED_KEYS)
 
 /**
  * Provisions the deploy user. Safe to run again, after a key rotation included: the bootstrap key pair is installed into
@@ -201,8 +216,8 @@ export async function provision(deps: SetupDeps = {}): Promise<void> {
   }
   await run('Adding to www-data group', `usermod -aG www-data ${DEPLOY_USER}`)
 
-  // 2. SSH key. A key pair this run generates is the only one it tells the operator to store: an existing pair may be a
-  // bootstrap key a rotation has retired.
+  // 2. SSH key. Whether the operator is told to store the private key is decided at the end, from whether the pair's public
+  // key is an authorized entry: a pair may be a bootstrap key a rotation has retired, or one this run made beside a rotated key.
   const key = await probe(
     'Checking for the bootstrap key pair',
     `if test -f /home/${DEPLOY_USER}/.ssh/id_ed25519; then echo KEY_PRESENT; else echo KEY_ABSENT; fi`,
@@ -281,6 +296,13 @@ export async function provision(deps: SetupDeps = {}): Promise<void> {
   )
 
   const identity = await capture(`id ${DEPLOY_USER}`)
+  // The only private key worth storing is one the host accepts. This is asked of the host after every change this run makes
+  // (an interrupted first setup retried later finds its own installed key here), and it fails closed.
+  const bootstrap = await probe(
+    'Checking whether the bootstrap key is authorized',
+    BOOTSTRAP_PROBE,
+    SENTINELS.bootstrap,
+  )
 
   log(`\n\u001B[1;32m✓\u001B[0m Setup complete!\n`)
   log(`  User:        ${identity}`)
@@ -296,19 +318,32 @@ export async function provision(deps: SetupDeps = {}): Promise<void> {
   log(`  Sudoers:     /etc/sudoers.d/${DEPLOY_USER}`)
   log('')
   log('  Next steps:')
-  if (generated) {
-    // Only a pair this run generated: an existing one may be retired. The checkout CLI knows KEEWEB_SSH_KEY before the CLI
-    // release that carries the input ships; the published CLI works once it is out.
+  if (bootstrap === 'BOOTSTRAP_AUTHORIZED') {
+    // The pair's public key is an authorized entry at the end of the run, so its private key is the one the host accepts.
+    // A pair this run did not generate is an earlier run's (an interrupted first setup, retried): the store may hold it.
+    // The checkout CLI knows KEEWEB_SSH_KEY before the CLI release that carries the input ships; the published CLI works
+    // once it is out.
     log(
-      `    1. Store the new private key (from the repository root): ssh root@${HOST} 'cat /home/${DEPLOY_USER}/.ssh/id_ed25519' | bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs set KEEWEB_SSH_KEY --stdin`,
+      `    1. Store the private key (from the repository root): ssh root@${HOST} 'cat /home/${DEPLOY_USER}/.ssh/id_ed25519' | bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs set KEEWEB_SSH_KEY --stdin`,
     )
+    if (!generated)
+      log('       Skip this if the store already holds this key (setup was run before and you stored it then).')
     log(
       '       Check it with: bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs status (the published CLI does the same once the release that carries KEEWEB_SSH_KEY is out)',
     )
     log('    2. The CI deploy reads KEEWEB_SSH_KEY from the store (keeweb/deploy); no GitHub secret holds it')
     log(`    3. Verify: ssh ${DEPLOY_USER}@${HOST} 'id'`)
+  } else if (generated) {
+    // A new pair beside a rotated key: authorized_keys was left alone, so the host will not accept this pair.
+    log(
+      `    - A new key pair was generated at /home/${DEPLOY_USER}/.ssh/id_ed25519, but its public key is NOT authorized: authorized_keys already holds other entries and was left untouched.`,
+    )
+    log('      The key CI uses is unchanged and the store is unchanged: do nothing. Do not store this private key.')
+    log(`      Verify: ssh ${DEPLOY_USER}@${HOST} 'id'`)
   } else {
-    log(`    - Nothing to store: this run generated no key. Verify: ssh ${DEPLOY_USER}@${HOST} 'id'`)
+    log(
+      `    - Nothing to store: the bootstrap key pair on the host is NOT authorized (a rotation retired it); the store is unchanged: do nothing. Verify: ssh ${DEPLOY_USER}@${HOST} 'id'`,
+    )
   }
 }
 

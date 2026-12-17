@@ -22,9 +22,11 @@ For package-level details, see [`apps/agent/AGENTS.md`](../../apps/agent/AGENTS.
 
 ## Security model (`fro-bot-storage` profile)
 
+`marcusrbrown/infra` itself moved to the `single-workflow` profile (see [Moving `marcusrbrown/infra` to `single-workflow`](#moving-marcusrbrowninfra-to-single-workflow)); this section and the rollout sequence below describe the OIDC profile for any repository that still runs it, and are the record of how `marcusrbrown/infra` ran until that move.
+
 Durable storage under this profile is intentionally available only to trusted scheduled or manually dispatched runs on `main`. The storage job is bound to the `fro-bot-storage` GitHub Environment (main-only deployment; no required reviewer, so the scheduled run is unattended) and receives `id-token: write` at job level. Pull-request, comment, issue, discussion, `pull_request_target`, and `workflow_run` paths remain content-triggered paths with no OIDC token and no AWS storage access.
 
-The workflow uses native GitHub OIDC → AWS STS. No static AWS credentials are written to the repository under this profile. Each consumer repository has its own IAM role and delimiter-bounded S3 prefix. The dedicated bucket is separate from the gateway bucket. The session prefix cannot be deleted by the storage role, and object version deletion is denied. This limits cross-repository access and reduces the impact of prompt-injected content, but it does not make untrusted content safe to run with AWS credentials; the content job must remain outside the storage path.
+The workflow uses native GitHub OIDC → AWS STS. No static AWS credentials are written to the repository under this profile. Each consumer repository has its own IAM role and delimiter-bounded S3 prefix. The dedicated bucket is separate from the gateway bucket. The session prefix cannot be deleted by the storage role, and object version deletion is denied. This limits cross-repository access and reduces the impact of prompt-injected content, but it does not make untrusted content safe to run with AWS credentials; under this profile the content-triggered jobs must remain outside the storage path. A repository that cannot keep them out, and wants an `@fro-bot` mention to continue the session a PR review started, uses `single-workflow` instead.
 
 ---
 
@@ -221,6 +223,63 @@ bunx @marcusrbrown/infra agent storage teardown --repo OWNER/REPO --manifest han
 ```
 
 The reverse direction is the same with the manifests swapped: wire `--profile fro-bot-storage`, then `teardown --identity-only` with the single-workflow manifest, which deletes the user's keys, policy and user and the two secrets. Both profiles can coexist while the migration is in flight; only a full teardown is refused while they do.
+
+---
+
+## Moving `marcusrbrown/infra` to `single-workflow`
+
+Why: under `fro-bot-storage` only the scheduled and main-dispatched job had S3, and the content job's `issue_comment` cache was read-only, so an `@fro-bot` mention could not continue the session a PR review started. The move gives `.github/workflows/fro-bot.yaml` one agent job (`fro-bot`) that handles every trigger and keeps its sessions in the S3 store. The bucket, prefix and key layout do not change, so the existing session state carries over.
+
+What the workflow looks like afterwards:
+
+- One job, `fro-bot`, with the daily pass (`schedule` and main-branch `workflow_dispatch`) and the reactive events (PR review, comments, issues) OR'd in its `if:`. The fork-head refusal, the `prehead` checkout anchor, `classify`, the freeze step and the last-step reconciler are unchanged.
+- Job-level `concurrency: {group: fro-bot-action-session-store, cancel-in-progress: false, queue: max}`. A PR review can wait behind the daily pass (up to the 90-minute backstop), and the other way round. The workflow-level per-issue group stays.
+- `s3-backup: 'true'`, the four `vars.FRO_BOT_S3_*` inputs, `s3-sse-encryption: AES256`, `isolate-agent: 'true'`; the two key secrets in the env of the agent step only.
+- No `id-token`, no AWS role-assume step, no `FRO_BOT_S3_ROLE_TO_ASSUME`, no `environment:`. The reconciler no longer blanks `AWS_*`: the verifier refuses AWS environment on any step but the agent step, and the keys exist nowhere else.
+- `.github/actionlint.yaml` ignores the one message `unexpected key "queue" for "concurrency" section`: GitHub accepts `concurrency.queue`, actionlint 1.7.12 does not know it.
+
+Operator sequence. Do not push the PR until step 2 is done.
+
+1. **Provision the IAM user.** The role and its OIDC trust are untouched; both identities can coexist.
+
+   ```bash
+   bun run provision:agent -- --profile single-workflow --repo marcusrbrown/infra --plan
+   bun run provision:agent -- --profile single-workflow --repo marcusrbrown/infra > handoff-sw.json
+   ```
+
+   The key lands in a new 0600 file (`~/.config/infra/agent-storage/fro-bot-agent-storage-marcusrbrown-infra.key.json`); the manifest has `"profile": "single-workflow"`. Keep the old OIDC manifest (`handoff-oidc.json`) for step 6.
+
+2. **Pre-wire the variables and the two secrets before the PR is pushed.** A pull request runs its own version of the workflow. With S3 on and no secrets it fails with `s3-bucket is required`. `agent storage` cannot do this yet: it verifies the workflow on the default branch, which is still the OIDC one. The four `FRO_BOT_S3_*` variables already exist from the OIDC wiring; check that they equal the single-workflow manifest (`bucket`, `bucket_region`, `s3_prefix`, `expected_bucket_owner`) and change none unless they differ. Set the two secrets from the key file, through stdin, and leave the file in place:
+
+   ```bash
+   gh variable list --repo marcusrbrown/infra | grep FRO_BOT_S3_
+   jq -r .access_key_id ~/.config/infra/agent-storage/<key file> | gh secret set FRO_BOT_S3_ACCESS_KEY_ID --repo marcusrbrown/infra
+   jq -r .secret_access_key ~/.config/infra/agent-storage/<key file> | gh secret set FRO_BOT_S3_SECRET_ACCESS_KEY --repo marcusrbrown/infra
+   ```
+
+   The daily run on `main` still uses the OIDC role and ignores these secrets.
+
+3. **Merge** the workflow PR. The PR's own review run is the first run on the new shape.
+
+4. **Wire.** This verifies the merged workflow on the default branch and the live IAM user, writes the same variables and secrets again, and deletes the key file:
+
+   ```bash
+   bunx @marcusrbrown/infra agent storage --repo marcusrbrown/infra --manifest handoff-sw.json --key-file ~/.config/infra/agent-storage/<key file> --plan
+   bunx @marcusrbrown/infra agent storage --repo marcusrbrown/infra --manifest handoff-sw.json --key-file ~/.config/infra/agent-storage/<key file>
+   ```
+
+5. **Verify.** Open a PR that is not from a bot and let the review run finish; the run must restore and persist a session under `fro-bot-state/github/marcusrbrown/infra/`. Then comment `@fro-bot` on that PR; that run must resume the same session (same `session-id` output) instead of starting a new one. Dispatch `Fro Bot` on `main` with an empty prompt once, and check the daily report still opens and the reconciler converges it.
+
+6. **Retire the OIDC role** once step 5 has passed. The identity-only teardown removes the role, its policy and the `FRO_BOT_S3_ROLE_TO_ASSUME` variable, and keeps the shared variables, locks and every session object. Then delete the Environment:
+
+   ```bash
+   bunx @marcusrbrown/infra agent storage teardown --repo marcusrbrown/infra --manifest handoff-oidc.json --identity-only --plan
+   bunx @marcusrbrown/infra agent storage teardown --repo marcusrbrown/infra --manifest handoff-oidc.json --identity-only
+   gh variable list --repo marcusrbrown/infra | grep FRO_BOT_S3_ROLE_TO_ASSUME   # must print nothing
+   gh api -X DELETE repos/marcusrbrown/infra/environments/fro-bot-storage
+   ```
+
+Rollback before step 6: revert the workflow PR. The OIDC role, the variable and the Environment are all still in place, so the daily pass runs as before. After step 6, re-create them from the [`fro-bot-storage` rollout sequence](#fro-bot-storage-rollout-sequence) (provision, Environment, wire, workflow) or fix forward.
 
 ---
 

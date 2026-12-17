@@ -6,6 +6,7 @@ import type {FetchFn, VaultReply} from '../../lib/vault/client'
 import {inputsForCommand} from '@marcusrbrown/infra-shared/vault/input-manifest'
 import {z} from 'zod'
 
+import {CERT_APPS} from '../../lib/cert-hosts'
 import {createTransport} from '../../lib/vault/client'
 import {loadInputManifest} from '../../lib/vault/input-manifest'
 import {resolveCommandInputs} from '../../lib/vault/resolve-inputs'
@@ -332,8 +333,13 @@ export async function runCiExec(request: CiExecRequest, deps: CiExecDeps = {}): 
   const sshKey = `${app.toUpperCase().replaceAll('-', '_')}_SSH_KEY`
   const keyRecord = kind === 'deploy' ? declared.find(input => input.name === sshKey)?.record : undefined
   if (keyRecord !== undefined && keyRecord !== null && resolved.values[sshKey] === undefined) {
+    // `rotate-deploy-key` signs for the hosts that have a store certificate (CERT_APPS). KeeWeb's host, a Mail-in-a-Box
+    // server, has none: its key is put in and rotated by hand.
+    const remedy = (CERT_APPS as readonly string[]).includes(app)
+      ? `Put it there with \`C rotate-deploy-key --app ${app}\` (add \`--github-copy\` while the GitHub copy still exists; docs/runbooks/vault.md)`
+      : `That host has no store certificate, so no command makes this key: follow the "KeeWeb deploy key" section of docs/runbooks/vault.md, and put it there with \`vault inputs set ${sshKey} --stdin\``
     return fail(
-      `${command} needs ${sshKey} in ${keyRecord} on the CI path (the job has no ssh-agent and no certificate), and the store holds none. Put it there with \`C rotate-deploy-key --app ${app}\` (add \`--github-copy\` while the GitHub copy still exists; docs/runbooks/vault.md), then run the deploy again. ${NO_FALLBACK}${revokeFailure}`,
+      `${command} needs ${sshKey} in ${keyRecord} on the CI path (the job has no ssh-agent and no certificate), and the store holds none. ${remedy}, then run the deploy again. ${NO_FALLBACK}${revokeFailure}`,
     )
   }
   if (revokeText !== undefined) {

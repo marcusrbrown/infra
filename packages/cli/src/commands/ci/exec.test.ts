@@ -808,6 +808,27 @@ describe('infra ci exec: the build command', () => {
     expect(deploy.spawned).toEqual([])
   })
 
+  // `rotate-deploy-key` signs for the apps that have a store certificate; the Mail-in-a-Box host has none, so for keeweb
+  // the advice would send the operator to a command that cannot rotate this key.
+  it('tells a missing KEEWEB_SSH_KEY to follow the manual runbook, and never recommends rotate-deploy-key for it', async () => {
+    const {KEEWEB_SSH_KEY: _key, ...withoutKey} = KEEWEB_RECORD
+    const h = keewebHarness(withoutKey, 'optional')
+    const result = await runCiExec({app: 'keeweb', argv: ['bun', 'src/deploy.ts']}, h.deps)
+    const message = result.ok ? '' : result.message
+    expect(result.ok).toBe(false)
+    expect(message).toContain('KEEWEB_SSH_KEY')
+    expect(message).toContain('KeeWeb deploy key')
+    expect(message).toContain('docs/runbooks/vault.md')
+    expect(message).toContain('vault inputs set KEEWEB_SSH_KEY --stdin')
+    expect(message).not.toContain('rotate-deploy-key')
+    expect(message).not.toContain('--github-copy')
+    expect(h.spawned).toEqual([])
+    // A blank one is the same case.
+    const blank = keewebHarness({...KEEWEB_RECORD, KEEWEB_SSH_KEY: ' \n'}, 'optional')
+    const blankResult = await runCiExec({app: 'keeweb', argv: ['bun', 'src/deploy.ts']}, blank.deps)
+    expect(blankResult.ok ? '' : blankResult.message).not.toContain('rotate-deploy-key')
+  })
+
   it('stops a build whose secret is missing, by name, with the child never started', async () => {
     const h = keewebHarness({KEEWEB_SSH_KEY: SSH_KEY})
     const result = await runCiExec({app: 'keeweb', command: 'build', argv: BUILD}, h.deps)

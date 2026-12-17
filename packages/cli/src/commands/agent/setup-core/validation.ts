@@ -72,13 +72,62 @@ export function assertModelMatchesProviders(model: string, providers: readonly P
   }
 }
 
+/** `--profile none` skips the Systematic profile offer. Reserved: a profile of that name cannot be picked by flag. */
+export const PROFILE_NONE = 'none'
+
+/** The rule for a new key's name, shared by the interactive prompt and `--key-name`. Returns the problem, if any. */
+export function keyNameProblem(value: string | undefined): string | undefined {
+  return (value ?? '').trim().length > 0 ? undefined : 'Key name is required.'
+}
+
 /**
  * Validates the flags before any network or GitHub call.
+ *
+ * `--key-name`, `--profile` and `--yes` are checked here for usage only; whether a named profile exists is checked
+ * next, by the caller, because it reads the operator's config.
  *
  * `--providers` and `--model` are checked in both modes, so a bad value fails the same way on a TTY. Interactive runs
  * prompt for whatever is missing; non-interactive runs have nobody to ask, so every required flag must be present.
  */
 export function validateSetupOptions(options: SetupOptions, isInteractive: boolean): void {
+  if (options.keyName !== undefined) {
+    if (options.key) {
+      throw new Error(
+        '--key-name names a new key and cannot be combined with --key, which reuses an existing key. Pass one or the other.',
+      )
+    }
+    const problem = keyNameProblem(options.keyName)
+    if (problem !== undefined) {
+      throw new Error(problem)
+    }
+    if (!isInteractive) {
+      throw new Error(
+        '--key-name is interactive-only: a run without a terminal cannot create a key. Pass --key with an existing CLIProxyAPI key value instead.',
+      )
+    }
+  }
+
+  if (options.profile !== undefined) {
+    const profile = options.profile.trim()
+    if (profile === '') {
+      throw new Error(
+        `--profile must not be empty. Pass a profile name from your Systematic config, or ${PROFILE_NONE} to skip the profile.`,
+      )
+    }
+    if (profile !== PROFILE_NONE) {
+      if (!isInteractive) {
+        throw new Error(
+          `--profile ${profile} needs an interactive terminal. Publish a profile without one with: infra agent plugin systematic --repo OWNER/REPO --profile ${profile}`,
+        )
+      }
+      if (options.harness !== undefined && options.harness !== 'opencode') {
+        throw new Error(
+          `--profile ${profile} applies only to the opencode harness, and --harness is ${options.harness}. Drop --profile or pass --profile ${PROFILE_NONE}.`,
+        )
+      }
+    }
+  }
+
   // Validate providers/model first (independent of key/repo/harness)
   if (options.providers) {
     const providers = parseProviders(options.providers)

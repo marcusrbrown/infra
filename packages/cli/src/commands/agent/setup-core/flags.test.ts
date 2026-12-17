@@ -5,8 +5,10 @@ import type {SpinnerResult} from '@clack/prompts'
 import type {ProfileChoice, RunSetupDeps, SetupOptions} from './index'
 import type {ClackCancel} from './prompts'
 
+import {join} from 'node:path'
+
 import * as clack from '@clack/prompts'
-import {afterEach, beforeEach, describe, expect, it, mock, spyOn} from 'bun:test'
+import {afterEach, beforeAll, beforeEach, describe, expect, it, mock, spyOn} from 'bun:test'
 
 import {runSetupCommand} from './index'
 
@@ -16,6 +18,21 @@ import {runSetupCommand} from './index'
 
 const REPO = 'owner/repo'
 const KEY = 'sk-existing-key-0123456789'
+
+// The Systematic profile flag reads the operator's user config and Systematic's schema; both are served from
+// memory (the vendored schema copy the plugin tests use), so no file or network is touched.
+const SCHEMA_FILE = join(import.meta.dir, '..', 'plugin', '__fixtures__', 'systematic-config.schema.json')
+const MIXED_BODY = {agents: {explorer: {model: 'anthropic/claude-test-1'}, fixer: {model: 'openai/gpt-test-1'}}}
+const GO_BODY = {agents: {explorer: {model: 'opencode-go/glm-test-1'}}}
+const USER_CONFIG = JSON.stringify({profiles: {mixed: MIXED_BODY, gogo: GO_BODY}})
+const PROFILE_VARIABLE = 'FRO_BOT_SYSTEMATIC_CONFIG'
+
+let schemaText = ''
+
+beforeAll(async () => {
+  schemaText = await Bun.file(SCHEMA_FILE).text()
+  expect(schemaText.length).toBeGreaterThan(1000)
+})
 
 interface Harness {
   /** Label of each prompt that fired, in order. */
@@ -31,7 +48,12 @@ interface Harness {
   existingVariables: string[]
   /** Models the fake proxy check was asked about. */
   verifiedModels: string[]
+  /** Calls that reach GitHub or the proxy; zero means a run failed before touching either. */
   ghCalls: number
+  /** Setup summary notes, which a confirmation never replaces. */
+  notes: string[]
+  /** The Systematic user config text; `undefined` = no file. */
+  userConfig: string | undefined
 }
 
 const PROMPT = {
@@ -69,6 +91,8 @@ function makeHarness(overrides: Partial<Harness> = {}): Harness {
     existingVariables: [],
     verifiedModels: [],
     ghCalls: 0,
+    notes: [],
+    userConfig: USER_CONFIG,
     ...overrides,
   }
 }
@@ -122,7 +146,9 @@ function makeDeps(world: Harness, interactive: boolean): RunSetupDeps {
         return Promise.resolve(answer)
       }) as unknown as typeof clack.confirm,
       intro: () => {},
-      note: () => {},
+      note: (message?: string) => {
+        world.notes.push(message ?? '')
+      },
       outro: () => {},
       promptForProviders: async () => {
         world.prompts.push(PROMPT.providers)
@@ -141,13 +167,29 @@ function makeDeps(world: Harness, interactive: boolean): RunSetupDeps {
     },
     smoke: {runSmokeTest: async () => ({kind: 'pass' as const, message: 'ok', runUrl: 'https://example.test/run/1'})},
     validation: {
-      assertProxyReachable: async () => {},
+      assertProxyReachable: async () => touch(undefined),
       assertProxyKeyWorks: async () => {},
       verifyModelsAvailable: async (_baseUrl: string, _key: string, _providers: string[], model: string) => {
         world.verifiedModels.push(model)
       },
     },
     workflow: {checkFroBotWorkflow: async () => ({kind: 'analyzed' as const, stepsWithGaps: []})},
+    systematic: {
+      runGh: mock(async (args: string[]) => {
+        touch(undefined)
+        if (args[0] === 'variable' && args[1] === 'list') {
+          // The write is read back, so a variable written earlier in the run must be listed.
+          const written = world.writes
+            .filter(write => write.startsWith(`${PROFILE_VARIABLE}=`))
+            .map(write => ({name: PROFILE_VARIABLE, value: write.slice(PROFILE_VARIABLE.length + 1)}))
+          return {stdout: JSON.stringify(written), stderr: '', exitCode: 0}
+        }
+        return {stdout: '', stderr: 'unexpected gh command', exitCode: 1}
+      }),
+      checkWiring: async repo => ({repo, listing: {kind: 'listed' as const}, workflows: [], repoNotes: []}),
+      fetch: async () => new Response(schemaText),
+      readText: async (path: string) => (path.endsWith('systematic.jsonc') ? world.userConfig : undefined),
+    },
   }
 }
 
@@ -409,6 +451,209 @@ describe('agent setup flags: non-interactive (no TTY)', () => {
   it('overwrites with --force and --ack-key-reuse', async () => {
     world.existingSecrets = ['OPENCODE_AUTH_JSON']
     await run(ALL_FLAGS, false, forbidPrompts)
+    expect(writtenModel(world)).toBeDefined()
+  })
+})
+
+// ─── --key-name, --profile and --yes: a run with no prompt at all ─────────────
+
+/** Reuse an existing key: every value comes from a flag, so a TTY run asks nothing. */
+const REUSE_KEY_FLAGS: SetupOptions = {...ALL_FLAGS, profile: 'mixed', yes: true}
+
+/** Create a key: the name comes from `--key-name` rather than a prompt. */
+const NEW_KEY_FLAGS: SetupOptions = {
+  ...ALL_FLAGS,
+  key: undefined,
+  ackKeyReuse: undefined,
+  keyName: 'my-ci',
+  profile: 'none',
+  yes: true,
+}
+
+const profileWrites = (world: Harness) => world.writes.filter(write => write.startsWith(`${PROFILE_VARIABLE}=`))
+
+describe('agent setup flags: no prompts on a TTY', () => {
+  it('reusing a key with every flag given fires zero prompts and publishes the profile', async () => {
+    await run(REUSE_KEY_FLAGS, true)
+    expect(world.prompts).toEqual([])
+    expect(world.createdKeys).toEqual([])
+    expect(profileWrites(world)).toHaveLength(1)
+    expect(writtenModel(world)).toBe('FRO_BOT_MODEL=openai/gpt-5.4-mini')
+  })
+
+  it('creating a key with every flag given fires zero prompts', async () => {
+    await run(NEW_KEY_FLAGS, true)
+    expect(world.prompts).toEqual([])
+    expect(world.createdKeys).toHaveLength(1)
+    expect(world.createdKeys[0]).toStartWith('sk-my-ci-')
+    expect(profileWrites(world)).toEqual([])
+  })
+})
+
+describe('agent setup flags: --key-name', () => {
+  const withoutKey: SetupOptions = {...ALL_FLAGS, key: undefined, ackKeyReuse: undefined, profile: 'none', yes: true}
+
+  it('names the new key and skips the name prompt', async () => {
+    await run({...withoutKey, keyName: 'my-ci'}, true)
+    expect(world.prompts).not.toContain(PROMPT.keyName)
+    expect(world.createdKeys[0]).toStartWith('sk-my-ci-')
+  })
+
+  it('is asked for when absent', async () => {
+    await run(withoutKey, true)
+    expect(world.prompts).toEqual([PROMPT.keyName])
+    expect(world.createdKeys[0]).toStartWith('sk-prompted-key-')
+  })
+
+  it('is refused together with --key, before any GitHub or proxy call', async () => {
+    await expect(run({...ALL_FLAGS, keyName: 'my-ci'}, true)).rejects.toThrow(/--key-name.*--key/)
+    expect(world.ghCalls).toBe(0)
+    expect(world.prompts).toEqual([])
+  })
+
+  it.each([
+    ['empty', ''],
+    ['blank', '   '],
+  ])("rejects a %s name with the prompt's message, before any call", async (_label, keyName) => {
+    await expect(run({...withoutKey, keyName}, true)).rejects.toThrow('Key name is required.')
+    expect(world.ghCalls).toBe(0)
+    expect(world.createdKeys).toEqual([])
+  })
+})
+
+describe('agent setup flags: --profile', () => {
+  const profileFlags: SetupOptions = {...ALL_FLAGS, yes: true}
+
+  it('publishes the named profile without opening the picker', async () => {
+    await run({...profileFlags, profile: 'mixed'}, true)
+    expect(world.prompts).toEqual([])
+    expect(profileWrites(world)).toHaveLength(1)
+    expect(profileWrites(world)[0]).toContain('"profile":"mixed"')
+  })
+
+  it('opens the picker when absent', async () => {
+    await run(profileFlags, true)
+    expect(world.prompts).toEqual([PROMPT.profile])
+    expect(profileWrites(world)).toEqual([])
+  })
+
+  it('`none` skips the profile without the picker and without reading the variable', async () => {
+    await run({...profileFlags, profile: 'none'}, true)
+    expect(world.prompts).toEqual([])
+    expect(profileWrites(world)).toEqual([])
+    expect(world.notes.join('\n')).toContain(`variable ${PROFILE_VARIABLE}: skipped`)
+  })
+
+  it.each([
+    ['an unknown profile', {profile: 'nope'}, /nope/],
+    ['an empty name', {profile: ''}, /must not be empty/],
+    ['a profile whose models use a provider that is not installed', {profile: 'gogo'}, /opencode-go/],
+    ['a profile with the claude-code harness', {profile: 'mixed', harness: 'claude-code'}, /opencode harness/],
+  ] satisfies [string, Partial<SetupOptions>, RegExp][])(
+    'rejects %s before any GitHub or proxy call',
+    async (_label, override, message) => {
+      await expect(run({...profileFlags, ...override}, true)).rejects.toThrow(message)
+      expect(world.ghCalls).toBe(0)
+      expect(world.writes).toEqual([])
+      expect(world.prompts).toEqual([])
+    },
+  )
+
+  it('rejects any profile when there is no user config, before any call', async () => {
+    world.userConfig = undefined
+    await expect(run({...profileFlags, profile: 'mixed'}, true)).rejects.toThrow(/No Systematic user config/)
+    expect(world.ghCalls).toBe(0)
+  })
+
+  it('still lets `none` through when there is no user config', async () => {
+    world.userConfig = undefined
+    await run({...profileFlags, profile: 'none'}, true)
+    expect(world.prompts).toEqual([])
+  })
+
+  it('checks the profile against the providers picked at the prompt, before any write', async () => {
+    // Providers are not known until the prompt answers, so only existence is checked up front.
+    await expect(run({...profileFlags, providers: undefined, model: undefined, profile: 'gogo'}, true)).rejects.toThrow(
+      /opencode-go/,
+    )
+    expect(world.writes).toEqual([])
+  })
+})
+
+describe('agent setup flags: --yes', () => {
+  const yesFlags: SetupOptions = {...ALL_FLAGS, profile: 'none'}
+
+  it('skips the plan confirmation and still prints the plan', async () => {
+    await run({...yesFlags, yes: true}, true)
+    expect(world.prompts).toEqual([])
+    expect(world.notes.join('\n')).toContain(`Repository: ${REPO}`)
+    expect(writtenModel(world)).toBeDefined()
+  })
+
+  it('asks for the plan confirmation when absent', async () => {
+    await run(yesFlags, true)
+    expect(world.prompts).toEqual([PROMPT.proceed])
+  })
+
+  it('does not imply --force: the overwrite confirmation still fires', async () => {
+    world.existingSecrets = ['OPENCODE_AUTH_JSON']
+    await run({...yesFlags, yes: true, force: false}, true)
+    expect(world.prompts).toEqual([PROMPT.overwrite])
+  })
+
+  it('does not imply --ack-key-reuse: the key-reuse confirmation still fires', async () => {
+    world.existingSecrets = ['OPENCODE_AUTH_JSON']
+    await run({...yesFlags, yes: true, ackKeyReuse: false}, true)
+    expect(world.prompts).toEqual([PROMPT.keyReuse])
+  })
+
+  it('does not write when the overwrite it left in place is declined', async () => {
+    world.existingSecrets = ['OPENCODE_AUTH_JSON']
+    world.confirmAnswers[PROMPT.overwrite] = false
+    await expect(run({...yesFlags, yes: true, force: false}, true)).rejects.toThrow('process.exit(0)')
+    expect(world.writes).toEqual([])
+  })
+})
+
+describe('agent setup flags: new flags without a TTY', () => {
+  const forbid = (deps: RunSetupDeps): RunSetupDeps => ({
+    ...deps,
+    prompts: {
+      promptValue: () => Promise.reject(new Error('prompted without a TTY')),
+      confirm: () => Promise.reject(new Error('prompted without a TTY')),
+      intro: () => {
+        throw new Error('prompted without a TTY')
+      },
+      note: () => {
+        throw new Error('prompted without a TTY')
+      },
+      outro: () => {
+        throw new Error('prompted without a TTY')
+      },
+    },
+  })
+
+  it('--key-name together with --key is refused', async () => {
+    await expect(run({...ALL_FLAGS, keyName: 'my-ci'}, false, forbid)).rejects.toThrow(/--key-name.*--key/)
+    expect(world.ghCalls).toBe(0)
+  })
+
+  it('--key-name alone is refused: a run without a terminal cannot create a key', async () => {
+    await expect(run({...ALL_FLAGS, key: undefined, keyName: 'my-ci'}, false, forbid)).rejects.toThrow(
+      /--key-name.*interactive/,
+    )
+    expect(world.ghCalls).toBe(0)
+  })
+
+  it('--profile NAME is refused and points at the sync command', async () => {
+    await expect(run({...ALL_FLAGS, profile: 'mixed'}, false, forbid)).rejects.toThrow(/agent plugin systematic/)
+    expect(world.ghCalls).toBe(0)
+  })
+
+  it('--profile none and --yes are accepted and change nothing', async () => {
+    await run({...ALL_FLAGS, profile: 'none', yes: true}, false, forbid)
+    expect(world.prompts).toEqual([])
+    expect(profileWrites(world)).toEqual([])
     expect(writtenModel(world)).toBeDefined()
   })
 })

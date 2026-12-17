@@ -21,7 +21,9 @@ import {
   DEFAULT_PROVIDER_ALLOWLIST,
   describeProfileError,
   listProfileNames,
+  loadProfileSchema,
   loadUserConfig,
+  prepareProfilePayload,
   SystematicProfileError,
 } from '../plugin/systematic-profile'
 import {describeRejectedStep, rejectedChecks} from '../plugin/systematic-version-check'
@@ -40,7 +42,14 @@ import {
 import {resolveManagementKey} from './management'
 import {formatDryRunPreview} from './preview'
 import {buildApiKeyValue, cancelAndExit, ensureRepoFormat, promptGenericSecretNames, promptValue} from './prompts'
-import {parseProviders, promptForModel, promptForProviders, PROVIDER_DEFAULTS, type ProviderId} from './providers'
+import {
+  parseProviders,
+  promptForModel,
+  promptForProviders,
+  PROVIDER_DEFAULTS,
+  PROVIDER_ORDER,
+  type ProviderId,
+} from './providers'
 import {runSmokeTest} from './smoke-test'
 import {
   collectCollisions,
@@ -55,7 +64,9 @@ import {
   assertModelMatchesProviders,
   assertProxyKeyWorks,
   assertProxyReachable,
+  keyNameProblem,
   MODEL_ID_RE,
+  PROFILE_NONE,
   validateSetupOptions,
   verifyModelsAvailable,
 } from './validation'
@@ -77,6 +88,12 @@ export interface SetupOptions {
   dryRun?: boolean
   verifySmoke?: boolean
   ackKeyReuse?: boolean
+  /** Name for the new proxy key; skips the name prompt. Refused together with `key`. */
+  keyName?: string
+  /** Systematic profile to publish (`agent setup` only), or `none`; skips the profile picker. */
+  profile?: string
+  /** Skip the plan confirmation. Implies neither `force` nor `ackKeyReuse`. */
+  yes?: boolean
 }
 
 interface SetupPlan {
@@ -268,16 +285,20 @@ async function buildInteractivePlan(
   promptsImpl: Required<RunSetupDeps>['prompts'],
 ): Promise<SetupPlan> {
   const createKey = !options.key
-  const keyName = createKey
-    ? await promptsImpl.promptValue(
-        text({
-          message: 'Name this new CLIProxyAPI key',
-          placeholder: 'my-repo-ci',
-          validate: value => ((value ?? '').trim().length > 0 ? undefined : 'Key name is required.'),
-        }),
-        'Setup cancelled before naming the key.',
-      )
-    : undefined
+  let keyName: string | undefined
+  if (createKey) {
+    keyName =
+      options.keyName === undefined
+        ? await promptsImpl.promptValue(
+            text({
+              message: 'Name this new CLIProxyAPI key',
+              placeholder: 'my-repo-ci',
+              validate: keyNameProblem,
+            }),
+            'Setup cancelled before naming the key.',
+          )
+        : options.keyName.trim()
+  }
 
   const harness =
     options.harness ??
@@ -386,6 +407,37 @@ export async function promptForProfile(request: ProfilePickerRequest): Promise<P
   return {kind: 'skip'}
 }
 
+/**
+ * Check a `--profile NAME` against the operator's Systematic config and schema, offline: no `gh` and no proxy call.
+ *
+ * The checks are the picker path's (`prepareProfilePayload`): the profile exists, validates against the schema and uses
+ * allowed providers. When `--providers` is not given the providers are only known after the prompt, so the provider
+ * check here allows every provider setup can install; the exact check runs when the profile is offered, before any write.
+ */
+async function assertRequestedProfileUsable(
+  profile: string,
+  providers: string | undefined,
+  repo: string,
+  sync: Pick<SystematicSyncDeps, 'readText' | 'fetch'> | undefined,
+): Promise<void> {
+  try {
+    const loaded = await loadUserConfig(sync?.readText === undefined ? {} : {readText: sync.readText})
+    const schema = await loadProfileSchema({
+      ...(sync?.fetch === undefined ? {} : {fetch: sync.fetch}),
+      ...(sync?.readText === undefined ? {} : {readText: sync.readText}),
+    })
+    prepareProfilePayload({
+      profile,
+      config: loaded.config,
+      schema,
+      providers: providers === undefined ? PROVIDER_ORDER : parseProviders(providers),
+    })
+  } catch (error) {
+    if (error instanceof SystematicProfileError) throw new Error(describeProfileUnavailable(error.detail, repo))
+    throw error
+  }
+}
+
 type ProfileChange = 'create' | 'update' | 'unchanged'
 
 type ProfileOffer =
@@ -405,6 +457,8 @@ interface ProfileOfferContext {
   providers: readonly ProviderId[]
   pick: typeof promptForProfile
   sync: SystematicSyncDeps
+  /** The profile named by `--profile`: the picker is skipped and a problem is an error, not a prompt. `none` skips. */
+  requested?: string
 }
 
 function describeProfileUnavailable(detail: ProfileErrorDetail, repo: string): string {
@@ -454,28 +508,43 @@ function describeProfileOutcomeProblem(entry: RepoResult): string {
  * published and they choose to continue; exits on cancel; throws, before any write, when the
  * chosen profile does not validate for the providers setup is installing.
  */
-async function offerSystematicProfile({repo, providers, pick, sync}: ProfileOfferContext): Promise<ProfileOffer> {
-  const notices: string[] = []
-  let profiles: string[] = []
+async function offerSystematicProfile({
+  repo,
+  providers,
+  pick,
+  sync,
+  requested,
+}: ProfileOfferContext): Promise<ProfileOffer> {
+  if (requested === PROFILE_NONE) return {kind: 'skip'}
 
-  try {
-    const loaded = await loadUserConfig(sync.readText === undefined ? {} : {readText: sync.readText})
-    profiles = listProfileNames(loaded.config)
-    if (profiles.length === 0) notices.push(`${loaded.path} defines no profiles, so there is no profile to publish.`)
-  } catch (error) {
-    if (!(error instanceof SystematicProfileError)) throw error
-    notices.push(describeProfileUnavailable(error.detail, repo))
+  let choice: ProfileChoice
+  if (requested === undefined) {
+    const notices: string[] = []
+    let profiles: string[] = []
+
+    try {
+      const loaded = await loadUserConfig(sync.readText === undefined ? {} : {readText: sync.readText})
+      profiles = listProfileNames(loaded.config)
+      if (profiles.length === 0) notices.push(`${loaded.path} defines no profiles, so there is no profile to publish.`)
+    } catch (error) {
+      if (!(error instanceof SystematicProfileError)) throw error
+      notices.push(describeProfileUnavailable(error.detail, repo))
+    }
+
+    choice = await pick({
+      repo,
+      profiles,
+      ...(notices.length === 0 ? {} : {notice: notices.join('\n')}),
+    })
+  } else {
+    choice = {kind: 'profile', name: requested}
   }
-
-  const choice = await pick({
-    repo,
-    profiles,
-    ...(notices.length === 0 ? {} : {notice: notices.join('\n')}),
-  })
   if (choice.kind === 'cancel') cancelAndExit('No changes applied.')
   if (choice.kind === 'skip') return {kind: 'skip'}
 
   const unavailable = async (notice: string): Promise<ProfileOffer> => {
+    // --profile named the profile: there is nobody to ask, so a profile that cannot be published is an error.
+    if (requested !== undefined) throw new Error(notice)
     // Fail closed: with no way to validate or diff, the only choices left are skip and cancel.
     const fallback = await pick({repo, profiles: [], notice})
     if (fallback.kind === 'cancel') cancelAndExit('No changes applied.')
@@ -829,6 +898,16 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
 
   validateSetupOptions(options, interactive)
 
+  const requestedProfile = options.profile?.trim()
+  if (requestedProfile !== undefined) {
+    if (commandLabel !== 'agent setup') {
+      throw new Error('--profile is only available on `infra agent setup`.')
+    }
+    if (requestedProfile !== PROFILE_NONE) {
+      await assertRequestedProfileUsable(requestedProfile, options.providers, options.repo ?? '<repo>', deps.systematic)
+    }
+  }
+
   if (interactive) {
     prompts.intro('CLIProxyAPI setup wizard')
   }
@@ -866,16 +945,23 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
     // Systematic routing profile: interactive `agent setup` with the OpenCode harness only. Everything
     // here is read-only; the variable is written after the credentials (see below). `cliproxy setup`
     // shares this core and never offers it.
+    if (requestedProfile !== undefined && requestedProfile !== PROFILE_NONE && plan.harness !== 'opencode') {
+      // The harness was chosen at the prompt, so validateSetupOptions could not see it.
+      throw new Error(
+        `--profile ${requestedProfile} applies only to the opencode harness, and the ${plan.harness} harness was chosen. Pass --profile ${PROFILE_NONE} or run again with the opencode harness.`,
+      )
+    }
     const profileContext =
       interactive &&
       commandLabel === 'agent setup' &&
       plan.harness === 'opencode' &&
       plan.providers !== undefined &&
-      prompts.promptForProfile !== undefined
+      (prompts.promptForProfile !== undefined || requestedProfile !== undefined)
         ? {
             repo: plan.repo,
             providers: plan.providers,
-            pick: prompts.promptForProfile,
+            pick: prompts.promptForProfile ?? promptForProfile,
+            ...(requestedProfile === undefined ? {} : {requested: requestedProfile}),
             sync: {
               ...deps.systematic,
               applyGhValue: gh.applyGhValue,
@@ -905,18 +991,24 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
         'Setup summary',
       )
 
-      const shouldContinue = await prompts.promptValue(
-        prompts.confirm({
-          message: 'Proceed with GitHub secret and variable updates?',
-          active: 'yes',
-          inactive: 'no',
-          initialValue: true,
-        }),
-        'Setup cancelled before applying GitHub values.',
-      )
+      // --yes answers this confirmation in advance. The plan above is printed either way; the overwrite and
+      // key-reuse confirmations below are separate and keep their own flags.
+      if (options.yes) {
+        log.info('Proceeding without confirmation (--yes).')
+      } else {
+        const shouldContinue = await prompts.promptValue(
+          prompts.confirm({
+            message: 'Proceed with GitHub secret and variable updates?',
+            active: 'yes',
+            inactive: 'no',
+            initialValue: true,
+          }),
+          'Setup cancelled before applying GitHub values.',
+        )
 
-      if (!shouldContinue) {
-        cancelAndExit('No changes applied.')
+        if (!shouldContinue) {
+          cancelAndExit('No changes applied.')
+        }
       }
     }
 
@@ -1167,6 +1259,14 @@ export function registerSetupCommand(cli: ReturnType<typeof goke>, commandLabel:
         ),
     )
     .option(
+      '--key-name [name]',
+      z
+        .string()
+        .describe(
+          'Name for the new CLIProxyAPI key. Skips the key-name prompt. Used when --key is absent; refused together with --key. Interactive only: a run without a terminal cannot create a key.',
+        ),
+    )
+    .option(
       '--repo [repo]',
       z
         .string()
@@ -1212,6 +1312,23 @@ export function registerSetupCommand(cli: ReturnType<typeof goke>, commandLabel:
       z.boolean().optional().describe('Run a smoke test against the proxy after setup completes.'),
     )
     .option(
+      '--profile [profile]',
+      z
+        .string()
+        .describe(
+          `Systematic routing profile to publish as ${SYSTEMATIC_VARIABLE_NAME}. Skips the profile picker. Must exist in your Systematic user config; pass ${PROFILE_NONE} to skip the profile. Only on 'agent setup', for the opencode harness, on a terminal; without one use 'infra agent plugin systematic'.`,
+        ),
+    )
+    .option(
+      '-y, --yes',
+      z
+        .boolean()
+        .optional()
+        .describe(
+          'Skip the "Proceed with GitHub secret and variable updates?" confirmation. The plan is still printed. Does not imply --force or --ack-key-reuse.',
+        ),
+    )
+    .option(
       '--ack-key-reuse',
       z
         .boolean()
@@ -1227,6 +1344,10 @@ export function registerSetupCommand(cli: ReturnType<typeof goke>, commandLabel:
     .example('# Interactive, with some values given: only the missing ones are asked')
     .example(
       `infra ${commandLabel} --repo owner/repo --harness opencode --providers anthropic,openai --model openai/gpt-5.4-mini`,
+    )
+    .example('# Run on a terminal with no prompts at all (every value given, no existing secrets to overwrite)')
+    .example(
+      `infra ${commandLabel} --repo owner/repo --harness opencode --providers anthropic --key-name my-repo-ci${commandLabel === 'agent setup' ? ' --profile none' : ''} --yes`,
     )
     .example('# Run non-interactively with an existing key (anthropic-only)')
     .example(`infra ${commandLabel} --repo owner/repo --harness opencode --key sk-existing --force`)

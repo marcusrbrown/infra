@@ -2178,8 +2178,31 @@ async function runCommand(
 }
 
 /**
+ * The remote command that writes stdin to `remotePath` all at once: it fills a temp file beside the target, checks that it
+ * holds exactly `byteLength` bytes, and only then moves it over the target. A write that is cut short (the connection drops,
+ * ssh is killed, the disk fills) leaves the old file whole, or no file where there was none, and never an empty or truncated
+ * one: the listener probe reads the override as the verdict on whether the listener runs, so a half-written one would read as
+ * "no listener". The temp file is the only thing the command removes, on failure or signal; `umask 077` gives it, and so the
+ * target, mode 0600. The bytes are not in the command, which carries the path and a length.
+ *
+ * The length check covers the case a move alone does not: when the stream ends early, `cat` stops at end of input and
+ * succeeds with what it got.
+ */
+export function buildAtomicWriteCommand(remotePath: string, byteLength: number): string {
+  if (remotePath.includes("'")) throw new Error('buildAtomicWriteCommand: the path must not contain a single quote')
+  return [
+    'umask 077',
+    `t='${remotePath}.tmp.'$$`,
+    `trap 'rm -f "$t"' EXIT`,
+    `trap 'exit 1' HUP INT TERM`,
+    `cat > "$t" && [ "$(wc -c < "$t" | tr -d ' ')" = ${byteLength} ] && mv -f "$t" '${remotePath}'`,
+  ].join('; ')
+}
+
+/**
  * Writes content to a remote path via SSH stdin pipe.
  * The content is never placed in the shell command argv — it flows through stdin only.
+ * With `atomic`, the file is written to a temp file and moved into place (`buildAtomicWriteCommand`).
  * On failure, any captured stderr/stdout is sanitized to remove secret values.
  */
 async function writeRemoteFile(
@@ -2192,12 +2215,15 @@ async function writeRemoteFile(
   secrets: SecretFile[],
   keyPath?: string,
   controlPath?: string,
+  atomic = false,
 ): Promise<void> {
   console.warn(`\u001B[1;34m==>\u001B[0m ${label}`)
 
   // umask 077 ensures the file is created with 600 permissions.
   // Content arrives via stdin — never in the shell command string.
-  const proc = spawnFn(sshCommand(host, `umask 077; cat > '${remotePath}'`, keyPath, controlPath), {
+  const bytes = new TextEncoder().encode(content)
+  const remoteCommand = atomic ? buildAtomicWriteCommand(remotePath, bytes.length) : `umask 077; cat > '${remotePath}'`
+  const proc = spawnFn(sshCommand(host, remoteCommand, keyPath, controlPath), {
     env: deployEnv,
     stdout: 'pipe',
     stderr: 'pipe',
@@ -2208,7 +2234,7 @@ async function writeRemoteFile(
     throw new Error(`Spawn did not provide stdin pipe for: ${label}`)
   }
 
-  proc.stdin.write(new TextEncoder().encode(content))
+  proc.stdin.write(bytes)
   proc.stdin.end()
 
   const stdout = await new Response(proc.stdout).text()
@@ -3271,7 +3297,7 @@ async function runMain(opts: MainOpts): Promise<void> {
     // Phase 5b: Materialize compose.override.yaml (always) + Caddyfile (when Caddy is enabled).
     // The override is written on EVERY deploy because it carries the image digest pins
     // for gateway and workspace — without it, compose would use build: semantics.
-    // git clean -xfd (phase 4) removed any prior copy; writeRemoteFile overwrites idempotently.
+    // git clean -xfd (phase 4) removed any prior copy; the atomic write puts the new one in place whole or not at all.
     // Caddy is enabled when announce OR operator is enabled (caddyEnabled = announceEnabled || operatorEnabled).
     const announceEnabled = announceState === 'enabled'
     const operatorEnabled = operatorState === 'enabled'
@@ -3329,6 +3355,8 @@ async function runMain(opts: MainOpts): Promise<void> {
       secrets,
       keyPath,
       controlPath,
+      // Atomic: the listener guard reads this file, and a deploy cut off mid-write must not leave it empty or truncated.
+      true,
     )
 
     if (caddyEnabled) {

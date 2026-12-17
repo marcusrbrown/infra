@@ -68,6 +68,9 @@ const OFF = `services:
       GATEWAY_OPERATOR_PUSH_ENABLED: true
 `
 
+// The deploy writes the compose override atomically (`buildAtomicWriteCommand`: a temp file, a length check, then a move), so a
+// deploy that is cut off leaves the old override whole or none, never an empty or truncated one. An existing install whose
+// override is empty or truncated therefore comes from outside the deploy; the probe reads such a file as it finds it.
 describe('the operator listener probe', () => {
   test('a live listener: the override carries the operator bind', async () => {
     write(LIVE)

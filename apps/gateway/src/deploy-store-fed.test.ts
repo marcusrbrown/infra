@@ -473,14 +473,49 @@ async function storeFedRun(
   return {calls, childEnv, out}
 }
 
+/** The path a write command ends up at: the `cat >` target, or for the atomic form the file the move puts in place. */
+const writtenPath = (command: string): string | undefined =>
+  /cat > '([^']+)'$/.exec(command)?.[1] ?? /mv -f "\$t" '([^']+)'$/.exec(command)?.[1]
+
 const hostFiles = (calls: Call[]): Map<string, string> => {
   const files = new Map<string, string>()
   for (const call of calls) {
-    const path = /cat > '([^']+)'$/.exec(call.argv.at(-1) ?? '')?.[1]
+    const path = writtenPath(call.argv.at(-1) ?? '')
     if (path !== undefined) files.set(path, call.stdin)
   }
   return files
 }
+
+describe('gateway deploy through ci exec: the compose override is written atomically', () => {
+  test('the override goes to a temp file beside it and a move puts it in place; the bytes still go over stdin only', async () => {
+    const {calls} = await storeFedRun()
+    const writes = calls.filter(call => (call.argv.at(-1) ?? '').includes('compose.override.yaml'))
+    const command = writes.map(call => call.argv.at(-1) ?? '').find(text => text.includes('mv -f'))
+    expect(command).toBeDefined()
+    expect(writtenPath(command ?? '')).toBe('/opt/gateway/deploy/compose.override.yaml')
+    expect(command).toContain(`t='/opt/gateway/deploy/compose.override.yaml.tmp.'$$`)
+    expect(command?.indexOf('cat > "$t"')).toBeLessThan(command?.indexOf('mv -f') ?? -1)
+    // No call writes straight to the final path.
+    expect(
+      calls.some(call => (call.argv.at(-1) ?? '').includes("cat > '/opt/gateway/deploy/compose.override.yaml'")),
+    ).toBe(false)
+    const call = writes.find(item => (item.argv.at(-1) ?? '').includes('mv -f'))
+    // The stdin is the override, and its byte length is the one the command checks.
+    const length = /= (\d+) \]/.exec(command ?? '')?.[1]
+    expect(call?.stdin).toContain('image:')
+    expect(Number(length)).toBe(new TextEncoder().encode(call?.stdin ?? '').length)
+    // Nothing of the override is in an argument.
+    expect(command).not.toContain('image:')
+  })
+
+  test('the override is the only write made atomic: secrets, the Caddyfile, .env and the checksum keep their write', async () => {
+    const {calls} = await storeFedRun()
+    const moved = calls.map(call => call.argv.at(-1) ?? '').filter(command => command.includes('mv -f "$t"'))
+    expect(moved.map(writtenPath)).toEqual(['/opt/gateway/deploy/compose.override.yaml'])
+    const direct = calls.map(call => call.argv.at(-1) ?? '').filter(command => /cat > '/.test(command))
+    expect(direct.length).toBeGreaterThan(0)
+  })
+})
 
 describe('gateway deploy through ci exec: what the host gets', () => {
   test('writes each stored value to its host file byte for byte: a multi-line PEM, a multi-line value, the VAPID key, final newline included', async () => {

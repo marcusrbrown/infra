@@ -1286,7 +1286,7 @@ export function registerSetupCommand(cli: ReturnType<typeof goke>, commandLabel:
         ),
     )
     .option(
-      '--key-name [name]',
+      '--key-name <name>',
       z
         .string()
         .describe(
@@ -1339,7 +1339,7 @@ export function registerSetupCommand(cli: ReturnType<typeof goke>, commandLabel:
       z.boolean().optional().describe('Run a smoke test against the proxy after setup completes.'),
     )
     .option(
-      '--profile [profile]',
+      '--profile <profile>',
       z
         .string()
         .describe(

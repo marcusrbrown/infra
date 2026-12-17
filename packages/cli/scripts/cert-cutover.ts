@@ -1301,7 +1301,10 @@ export async function rotateDeployKey(
       )
       return false
     }
-    const keep = `Keep ${fingerprint} in the keep set for \`keys retire\` (on the vault host, with the kit key); that removes every other key, including any unproven one a failed rotation left.`
+    // Only the vault host is retired from with the kit key (the store signs the certificates, and it may be sealed); every
+    // other host is reached with the operator certificate.
+    const retireFrom = app === 'vault' ? 'on the vault host, with the kit key' : `on the ${app} host`
+    const keep = `Keep ${fingerprint} in the keep set for \`keys retire\` (${retireFrom}); that removes every other key, including any unproven one a failed rotation left.`
     if (store === undefined) {
       print(`Set the ${app} Environment secret ${secret} on ${options.repo}: GitHub holds ${fingerprint}. ${keep}`)
     } else if (runGh) {

@@ -183,6 +183,7 @@ describe('validateConfiguration: refused before any request', () => {
       'broker',
       'cliproxy',
       'dashboard',
+      'gateway',
       'traces',
       'umami',
       'vpn',

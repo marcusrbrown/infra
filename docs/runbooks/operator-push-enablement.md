@@ -6,15 +6,14 @@ Web Push notifications for the Fro Bot operator dashboard at `https://dashboard.
 
 ## The Five Values
 
-Gateway GitHub Environment (`gateway`) — three **variables**:
+Gateway — four **store fields** (`gateway/deploy`), which the store-fed gateway deploy reads in CI and locally, all four or none:
 
 - `GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY`
 - `GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT`
 - `GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION`
-
-Gateway GitHub Environment (`gateway`) — one **secret**:
-
 - `GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY`
+
+The `gateway` Environment variables and secret of the same names are only rollback copies while they exist: the deploy no longer reads them.
 
 Dashboard — one **store field** (`dashboard/deploy`), which the store-fed dashboard deploy reads in CI and locally:
 
@@ -79,21 +78,16 @@ The validator round-trips the decoded bytes and compares — a padded value, a t
 
 ### Step 1: Seed the gateway values
 
-```bash
-gh variable set GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY --env gateway --body '<public-key>'
-gh variable set GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT --env gateway --body 'mailto:ops@example.invalid'
-gh variable set GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION --env gateway --body '1'
-```
-
-Seed the private key from a file, never as a command argument. `--body` puts it in argv, which is visible in process listings; a `printf '<key>' | ...` pipe fixes argv but writes the key verbatim into your shell history instead.
+After `infra login`, each value goes in at a hidden prompt, so none reaches argv or shell history:
 
 ```bash
-umask 077
-# paste the private key into the editor, save, exit
-${EDITOR:-vi} vapid-private-key
-gh secret set GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY --env gateway < vapid-private-key
-rm -P vapid-private-key
+bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY
+bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT      # e.g. mailto:ops@example.invalid
+bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION  # 1 for a first enablement
+bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY
 ```
+
+If the private key sits in a file instead, pipe it: `bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY --stdin < vapid-private-key` (`umask 077` first, and remove the file afterwards: `rm -P` on macOS, `shred -u` on Linux).
 
 `umask 077` makes the file `600` at creation rather than after the fact. `rm -P` overwrites before unlinking on macOS; use `shred -u` on Linux. If your shell records commands with a leading space excluded (`HISTCONTROL=ignorespace`), that is a convenience, not a substitute for keeping the value out of the command line entirely.
 
@@ -209,15 +203,23 @@ Requirements: HTTPS (satisfied), a registered service worker (already shipped �
 
 ## Rollback
 
-**Gateway:** unset all four `GATEWAY_OPERATOR_PUSH_VAPID_*` values (three variables, one secret) from the `gateway` GitHub Environment and redeploy. `getPushState` returns `disabled`, and the deploy removes the stale host secret files. The workflow is never stopped by the files it is about to remove.
+**Gateway:** the CI deploy and a local one take their inputs from the store, and both run with `--store-backed`: with all four push values empty they stop, before changing anything, if the host still has the push files. The workflow cannot pass `--disable-push`, so turn push off from the operator's machine, in this order:
 
-**Gateway, from the operator's machine (store-backed):** a local deploy takes its inputs from the store, so the four push values must be gone from the store too. Remove them, all four together:
+1. **Get and verify the image pair first.** A local deploy takes the images only from `--gateway-image-digest` and `--workspace-image-digest` (the store never holds them), so the rollback needs the pair the gateway runs now and the infra commit that built it. Follow steps 1, 2 and 4 of [Revert to a previous gateway and workspace pair](../../apps/gateway/AGENTS.md#revert-to-a-previous-gateway-and-workspace-pair): the digests come from the last successful `deploy-gateway` run's `build-images` outputs, check out the infra commit `<sha>` its tags name, and confirm they equal the live `RepoDigests` on the droplet. Do this before unsetting anything.
+2. **Remove the four values from the store, all four together:**
 
-```bash
-bunx @marcusrbrown/infra vault inputs unset GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY \
-  GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION
-bunx @marcusrbrown/infra gateway deploy --local --disable-push
-```
+   ```bash
+   bunx @marcusrbrown/infra vault inputs unset GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY \
+     GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION
+   ```
+
+3. **Deploy from that checkout, with the rollback flag and both digests:**
+
+   ```bash
+   bunx @marcusrbrown/infra gateway deploy --local --disable-push \
+     --gateway-image-digest sha256:<gateway digest> \
+     --workspace-image-digest sha256:<workspace digest>
+   ```
 
 `unset` removes only those four fields and leaves the rest of `gateway/deploy` exactly as it was; naming fewer than four is refused. Then the deploy: Without `--disable-push`, a local deploy whose four push inputs are empty stops, before it changes anything, if the host still has the push files: an input that was simply never stored must not switch push off by accident. `--disable-push` is the deliberate rollback: it skips that stop and the cleanup removes the four files. It is refused without `--local`, and refused (naming the flag, before the script starts) if the store still holds any of the four values.
 

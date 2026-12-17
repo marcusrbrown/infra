@@ -7,6 +7,7 @@ import {
   getGatewayDeployEnv,
   getGatewayLocalDeployCommand,
   getGatewayLocalDeployPlan,
+  getGatewayRemoteDispatchCommand,
   validateGatewayRemotePreconditions,
 } from './deploy'
 
@@ -489,7 +490,7 @@ describe('gateway deploy', () => {
   })
 
   describe('--remote (default) dry-run', () => {
-    it('prints planned actions without invoking gh', async () => {
+    it('prints the router with the gateway target, never the callee, without invoking gh', async () => {
       const {stdout, exitCode} = await runDeployCommand(['--dry-run'], {
         HOME: '/tmp/test-home',
         PATH: process.env.PATH ?? '/usr/bin:/bin',
@@ -498,7 +499,23 @@ describe('gateway deploy', () => {
 
       expect(exitCode).toBe(0)
       expect(stdout).toContain('Dry run')
-      expect(stdout).toContain('Deploy Gateway')
+      expect(stdout).toContain('gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=gateway')
+      expect(stdout).not.toContain('deploy-gateway.yaml')
+    })
+  })
+
+  describe('getGatewayRemoteDispatchCommand', () => {
+    it('dispatches the router with the gateway target, never the callee workflow', () => {
+      expect(getGatewayRemoteDispatchCommand()).toEqual([
+        'gh',
+        'workflow',
+        'run',
+        'deploy.yaml',
+        '--repo',
+        'marcusrbrown/infra',
+        '-f',
+        'app=gateway',
+      ])
     })
   })
 
@@ -566,6 +583,42 @@ describe('getGatewayLocalDeployCommand: the store-backed marker and --disable-pu
     expect(() =>
       normal.buildEnv({...base, GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT: 'https://x.test'}, {certificate: false}),
     ).not.toThrow()
+  })
+})
+
+describe('getGatewayLocalDeployCommand: --disable-operator', () => {
+  const base = {PATH: '/usr/bin', HOME: '/home/op', SSH_AUTH_SOCK: '/tmp/a'}
+
+  it('is passed to the script after --store-backed, and only when asked', () => {
+    expect(getGatewayLocalDeployPlan({forceRecreate: false, disableOperator: true}).argv.slice(-2)).toEqual([
+      '--store-backed',
+      '--disable-operator',
+    ])
+    expect(getGatewayLocalDeployPlan({forceRecreate: false}).argv).not.toContain('--disable-operator')
+    expect(
+      getGatewayLocalDeployPlan({forceRecreate: true, disablePush: true, disableOperator: true}).argv.slice(-4),
+    ).toEqual(['--force-recreate', '--store-backed', '--disable-push', '--disable-operator'])
+  })
+
+  it('is refused when the store holds any listener input, before the child starts', () => {
+    const plan = getGatewayLocalDeployPlan({forceRecreate: false, disableOperator: true})
+    expect(() => plan.buildEnv(base, {certificate: false})).not.toThrow()
+    for (const name of ['GATEWAY_OPERATOR_BIND_HOST', 'GATEWAY_OPERATOR_BIND_PORT', 'GATEWAY_OPERATOR_PUBLIC_ORIGIN']) {
+      expect(() => plan.buildEnv({...base, [name]: 'x'}, {certificate: false}), name).toThrow('--disable-operator')
+    }
+    // Empty values are what "unset" looks like, and a run that is not a rollback never looks.
+    expect(() => plan.buildEnv({...base, GATEWAY_OPERATOR_BIND_HOST: ''}, {certificate: false})).not.toThrow()
+    const normal = getGatewayLocalDeployPlan({forceRecreate: false})
+    expect(() => normal.buildEnv({...base, GATEWAY_OPERATOR_BIND_HOST: 'x'}, {certificate: false})).not.toThrow()
+  })
+
+  it('is refused without --local, before anything is dispatched', async () => {
+    const {stderr, stdout, exitCode} = await runDeployCommand(['--disable-operator', '--dry-run'], {
+      HOME: '/tmp/test-home',
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+    })
+    expect(exitCode).not.toBe(0)
+    expect(`${stdout}${stderr}`).toContain('--disable-operator only applies to a local deploy')
   })
 })
 

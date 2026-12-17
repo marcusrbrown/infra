@@ -400,23 +400,34 @@ env:
 
        Gateway:
        - Check the last gateway deploy with the deployment-record rule in
-         LAST DEPLOY EVIDENCE (environment `gateway`). The record covers
-         the router and the rare manual `deploy-gateway.yaml` dispatch
-         alike, so a stale red standalone run is NOT evidence the
-         pipeline is broken when a later deployment succeeded. If it
-         failed OR was cancelled/incomplete after its deploy job ran
-         steps, without a later successful deploy (see STRANDED-DEPLOY
-         CHECK), diagnose from the logs of the run its status links and
-         open an issue. If the deploy-gateway job never ran a step (at
-         gate), report a table row only — no issue.
+         LAST DEPLOY EVIDENCE (environment `gateway`). Every gateway
+         deploy runs through the router, so a stale red run is NOT
+         evidence the pipeline is broken when a later deployment
+         succeeded. If it failed OR was cancelled/incomplete after its
+         deploy job ran steps, without a later successful deploy (see
+         STRANDED-DEPLOY CHECK), diagnose from the logs of the run its
+         status links and open an issue. If the deploy-gateway job never
+         ran a step (at gate), report a table row only — no issue.
          Note: gateway has NO public HTTP surface — it connects outbound
          to Discord and S3 only. The deploy waits on docker compose
          service health, so a successful deploy run IS the health signal;
          there is no URL to curl.
-       - Verify the gateway environment exists with GATEWAY_SSH_KEY,
-         GATEWAY_HOST, DISCORD_TOKEN, DISCORD_APPLICATION_ID,
-         DISCORD_GUILD_ID, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
-         S3_BUCKET, and S3_REGION configured.
+       - Check that the last gateway deploy ran from the store: the log
+         of its deploy job (the run its status links) holds the line
+         `ci exec: logged in to the store as role gateway` and, after it,
+         `ci exec: deploy:gateway:` with its input count. Report the
+         source as "from the store" only when both are there. A deploy
+         from before the store migration has neither line: report
+         "not from the store" in the table row, with no issue. A deploy
+         that failed at `ci exec` before either line (the store sealed,
+         unreachable or refusing, or an input missing) is the deploy
+         failure above: diagnose it from the step's message, which names
+         the cause and never a value. Do not look for GATEWAY_SSH_KEY,
+         GATEWAY_HOST, DISCORD_TOKEN or any other gateway input in the
+         gateway environment: the deploy no longer reads them, and their
+         GitHub copies are deleted once the first store deploy passes.
+         The gateway environment itself must still exist (it holds the
+         approval gate). Never print or paste a value from the log.
        - Check .github/known_hosts contains host keys for gateway.fro.bot
          (both domain and droplet IP entries) with a static read of the
          file. Do not resolve any hostname from the runner: egress is
@@ -1122,7 +1133,7 @@ env:
     | cliproxy | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | cliproxy | Auth monitor scheduled run | ✅ Healthy / ❌ Auth dead / ⚠️ Unknown / ⚠️ Monitor failing / — Missing | [run link + summary] |
     | gateway | Last deploy-gateway run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
-    | gateway | Env secrets | ✅ Set / ⚠️ Missing | [details] |
+    | gateway | Last deploy ran from the store | ✅ Yes / ⚠️ No (<reason>) / ❔ Unknown | [run link] |
     | gateway | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | umami | Last deploy-umami run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
     | umami | metrics.fro.bot reachable | ✅ 200 / ❌ 5xx/timeout | [HTTP status] |

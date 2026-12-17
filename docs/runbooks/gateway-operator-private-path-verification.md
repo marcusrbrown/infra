@@ -12,15 +12,16 @@ that all four controls are in place and the path is healthy.
 
 - The gateway operator listener is enabled: `GATEWAY_OPERATOR_BIND_HOST`, `GATEWAY_OPERATOR_BIND_PORT`,
   and `GATEWAY_OPERATOR_PUBLIC_ORIGIN` are set in the `gateway` GitHub Environment.
-- The VPC bridge is enabled: `GATEWAY_VPC_IP` and `DASHBOARD_VPC_IP` are set in the `gateway`
-  GitHub Environment (both are required whenever the listener is enabled; `DASHBOARD_VPC_IP` is
-  also the derived `GATEWAY_OPERATOR_TRUSTED_PROXIES` value); `GATEWAY_VPC_IP` is set in the
-  `dashboard` GitHub Environment.
+- The VPC bridge is enabled: `GATEWAY_VPC_IP` and `DASHBOARD_VPC_IP` are set in the store
+  (`shared/gateway-vpc` and `gateway/deploy`; both are required whenever the listener is enabled;
+  `DASHBOARD_VPC_IP` is also the derived `GATEWAY_OPERATOR_TRUSTED_PROXIES` value); the dashboard
+  reads `GATEWAY_VPC_IP` from the same shared record.
 - The `gateway-operator-fw` Cloud Firewall was created by provisioning (`bun run provision:gateway`
   with `GATEWAY_VPC_IP` and `DASHBOARD_VPC_IP` set). `DIGITALOCEAN_ACCESS_TOKEN` is a
-  provisioning-time concern (local `.env` only) — it is not required in the `gateway` GitHub
-  Environment for deploy.
-- SSH access to the gateway droplet via `GATEWAY_SSH_KEY` from the repo-root `.env`.
+  provisioning-time concern (`shared/digitalocean` in the store, read by `infra run provision:gateway`) —
+  the deploy does not read it.
+- SSH access to the gateway droplet with an operator certificate (`bunx @marcusrbrown/infra login`, then a
+  CLI command that reaches the host). There is no repo-root `.env` and no key to materialize.
 - `doctl` authenticated locally (`doctl auth init`).
 
 ---
@@ -39,10 +40,10 @@ primary health signal for the private path.
 
 ### Droplet-local listener liveness
 
-SSH to the gateway droplet and probe the daemon directly on the gateway-net address:
+Probe the daemon directly on the gateway-net address, on the droplet. Host commands run with `bunx @marcusrbrown/infra ssh gateway -- <command>`: one Touch ID signs a short-lived operator certificate, the host comes from the store, and the pinned `.github/known_hosts` is the only host-key source. It needs an unsealed store and `infra login` first. Until the CLI release that carries `infra ssh`, run it from the checkout: `bun packages/cli/src/cli.ts ssh gateway -- <command>`. If the store is down, use the DigitalOcean Recovery Console.
 
 ```sh
-ssh root@gateway.fro.bot \
+bunx @marcusrbrown/infra ssh gateway -- \
   'curl -sf http://172.21.0.2:9300/operator/health'
 # expect: 200 {"ok":true,"contractVersion":"<semver>"}
 ```
@@ -75,10 +76,10 @@ not a live foreign-source packet — the runner is not a VPC peer.
 
 ### DOCKER-USER iptables rule
 
-SSH to the gateway droplet and read the DOCKER-USER chain:
+Read the DOCKER-USER chain on the droplet (same `infra ssh gateway --` form):
 
 ```sh
-ssh root@gateway.fro.bot \
+bunx @marcusrbrown/infra ssh gateway -- \
   'iptables -nvL DOCKER-USER --line-numbers'
 ```
 
@@ -134,10 +135,10 @@ adds the missing rule without touching existing rules).
 
 ### VPC-scoped Docker port publish
 
-SSH to the gateway droplet and confirm the publish is VPC-scoped:
+Confirm the publish is VPC-scoped on the droplet (same form):
 
 ```sh
-ssh root@gateway.fro.bot \
+bunx @marcusrbrown/infra ssh gateway -- \
   'docker compose --project-directory /opt/gateway/deploy ps'
 ```
 

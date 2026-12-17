@@ -73,6 +73,8 @@ export interface MainOpts {
    * identity, as before.
    */
   sshCertDir?: string | undefined
+  /** Writes the key file of a CI run. Default: `writeFileSync`. Tests only. */
+  writeFile?: typeof writeFileSync | undefined
   env?: Record<string, string>
   args?: string[]
   fetch?: typeof globalThis.fetch
@@ -108,10 +110,15 @@ export interface MainOpts {
 export interface DeployArgs {
   dryRun: boolean
   forceRecreate: boolean
-  /** The inputs came from the store (`infra ... deploy --local`): a deploy that would remove the push files stops first. */
+  /**
+   * The inputs came from the store (`infra ... deploy --local`, or the workflow step): a deploy that would remove the push
+   * files, or turn off an operator listener the host runs, stops first.
+   */
   storeBacked: boolean
   /** A deliberate rollback: the four push inputs are gone, and the cleanup may remove the files. */
   disablePush: boolean
+  /** A deliberate rollback: the operator listener inputs are gone, and the deploy may turn the listener off. */
+  disableOperator: boolean
 }
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -284,7 +291,8 @@ const REQUIRED_ENV_VARS = [
 /**
  * Validates required environment variables are present and non-empty.
  * Returns the list of missing variable names.
- * GATEWAY_SSH_KEY is required only when CI=true.
+ * GATEWAY_SSH_KEY is required only when CI=true. A store-fed run (`infra ci exec`) has no `CI` variable: it carries the
+ * key, and `runMain` takes the key's presence as the sign of a CI run.
  *
  * Empty and whitespace-only values are treated as missing — this is the
  * fail-closed gate for security-sensitive vars like GATEWAY_TRIGGER_ROLE_ID
@@ -1876,12 +1884,12 @@ ${announceBlock}${operatorBlock}  handle {
  * of silently ignoring a misspelled destructive-ish flag.
  */
 export function parseDeployArgs(args: string[]): DeployArgs {
-  const known = new Set(['--dry-run', '--force-recreate', '--store-backed', '--disable-push'])
+  const known = new Set(['--dry-run', '--force-recreate', '--store-backed', '--disable-push', '--disable-operator'])
   const unknown = args.filter(arg => !known.has(arg))
 
   if (unknown.length > 0) {
     throw new Error(
-      `Unknown deploy argument(s): ${unknown.join(', ')}. Supported: --dry-run, --force-recreate, --store-backed, --disable-push`,
+      `Unknown deploy argument(s): ${unknown.join(', ')}. Supported: --dry-run, --force-recreate, --store-backed, --disable-push, --disable-operator`,
     )
   }
 
@@ -1890,6 +1898,7 @@ export function parseDeployArgs(args: string[]): DeployArgs {
     forceRecreate: args.includes('--force-recreate'),
     storeBacked: args.includes('--store-backed'),
     disablePush: args.includes('--disable-push'),
+    disableOperator: args.includes('--disable-operator'),
   }
 }
 
@@ -2169,8 +2178,44 @@ async function runCommand(
 }
 
 /**
+ * The remote command that writes stdin to `remotePath` all at once: it makes a private temp file beside the target, fills it,
+ * checks that it holds exactly `byteLength` bytes, and only then moves it over the target. A write that is cut short (the
+ * connection drops, ssh is killed, the disk fills) leaves the old file whole, or no file where there was none, and never an
+ * empty or truncated one: the listener probe reads the override as the verdict on whether the listener runs, so a half-written
+ * one would read as "no listener".
+ *
+ * The temp file is made by `mktemp` (`<dir>/.<name>.XXXXXX`, a dot-file in the target's directory, so the move is a rename on
+ * one filesystem) and set to 0600 before any byte is written. The mode is not left to `umask`: in a directory with a default
+ * POSIX ACL a file made by `cat >` inherits the ACL's group and other access whatever the umask says, and the move keeps it.
+ * A failed `mktemp` or `chmod` stops the command before anything is written. The traps are armed before the file exists and
+ * remove only that temp file, on failure or signal. The bytes are not in the command, which carries the path and a length.
+ *
+ * The length check covers the case a move alone does not: when the stream ends early, `cat` stops at end of input and
+ * succeeds with what it got.
+ */
+export function buildAtomicWriteCommand(remotePath: string, byteLength: number): string {
+  if (remotePath.includes("'")) throw new Error('buildAtomicWriteCommand: the path must not contain a single quote')
+  const slash = remotePath.lastIndexOf('/')
+  if (!remotePath.startsWith('/') || slash === remotePath.length - 1) {
+    throw new Error('buildAtomicWriteCommand: the path must be an absolute path to a file')
+  }
+  const dir = slash === 0 ? '' : remotePath.slice(0, slash)
+  const name = remotePath.slice(slash + 1)
+  return [
+    'umask 077',
+    "t=''",
+    `trap 'rm -f "$t"' EXIT`,
+    `trap 'exit 1' HUP INT TERM`,
+    `t=$(mktemp '${dir}/.${name}.XXXXXX') || exit 1`,
+    'chmod 600 "$t" || exit 1',
+    `cat > "$t" && [ "$(wc -c < "$t" | tr -d ' ')" = ${byteLength} ] && mv -f "$t" '${remotePath}'`,
+  ].join('; ')
+}
+
+/**
  * Writes content to a remote path via SSH stdin pipe.
  * The content is never placed in the shell command argv — it flows through stdin only.
+ * With `atomic`, the file is written to a temp file and moved into place (`buildAtomicWriteCommand`).
  * On failure, any captured stderr/stdout is sanitized to remove secret values.
  */
 async function writeRemoteFile(
@@ -2183,12 +2228,15 @@ async function writeRemoteFile(
   secrets: SecretFile[],
   keyPath?: string,
   controlPath?: string,
+  atomic = false,
 ): Promise<void> {
   console.warn(`\u001B[1;34m==>\u001B[0m ${label}`)
 
   // umask 077 ensures the file is created with 600 permissions.
   // Content arrives via stdin — never in the shell command string.
-  const proc = spawnFn(sshCommand(host, `umask 077; cat > '${remotePath}'`, keyPath, controlPath), {
+  const bytes = new TextEncoder().encode(content)
+  const remoteCommand = atomic ? buildAtomicWriteCommand(remotePath, bytes.length) : `umask 077; cat > '${remotePath}'`
+  const proc = spawnFn(sshCommand(host, remoteCommand, keyPath, controlPath), {
     env: deployEnv,
     stdout: 'pipe',
     stderr: 'pipe',
@@ -2199,7 +2247,7 @@ async function writeRemoteFile(
     throw new Error(`Spawn did not provide stdin pipe for: ${label}`)
   }
 
-  proc.stdin.write(new TextEncoder().encode(content))
+  proc.stdin.write(bytes)
   proc.stdin.end()
 
   const stdout = await new Response(proc.stdout).text()
@@ -2321,6 +2369,95 @@ async function remotePushFilesExist(
     `Could not determine whether the host holds the operator push files (exit code: ${exitCode}${
       stdout === 'PUSH_INCONCLUSIVE' ? ', the lookup was inconclusive' : ''
     }${stderr ? `, stderr: ${stderr}` : ''}). Nothing was changed: treating an inconclusive probe as "no push files" would delete them.`,
+  )
+}
+
+/** The names the store must hold for the operator listener: the three the all-or-none rule is about. */
+const OPERATOR_LISTENER_INPUTS = [
+  'GATEWAY_OPERATOR_BIND_HOST',
+  'GATEWAY_OPERATOR_BIND_PORT',
+  'GATEWAY_OPERATOR_PUBLIC_ORIGIN',
+] as const
+
+/** What to do after the listener guard stops a deploy: the way to keep the listener, and the way to turn it off on purpose. */
+const OPERATOR_LISTENER_STOP_NEXT_STEP =
+  `Either supply all three (${OPERATOR_LISTENER_INPUTS.join(', ')}) and the operator auth inputs: store each with \`infra vault inputs set <NAME>\`, then deploy again; ` +
+  'or, to turn the listener off on purpose, unset them all and run `infra gateway deploy --local --disable-operator` (with both image digest flags).'
+
+/**
+ * A read-only POSIX `sh` script, run on the host before anything on it changes, that says whether the host already runs the
+ * operator listener. The sign is the listener's env in the compose override the last deploy wrote
+ * (`GATEWAY_OPERATOR_BIND_HOST: <ip>`, emitted whenever the listener is on, with or without the VPC publish). It prints one
+ * sentinel:
+ *
+ * - `OPERATOR_PRESENT`: the override is a readable file that carries the bind.
+ * - `OPERATOR_ABSENT`: it is a readable file that does not, or this is a fresh host: there is no deploy directory, and the
+ *   nearest path that exists above it is a directory this user can search (a first install has no deploy directory yet).
+ * - `OPERATOR_UNKNOWN_EXISTING`, with a non-zero exit: the deploy directory exists, searchable, but the override is missing.
+ *   That is not a fresh host: the deploy removes the override (`git clean -xfd`) while the old container keeps running, so a
+ *   deploy interrupted after that leaves a live listener and no file that says so.
+ * - `OPERATOR_INCONCLUSIVE`, with a non-zero exit: anything else: an override that cannot be read, a directory or a dangling
+ *   symlink where the file should be, a deploy directory that cannot be searched, a path component that is a file, an
+ *   ancestor that cannot be searched, or a `grep` that failed.
+ *
+ * The script writes nothing: no redirect, no file command. A trailing comment carries `OPERATOR_LISTENER_PROBE`, the sentinel
+ * the deploy and its tests look for.
+ */
+export function buildOperatorListenerProbe(overridePath: string): string {
+  return [
+    `f='${overridePath}'`,
+    'if [ -f "$f" ] && [ -r "$f" ]',
+    'then grep -Eq \'^[[:space:]]+GATEWAY_OPERATOR_BIND_HOST:[[:space:]]*[^[:space:]]\' "$f"; rc=$?',
+    'if [ "$rc" = 0 ]; then echo OPERATOR_PRESENT',
+    'elif [ "$rc" = 1 ]; then echo OPERATOR_ABSENT',
+    'else echo OPERATOR_INCONCLUSIVE; exit 1; fi',
+    'elif [ -e "$f" ] || [ -L "$f" ]; then echo OPERATOR_INCONCLUSIVE; exit 1',
+    // eslint-disable-next-line no-template-curly-in-string -- a POSIX parameter expansion in the remote script, not a template
+    'else dp="${f%/*}"; d="$f"',
+    // eslint-disable-next-line no-template-curly-in-string -- a POSIX parameter expansion in the remote script, not a template
+    'while [ ! -e "$d" ] && [ ! -L "$d" ] && [ "$d" != / ]; do d="${d%/*}"; [ -n "$d" ] || d=/; done',
+    // The deploy directory is there and the override is not: an install whose last deploy may not have finished.
+    'if [ "$d" = "$dp" ]; then if [ -d "$d" ] && [ -x "$d" ]; then echo OPERATOR_UNKNOWN_EXISTING; else echo OPERATOR_INCONCLUSIVE; fi; exit 1',
+    'elif [ -d "$d" ] && [ -x "$d" ]; then echo OPERATOR_ABSENT; else echo OPERATOR_INCONCLUSIVE; exit 1; fi',
+    'fi # OPERATOR_LISTENER_PROBE',
+  ].join('; ')
+}
+
+/**
+ * Whether the host already runs the operator listener, read-only and before anything on the host changes. With the three
+ * listener inputs empty the deploy writes an override without it and the listener goes away: right for a gateway that never
+ * had one, and a silent outage of the operator surface for one that did and whose inputs simply were not supplied. So an empty
+ * set over a host that runs it is a stop. A probe that is inconclusive (an ssh failure, an unrecognised answer) is a stop
+ * too: guessing "no listener" would turn it off.
+ */
+async function remoteOperatorListenerLive(
+  host: string,
+  deployEnv: DeployEnv,
+  spawnFn: SpawnFn,
+  keyPath?: string,
+  controlPath?: string,
+): Promise<boolean> {
+  const proc = spawnFn(
+    sshCommand(host, buildOperatorListenerProbe(`${DEPLOY_DIR}/compose.override.yaml`), keyPath, controlPath),
+    {env: deployEnv, stdout: 'pipe', stderr: 'pipe'},
+  )
+  const stdout = (await new Response(proc.stdout).text()).trim()
+  const stderr = (await new Response(proc.stderr).text()).trim()
+  const exitCode = await proc.exited
+
+  if (exitCode === 0 && stdout === 'OPERATOR_PRESENT') return true
+  if (exitCode === 0 && stdout === 'OPERATOR_ABSENT') return false
+  if (exitCode !== 0 && stdout === 'OPERATOR_UNKNOWN_EXISTING') {
+    // Not a fresh host, and nothing says what it runs. Same stop as a live listener, with the reason.
+    throw new Error(
+      `The host has a gateway install but no compose.override.yaml, so the operator listener it runs cannot be read: the previous deploy may have been interrupted after it cleared the working tree. None of the listener inputs was supplied, so this deploy might turn the listener off. Nothing was changed. ${OPERATOR_LISTENER_STOP_NEXT_STEP}`,
+    )
+  }
+  // Anything else fails closed, the push probe's way.
+  throw new Error(
+    `Could not determine whether the host runs the operator listener (exit code: ${exitCode}${
+      stdout === 'OPERATOR_INCONCLUSIVE' ? ', the lookup was inconclusive' : ''
+    }${stderr ? `, stderr: ${stderr}` : ''}). Nothing was changed: treating an inconclusive probe as "no listener" would turn it off.`,
   )
 }
 
@@ -2754,13 +2891,16 @@ async function runMain(opts: MainOpts): Promise<void> {
   const probeIntervalMs = opts.probeIntervalMs ?? 3_000
   const probePerAttemptTimeoutMs = opts.probePerAttemptTimeoutMs ?? 5_000
 
-  const {dryRun: isDryRun, forceRecreate, storeBacked, disablePush} = parseDeployArgs(args)
+  const {dryRun: isDryRun, forceRecreate, storeBacked, disablePush, disableOperator} = parseDeployArgs(args)
 
   // Phase 1: Validate env
   // SSH_AUTH_SOCK check in local mode (not CI)
-  // A certificate run carries its identity in the issued key and certificate: it needs no agent.
-  if (env.CI !== 'true' && !certModeActive() && !env.SSH_AUTH_SOCK) {
-    throw new Error('SSH_AUTH_SOCK is required in local mode. Start ssh-agent and load your key first.')
+  // A certificate run carries its identity in the issued key and certificate: it needs no agent. A CI run carries the key
+  // itself (`GATEWAY_SSH_KEY`, from the store): it is written to a file for the run below and never passed on.
+  if (env.CI !== 'true' && !certModeActive() && !env.SSH_AUTH_SOCK && !env.GATEWAY_SSH_KEY?.trim()) {
+    throw new Error(
+      'SSH_AUTH_SOCK or GATEWAY_SSH_KEY is required in local mode. Start ssh-agent and load your key first.',
+    )
   }
 
   const missing = validateRequiredEnv(env)
@@ -2848,6 +2988,12 @@ async function runMain(opts: MainOpts): Promise<void> {
   // All three vars must be present together (all-or-none gate).
   // When enabled, validate the bind host/port/origin values for unsafe topology.
   const operatorState = getOperatorState(env)
+  if (disableOperator && operatorState !== 'disabled') {
+    // A rollback confirms that the listener inputs are gone. With any of them still set, it is not one.
+    throw new Error(
+      '--disable-operator confirms a deliberate rollback, and at least one operator listener input (GATEWAY_OPERATOR_BIND_HOST, GATEWAY_OPERATOR_BIND_PORT, GATEWAY_OPERATOR_PUBLIC_ORIGIN) is still set. Unset all three (and the four operator auth inputs), then run it again. Nothing was changed.',
+    )
+  }
   if (operatorState === 'invalid') {
     const hasBindHost = Boolean(env.GATEWAY_OPERATOR_BIND_HOST?.trim())
     const hasBindPort = Boolean(env.GATEWAY_OPERATOR_BIND_PORT?.trim())
@@ -3041,11 +3187,12 @@ async function runMain(opts: MainOpts): Promise<void> {
     // Control socket dir: always under /tmp so the socket path stays short.
     controlTmpDir = mkdtempSync(join('/tmp', 'gw-cm-'))
 
-    if (env.CI === 'true' && env.GATEWAY_SSH_KEY) {
+    // A run with a key and no certificate is a CI run, with or without the `CI` variable (`ci exec` does not pass it on).
+    if (!certModeActive() && env.GATEWAY_SSH_KEY?.trim()) {
       try {
         keyPath = join(keyTmpDir, 'id')
         const keyContent = env.GATEWAY_SSH_KEY.endsWith('\n') ? env.GATEWAY_SSH_KEY : `${env.GATEWAY_SSH_KEY}\n`
-        writeFileSync(keyPath, keyContent, {mode: 0o600})
+        ;(opts.writeFile ?? writeFileSync)(keyPath, keyContent, {mode: 0o600})
         // Defensive chmod in case umask narrowed the initial mode
         chmodSync(keyPath, 0o600)
       } catch (error) {
@@ -3063,10 +3210,10 @@ async function runMain(opts: MainOpts): Promise<void> {
     closePath = controlPath
 
     // Phase 3j: the push inputs are empty, so this deploy would remove the push files. For a deploy whose inputs came from
-    // the store (`--store-backed`, passed by `infra ... deploy --local`; never by a workflow), read the host first, before
-    // any command that changes it, and stop if it still has them: an input that was simply never stored must not turn push
-    // off. A workflow, and a deliberate rollback (`--disable-push`), are not stopped: unsetting the four values and
-    // deploying is the documented rollback (docs/runbooks/operator-push-enablement.md).
+    // the store (`--store-backed`, passed by `infra ... deploy --local` and by deploy-gateway.yaml's step), read the host
+    // first, before any command that changes it, and stop if it still has them: an input that was simply never stored must
+    // not turn push off. A deliberate rollback (`--disable-push`) is not stopped: the way to turn push off is to unset the
+    // four values and run `infra gateway deploy --local --disable-push` (docs/runbooks/operator-push-enablement.md).
     if (
       storeBacked &&
       !disablePush &&
@@ -3075,7 +3222,22 @@ async function runMain(opts: MainOpts): Promise<void> {
     ) {
       throw new Error(
         'The host already holds the operator push files, but none of the four push inputs was supplied, so this deploy would remove them and turn push off. Nothing was changed. ' +
-          `Either supply all four (${OPERATOR_PUSH_VAPID_SECRET_SPECS.map(spec => spec.envKey).join(', ')}): store each with \`infra vault inputs set <NAME>\`, then deploy again; or, to turn push off on purpose, run \`infra gateway deploy --local --disable-push\`.`,
+          `Either supply all four (${OPERATOR_PUSH_VAPID_SECRET_SPECS.map(spec => spec.envKey).join(', ')}): store each with \`infra vault inputs set <NAME>\`, then deploy again; or, to turn push off on purpose, unset them all and run \`infra gateway deploy --local --disable-push\` (with both image digest flags).`,
+      )
+    }
+
+    // Phase 3k: the same stop for the operator listener. The three listener inputs are empty, so this deploy would write an
+    // override without the listener and the operator surface would go dark. For a deploy whose inputs came from the store,
+    // read the host first, still before any command that changes it, and stop if it already runs one: an input that was
+    // simply never stored must not turn it off. A deliberate rollback (`--disable-operator`, local only) is not stopped.
+    if (
+      storeBacked &&
+      !disableOperator &&
+      operatorState === 'disabled' &&
+      (await remoteOperatorListenerLive(host, deployEnv, spawnFn, keyPath, controlPath))
+    ) {
+      throw new Error(
+        `The host already runs the operator listener, but none of its inputs was supplied, so this deploy would turn it off. Nothing was changed. ${OPERATOR_LISTENER_STOP_NEXT_STEP}`,
       )
     }
 
@@ -3148,7 +3310,7 @@ async function runMain(opts: MainOpts): Promise<void> {
     // Phase 5b: Materialize compose.override.yaml (always) + Caddyfile (when Caddy is enabled).
     // The override is written on EVERY deploy because it carries the image digest pins
     // for gateway and workspace — without it, compose would use build: semantics.
-    // git clean -xfd (phase 4) removed any prior copy; writeRemoteFile overwrites idempotently.
+    // git clean -xfd (phase 4) removed any prior copy; the atomic write puts the new one in place whole or not at all.
     // Caddy is enabled when announce OR operator is enabled (caddyEnabled = announceEnabled || operatorEnabled).
     const announceEnabled = announceState === 'enabled'
     const operatorEnabled = operatorState === 'enabled'
@@ -3206,6 +3368,8 @@ async function runMain(opts: MainOpts): Promise<void> {
       secrets,
       keyPath,
       controlPath,
+      // Atomic: the listener guard reads this file, and a deploy cut off mid-write must not leave it empty or truncated.
+      true,
     )
 
     if (caddyEnabled) {

@@ -1614,17 +1614,17 @@ describe('rotate-deploy-key', () => {
     return () => (readings++ === 0 ? 0 : jumpMs)
   }
   const rotate = (h: ReturnType<typeof harness>, options: {supersede?: boolean} = {}) =>
-    rotateDeployKey('gateway', 'h.example.test', {repo: REPO, ...options}, h.deps, h.print)
+    rotateDeployKey('vault', 'h.example.test', {repo: REPO, ...options}, h.deps, h.print)
 
   it('begins under the lock, proves the new key, checks it still owns the marker, sets the secret, then clears the marker', async () => {
     const h = harness({mode: 'static', answers: answers()})
     expect(await rotate(h)).toBe(true)
     expect(steps(h.calls)).toEqual(['begin', 'login', 'check', 'gh', 'complete'])
     const [begin, login, check, gh, complete] = h.calls.filter(call => call.argv[0] !== 'ssh-keygen')
-    expect(begin?.stdin).toMatch(/^ssh-ed25519 \S+ infra-ci-gateway-\d{8}\n$/)
+    expect(begin?.stdin).toMatch(/^ssh-ed25519 \S+ infra-ci-vault-\d{8}\n$/)
     expect(login?.argv).toContain('IdentityAgent=none')
     expect(login?.argv).toContain('IdentitiesOnly=yes')
-    expect(gh?.argv).toEqual(['gh', 'secret', 'set', 'GATEWAY_SSH_KEY', '--env', 'gateway', '--repo', REPO])
+    expect(gh?.argv).toEqual(['gh', 'secret', 'set', 'VAULT_SSH_KEY', '--env', 'vault', '--repo', REPO])
     expect(gh?.stdin).toContain('-----BEGIN OPENSSH PRIVATE KEY-----')
     // The check and the end both name this rotation by fingerprint and the start time the host wrote.
     const owner = `${fpOf(begin?.stdin ?? '')} ${START}\n`
@@ -1651,14 +1651,14 @@ describe('rotate-deploy-key', () => {
     const deps: CutoverDeps = {
       ...h.deps,
       env,
-      flags: certHostsOn('gateway'),
+      flags: certHostsOn('vault'),
       access: {root: sandbox, keygen, client: {env, fetch: store.fetch, session: createSessionStore(helper)}},
     }
-    expect(await rotateDeployKey('gateway', 'h.example.test', {repo: REPO}, deps, h.print)).toBe(true)
+    expect(await rotateDeployKey('vault', 'h.example.test', {repo: REPO}, deps, h.print)).toBe(true)
     // begin, check and complete each opened a certificate session; the new-key login is the key itself, not a session.
     expect(steps(h.calls)).toEqual(['begin', 'login', 'check', 'gh', 'complete'])
     expect(store.calls.filter(call => call.path === 'ssh/sign/operator')).toHaveLength(3)
-    expect(releases).toEqual(['run infra cert-cutover rotate-deploy-key on gateway'])
+    expect(releases).toEqual(['run infra cert-cutover rotate-deploy-key on vault'])
     expect(store.renewals).toHaveLength(1)
   })
 
@@ -1778,10 +1778,24 @@ describe('rotate-deploy-key', () => {
       expect(steps(withCopy.calls)).toEqual(['begin', 'login', 'check', 'gh', 'complete'])
     })
 
+    it('names the kit key in the closing line for the vault only: any other host is retired from with the operator certificate', async () => {
+      const closing = async (app: 'vault' | 'umami'): Promise<string> => {
+        const h = harness({mode: 'static', answers: answers()})
+        withStore(h)
+        expect(await rotateDeployKey(app, 'h.example.test', {repo: REPO}, h.deps, h.print)).toBe(true)
+        return h.printed.find(line => line.includes('in the keep set for')) ?? ''
+      }
+      const vault = await closing('vault')
+      expect(vault).toContain('(on the vault host, with the kit key)')
+      const umami = await closing('umami')
+      expect(umami).toContain('(on the umami host)')
+      expect(umami).not.toContain('kit key')
+    })
+
     it('an app that is not store-fed is unchanged: no store, gh only, "GitHub holds"', async () => {
       const h = harness({mode: 'static', answers: answers()})
       const {opened, kv} = withStore(h)
-      expect(await rotateDeployKey('gateway', 'h.example.test', {repo: REPO}, h.deps, h.print)).toBe(true)
+      expect(await rotateDeployKey('vault', 'h.example.test', {repo: REPO}, h.deps, h.print)).toBe(true)
       expect(opened).toEqual([])
       expect(kv.writes).toEqual([])
       expect(steps(h.calls)).toEqual(['begin', 'login', 'check', 'gh', 'complete'])
@@ -1789,9 +1803,9 @@ describe('rotate-deploy-key', () => {
         'gh',
         'secret',
         'set',
-        'GATEWAY_SSH_KEY',
+        'VAULT_SSH_KEY',
         '--env',
-        'gateway',
+        'vault',
         '--repo',
         REPO,
       ])
@@ -1799,7 +1813,7 @@ describe('rotate-deploy-key', () => {
     })
 
     it('--github-copy is refused for an app that is not store-fed, before any host change', async () => {
-      for (const app of ['gateway', 'vault'] as const) {
+      for (const app of ['vault'] as const) {
         const h = harness({mode: 'static', answers: answers()})
         const {opened} = withStore(h)
         const result = await rotateDeployKey(app, 'h.example.test', {repo: REPO, githubCopy: true}, h.deps, h.print)
@@ -2043,18 +2057,18 @@ describe('rotate-deploy-key', () => {
     it('--plan for an app that is not store-fed still shows gh, and refuses --github-copy', async () => {
       const h = harness()
       expect(
-        await main(['rotate-deploy-key', '--app', 'gateway', '--host', 'h.example.test', '--plan'], h.deps, h.print),
+        await main(['rotate-deploy-key', '--app', 'vault', '--host', 'h.example.test', '--plan'], h.deps, h.print),
       ).toBe(true)
-      expect(h.printed.join('\n')).toContain('gh secret set GATEWAY_SSH_KEY --env gateway')
+      expect(h.printed.join('\n')).toContain('gh secret set VAULT_SSH_KEY --env vault')
       const refused = harness()
       expect(
         await main(
-          ['rotate-deploy-key', '--app', 'gateway', '--host', 'h.example.test', '--github-copy', '--plan'],
+          ['rotate-deploy-key', '--app', 'vault', '--host', 'h.example.test', '--github-copy', '--plan'],
           refused.deps,
           refused.print,
         ),
       ).toBe(true)
-      expect(refused.printed.join('\n')).toContain('--github-copy is refused for gateway')
+      expect(refused.printed.join('\n')).toContain('--github-copy is refused for vault')
       expect(refused.calls).toEqual([])
     })
 

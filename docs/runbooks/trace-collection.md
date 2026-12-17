@@ -2,23 +2,9 @@
 
 Day-2 procedures for the trace collection stack at `traces.fro.bot`: health checks, alerts, deploys, the ingest route, sender tokens, agent read access, backups, restore and rebuild. Design, networks, deploy ordering, locks and the rules that must not be broken are in [`apps/traces/AGENTS.md`](../../apps/traces/AGENTS.md); this runbook does not repeat them.
 
-Commands run from a checkout whose `bun install` is current. CLI commands reach the host as `root` over SSH with the host keys pinned in `.github/known_hosts`, using your SSH agent or `TRACES_SSH_KEY`. The host comes from `TRACES_HOST`, and defaults to `traces.fro.bot`.
+Commands run from a checkout whose `bun install` is current. CLI commands reach the host as `root` over SSH with a short-lived operator certificate that the store signs (Touch ID, store unsealed: `bunx @marcusrbrown/infra login` first), with the host keys pinned in `.github/known_hosts`. No SSH key, ssh-agent or `.env` is involved: the repo-root `.env` is retired, and the inputs a command needs come from the store ([vault.md](vault.md#operator-inputs)). The host comes from `TRACES_HOST`, and defaults to `traces.fro.bot`.
 
-A few steps use plain `ssh`. Raw `ssh` does not read `TRACES_SSH_KEY` from the environment as the CLI does. Define this helper in the shell (bash or zsh), from the repository root. Each call writes the key that `TRACES_SSH_KEY` holds in the root `.env` to a fresh mode-0600 temporary file and removes it afterwards:
-
-```bash
-traces_ssh() (
-  set +e
-  key=$(mktemp) || exit 1
-  trap 'rm -f "$key"' EXIT
-  chmod 600 "$key" || exit 1
-  bun --env-file=.env -e 'process.stdout.write((process.env.TRACES_SSH_KEY ?? "") + "\n")' > "$key" || exit 1
-  grep -q 'PRIVATE KEY' "$key" || { echo 'traces_ssh: TRACES_SSH_KEY is not set in .env' >&2; exit 1; }
-  ssh -i "$key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=.github/known_hosts root@traces.fro.bot "$@"
-)
-```
-
-The trailing newline matters: a key without one is refused. `IdentitiesOnly=yes` offers only the key given with `-i`. `StrictHostKeyChecking=yes` with the pinned file refuses an unknown or changed host key. Later steps call `traces_ssh '<command>'`.
+A few steps run a command on the host that the CLI has no subcommand for. They use `bunx @marcusrbrown/infra ssh traces -- <command>`: one Touch ID signs a short-lived operator certificate, the host comes from the store (`config/hosts`), and the pinned `.github/known_hosts` is the only host-key source, so there is no key to materialize and no ssh-agent involved. It needs an unsealed store and `infra login` first. Until the CLI release that carries `infra ssh`, run it from the checkout: `bun packages/cli/src/cli.ts ssh traces -- <command>`. When the store is down (sealed, unreachable, or being restored), use the DigitalOcean Recovery Console for the droplet instead. The remote shell parses the command, so quote a command with pipes, redirects or quotes as one argument; stdin streams through, so a heredoc works. The host allows six new SSH connections per 30 seconds (`ufw limit 22/tcp`): put several commands in one call instead of many.
 
 ---
 
@@ -186,7 +172,7 @@ After the route is final, the deploy signs in to Grafana from the host, once, wi
 Grafana reads the password file only if it can enter `/run/secrets/grafana`, and applies it only when it creates its database. If the check fails because the database was created without the password file (the file was unreadable at the first boot, or the volume predates the fix that runs Grafana as `472:472`), or because `TRACES_GRAFANA_ADMIN_PASSWORD` was rotated after the database existed, recreate the database. The trace data is in Tempo and Langfuse, so none of it is lost. Grafana's own state is lost: the provisioned Tempo data source comes back from the deploy, but removing `traces_grafana_data` also deletes any users, dashboards, folders, preferences or saved queries added in the Grafana UI since. Export or note those first (dashboards: Dashboard settings, JSON model), through the SSH tunnel to `http://localhost:3001` while the old database still works, or accept losing them:
 
 ```bash
-traces_ssh 'docker compose --project-directory /mnt/traces/app stop grafana && docker compose --project-directory /mnt/traces/app rm -f grafana && docker volume rm traces_grafana_data'
+bunx @marcusrbrown/infra ssh traces -- 'docker compose --project-directory /mnt/traces/app stop grafana && docker compose --project-directory /mnt/traces/app rm -f grafana && docker volume rm traces_grafana_data'
 ```
 
 The volume is `traces_grafana_data` (the compose project is `traces`, the volume is `grafana_data`). Then run the deploy again: it recreates Grafana, which creates its database with the password from the file, and the check passes. Confirm the secret directory and the user first if it fails again: `docker compose --project-directory /mnt/traces/app exec -T grafana id` must print `uid=472 gid=472`, and `ls -ld /mnt/traces/app/secrets/grafana` must show `root 472` and `drwxr-x---`.
@@ -200,13 +186,13 @@ After the sign-in check passes, the deploy reads Grafana's provisioning API from
 | `the Discord contact point (uid traces-discord) is not provisioned` | Grafana did not load `config/grafana/alerting/contact-points.yaml`, usually because it refused the file | `traces logs grafana --tail 200` and search for `provisioning`; fix the file named; deploy again |
 | `rule group missing or incomplete: <group> (<n> of <m>)` | Grafana refused `rules.yaml`, or a rule was deleted in the UI (a file-provisioned rule cannot be edited there) | the same log; a rule removed by hand returns on the next Grafana restart, so deploy again |
 | `Grafana refused the ... (HTTP 401 ...)` | the admin password changed after the sign-in check, or Grafana restarted | deploy again |
-| `its answer could not be read` | the host command failed or printed something unrecognised | deploy again; if it repeats, run the command by hand: `traces_ssh 'cd /mnt/traces/app && ls config/grafana/alerting'` |
+| `its answer could not be read` | the host command failed or printed something unrecognised | deploy again; if it repeats, run the command by hand: `bunx @marcusrbrown/infra ssh traces -- 'cd /mnt/traces/app && ls config/grafana/alerting'` |
 
 A missing `TRACES_DISCORD_WEBHOOK_URL` never gets this far: the deploy refuses it before any SSH call, and Grafana does not start without it.
 
 ### Deploying from a checkout
 
-1. Run the checkout's CLI with the repo-root `.env` loaded:
+1. Run the checkout's CLI. It reads the deploy's inputs from the store through your operator session, with no `.env`:
 
    ```bash
    bun packages/cli/src/cli.ts traces deploy --local
@@ -480,7 +466,7 @@ Run these in order the first time. A failure at any step stops the rollout befor
 
    ```bash
    for p in langfuse/api/public/health grafana/mcp; do
-     traces_ssh "tok=\$(awk '\$1 !~ /^trc_void_/ {print \$1; exit}' /mnt/traces/app/tokens/workstation/token); [ -n \"\$tok\" ] || { echo 'no real sender token in the workstation group: issue one with traces sender add first' >&2; exit 1; }; printf 'header = \"Authorization: Bearer %s\"\n' \"\$tok\" | curl -sS -K - -o /dev/null -w '%{http_code}\n' https://traces.fro.bot/agent/$p" || break   # 401 each
+     bunx @marcusrbrown/infra ssh traces -- "tok=\$(awk '\$1 !~ /^trc_void_/ {print \$1; exit}' /mnt/traces/app/tokens/workstation/token); [ -n \"\$tok\" ] || { echo 'no real sender token in the workstation group: issue one with traces sender add first' >&2; exit 1; }; printf 'header = \"Authorization: Bearer %s\"\n' \"\$tok\" | curl -sS -K - -o /dev/null -w '%{http_code}\n' https://traces.fro.bot/agent/$p" || break   # 401 each
    done
    ```
 
@@ -576,7 +562,7 @@ Per credential it prints one of: `placeholder (no credential installed: ...)`, `
 
 The Grafana MCP server accepts a call only with a caller token, which the gate sends in the header `x-reader-gate-token` on the `/agent/grafana/*` route. It is one bare line on the host at `/mnt/traces/app/secrets/mcp-caller/token` (`root:10003`, mode 0440). The deploy creates it, with 32 random bytes as base64url, when it is absent, and never overwrites it. You do not install or paste anything.
 
-- **Rotate:** `traces_ssh 'rm /mnt/traces/app/secrets/mcp-caller/token'`, then deploy. `reader-ready` creates a new one and recreates the gate and the server, so both read the new value. Reader tokens, routes and backend credentials do not change, but Grafana reads fail from the moment you delete the file (the gate re-reads it about once a second) until the deploy has recreated both services, so run the deploy straight after.
+- **Rotate:** `bunx @marcusrbrown/infra ssh traces -- 'rm /mnt/traces/app/secrets/mcp-caller/token'`, then deploy. `reader-ready` creates a new one and recreates the gate and the server, so both read the new value. Reader tokens, routes and backend credentials do not change, but Grafana reads fail from the moment you delete the file (the gate re-reads it about once a second) until the deploy has recreated both services, so run the deploy straight after.
 - **After a restore:** nothing to do. If the snapshot has the file, it is used; if not, the next deploy creates one. Do not fill it by hand. The file must be exactly one token of 43 base64url characters (`A-Za-z0-9_-`), with at most one trailing newline. Anything else (empty, two words, a second line, another length) stops `grafana-mcp` with a fixed message and no token text, and the gate answers `502 credential-unavailable` on the Grafana route. A redeploy keeps such a file and fails `reader-ready` on it, so delete the file and deploy.
 - **Proof:** `reader-ready` runs two checks. It fails with `the Grafana MCP server did not refuse a call with no caller token (not-refused:<status>)` if a call without the header got anything but `401`. It fails with `the Grafana MCP server did not accept the gate's caller token (<reason>)` if an MCP `initialize` with the token the gate loads did not succeed: `caller-token-refused` (the file and the running server disagree), `caller-token-missing`, `caller-token-unreadable` or `caller-token-malformed` (the file is not one valid token), or `not-initialised:<status>` (the server answered, but started no session: read `traces logs grafana-mcp`). For the first four, delete the file and deploy. `traces reader backend grafana` also sends the header and fails with the same reasons.
 
@@ -694,7 +680,7 @@ A `502` or `503` with no JSON body comes from Caddy, not the gate: the gate cont
 | Grafana MCP calls fail, the gate is healthy | the service-account token is a placeholder, revoked or deleted | `traces reader backend status`; `traces reader backend grafana` |
 | the deploy fails `reader-ready` | the reader images did not pull, a service did not start healthy, a reader directory or file could not be made (the `reader-dirs` step: a regular file sits where `readers/`, `secrets/reader-gate/`, `secrets/mcp-caller/` or `secrets/grafana-mcp/` belongs), the gate's source could not be staged (the `reader-source-dir` step, or a compare or write of a `reader-gate/*.ts` file), or the gate's own `/healthz` did not report both upstreams up after a few tries over about 30 s; the message names the upstream that was down (`langfuse`, `grafana`) or says the gate did not answer, or the Grafana MCP server did not refuse a call with no caller token (the message carries the status it returned). The route is untouched, and an open route stays open | `traces logs reader-gate`, `traces logs grafana-mcp`; for a down upstream, `traces logs langfuse-web` or `traces logs grafana`; deploy again, which recreates both |
 | the deploy fails `agent-routes` | the message names each route and what it answered. `404`: Caddy has no route, so the Caddy config did not reach the running container. `502` or `503`: no gate answered. `unreachable`: nothing answered in time. The proof is skipped when `reader-ready` failed | for `404`, deploy again; for `502`, `503` or `unreachable`, `traces status` and `traces logs reader-gate` |
-| the deploy fails `agent-routes` with `200` | a route answered a request with no token. **Do not issue a token.** | stop the gate so Caddy fails closed (`traces_ssh 'docker compose --project-directory /mnt/traces/app stop reader-gate'`), then read the gate log and the Caddyfile |
+| the deploy fails `agent-routes` with `200` | a route answered a request with no token. **Do not issue a token.** | stop the gate so Caddy fails closed (`bunx @marcusrbrown/infra ssh traces -- 'docker compose --project-directory /mnt/traces/app stop reader-gate'`), then read the gate log and the Caddyfile |
 | every consumer gets `401` at once | the token file holds a line the gate cannot parse, so it denies every token | `traces reader list` reports the malformed count; `traces logs reader-gate` shows the `reader-gate-store` event and its reason. Run `traces reader revoke --all` to write one void line, then reissue the tokens |
 | `traces reader add` says the token is not live | a gate or Caddy fault, or a token file the gate rejected. The command removes the token itself | `traces status`; the gate log; run `add` again |
 | `backend langfuse` stops with `rest-write-not-denied` or `mcp-write-not-denied` | the probe did not establish a role denial. The check reports these reasons for any answer that is not the exact denial `Access denied. The "scores:save" permission is required to access this resource.` (`apps/traces/reader-gate/check.ts:229-233`, `:251-261`): a write that was accepted, a denial text changed by an upgrade, or an unrelated answer such as an upstream `5xx`, a Host-guard `403` or an unknown MCP tool. The reason does not by itself show that the key can write. Nothing was switched in. It ends in the HTTP status, for example `rest-write-not-denied:403` | read the status in the reason, and the request in `traces logs langfuse-web`; the check prints no body. `:403`: after an upgrade, compare the denial text at the new Langfuse tag with [the denial-text note](../solutions/integration-issues/langfuse-v4-86-0-reader-key-check-events-only-routes-and-role-denial-text-2026-11-27.md). `:5xx` or `:404`: `traces status`. Open the key in the UI (`traces open`) and confirm its role. Replace the key only when the role is not Viewer or a write was accepted |
@@ -835,7 +821,7 @@ Design and the exact checks are in [Restore](../../apps/traces/AGENTS.md#restore
 2. Record a reference from the live stack, before the restore replaces it. The restore is proven by reading history back, and that needs something to compare with. The query runs inside the ClickHouse container as the stack's `clickhouse` user, read-only, with the password expanded from the container's own `CLICKHOUSE_PASSWORD`, so no secret is typed or printed. Replace `<snapshot-time-utc>` with the snapshot's creation time (for example `2026-11-21 04:23:00`):
 
    ```bash
-   traces_ssh "docker compose --project-directory /mnt/traces/app exec -T clickhouse sh -c 'exec clickhouse-client --user clickhouse --password \"\$CLICKHOUSE_PASSWORD\" --readonly=1 --multiquery'" <<'SQL'
+   bunx @marcusrbrown/infra ssh traces -- "docker compose --project-directory /mnt/traces/app exec -T clickhouse sh -c 'exec clickhouse-client --user clickhouse --password \"\$CLICKHOUSE_PASSWORD\" --readonly=1 --multiquery'" <<'SQL'
    SELECT trace_id, max(start_time) AS last_span FROM default.events_full WHERE start_time < toDateTime('<snapshot-time-utc>', 'UTC') - INTERVAL 1 HOUR GROUP BY trace_id ORDER BY last_span DESC LIMIT 5 FORMAT TSV;
    SELECT count() AS spans, max(start_time) AS newest FROM default.events_core WHERE start_time <= toDateTime('<snapshot-time-utc>', 'UTC') FORMAT TSV;
    SQL
@@ -843,7 +829,7 @@ Design and the exact checks are in [Restore](../../apps/traces/AGENTS.md#restore
 
    Write down the five trace IDs (each started at least an hour before the snapshot, which keeps them clear of Tempo's compaction gap) and the `spans` and `newest` values. Both are limited to spans that started by the snapshot time, so spans that arrive later do not change them. Trace IDs are not secret, but do not paste trace content anywhere. If the live stack cannot answer, there is no reference: continue only if the restore cannot wait, and keep the replaced volume at step 10.
 
-3. Run the restore from a checkout whose `bun install` is current. A stale install fails with a missing workspace module. The root `.env` needs `DIGITALOCEAN_ACCESS_TOKEN` and `TRACES_HOST`, and `doctl` must be logged in:
+3. Run the restore from a checkout whose `bun install` is current. A stale install fails with a missing workspace module. `bun run provision:traces` is `infra run provision:traces`: one Touch ID reads its inputs from the store, `DIGITALOCEAN_ACCESS_TOKEN` from `shared/digitalocean` and `TRACES_HOST` from `config/hosts` (`vault inputs status` shows what is missing), and starts the script with those names and nothing from a `.env`. `doctl` must be logged in:
 
    ```bash
    bun install
@@ -852,10 +838,10 @@ Design and the exact checks are in [Restore](../../apps/traces/AGENTS.md#restore
 
    The run closes ports 80 and 443 and proves it from the read-back, requires exactly one attached `traces-data*` volume, creates `traces-data-restore-<YYYYMMDD>-<HHMM>` from the snapshot, stops Docker, detaches the old volume, attaches the new one, mounts it, verifies the sentinel and moves torn Tempo blocks aside. Success ends with `Volume <new> is attached and mounted in place of <old> (kept, detached)`, with Docker stopped and the ports closed. A restore started in the same minute as an existing restore volume refuses: wait a minute. If it stops anywhere else, go to [Interrupted restore](#interrupted-restore).
 
-4. Start Docker on the host. The containers restart with it. `traces_ssh` is the raw SSH helper from the top of this runbook (it needs the private key from `TRACES_SSH_KEY` in a local file, passed with `-i`, with `StrictHostKeyChecking=yes` and `IdentitiesOnly=yes`):
+4. Start Docker on the host. The containers restart with it. `infra ssh traces` is the raw SSH command from the top of this runbook:
 
    ```bash
-   traces_ssh 'systemctl start containerd docker'
+   bunx @marcusrbrown/infra ssh traces -- 'systemctl start containerd docker'
    bunx @marcusrbrown/infra traces status
    ```
 
@@ -894,7 +880,7 @@ Design and the exact checks are in [Restore](../../apps/traces/AGENTS.md#restore
    3. Tempo serves traces from before the snapshot. For each recorded ID, query Tempo from inside the `health-reporter` container:
 
       ```bash
-      traces_ssh 'docker compose --project-directory /mnt/traces/app exec -T health-reporter wget -q -O - http://tempo:3200/api/traces/<trace-id>' | wc -c
+      bunx @marcusrbrown/infra ssh traces -- 'docker compose --project-directory /mnt/traces/app exec -T health-reporter wget -q -O - http://tempo:3200/api/traces/<trace-id>' | wc -c
       ```
 
       A count above 0 means Tempo served the trace; 0 means it answered 404 (`wget` exits non-zero). Tempo can lack the traces of its most recent compaction window ([What a restore brings back](#what-a-restore-brings-back)), and the recorded IDs started at least an hour before the snapshot. A miss for a recorded ID is a failure. A miss for a trace from the hour before the snapshot is the documented gap and is not.
@@ -917,8 +903,8 @@ The command exits non-zero, or the connection drops. What is known depends on wh
 **The four checks.** Run all four before any manual volume change:
 
 1. Firewall: `doctl compute firewall get <firewall-id> --format InboundRules`. The ID is in `doctl compute firewall list --format ID,Name` (the name is `traces-fw`). A rule for port 80 or 443 means the ports are open. The SSH rule (port 22) must remain.
-2. Docker: `traces_ssh 'systemctl is-active docker containerd'` prints `active` or `inactive` for each unit.
-3. Mount: `traces_ssh 'findmnt /mnt/traces'` prints the mounted device, or exits 1 when nothing is mounted there.
+2. Docker: `bunx @marcusrbrown/infra ssh traces -- 'systemctl is-active docker containerd'` prints `active` or `inactive` for each unit.
+3. Mount: `bunx @marcusrbrown/infra ssh traces -- 'findmnt /mnt/traces'` prints the mounted device, or exits 1 when nothing is mounted there.
 4. Volumes: `doctl compute volume list` shows each `traces-data*` volume and the droplet it is attached to. A restore volume carries the label `restore-of:<snapshot>`.
 
 DigitalOcean's listing lags a completed action, so a change that succeeded but was not confirmed in time reads as a failure. Read check 4 again before acting on it. Re-running the restore without checking creates another volume and starts the swap again.
@@ -936,7 +922,7 @@ DigitalOcean's listing lags a completed action, so a change that succeeded but w
 **Stage 3: volume-count refusal.** Message: `Expected exactly one traces-data* volume attached to the droplet, found <n>`. Ports are closed and this run changed no volume. The rest is whatever an earlier run left.
 
 - `found 0`: an earlier restore stopped after the detach. Nothing is attached, Docker is stopped, `/mnt/traces` is unmounted, and the previous and restore volumes are both detached. Go to stage 5, case "nothing attached".
-- `found 2` or more: more than one volume is attached and the run cannot tell which is live. Run checks 2 and 4. Normally the previous volume stays. Stop Docker and unmount before detaching the other: `traces_ssh 'systemctl stop docker.socket docker containerd'`, `traces_ssh 'umount /mnt/traces'`, then `doctl compute volume-action detach <volume-id> <droplet-id> --wait`. Read check 4 until exactly one `traces-data*` volume is attached, then run the restore again from the start.
+- `found 2` or more: more than one volume is attached and the run cannot tell which is live. Run checks 2 and 4. Normally the previous volume stays. Stop Docker and unmount before detaching the other: `bunx @marcusrbrown/infra ssh traces -- 'systemctl stop docker.socket docker containerd'`, `bunx @marcusrbrown/infra ssh traces -- 'umount /mnt/traces'`, then `doctl compute volume-action detach <volume-id> <droplet-id> --wait`. Read check 4 until exactly one `traces-data*` volume is attached, then run the restore again from the start.
 
 **Stage 4: after the restore volume exists, before the detach.** Messages: `stop Docker and unmount the volume failed`, `TRACES_STILL_MOUNTED`, or an SSH failure before the Docker stop.
 
@@ -955,7 +941,7 @@ DigitalOcean's listing lags a completed action, so a change that succeeded but w
 **Stage 6: during the probe, mount or sentinel check.** Messages: `probe restored volume failed`, `mount restored volume failed`, `verify sentinel on restored volume failed`.
 
 - Known: the restore volume is attached (read back), the previous volume is detached and kept, Docker is stopped and ports are closed. `/mnt/traces` is unmounted after a probe or mount failure. After a sentinel failure the restore volume is mounted and its sentinel is missing or wrong.
-- **Do not run the restore again.** It would take the restore volume as the old one and start another restore. Run check 3, then `traces_ssh 'head -n 1 /mnt/traces/.traces-volume'`, which prints `traces-volume-v1` when the sentinel is right.
+- **Do not run the restore again.** It would take the restore volume as the old one and start another restore. Run check 3, then `bunx @marcusrbrown/infra ssh traces -- 'head -n 1 /mnt/traces/.traces-volume'`, which prints `traces-volume-v1` when the sentinel is right.
 - A volume that is mounted at `/mnt/traces` with the right sentinel is sound: do the Tempo block scan by hand (stage 7), then continue at step 4 of the restore. A volume that cannot be mounted with the right sentinel is unusable: unmount it if mounted, detach it (`doctl compute volume-action detach <restore-volume-id> <droplet-id> --wait`), attach the previous volume, read check 4 until exactly one `traces-data*` volume is attached, then run the restore again from the start.
 
 **Stage 7: during the Tempo block scan.** Message: `Tempo block check did not finish`.
@@ -964,7 +950,7 @@ DigitalOcean's listing lags a completed action, so a change that succeeded but w
 - **Do not run the restore again.** List blocks whose metadata is empty or not a JSON object, the same test the provisioning scan uses (the first and last non-space characters must be `{` and `}`). Like the provisioning scan, it looks only at real directories, never through a symlink, and only at block directories named as UUIDs:
 
   ```bash
-  traces_ssh 'B=/mnt/traces/docker/volumes/traces_tempo_data/_data/blocks; [ ! -L "$B" ] || exit 1; cd "$B" || exit 1; [ -r . ] && [ -x . ] || exit 1; n=0; for t in */; do t=${t%/}; [ -e "$t" ] || continue; if [ -L "$t" ]; then echo "skipped symlink: $t"; continue; fi; [ -r "$t" ] && [ -x "$t" ] || exit 1; for b in "$t"/*/; do b=${b%/}; [ -e "$b" ] || continue; if [ -L "$b" ]; then echo "skipped symlink: $b"; continue; fi; case "${b#*/}" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) continue;; esac; [ -r "$b" ] && [ -x "$b" ] || exit 1; for f in "$b/meta.json" "$b/meta.compacted.json"; do [ -e "$f" ] || continue; if [ -L "$f" ]; then echo "skipped symlink: $f"; continue; fi; n=$((n+1)); c=$(tr -d "[:space:]" < "$f") || exit 1; case "$c" in "{"*"}") ;; *) echo "torn: $f";; esac; done; done; done; echo "checked $n"'
+  bunx @marcusrbrown/infra ssh traces -- 'B=/mnt/traces/docker/volumes/traces_tempo_data/_data/blocks; [ ! -L "$B" ] || exit 1; cd "$B" || exit 1; [ -r . ] && [ -x . ] || exit 1; n=0; for t in */; do t=${t%/}; [ -e "$t" ] || continue; if [ -L "$t" ]; then echo "skipped symlink: $t"; continue; fi; [ -r "$t" ] && [ -x "$t" ] || exit 1; for b in "$t"/*/; do b=${b%/}; [ -e "$b" ] || continue; if [ -L "$b" ]; then echo "skipped symlink: $b"; continue; fi; case "${b#*/}" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) continue;; esac; [ -r "$b" ] && [ -x "$b" ] || exit 1; for f in "$b/meta.json" "$b/meta.compacted.json"; do [ -e "$f" ] || continue; if [ -L "$f" ]; then echo "skipped symlink: $f"; continue; fi; n=$((n+1)); c=$(tr -d "[:space:]" < "$f") || exit 1; case "$c" in "{"*"}") ;; *) echo "torn: $f";; esac; done; done; done; echo "checked $n"'
   ```
 
   The scan exits at once, before it prints `checked <n>`, when the blocks directory is missing or is a symlink, or when it cannot read the blocks directory, a directory or a metadata file. It ends with `checked <n>` only when every directory and file was read. If the output does not end with `checked <n>`, stop: do not start Docker until the metadata can be checked. A `skipped symlink:` line names a tenant, block or metadata file that is a symlink; Tempo does not create those, so look at it by hand and move nothing through it.
@@ -981,7 +967,7 @@ Delete nothing at any stage. A leftover restore volume and the previous volume a
 - **Quarantined blocks are deleted by hand.** Nothing prunes the quarantine and Tempo's 30-day retention does not reach it; [the privacy page](https://mrbro.dev/infra/trace-privacy/) says so. Look at it, then delete it:
 
   ```bash
-  traces_ssh 'ls -la /mnt/traces/tempo-quarantine/'
+  bunx @marcusrbrown/infra ssh traces -- 'ls -la /mnt/traces/tempo-quarantine/'
   ```
 
   Remove a stamp directory with `rm -r /mnt/traces/tempo-quarantine/<YYYYMMDD-HHMM>` once you have looked.
@@ -1223,7 +1209,7 @@ Exercise either alert without a real failure by dispatching the workflow with `r
 
 A rebuild creates a new droplet, volume and firewall. Every token file is new, so all three sender tokens are reissued. A rebuild onto a volume made from a snapshot is [Restore](#restore).
 
-1. Provision. The repo-root `.env` needs `DIGITALOCEAN_ACCESS_TOKEN` and `TRACES_HOST` (`traces.fro.bot`); `TRACES_SSH_KEY_NAME` names the DigitalOcean SSH key (default `fro-bot-traces`). `doctl` must be logged in.
+1. Provision. `bun run provision:traces` (`infra run provision:traces`) takes its inputs from the store: `DIGITALOCEAN_ACCESS_TOKEN` in `shared/digitalocean`, `TRACES_HOST` (`traces.fro.bot`) in `config/hosts` (configure-owned: from `apps/vault/config/hosts.json` by `vault configure`, never `inputs set`), and `TRACES_SSH_KEY_NAME` (the DigitalOcean SSH key, default `fro-bot-traces`) in `traces/provision`. `doctl` must be logged in.
 
    ```bash
    bun run provision:traces

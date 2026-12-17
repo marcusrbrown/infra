@@ -7,8 +7,15 @@ import {runLocalDeploy, type LocalDeployPlan} from '../../lib/local-deploy-run'
 import {assertLocalOnlyFlags} from '../../lib/local-only-flags'
 
 const REPO = 'marcusrbrown/infra'
-const WORKFLOW_NAME = 'Deploy Gateway'
-const WORKFLOW_URL = 'https://github.com/marcusrbrown/infra/actions/workflows/deploy-gateway.yaml'
+// The router is the only way into the gateway deploy: the store's role for gateway accepts a run of `deploy-gateway.yaml`
+// through `deploy.yaml` as its caller, and the callee has no trigger of its own. A dispatch with `app=gateway` runs only it.
+const ROUTER_WORKFLOW = 'deploy.yaml'
+const WORKFLOW_URL = 'https://github.com/marcusrbrown/infra/actions/workflows/deploy.yaml'
+
+/** The remote deploy: dispatch the router with the gateway target, so only the gateway job runs. */
+export function getGatewayRemoteDispatchCommand(): string[] {
+  return ['gh', 'workflow', 'run', ROUTER_WORKFLOW, '--repo', REPO, '-f', 'app=gateway']
+}
 
 type CliInstance = ReturnType<typeof goke>
 
@@ -92,16 +99,24 @@ const PUSH_VAPID_INPUTS = [
   'GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION',
 ] as const
 
+const OPERATOR_LISTENER_INPUTS = [
+  'GATEWAY_OPERATOR_BIND_HOST',
+  'GATEWAY_OPERATOR_BIND_PORT',
+  'GATEWAY_OPERATOR_PUBLIC_ORIGIN',
+] as const
+
 export function getGatewayLocalDeployCommand(
-  options: {forceRecreate: boolean; storeBacked?: boolean; disablePush?: boolean},
+  options: {forceRecreate: boolean; storeBacked?: boolean; disablePush?: boolean; disableOperator?: boolean},
   appDir = 'apps/gateway',
 ): LocalDeployCommand {
   return getAppLocalDeployCommand(appDir, [
     ...(options.forceRecreate ? ['--force-recreate'] : []),
     // Marks a run whose inputs came from the store, so the script stops before it removes push files that were simply never
-    // stored. A workflow never passes it.
+    // stored (and the same for an operator listener the host runs). The workflow step passes it too; `--disable-push` and
+    // `--disable-operator` are local only.
     ...(options.storeBacked === true ? ['--store-backed'] : []),
     ...(options.disablePush === true ? ['--disable-push'] : []),
+    ...(options.disableOperator === true ? ['--disable-operator'] : []),
   ])
 }
 
@@ -111,7 +126,7 @@ export function getGatewayLocalDeployCommand(
  * needs the four push inputs empty.
  */
 export function getGatewayLocalDeployPlan(
-  options: {forceRecreate: boolean; disablePush?: boolean},
+  options: {forceRecreate: boolean; disablePush?: boolean; disableOperator?: boolean},
   extra: Record<string, string> = {},
   appDir = 'apps/gateway',
 ): LocalDeployPlan {
@@ -126,6 +141,11 @@ export function getGatewayLocalDeployPlan(
       if (options.disablePush === true && PUSH_VAPID_INPUTS.some(name => (source[name] ?? '') !== '')) {
         throw new Error(
           '--disable-push confirms a deliberate rollback, but the store still holds at least one operator push VAPID input. A rollback has none: unset all four first, or leave --disable-push off to deploy with them. Nothing was changed.',
+        )
+      }
+      if (options.disableOperator === true && OPERATOR_LISTENER_INPUTS.some(name => (source[name] ?? '') !== '')) {
+        throw new Error(
+          '--disable-operator confirms a deliberate rollback, but the store still holds at least one operator listener input. A rollback has none: unset the three listener inputs (and the four operator auth inputs) first, or leave --disable-operator off to deploy with them. Nothing was changed.',
         )
       }
       return getGatewayDeployEnv(source, buildOptions)
@@ -146,7 +166,7 @@ export function registerGatewayDeploy(cli: CliInstance): void {
   cli
     .command(
       'gateway deploy',
-      'Deploy the gateway. Default mode triggers the GitHub Deploy Gateway workflow, while --local runs apps/gateway deploy directly with Bun.',
+      'Deploy the gateway. Default mode dispatches the GitHub Deploy router for gateway only (the job reads its inputs from the store), while --local runs apps/gateway deploy directly with Bun, its inputs read from the store with your session.',
     )
     .option(
       '--local',
@@ -178,6 +198,15 @@ export function registerGatewayDeploy(cli: CliInstance): void {
         ),
     )
     .option(
+      '--disable-operator',
+      z
+        .boolean()
+        .default(false)
+        .describe(
+          'Confirm a deliberate rollback of the operator listener: its three inputs (and the four auth inputs) are empty, and the deploy turns the listener off instead of stopping over a host that runs it. Local mode only; refused if any listener input is set.',
+        ),
+    )
+    .option(
       '--gateway-image-digest <digest>',
       z
         .string()
@@ -195,7 +224,7 @@ export function registerGatewayDeploy(cli: CliInstance): void {
           'WORKSPACE_IMAGE_DIGEST for this local run (sha256:<64 hex>). A workflow builds the image, so the store does not hold it. Local mode only.',
         ),
     )
-    .example('# Trigger remote GitHub Actions deploy (default mode)')
+    .example('# Dispatch the Deploy router for gateway (default mode); the store must be unsealed')
     .example('infra gateway deploy')
     .example('# Validate local deploy preconditions and planned command')
     .example('infra gateway deploy --local --dry-run')
@@ -206,12 +235,14 @@ export function registerGatewayDeploy(cli: CliInstance): void {
         {flag: '--gateway-image-digest', given: options.gatewayImageDigest !== undefined},
         {flag: '--workspace-image-digest', given: options.workspaceImageDigest !== undefined},
         {flag: '--disable-push', given: options.disablePush},
+        {flag: '--disable-operator', given: options.disableOperator},
       ])
       if (options.local) {
         const {argv: command, cwd} = getGatewayLocalDeployCommand({
           forceRecreate: options.forceRecreate,
           storeBacked: true,
           disablePush: options.disablePush,
+          disableOperator: options.disableOperator,
         })
 
         if (options.dryRun) {
@@ -229,7 +260,14 @@ export function registerGatewayDeploy(cli: CliInstance): void {
         if (options.workspaceImageDigest !== undefined) extra.WORKSPACE_IMAGE_DIGEST = options.workspaceImageDigest
 
         await runLocalDeploy(
-          getGatewayLocalDeployPlan({forceRecreate: options.forceRecreate, disablePush: options.disablePush}, extra),
+          getGatewayLocalDeployPlan(
+            {
+              forceRecreate: options.forceRecreate,
+              disablePush: options.disablePush,
+              disableOperator: options.disableOperator,
+            },
+            extra,
+          ),
         )
 
         return
@@ -239,22 +277,23 @@ export function registerGatewayDeploy(cli: CliInstance): void {
 
       if (options.dryRun) {
         console.log('Dry run: remote gateway deploy')
-        console.log(`- command: gh workflow run "${WORKFLOW_NAME}" --repo ${REPO}`)
+        console.log(`- command: ${getGatewayRemoteDispatchCommand().join(' ')}`)
         console.log(`- workflow URL: ${WORKFLOW_URL}`)
         return
       }
 
-      const child = Bun.spawn(['gh', 'workflow', 'run', WORKFLOW_NAME, '--repo', REPO], {
+      const child = Bun.spawn(getGatewayRemoteDispatchCommand(), {
         stdout: 'inherit',
         stderr: 'inherit',
       })
 
       const exitCode = await child.exited
       if (exitCode !== 0) {
-        throw new Error(`Failed to trigger "${WORKFLOW_NAME}" workflow (exit code ${exitCode})`)
+        throw new Error(`Failed to dispatch the Deploy router for gateway (exit code ${exitCode})`)
       }
 
       console.log(`Workflow triggered: ${WORKFLOW_URL}`)
       console.log('Approve the gateway environment deployment in GitHub Actions to continue.')
+      console.log('The deploy reads its inputs from the store: it stops before any host change if the store is sealed.')
     })
 }

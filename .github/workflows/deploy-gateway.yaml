@@ -3,82 +3,10 @@ name: Deploy Gateway
 permissions:
   contents: read
 
+# Called by the router (deploy.yaml) only: the store's role for gateway accepts a run of this file through that caller.
 on:
-  workflow_dispatch:
   workflow_call:
     secrets:
-      GATEWAY_SSH_KEY:
-        required: true
-      DISCORD_TOKEN:
-        required: true
-      DISCORD_APPLICATION_ID:
-        required: true
-      DISCORD_GUILD_ID:
-        required: true
-      AWS_ACCESS_KEY_ID:
-        required: true
-      AWS_SECRET_ACCESS_KEY:
-        required: true
-      S3_BUCKET:
-        required: true
-      S3_REGION:
-        required: true
-      GATEWAY_HOST:
-        required: true
-      GH_APP_ID:
-        required: true
-      GH_APP_PRIVATE_KEY:
-        required: true
-      S3_ENDPOINT:
-        required: false
-      OBJECT_STORE_HOSTS:
-        required: false
-      AWS_SESSION_TOKEN:
-        required: false
-      DISCORD_PRIVILEGED_INTENTS:
-        required: false
-      WORKSPACE_OPENCODE_TOKEN:
-        required: true
-      WORKSPACE_OPENCODE_AUTH:
-        required: true
-      WORKSPACE_OPENCODE_URL:
-        required: false
-      WORKSPACE_OPENCODE_MODEL:
-        required: true
-      WORKSPACE_OPENCODE_CONFIG:
-        required: true
-      GATEWAY_TRIGGER_ROLE_ID:
-        required: true
-      GATEWAY_WEBHOOK_SECRET:
-        required: false
-      GATEWAY_PRESENCE_CHANNEL_ID:
-        required: false
-      GATEWAY_OPERATOR_BIND_HOST:
-        required: false
-      GATEWAY_OPERATOR_BIND_PORT:
-        required: false
-      GATEWAY_OPERATOR_PUBLIC_ORIGIN:
-        required: false
-      GATEWAY_OPERATOR_GITHUB_CLIENT_ID:
-        required: false
-      GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET:
-        required: false
-      GATEWAY_OPERATOR_CSRF_SECRET:
-        required: false
-      GATEWAY_OPERATOR_ALLOWLIST:
-        required: false
-      GATEWAY_OPERATOR_OAUTH_ALLOWED_RETURN_PATHS:
-        required: false
-      GATEWAY_OPERATOR_OAUTH_STATE_TTL_MS:
-        required: false
-      GATEWAY_OPERATOR_OAUTH_MAX_OUTSTANDING_ATTEMPTS:
-        required: false
-      GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY:
-        required: false
-      GATEWAY_VPC_IP:
-        required: false
-      DASHBOARD_VPC_IP:
-        required: false
       DEPLOY_GATE_DISCORD_WEBHOOK:
         required: false
 
@@ -328,9 +256,14 @@ jobs:
     if: ${{ !cancelled() && needs.build-images.result == 'success' && needs.scan-images.result == 'success' }}
     runs-on: ubuntu-latest
     environment: gateway
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -338,92 +271,24 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile --ignore-scripts
 
-      - name: Validate required secrets
-        env:
-          GATEWAY_SSH_KEY: ${{ secrets.GATEWAY_SSH_KEY }}
-          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
-          DISCORD_APPLICATION_ID: ${{ secrets.DISCORD_APPLICATION_ID }}
-          DISCORD_GUILD_ID: ${{ secrets.DISCORD_GUILD_ID }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          S3_BUCKET: ${{ secrets.S3_BUCKET }}
-          S3_REGION: ${{ secrets.S3_REGION }}
-          GATEWAY_HOST: ${{ secrets.GATEWAY_HOST }}
-          GH_APP_ID: ${{ secrets.GH_APP_ID }}
-          GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
-          WORKSPACE_OPENCODE_TOKEN: ${{ secrets.WORKSPACE_OPENCODE_TOKEN }}
-          WORKSPACE_OPENCODE_AUTH: ${{ secrets.WORKSPACE_OPENCODE_AUTH }}
-          WORKSPACE_OPENCODE_MODEL: ${{ secrets.WORKSPACE_OPENCODE_MODEL }}
-          WORKSPACE_OPENCODE_CONFIG: ${{ secrets.WORKSPACE_OPENCODE_CONFIG }}
-          GATEWAY_TRIGGER_ROLE_ID: ${{ secrets.GATEWAY_TRIGGER_ROLE_ID }}
-        run: |
-          missing=()
-          [[ -n "${GATEWAY_SSH_KEY}" ]] || missing+=("GATEWAY_SSH_KEY")
-          [[ -n "${DISCORD_TOKEN}" ]] || missing+=("DISCORD_TOKEN")
-          [[ -n "${DISCORD_APPLICATION_ID}" ]] || missing+=("DISCORD_APPLICATION_ID")
-          [[ -n "${DISCORD_GUILD_ID}" ]] || missing+=("DISCORD_GUILD_ID")
-          [[ -n "${AWS_ACCESS_KEY_ID}" ]] || missing+=("AWS_ACCESS_KEY_ID")
-          [[ -n "${AWS_SECRET_ACCESS_KEY}" ]] || missing+=("AWS_SECRET_ACCESS_KEY")
-          [[ -n "${S3_BUCKET}" ]] || missing+=("S3_BUCKET")
-          [[ -n "${S3_REGION}" ]] || missing+=("S3_REGION")
-          [[ -n "${GATEWAY_HOST}" ]] || missing+=("GATEWAY_HOST")
-          [[ -n "${GH_APP_ID}" ]] || missing+=("GH_APP_ID")
-          [[ -n "${GH_APP_PRIVATE_KEY}" ]] || missing+=("GH_APP_PRIVATE_KEY")
-          [[ -n "${WORKSPACE_OPENCODE_TOKEN}" ]] || missing+=("WORKSPACE_OPENCODE_TOKEN")
-          [[ -n "${WORKSPACE_OPENCODE_AUTH}" ]] || missing+=("WORKSPACE_OPENCODE_AUTH")
-          [[ -n "${WORKSPACE_OPENCODE_MODEL}" ]] || missing+=("WORKSPACE_OPENCODE_MODEL")
-          [[ -n "${WORKSPACE_OPENCODE_CONFIG}" ]] || missing+=("WORKSPACE_OPENCODE_CONFIG")
-          [[ -n "${GATEWAY_TRIGGER_ROLE_ID}" ]] || missing+=("GATEWAY_TRIGGER_ROLE_ID")
-          if (( ${#missing[@]} > 0 )); then
-            echo "Missing required secret(s): ${missing[*]}"
-            exit 1
-          fi
-
       - name: Configure SSH known_hosts
         run: mkdir -p ~/.ssh && cp .github/known_hosts ~/.ssh/known_hosts
 
+      # The deploy inputs come from the store: the job logs in with its own GitHub ID token and `ci exec` hands the
+      # deploy exactly the names the manifest declares for it. No gateway secret or variable is passed; the two image
+      # digests are the names `ci exec` passes this app from the step (the store never holds them: this run built them).
+      # The deploy takes the SSH key from the store and writes it to a file for the run. The workspace gets no store
+      # credential: the deploy hands its children only the basics, and the host's files hold the stored values, not the
+      # runner's.
+      # `--store-backed` makes the deploy read the host first and stop, before it changes anything, if the store holds no
+      # VAPID quartet and the host still has push, or holds no operator listener trio and the host still runs the listener:
+      # an input never stored must not turn either off. It changes nothing else. To turn one off on purpose, run
+      # `infra gateway deploy --local --disable-push` or `--disable-operator`.
+      # No `.env` anywhere in the chain: it runs from the app's directory, and both the CLI and the deploy it starts are told
+      # not to read one (`--no-env-file`; Bun before 1.3.3 ignores it silently, and setup-bun installs the latest).
       - name: Deploy gateway
-        run: bun run --cwd apps/gateway deploy
+        working-directory: apps/gateway
         env:
-          GATEWAY_SSH_KEY: ${{ secrets.GATEWAY_SSH_KEY }}
-          GATEWAY_HOST: ${{ secrets.GATEWAY_HOST }}
-          GH_APP_ID: ${{ secrets.GH_APP_ID }}
-          GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
-          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
-          DISCORD_APPLICATION_ID: ${{ secrets.DISCORD_APPLICATION_ID }}
-          DISCORD_GUILD_ID: ${{ secrets.DISCORD_GUILD_ID }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
-          S3_BUCKET: ${{ secrets.S3_BUCKET }}
-          S3_REGION: ${{ secrets.S3_REGION }}
-          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
-          OBJECT_STORE_HOSTS: ${{ secrets.OBJECT_STORE_HOSTS }}
-          DISCORD_PRIVILEGED_INTENTS: ${{ secrets.DISCORD_PRIVILEGED_INTENTS }}
-          WORKSPACE_OPENCODE_TOKEN: ${{ secrets.WORKSPACE_OPENCODE_TOKEN }}
-          WORKSPACE_OPENCODE_AUTH: ${{ secrets.WORKSPACE_OPENCODE_AUTH }}
-          WORKSPACE_OPENCODE_URL: ${{ secrets.WORKSPACE_OPENCODE_URL }}
-          WORKSPACE_OPENCODE_MODEL: ${{ secrets.WORKSPACE_OPENCODE_MODEL }}
-          WORKSPACE_OPENCODE_CONFIG: ${{ secrets.WORKSPACE_OPENCODE_CONFIG }}
-          GATEWAY_TRIGGER_ROLE_ID: ${{ secrets.GATEWAY_TRIGGER_ROLE_ID }}
-          GATEWAY_WEBHOOK_SECRET: ${{ secrets.GATEWAY_WEBHOOK_SECRET }}
-          GATEWAY_PRESENCE_CHANNEL_ID: ${{ secrets.GATEWAY_PRESENCE_CHANNEL_ID }}
-          GATEWAY_OPERATOR_BIND_HOST: ${{ secrets.GATEWAY_OPERATOR_BIND_HOST }}
-          GATEWAY_OPERATOR_BIND_PORT: ${{ secrets.GATEWAY_OPERATOR_BIND_PORT }}
-          GATEWAY_OPERATOR_PUBLIC_ORIGIN: ${{ secrets.GATEWAY_OPERATOR_PUBLIC_ORIGIN }}
-          GATEWAY_OPERATOR_GITHUB_CLIENT_ID: ${{ secrets.GATEWAY_OPERATOR_GITHUB_CLIENT_ID }}
-          GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET: ${{ secrets.GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET }}
-          GATEWAY_OPERATOR_CSRF_SECRET: ${{ secrets.GATEWAY_OPERATOR_CSRF_SECRET }}
-          GATEWAY_OPERATOR_ALLOWLIST: ${{ secrets.GATEWAY_OPERATOR_ALLOWLIST }}
-          GATEWAY_OPERATOR_OAUTH_ALLOWED_RETURN_PATHS: ${{ secrets.GATEWAY_OPERATOR_OAUTH_ALLOWED_RETURN_PATHS }}
-          GATEWAY_OPERATOR_OAUTH_STATE_TTL_MS: ${{ secrets.GATEWAY_OPERATOR_OAUTH_STATE_TTL_MS }}
-          GATEWAY_OPERATOR_OAUTH_MAX_OUTSTANDING_ATTEMPTS: ${{ secrets.GATEWAY_OPERATOR_OAUTH_MAX_OUTSTANDING_ATTEMPTS }}
-          GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY: ${{ vars.GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY }}
-          GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY: ${{ secrets.GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY }}
-          GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT: ${{ vars.GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT }}
-          GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION: ${{ vars.GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION }}
-          GATEWAY_BINDER_ALLOWLIST: ${{ vars.GATEWAY_BINDER_ALLOWLIST }}
-          GATEWAY_VPC_IP: ${{ secrets.GATEWAY_VPC_IP }}
-          DASHBOARD_VPC_IP: ${{ secrets.DASHBOARD_VPC_IP }}
           GATEWAY_IMAGE_DIGEST: ${{ needs.build-images.outputs.gateway_digest }}
           WORKSPACE_IMAGE_DIGEST: ${{ needs.build-images.outputs.workspace_digest }}
+        run: bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app gateway -- bun --no-env-file src/deploy.ts --store-backed

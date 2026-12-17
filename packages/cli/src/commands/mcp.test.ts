@@ -117,6 +117,8 @@ const CLI_ONLY_TOOLS = [
   'traces_reader_backend_langfuse',
   'traces_reader_backend_grafana',
   'traces_reader_backend_status',
+  // Ssh: arbitrary commands as root over an operator certificate — CLI-only
+  'ssh',
   // Snapshot writes the public history directory: CLI-only, run by the status-snapshot workflow
   'status_snapshot',
 ].sort()

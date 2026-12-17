@@ -179,6 +179,10 @@ function makeSpawnMock(handler?: (cmd: string[]) => SpawnResult | undefined): {s
     if (cmdStr.includes('PUSH_FILES_PROBE')) {
       return makeSpawnResult({stdout: 'PUSH_ABSENT'})
     }
+    // Default operator-listener probe (also before any remote mutation): the host runs none.
+    if (cmdStr.includes('OPERATOR_LISTENER_PROBE')) {
+      return makeSpawnResult({stdout: 'OPERATOR_ABSENT'})
+    }
     // Default git-checkout-exists sentinel probe: report EXISTS so the default happy-path
     // flow takes the fetch/reset/clean branch. Tests exercising the clone or throw paths
     // override via handler.
@@ -599,14 +603,22 @@ describe('parseDeployArgs', () => {
       forceRecreate: true,
       storeBacked: false,
       disablePush: false,
+      disableOperator: false,
     })
-    expect(parseDeployArgs(['--store-backed', '--disable-push'])).toEqual({
+    expect(parseDeployArgs(['--store-backed', '--disable-push', '--disable-operator'])).toEqual({
       dryRun: false,
       forceRecreate: false,
       storeBacked: true,
       disablePush: true,
+      disableOperator: true,
     })
-    expect(parseDeployArgs([])).toEqual({dryRun: false, forceRecreate: false, storeBacked: false, disablePush: false})
+    expect(parseDeployArgs([])).toEqual({
+      dryRun: false,
+      forceRecreate: false,
+      storeBacked: false,
+      disablePush: false,
+      disableOperator: false,
+    })
   })
 
   test('rejects unknown arguments instead of silently ignoring them', async () => {
@@ -1258,11 +1270,13 @@ describe('main', () => {
     expect(calls).toHaveLength(0)
   })
 
-  test('edge case (SSH_AUTH_SOCK local mode): CI unset + SSH_AUTH_SOCK unset → fails fast', async () => {
+  test('edge case (SSH_AUTH_SOCK local mode): CI unset + SSH_AUTH_SOCK unset + no key → fails fast', async () => {
     const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
     const env = makeEnv({CI: ''})
     delete (env as Record<string, string>).SSH_AUTH_SOCK
+    // A key from the store is a CI run's way in (`infra ci exec` sets no CI variable); without one there is no way in.
+    delete (env as Record<string, string>).GATEWAY_SSH_KEY
 
     await expect(main({env, args: [], spawn: spawnFn})).rejects.toThrow(/SSH_AUTH_SOCK/)
     expect(calls).toHaveLength(0)
@@ -2468,7 +2482,7 @@ describe('upstream stack validation (validate-stack.sh)', () => {
 
     const {spawnFn} = makeSpawnMock(cmd => {
       const cmdStr = cmd.join(' ')
-      if (cmdStr.includes('compose.override.yaml') && cmdStr.includes("cat > '")) {
+      if (cmdStr.includes('compose.override.yaml') && cmdStr.includes('cat > ')) {
         eventLog.push('write-override')
       } else if (cmdStr.includes('validate-stack.sh')) {
         eventLog.push('validate-stack')
@@ -3906,7 +3920,7 @@ describe('main() — GATEWAY_BINDER_ALLOWLIST validation before any SSH', () => 
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
-        const remotePath = cmd.join(' ').match(/cat > '([^']+)'/)?.[1] ?? ''
+        const remotePath = cmd.join(' ').match(/(?:cat > |mv -f "\$t" )'([^']+)'/)?.[1] ?? ''
         const result = makeSpawnResult()
         result.stdin = {
           write(data: Uint8Array) {
@@ -4320,7 +4334,7 @@ describe('main() — announce override + Caddyfile materialization', () => {
     const {spawnFn} = makeSpawnMock(cmd => {
       // Capture stdin for SSH cat commands
       if (cmd.join(' ').includes('cat >')) {
-        const remotePath = cmd.join(' ').match(/cat > '([^']+)'/)?.[1] ?? ''
+        const remotePath = cmd.join(' ').match(/(?:cat > |mv -f "\$t" )'([^']+)'/)?.[1] ?? ''
         const result = makeSpawnResult()
         result.stdin = {
           write(data: Uint8Array) {
@@ -4358,7 +4372,7 @@ describe('main() — announce override + Caddyfile materialization', () => {
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
-        const remotePath = cmd.join(' ').match(/cat > '([^']+)'/)?.[1] ?? ''
+        const remotePath = cmd.join(' ').match(/(?:cat > |mv -f "\$t" )'([^']+)'/)?.[1] ?? ''
         const result = makeSpawnResult()
         result.stdin = {
           write(data: Uint8Array) {
@@ -4391,7 +4405,7 @@ describe('main() — announce override + Caddyfile materialization', () => {
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
-        const remotePath = cmd.join(' ').match(/cat > '([^']+)'/)?.[1] ?? ''
+        const remotePath = cmd.join(' ').match(/(?:cat > |mv -f "\$t" )'([^']+)'/)?.[1] ?? ''
         const result = makeSpawnResult()
         result.stdin = {
           write(data: Uint8Array) {
@@ -4424,7 +4438,7 @@ describe('main() — announce override + Caddyfile materialization', () => {
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
-        const remotePath = cmd.join(' ').match(/cat > '([^']+)'/)?.[1] ?? ''
+        const remotePath = cmd.join(' ').match(/(?:cat > |mv -f "\$t" )'([^']+)'/)?.[1] ?? ''
         const result = makeSpawnResult()
         result.stdin = {
           write(data: Uint8Array) {
@@ -6082,7 +6096,7 @@ describe('main() — WORKSPACE_OPENCODE_READY_TIMEOUT_MS validation', () => {
         const result = makeSpawnResult({captureStdin: true})
         result.stdin = {
           write(data: Uint8Array) {
-            const path = cmdStr.match(/cat > '([^']+)'/)?.[1] ?? '.env'
+            const path = cmdStr.match(/(?:cat > |mv -f "\$t" )'([^']+)'/)?.[1] ?? '.env'
             envWrites[path] = (envWrites[path] ?? '') + new TextDecoder().decode(data)
           },
           end() {},
@@ -7246,7 +7260,7 @@ describe('main() — Caddyfile written when operator enabled (announce disabled)
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
-        const remotePath = cmd.join(' ').match(/cat > '([^']+)'/)?.[1] ?? ''
+        const remotePath = cmd.join(' ').match(/(?:cat > |mv -f "\$t" )'([^']+)'/)?.[1] ?? ''
         const result = makeSpawnResult()
         result.stdin = {
           write(data: Uint8Array) {
@@ -7277,7 +7291,7 @@ describe('main() — Caddyfile written when operator enabled (announce disabled)
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
-        const remotePath = cmd.join(' ').match(/cat > '([^']+)'/)?.[1] ?? ''
+        const remotePath = cmd.join(' ').match(/(?:cat > |mv -f "\$t" )'([^']+)'/)?.[1] ?? ''
         const result = makeSpawnResult()
         result.stdin = {
           write(data: Uint8Array) {
@@ -7308,7 +7322,7 @@ describe('main() — Caddyfile written when operator enabled (announce disabled)
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
-        const remotePath = cmd.join(' ').match(/cat > '([^']+)'/)?.[1] ?? ''
+        const remotePath = cmd.join(' ').match(/(?:cat > |mv -f "\$t" )'([^']+)'/)?.[1] ?? ''
         const result = makeSpawnResult()
         result.stdin = {
           write(data: Uint8Array) {
@@ -7339,7 +7353,7 @@ describe('main() — Caddyfile written when operator enabled (announce disabled)
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
-        const remotePath = cmd.join(' ').match(/cat > '([^']+)'/)?.[1] ?? ''
+        const remotePath = cmd.join(' ').match(/(?:cat > |mv -f "\$t" )'([^']+)'/)?.[1] ?? ''
         const result = makeSpawnResult()
         result.stdin = {
           write(data: Uint8Array) {
@@ -7376,7 +7390,7 @@ describe('main() — Caddyfile written when operator enabled (announce disabled)
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
-        const remotePath = cmd.join(' ').match(/cat > '([^']+)'/)?.[1] ?? ''
+        const remotePath = cmd.join(' ').match(/(?:cat > |mv -f "\$t" )'([^']+)'/)?.[1] ?? ''
         const result = makeSpawnResult()
         result.stdin = {
           write(data: Uint8Array) {
@@ -8986,7 +9000,7 @@ describe('stale gateway-net cleanup (operator subnet migration)', () => {
 
     const {spawnFn} = makeSpawnMock(cmd => {
       const cmdStr = cmd.join(' ')
-      if (cmdStr.includes('compose.override.yaml') && cmdStr.includes("cat > '")) {
+      if (cmdStr.includes('compose.override.yaml') && cmdStr.includes('cat > ')) {
         eventLog.push('write-override')
       } else if (cmdStr.includes('validate-stack.sh')) {
         eventLog.push('validate-stack')
@@ -12674,7 +12688,7 @@ describe('operator push VAPID secret files and compose wiring', () => {
     const capturedWrites = new Map<string, SpawnResult & {stdinData?: string}>()
     const {spawnFn, calls} = makeSpawnMock(cmd => {
       const remote = cmd.at(-1) ?? ''
-      const match = /cat > '([^']+)'/.exec(remote)
+      const match = /(?:cat > |mv -f "\$t" )'([^']+)'/.exec(remote)
       if (!match) return undefined
       const result = makeSpawnResult({captureStdin: true})
       capturedWrites.set(defined(match[1], 'captured write path'), result)
@@ -13170,7 +13184,7 @@ describe('main() — operator listener requires DASHBOARD_VPC_IP (trusted proxy)
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
-        const remotePath = cmd.join(' ').match(/cat > '([^']+)'/)?.[1] ?? ''
+        const remotePath = cmd.join(' ').match(/(?:cat > |mv -f "\$t" )'([^']+)'/)?.[1] ?? ''
         const result = makeSpawnResult()
         result.stdin = {
           write(data: Uint8Array) {
@@ -13207,7 +13221,7 @@ describe('main() — operator listener requires DASHBOARD_VPC_IP (trusted proxy)
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
-        const remotePath = cmd.join(' ').match(/cat > '([^']+)'/)?.[1] ?? ''
+        const remotePath = cmd.join(' ').match(/(?:cat > |mv -f "\$t" )'([^']+)'/)?.[1] ?? ''
         const result = makeSpawnResult()
         result.stdin = {
           write(data: Uint8Array) {

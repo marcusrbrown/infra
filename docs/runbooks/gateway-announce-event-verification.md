@@ -9,19 +9,19 @@ This is a read-only verification procedure. Enabling or triggering the event is 
 ## Prerequisites
 
 - Gateway daemon pinned to a version that supports the event variant (e.g. `daily_digest` requires `fro-bot/agent` ≥ v0.57.0 — check `apps/gateway/upstream.json`).
-- The optional announce ingress is enabled: both `GATEWAY_WEBHOOK_SECRET` and `GATEWAY_PRESENCE_CHANNEL_ID` are set in the `gateway` GitHub environment (both-or-neither pair). When set, the deploy generates the Caddy override that path-scopes `/v1/announce`.
-- SSH access via `GATEWAY_SSH_KEY` from the repo-root `.env` (materialize to a temp `0600` key; the live droplet uses the repo-pinned `.github/known_hosts`).
+- The optional announce ingress is enabled: both `GATEWAY_WEBHOOK_SECRET` and `GATEWAY_PRESENCE_CHANNEL_ID` are set in the store (`gateway/deploy`; both-or-neither pair). When set, the deploy generates the Caddy override that path-scopes `/v1/announce`.
+- SSH access to the gateway droplet with an operator certificate: `bunx @marcusrbrown/infra login`, then a CLI command that reaches the host (`gateway status`, `gateway logs`). There is no repo-root `.env` and no key to materialize; the live droplet uses the repo-pinned `.github/known_hosts`.
 
 ---
 
 ## Baseline (before the go-live fires)
 
-Confirm the gateway is ready and the ingress is live:
+Confirm the gateway is ready and the ingress is live. Host commands run with `bunx @marcusrbrown/infra ssh gateway -- <command>`: one Touch ID signs a short-lived operator certificate, the host comes from the store, and the pinned `.github/known_hosts` is the only host-key source. It needs an unsealed store and `infra login` first. Until the CLI release that carries `infra ssh`, run it from the checkout: `bun packages/cli/src/cli.ts ssh gateway -- <command>`. If the store is down, use the DigitalOcean Recovery Console.
 
 ```sh
 # services healthy + daemon version
-ssh root@gateway.fro.bot 'cd /opt/gateway/deploy && docker compose ps --format "{{.Name}} {{.Status}}"'
-ssh root@gateway.fro.bot 'git -C /opt/gateway describe --tags'   # expect the ref pinned in apps/gateway/upstream.json
+bunx @marcusrbrown/infra ssh gateway -- 'cd /opt/gateway/deploy && docker compose ps --format "{{.Name}} {{.Status}}"'
+bunx @marcusrbrown/infra ssh gateway -- 'git -C /opt/gateway describe --tags'   # expect the ref pinned in apps/gateway/upstream.json
 
 # unsigned probe MUST be rejected (proves the HMAC gate is active)
 curl -s -o /dev/null -w "%{http_code}\n" -X POST https://gateway.fro.bot/v1/announce -d '{}'
@@ -38,7 +38,7 @@ Stream the gateway and caddy logs and watch for the event. Run as a bounded back
 
 ```sh
 # bounded stream (re-arm if the window lapses before the trigger)
-timeout 1200 ssh root@gateway.fro.bot \
+timeout 1200 bunx @marcusrbrown/infra ssh gateway -- \
   'cd /opt/gateway/deploy && docker compose logs -f --since 1s gateway caddy'
 # watch pattern: announce|digest|presence|posted|embed
 ```
@@ -60,7 +60,7 @@ When the control plane fires the signed POST, the daemon logs a single structure
 Then confirm no follow-on failure after the accept:
 
 ```sh
-ssh root@gateway.fro.bot 'cd /opt/gateway/deploy && docker compose logs --since 3m gateway | grep -iE "error|fail|reject|panic"'
+bunx @marcusrbrown/infra ssh gateway -- 'cd /opt/gateway/deploy && docker compose logs --since 3m gateway | grep -iE "error|fail|reject|panic"'
 # expect: no output
 ```
 

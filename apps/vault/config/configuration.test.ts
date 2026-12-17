@@ -338,6 +338,7 @@ describe('auth/github-actions.json', () => {
     dashboard: ['config/hosts', 'dashboard/deploy', 'shared/gateway-vpc'],
     broker: ['broker/deploy', 'config/hosts', 'shared/cliproxy-management'],
     cliproxy: ['cliproxy/deploy', 'config/hosts', 'shared/cliproxy-management'],
+    gateway: ['config/hosts', 'gateway/deploy', 'shared/gateway-vpc'],
   } as const
 
   it('ships the CI role of each migrated app only, and never a CI policy file: a role binds claims a protected run carried, its policy is generated', async () => {

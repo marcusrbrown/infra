@@ -11,6 +11,29 @@ import {buildAtomicWriteCommand, buildOperatorListenerProbe} from './deploy'
 
 const isRoot = process.getuid?.() === 0
 
+/**
+ * What a `getfacl -p` listing grants beyond the owner, as a list of problems (empty: nothing). Judged on the *effective*
+ * permission: on Linux a group or named entry that the mask cuts down prints as `group::rwx   #effective:---`, and the raw
+ * `rwx` grants nothing there. An entry with no `#effective:` comment is judged on its raw permission. The group, other and
+ * every named user or group entry must be `---`, and the mask, when there is one, must be `---`. Default entries (a
+ * directory's) are not about the file and are skipped.
+ */
+export function aclProblems(listing: string): string[] {
+  const problems: string[] = []
+  for (const line of listing.split('\n')) {
+    const entry =
+      /^(default:)?(user|group|mask|other):([^:\s]*):([r-][w-][x-])(?:\s+#effective:([r-][w-][x-]))?\s*$/.exec(
+        line.trim(),
+      )
+    if (entry === null || entry[1] !== undefined) continue
+    const [, , kind, name, raw, cut] = entry
+    if (kind === 'user' && name === '') continue
+    const effective = cut ?? raw
+    if (effective !== '---') problems.push(`${kind}:${name}: effective ${effective} (raw ${raw})`)
+  }
+  return problems
+}
+
 let root: string
 let target: string
 beforeEach(() => {
@@ -173,6 +196,58 @@ async function probe(path: string): Promise<string> {
   return stdout.trim()
 }
 
+// A `getfacl -p` listing as Linux prints it for a 0600 file under a default ACL of u::rwx,g::rwx,o::rx: the group entry is
+// still `rwx` on its own line, and the mask cuts it down to nothing.
+const LINUX_PRIVATE = `# file: /tmp/atomic/deploy/.compose.override.yaml.Ab3dEf
+# owner: runner
+# group: runner
+user::rw-
+group::rwx\t\t\t#effective:---
+mask::---
+other::---
+`
+
+describe('aclProblems judges effective permissions', () => {
+  test('the Linux listing of a private file under a default ACL has no problem, though its group entry reads rwx', () => {
+    expect(LINUX_PRIVATE).toContain('group::rwx')
+    expect(aclProblems(LINUX_PRIVATE)).toEqual([])
+  })
+
+  test('a plain 0600 file with no ACL entries has no problem', () => {
+    expect(aclProblems('# file: f\n# owner: u\n# group: g\nuser::rw-\ngroup::---\nother::---\n')).toEqual([])
+  })
+
+  test('a named entry cut to nothing by the mask has no problem; with no #effective comment its raw permission counts', () => {
+    expect(aclProblems('user::rw-\nuser:alice:rw-\t#effective:---\ngroup::---\nmask::---\nother::---\n')).toEqual([])
+    expect(aclProblems('user::rw-\nuser:alice:r--\ngroup::---\nmask::---\nother::---\n')).toEqual([
+      'user:alice: effective r-- (raw r--)',
+    ])
+  })
+
+  test('the 0664 case Fro Bot saw is a problem: group write and other read', () => {
+    const wide = 'user::rw-\ngroup::rw-\nmask::rw-\nother::r--\n'
+    expect(aclProblems(wide)).toEqual([
+      'group:: effective rw- (raw rw-)',
+      'mask:: effective rw- (raw rw-)',
+      'other:: effective r-- (raw r--)',
+    ])
+  })
+
+  test('a group entry that really is rwx (effective too) is a problem, and so is a mask that is not ---', () => {
+    expect(aclProblems('user::rw-\ngroup::rwx\t#effective:rwx\nmask::rwx\nother::---\n')).toEqual([
+      'group:: effective rwx (raw rwx)',
+      'mask:: effective rwx (raw rwx)',
+    ])
+    expect(aclProblems('user::rw-\ngroup::---\nmask::r--\nother::---\n')).toEqual(['mask:: effective r-- (raw r--)'])
+  })
+
+  test('default: entries of a directory are not the file', () => {
+    expect(
+      aclProblems('user::rwx\ngroup::---\nother::---\ndefault:user::rwx\ndefault:group::rwx\ndefault:other::r-x\n'),
+    ).toEqual([])
+  })
+})
+
 /** Starts the write, sends part of the bytes, and returns what the directory holds while the write is still open. */
 async function midWrite(
   command: string,
@@ -234,10 +309,7 @@ describe('the temp file is private', () => {
       rmSync(dir, {recursive: true, force: true})
     }
   })()
-  const effective = (path: string): string => {
-    const shown = new TextDecoder().decode(Bun.spawnSync(['getfacl', '-p', path]).stdout)
-    return shown
-  }
+  const listing = (path: string): string => new TextDecoder().decode(Bun.spawnSync(['getfacl', '-p', path]).stdout)
 
   test.skipIf(!acl)(
     'under a default ACL granting group and other access, the temp file and the final file have none',
@@ -255,13 +327,13 @@ describe('the temp file is private', () => {
         const path = join(root, 'deploy', temp[0] ?? '')
         expect(temp).toHaveLength(1)
         expect(statSync(path).mode & 0o077).toBe(0)
-        expect(effective(path)).not.toMatch(/^(group|other)::r|^group::.w|^other::.w/m)
+        expect(aclProblems(listing(path))).toEqual([])
       } finally {
         await finish(NEW.slice(10))
       }
       expect(readFileSync(target, 'utf8')).toBe(NEW)
       expect(statSync(target).mode & 0o777).toBe(0o600)
-      expect(effective(target)).not.toMatch(/^(group|other)::r|^group::.w|^other::.w/m)
+      expect(aclProblems(listing(target))).toEqual([])
     },
   )
 })

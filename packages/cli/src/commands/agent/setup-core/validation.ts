@@ -61,28 +61,39 @@ function extractErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-export function validateSetupOptions(options: SetupOptions, isInteractive: boolean): void {
-  if (isInteractive) {
-    return
+/** Throws when a provider-prefixed model id names a provider outside the selected set. */
+export function assertModelMatchesProviders(model: string, providers: readonly ProviderId[]): void {
+  const slashIndex = model.indexOf('/')
+  const prefix = slashIndex === -1 ? model : model.slice(0, slashIndex)
+  if (!providers.includes(prefix as ProviderId)) {
+    throw new Error(
+      `Model prefix ${prefix} does not match selected providers (${providers.join(', ')}). Valid prefixes: ${providers.join(', ')}/`,
+    )
   }
+}
 
+/**
+ * Validates the flags before any network or GitHub call.
+ *
+ * `--providers` and `--model` are checked in both modes, so a bad value fails the same way on a TTY. Interactive runs
+ * prompt for whatever is missing; non-interactive runs have nobody to ask, so every required flag must be present.
+ */
+export function validateSetupOptions(options: SetupOptions, isInteractive: boolean): void {
   // Validate providers/model first (independent of key/repo/harness)
   if (options.providers) {
     const providers = parseProviders(options.providers)
 
-    if (providers.length > 1 && !options.model) {
+    if (!isInteractive && providers.length > 1 && !options.model) {
       throw new Error('Pass --model <provider/model-id> when selecting multiple providers.')
     }
 
     if (options.model) {
-      const slashIndex = options.model.indexOf('/')
-      const prefix = slashIndex === -1 ? options.model : options.model.slice(0, slashIndex)
-      if (!providers.includes(prefix as ProviderId)) {
-        throw new Error(
-          `Model prefix ${prefix} does not match selected providers (${providers.join(', ')}). Valid prefixes: ${providers.join(', ')}/`,
-        )
-      }
+      assertModelMatchesProviders(options.model, providers)
     }
+  }
+
+  if (isInteractive) {
+    return
   }
 
   if (!options.dryRun && !options.key) {

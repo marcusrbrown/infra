@@ -52,6 +52,7 @@ import {
   type HarnessTemplate,
 } from './templates'
 import {
+  assertModelMatchesProviders,
   assertProxyKeyWorks,
   assertProxyReachable,
   MODEL_ID_RE,
@@ -316,10 +317,18 @@ async function buildInteractivePlan(
   let model: string | undefined
 
   if (harness === 'opencode') {
+    // A value given by flag is never asked for again. `--providers` and `--model` were already validated by
+    // validateSetupOptions, except a `--model` that arrives without `--providers`: its prefix is checked against the
+    // providers the operator then picks.
     const doPromptForProviders = promptsImpl.promptForProviders ?? promptForProviders
     const doPromptForModel = promptsImpl.promptForModel ?? promptForModel
-    providers = await doPromptForProviders()
-    model = await doPromptForModel(providers)
+    providers = options.providers ? parseProviders(options.providers) : await doPromptForProviders()
+    if (options.model) {
+      assertModelMatchesProviders(options.model, providers)
+      model = options.model
+    } else {
+      model = await doPromptForModel(providers)
+    }
   }
 
   const keyValue = options.key ?? buildApiKeyValue(keyName ?? 'cliproxy')
@@ -918,8 +927,9 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
       interactive,
     )
 
-    // Key-reuse acknowledgment guard: bearer token must not appear in prompt text
-    if (options.key && existingSecrets.includes('OPENCODE_AUTH_JSON')) {
+    // Key-reuse acknowledgment guard: bearer token must not appear in prompt text.
+    // --ack-key-reuse is the operator's answer in advance, so it skips the prompt as well as the refusal.
+    if (options.key && existingSecrets.includes('OPENCODE_AUTH_JSON') && !options.ackKeyReuse) {
       if (interactive) {
         const proceed = await prompts.promptValue(
           prompts.confirm({
@@ -933,7 +943,7 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
         if (!proceed) {
           cancelAndExit('Setup cancelled. Run with --ack-key-reuse to bypass interactive confirmation.')
         }
-      } else if (!options.ackKeyReuse) {
+      } else {
         throw new Error(
           `Refusing key-reuse without explicit acknowledgment. Pass --ack-key-reuse to confirm that --key matches the bearer token inside the existing OPENCODE_AUTH_JSON on ${plan.repo}. (The CLI cannot verify this because GitHub secrets are write-only.)`,
         )
@@ -943,21 +953,13 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
     const collisions = collectCollisions(plan.template, existingSecrets, existingVariables)
 
     if (collisions.length > 0) {
-      if (!interactive && !options.force) {
-        throw new Error(
-          `Refusing to overwrite existing GitHub values in ${plan.repo}: ${collisions.join(', ')}. Pass --force to confirm. Note: --force only authorizes overwriting these GitHub secret values; it does NOT rotate the underlying CLIProxyAPI proxy bearer token (which is preserved byte-for-byte when --key is supplied).`,
-        )
-      }
-
-      if (!interactive && options.force) {
+      if (options.force) {
+        // --force is the operator's answer in advance: no prompt on a TTY either.
         log.warn(
           `Overwriting existing GitHub values: ${collisions.join(', ')}. ` +
             `Concurrent setup runs against the same repo are not coordinated and resolve last-write-wins — don't run setup against this repo from two places at once.`,
         )
-        // proceed
-      }
-
-      if (interactive) {
+      } else if (interactive) {
         log.warn(`Existing GitHub values will be overwritten: ${collisions.join(', ')}`)
         const overwrite = await prompts.promptValue(
           prompts.confirm({
@@ -972,6 +974,10 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
         if (!overwrite) {
           cancelAndExit('Existing GitHub values left unchanged.')
         }
+      } else {
+        throw new Error(
+          `Refusing to overwrite existing GitHub values in ${plan.repo}: ${collisions.join(', ')}. Pass --force to confirm. Note: --force only authorizes overwriting these GitHub secret values; it does NOT rotate the underlying CLIProxyAPI proxy bearer token (which is preserved byte-for-byte when --key is supplied).`,
+        )
       }
     }
 
@@ -1157,17 +1163,21 @@ export function registerSetupCommand(cli: ReturnType<typeof goke>, commandLabel:
       z
         .string()
         .describe(
-          'Existing CLIProxyAPI API key value. When provided, setup skips key creation and reuses this key for GitHub secrets.',
+          'Existing CLIProxyAPI API key value. When provided, setup skips key creation (and the key-name prompt) and reuses this key for GitHub secrets. Required when stdin is not a TTY.',
         ),
     )
     .option(
       '--repo [repo]',
-      z.string().describe('Target GitHub repository in owner/repo format. Skips the repository prompt when provided.'),
+      z
+        .string()
+        .describe(
+          'Target GitHub repository in owner/repo format. Skips the repository prompt when provided. Required when stdin is not a TTY.',
+        ),
     )
     .option(
       '--harness [harness]',
       harnessSchema.describe(
-        'Harness template to configure. Choose opencode, claude-code, or generic. Generic remains interactive-only.',
+        'Harness template to configure. Choose opencode, claude-code, or generic. Skips the harness prompt when provided. Required when stdin is not a TTY. Generic remains interactive-only.',
       ),
     )
     .option(
@@ -1175,7 +1185,7 @@ export function registerSetupCommand(cli: ReturnType<typeof goke>, commandLabel:
       z
         .string()
         .describe(
-          'Comma-separated list of providers to enable. Default: anthropic. Supported values: anthropic, openai, opencode-go. Example: --providers anthropic,openai',
+          'Comma-separated list of providers to enable. Skips the providers prompt when provided; without it, an interactive run asks and a non-interactive run uses anthropic. Supported values: anthropic, openai, opencode-go. Example: --providers anthropic,openai',
         ),
     )
     .option(
@@ -1184,12 +1194,17 @@ export function registerSetupCommand(cli: ReturnType<typeof goke>, commandLabel:
         .string()
         .regex(MODEL_ID_RE)
         .describe(
-          'Override the default model. Must be provider-prefixed and lowercase. Required when multiple providers selected. Examples: anthropic/claude-sonnet-4-6, openai/gpt-4o, opencode-go/glm-5.3',
+          'Override the default model. Skips the model prompt when provided. Must be provider-prefixed and lowercase. Required when multiple providers are given with --providers and stdin is not a TTY. Examples: anthropic/claude-sonnet-4-6, openai/gpt-4o, opencode-go/glm-5.3',
         ),
     )
     .option(
       '--force',
-      z.boolean().optional().describe('Overwrite existing GitHub secrets and variables without prompting.'),
+      z
+        .boolean()
+        .optional()
+        .describe(
+          'Overwrite existing GitHub secrets and variables without asking. Skips the overwrite confirmation on a TTY; required to overwrite when stdin is not a TTY.',
+        ),
     )
     .option('--dry-run', z.boolean().optional().describe('Print the plan without applying any changes.'))
     .option(
@@ -1202,13 +1217,17 @@ export function registerSetupCommand(cli: ReturnType<typeof goke>, commandLabel:
         .boolean()
         .default(false)
         .describe(
-          'Acknowledge that --key matches the bearer token inside the existing OPENCODE_AUTH_JSON. Required in non-interactive mode when --key is supplied for a repo with existing OPENCODE_AUTH_JSON.',
+          'Acknowledge that --key matches the bearer token inside the existing OPENCODE_AUTH_JSON. Skips the key-reuse confirmation on a TTY; required when stdin is not a TTY and --key is supplied for a repo with existing OPENCODE_AUTH_JSON.',
         ),
     )
     .example('# Preview planned actions without applying any changes (no flags required)')
     .example(`infra ${commandLabel} --dry-run`)
     .example('# Run the interactive onboarding wizard')
     .example(`infra ${commandLabel}`)
+    .example('# Interactive, with some values given: only the missing ones are asked')
+    .example(
+      `infra ${commandLabel} --repo owner/repo --harness opencode --providers anthropic,openai --model openai/gpt-5.4-mini`,
+    )
     .example('# Run non-interactively with an existing key (anthropic-only)')
     .example(`infra ${commandLabel} --repo owner/repo --harness opencode --key sk-existing --force`)
     .example('# Enable both providers non-interactively (requires --force and --model)')

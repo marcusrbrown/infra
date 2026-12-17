@@ -105,6 +105,8 @@ interface SetupPlan {
   template: HarnessTemplate
   /** Providers the interactive wizard is installing (OpenCode harness only). */
   providers?: ProviderId[]
+  /** The model the interactive wizard is installing (OpenCode harness only). */
+  model?: string
 }
 
 // Internal: test-only DI surface. Not part of the published API.
@@ -363,6 +365,7 @@ async function buildInteractivePlan(
     createKey,
     template: getHarnessTemplate(harness, {keyValue, baseUrl, genericSecretNames, providers, model}),
     ...(providers === undefined ? {} : {providers}),
+    ...(model === undefined ? {} : {model}),
   }
 }
 
@@ -926,6 +929,20 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
       ? await buildInteractivePlan(options, baseUrl, prompts)
       : await buildNonInteractivePlan(options, baseUrl, {validation})
 
+    // The non-interactive plan has already checked the model against the proxy catalog; the interactive plan checks it
+    // here, before the plan is shown, when the key is the operator's own. A key this run mints is checked right after
+    // minting (below), so a failure there can remove it.
+    const checkCatalog = async (keyValue: string): Promise<void> => {
+      if (plan.providers === undefined || plan.model === undefined) return
+      const {providers, model} = plan
+      await withSpinner('Checking the model is available on the proxy', async () => {
+        await validation.verifyModelsAvailable(baseUrl, keyValue, providers, model)
+      })
+    }
+    if (interactive && options.key) {
+      await checkCatalog(plan.keyValue)
+    }
+
     // Resolved once, before GitHub is touched: a store that cannot give the key stops the run here, and the one read serves
     // the create and the cleanup below.
     const managementKey = plan.createKey ? await mgmtKeyResolver(baseUrl) : undefined
@@ -1087,6 +1104,11 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
     }
 
     try {
+      // A minted key is checked before the first write; a failure removes it through the catch below.
+      if (keyCreatedByThisRun) {
+        await checkCatalog(plan.keyValue)
+      }
+
       await gh.withGhRetry(
         'Writing GitHub secrets and variables',
         async spinnerInstance => {

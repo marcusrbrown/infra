@@ -11,6 +11,7 @@ import * as clack from '@clack/prompts'
 import {afterEach, beforeAll, beforeEach, describe, expect, it, mock, spyOn} from 'bun:test'
 
 import {runSetupCommand} from './index'
+import {verifyModelsAvailable} from './validation'
 
 // `agent setup` flag handling. Every boundary is injected: `gh`, the proxy, the management key store, the
 // prompts and the TTY check. Nothing here reaches GitHub, the proxy or a terminal. The fake records the label of
@@ -269,7 +270,7 @@ describe('agent setup flags: interactive (TTY)', () => {
     // Left: the Systematic profile picker (no flag exists for it) and the plan confirmation.
     expect(world.prompts).toEqual([PROMPT.profile, PROMPT.proceed])
     expect(writtenModel(world)).toBe('FRO_BOT_MODEL=openai/gpt-5.4-mini')
-    expect(world.verifiedModels).toEqual([])
+    expect(world.verifiedModels).toEqual(['openai/gpt-5.4-mini'])
   })
 
   it('does not ask for providers when --providers is given', async () => {
@@ -733,5 +734,98 @@ describe('agent setup flags: --yes with a profile that overwrites an existing va
     world.variableListFails = true
     await expect(run(gated, true)).rejects.toThrow()
     expect(world.writes).toEqual([])
+  })
+})
+
+// ─── The model is checked against the proxy catalog on a TTY too ──────────────
+
+describe('agent setup flags: model catalog check on a TTY', () => {
+  let fetchSpy: ReturnType<typeof spyOn<typeof globalThis, 'fetch'>>
+  let catalog: {id: string; owned_by: string}[]
+  let requests: {url: string; authorization: string | undefined}[]
+
+  /** The real catalog check, against a fake `/v1/models`: only the network is replaced. */
+  const realCheck = (deps: RunSetupDeps): RunSetupDeps => ({
+    ...deps,
+    validation: {
+      assertProxyReachable: async () => {},
+      assertProxyKeyWorks: async () => {},
+      verifyModelsAvailable,
+    },
+  })
+
+  beforeEach(() => {
+    catalog = [
+      {id: 'claude-sonnet-4-6', owned_by: 'anthropic'},
+      {id: 'gpt-5.4-mini', owned_by: 'openai'},
+    ]
+    requests = []
+    fetchSpy = spyOn(globalThis, 'fetch').mockImplementation((async (url: string, init?: RequestInit) => {
+      requests.push({url: String(url), authorization: new Headers(init?.headers).get('authorization') ?? undefined})
+      return Response.json({data: catalog})
+    }) as unknown as typeof fetch)
+  })
+
+  afterEach(() => {
+    fetchSpy.mockRestore()
+  })
+
+  const reuseKey: SetupOptions = {...ALL_FLAGS, profile: 'none', yes: true}
+  const newKey: SetupOptions = {
+    ...ALL_FLAGS,
+    key: undefined,
+    ackKeyReuse: undefined,
+    keyName: 'my-ci',
+    profile: 'none',
+    yes: true,
+  }
+
+  describe('with --key', () => {
+    it('stops before any write when the model is missing from the catalog', async () => {
+      catalog = [{id: 'gpt-other', owned_by: 'openai'}]
+      await expect(run(reuseKey, true, realCheck)).rejects.toThrow(/Model "gpt-5.4-mini" not found on proxy/)
+      expect(world.writes).toEqual([])
+      expect(world.createdKeys).toEqual([])
+      expect(requests).toHaveLength(1)
+      expect(requests[0]?.authorization).toBe(`Bearer ${KEY}`)
+    })
+
+    it('fails before the plan is shown, so nobody confirms a plan that cannot run', async () => {
+      catalog = []
+      await expect(run({...reuseKey, yes: false, profile: undefined}, true, realCheck)).rejects.toThrow()
+      expect(world.prompts).toEqual([])
+      expect(world.notes).toEqual([])
+    })
+
+    it('proceeds when the model is present', async () => {
+      await run(reuseKey, true, realCheck)
+      expect(requests).toHaveLength(1)
+      expect(writtenModel(world)).toBe('FRO_BOT_MODEL=openai/gpt-5.4-mini')
+    })
+
+    it('makes no request for an anthropic-only setup', async () => {
+      await run({...reuseKey, providers: 'anthropic', model: undefined}, true, realCheck)
+      expect(requests).toEqual([])
+      expect(writtenModel(world)).toBeDefined()
+    })
+  })
+
+  describe('with a newly minted key', () => {
+    it('removes the key and writes nothing when the model is missing from the catalog', async () => {
+      catalog = [{id: 'gpt-other', owned_by: 'openai'}]
+      await expect(run(newKey, true, realCheck)).rejects.toThrow(/Model "gpt-5.4-mini" not found on proxy/)
+      expect(world.createdKeys).toHaveLength(1)
+      expect(world.deletedKeys).toEqual(world.createdKeys)
+      expect(world.writes).toEqual([])
+      // The check ran with the key that was just minted.
+      expect(requests[0]?.authorization).toBe(`Bearer ${world.createdKeys[0]}`)
+    })
+
+    it('keeps the key and proceeds when the model is present', async () => {
+      await run(newKey, true, realCheck)
+      expect(world.createdKeys).toHaveLength(1)
+      expect(world.deletedKeys).toEqual([])
+      expect(writtenModel(world)).toBe('FRO_BOT_MODEL=openai/gpt-5.4-mini')
+    })
   })
 })

@@ -111,6 +111,7 @@ describe('infra mcp launched with --no-env-file', () => {
     expect(text).not.toContain('decoy')
   })
 
+  // One call per allowlisted tool, in sequence: 2-4 s locally, past the 5 s default on a slow runner.
   test('every other allowlisted tool answers with no .env: no crash, no decoy, and nothing outside the blocked fetch', async () => {
     // These are the tools whose inputs used to come from the repo `.env`. With it gone they either report what is not
     // configured or use a public default, and none of them hangs or leaks a decoy.
@@ -125,5 +126,5 @@ describe('infra mcp launched with --no-env-file', () => {
     expect(Object.keys(seen).toSorted()).toEqual([...MCP_ALLOWLIST].map(entry => entry.replaceAll(' ', '_')).toSorted())
     // The only requests are the ones the preload refuses, and none carries a credential.
     for (const request of loggedFetches()) expect(request.credential, request.host).toBe(false)
-  })
+  }, 30_000)
 })

@@ -5374,9 +5374,20 @@ describe('upstream gateway compose download step', () => {
   const STEP_NAME = 'Download upstream gateway compose'
   const STEP_RUN = 'bun run fetch:upstream-compose'
   const SCRIPT_PATH = 'apps/docs/scripts/fetch-upstream-compose.ts'
+  // The Fro Bot job also runs on reactive events, where the PR head's `package.json` script would run as the runner
+  // before the S3-key step. Only the daily pass (the one that runs `bun test --recursive`) downloads the fixture, so
+  // its step carries exactly the guard of the job's daily branch, and nothing else.
+  const DAILY_GUARD =
+    "github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')"
   const TARGETS = [
-    {workflow: 'ci.yaml', job: 'test', after: 'Install dependencies', before: 'Run tests'},
-    {workflow: 'fro-bot.yaml', job: 'fro-bot', after: 'Install dependencies', before: 'Run Fro Bot'},
+    {workflow: 'ci.yaml', job: 'test', after: 'Install dependencies', before: 'Run tests', guard: undefined},
+    {
+      workflow: 'fro-bot.yaml',
+      job: 'fro-bot',
+      after: 'Install dependencies',
+      before: 'Run Fro Bot',
+      guard: DAILY_GUARD,
+    },
   ] as const
 
   interface StepCandidate {
@@ -5397,22 +5408,28 @@ describe('upstream gateway compose download step', () => {
     return matches[0] as StepCandidate
   }
 
-  for (const {workflow, job, after, before} of TARGETS) {
+  for (const {workflow, job, after, before, guard} of TARGETS) {
     describe(`${workflow} ${job}`, () => {
       it('has exactly one download step, and it runs exactly the fetch script', () => {
         const step = requireDownloadStep(workflow, job)
         expect(step.run).toBe(STEP_RUN)
       })
 
-      it('declares nothing but a name and a run: no action, with, env, condition, expression or token', () => {
-        const step = requireDownloadStep(workflow, job)
-        expect(Object.keys(step).toSorted(), 'a uses/with/env/if key would widen what the step can do').toEqual([
-          'name',
-          'run',
-        ])
-        expect(JSON.stringify(step)).not.toContain('$' + '{{')
-        expect(JSON.stringify(step)).not.toMatch(/token|secret|authorization|FRO_BOT_PAT/i)
-      })
+      it(
+        guard === undefined
+          ? 'declares nothing but a name and a run: no action, with, env, condition, expression or token'
+          : 'declares nothing but a name, the daily-only guard and a run: no action, with, env, expression or token',
+        () => {
+          const step = requireDownloadStep(workflow, job)
+          expect(
+            Object.keys(step).toSorted(),
+            'a uses/with/env key, or an if other than the daily guard, would widen what the step can do',
+          ).toEqual(guard === undefined ? ['name', 'run'] : ['if', 'name', 'run'])
+          if (guard !== undefined) expect(step.if).toBe(guard)
+          expect(JSON.stringify(step).replace(guard ?? '', '')).not.toContain('$' + '{{')
+          expect(JSON.stringify(step)).not.toMatch(/token|secret|authorization|FRO_BOT_PAT/i)
+        },
+      )
 
       it(`runs after "${after}" and before "${before}"`, () => {
         const names = loadSteps(workflow, job).map(step => step.name)
@@ -5425,9 +5442,61 @@ describe('upstream gateway compose download step', () => {
     })
   }
 
-  it('is the same step in both workflows', () => {
+  it('is the same step in both workflows, apart from the guard on the Fro Bot one', () => {
     const [first, second] = TARGETS.map(({workflow, job}) => requireDownloadStep(workflow, job))
-    expect(second).toEqual(first)
+    const {if: guard, ...rest} = second as StepCandidate
+    expect(guard).toBe(DAILY_GUARD)
+    expect(rest).toEqual(first)
+  })
+
+  describe('fro-bot.yaml: which events download the fixture', () => {
+    // The guard is asserted equal to DAILY_GUARD above, so this mirrors it for a fixed set of events.
+    const downloads = (event: string, ref: string): boolean =>
+      event === 'schedule' || (event === 'workflow_dispatch' && ref === 'refs/heads/main')
+
+    it('uses the daily branch of the job if: as the step guard', () => {
+      const jobIf = (
+        parseYaml(readFileSync(resolve(REPO_ROOT, '.github/workflows/fro-bot.yaml'), 'utf8')) as {
+          jobs?: Record<string, {if?: string}>
+        }
+      ).jobs?.['fro-bot']?.if
+      const normalized = (jobIf ?? '').replaceAll(/\s+/g, ' ').trim()
+      expect(normalized.replaceAll(/\( | \)/g, '').startsWith(DAILY_GUARD.replaceAll(/\( | \)/g, ''))).toBe(true)
+    })
+
+    it.each([
+      ['pull_request', 'refs/pull/1/merge'],
+      ['issue_comment', 'refs/heads/main'],
+      ['issues', 'refs/heads/main'],
+      ['pull_request_review_comment', 'refs/pull/1/merge'],
+      ['discussion_comment', 'refs/heads/main'],
+    ])('skips the download on a %s run', (event, ref) => {
+      expect(downloads(event, ref)).toBe(false)
+    })
+
+    it.each([
+      ['schedule', 'refs/heads/main'],
+      ['workflow_dispatch', 'refs/heads/main'],
+    ])('downloads on a %s run on main', (event, ref) => {
+      expect(downloads(event, ref)).toBe(true)
+    })
+
+    it('skips the download on a workflow_dispatch run off main', () => {
+      expect(downloads('workflow_dispatch', 'refs/heads/feature')).toBe(false)
+    })
+
+    it('runs no step that needs the fixture on a reactive event: only the daily prompt runs bun test', () => {
+      const parsed = parseYaml(readFileSync(resolve(REPO_ROOT, '.github/workflows/fro-bot.yaml'), 'utf8')) as {
+        env?: Record<string, string>
+        jobs?: Record<string, {steps?: {name?: string; run?: string}[]}>
+      }
+      expect(parsed.env?.PR_REVIEW_PROMPT ?? '').not.toContain('bun test')
+      expect(parsed.env?.SCHEDULE_PROMPT ?? '').toContain('bun test --recursive')
+      const running = (parsed.jobs?.['fro-bot']?.steps ?? []).filter(step =>
+        /bun test|diagram-drift/.test(step.run ?? ''),
+      )
+      expect(running.map(step => step.name)).toEqual([])
+    })
   })
 
   it('points the root fetch:upstream-compose script at the TypeScript implementation', () => {

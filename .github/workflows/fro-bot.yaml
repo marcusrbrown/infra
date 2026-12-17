@@ -1348,8 +1348,11 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile --ignore-scripts
 
-      # Data file only: an upstream checkout would put its tests where `bun test --recursive` runs them.
+      # Data file only: an upstream checkout would put its tests where `bun test --recursive` runs them. Daily pass
+      # only (the one that runs the tests): on a reactive event this would run the PR head's script as the runner
+      # before the S3-key step, and a failed download would block a review or a mention reply.
       - name: Download upstream gateway compose
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
         run: bun run fetch:upstream-compose
 
       # One pre-agent classification output drives prompt selection, cache

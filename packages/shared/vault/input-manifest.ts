@@ -11,8 +11,11 @@
 /** A record is `<app>/<name>`: the path under the KV mount, as `readSecret` takes it. No `.` or `..` segment survives. */
 const RECORD_PATH = /^[a-z][a-z\d-]*(?:\/[A-Za-z\d][\w.-]*)+$/
 const INPUT_NAME = /^[A-Z][A-Z\d_]*$/
-/** `<kind>:<app>`: the command or script that reads an input. */
-const COMMAND_ID = /^(?:deploy|provision|daily|configure):([a-z][a-z\d-]*)$/
+/**
+ * `<kind>:<app>`: the command or script that reads an input. `build` is the CI step that builds before the deploy (KeeWeb's
+ * `dist/` carries a secret), so its inputs are opened apart from the deploy's: a build step never sees the SSH key.
+ */
+const COMMAND_ID = /^(?:build|deploy|provision|daily|configure):([a-z][a-z\d-]*)$/
 const READER = /^(?:operator|status|(?:ci|service):[a-z][a-z\d-]*)$/
 
 export const HOSTS_RECORD = 'config/hosts'
@@ -56,7 +59,7 @@ export interface ManifestInput {
   record: string | null
   requirement: Requirement
   recovery: Recovery
-  /** The commands that resolve this input from the store, as `deploy:<app>`, `provision:<app>`, `daily:<name>`. */
+  /** The commands that resolve this input from the store, as `build:<app>`, `deploy:<app>`, `provision:<app>`, `daily:<name>`. */
   uses: readonly string[]
   /** The commands that read this input from the offline kit instead of the store. */
   offlineKit: readonly string[]
@@ -103,7 +106,7 @@ function commands(value: unknown, label: string): string[] {
   const list = stringList(value ?? [], label)
   const bad = list.find(entry => !COMMAND_ID.test(entry))
   if (bad !== undefined)
-    throw new Error(`${label} names a command id that is not <deploy|provision|daily|configure>:<app>`)
+    throw new Error(`${label} names a command id that is not <build|deploy|provision|daily|configure>:<app>`)
   if (new Set(list).size !== list.length) throw new Error(`${label} lists a command twice`)
   return list
 }

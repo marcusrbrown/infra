@@ -23,7 +23,8 @@ declare const process: {
  * The job logs in to `auth/github-actions` as itself: it asks GitHub for an ID token for the store's one audience, in
  * this process, and trades it for a service token of the role named for the app. The role binds the repository, the
  * Environment, `main`, the router and the called workflow, so only that job's run is let in. The service token reads the
- * records the manifest declares for `deploy:<app>` (one read each) and ends itself with `revoke-self`, before the command
+ * records the manifest declares for `deploy:<app>` (one read each; `--command build` reads `build:<app>` instead: KeeWeb
+ * builds with a secret before it deploys, and each of its steps logs in on its own) and ends itself with `revoke-self`, before the command
  * starts: its minute-long life could not outlast a deploy, so the end of the run is not the place to revoke it.
  *
  * Every value read is masked in the run log, line by line, before the command starts. The command gets exactly the
@@ -58,7 +59,17 @@ export const CI_RUNTIME_ENV = ['PATH', 'HOME'] as const
  */
 export const CI_APP_RUNTIME_ENV: Readonly<Record<string, readonly string[]>> = {
   dashboard: ['DEPLOY_VERSION', 'DEPLOY_DIGEST', 'GITHUB_OUTPUT'],
+  // The KeeWeb build throws when `CI` is set and the Dropbox secret is empty. The flag is the runner's own, never a secret.
+  keeweb: ['CI'],
 }
+/**
+ * The two steps of one app's job that read the store: the `deploy` (the default) and, for an app that builds with a secret
+ * before it deploys (KeeWeb: the Dropbox secret goes into `dist/config.json`), the `build`. Each is its own login, its own
+ * declared names (`build:<app>`, `deploy:<app>`) and its own revoke, so a build step never holds the deploy's SSH key.
+ */
+export const CI_COMMANDS = ['deploy', 'build'] as const
+export type CiCommand = (typeof CI_COMMANDS)[number]
+const isCiCommand = (value: string): value is CiCommand => (CI_COMMANDS as readonly string[]).includes(value)
 const DEFAULT_TIMEOUT_MS = 15_000
 const APP = /^[a-z][a-z\d-]*$/
 
@@ -80,6 +91,8 @@ export interface CiExecDeps {
 
 export interface CiExecRequest {
   app: string
+  /** `deploy` (the default) or `build`: which declared set of the app's inputs this step reads. */
+  command?: string | undefined
   /** What follows `--`: the command and its arguments. */
   argv: readonly string[]
 }
@@ -208,6 +221,7 @@ export async function runCiExec(request: CiExecRequest, deps: CiExecDeps = {}): 
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const fetchFn: FetchFn = deps.fetch ?? ((url, init) => globalThis.fetch(url, init))
   const {app, argv} = request
+  const kind = request.command ?? 'deploy'
 
   if (env.GITHUB_ACTIONS !== 'true') {
     return fail(
@@ -215,12 +229,17 @@ export async function runCiExec(request: CiExecRequest, deps: CiExecDeps = {}): 
     )
   }
   if (!APP.test(app)) return fail('--app takes an app name: lower-case letters, digits and hyphens. Nothing was run.')
+  if (!isCiCommand(kind)) {
+    return fail(
+      `--command takes ${CI_COMMANDS.join(' or ')}: the step to read inputs for (default deploy). Nothing was run.`,
+    )
+  }
   if (argv.length === 0) return fail('Give the command to run after `--`. Nothing was run.')
 
   // What the manifest declares, checked before any request: the names, whether this app's role may read each record
   // (the store would refuse it, and a refused read spends a use), and the names only the step can supply.
   const manifest = deps.manifest ?? loadInputManifest()
-  const command = `deploy:${app}`
+  const command = `${kind}:${app}`
   const declared = inputsForCommand(manifest, command)
   if (declared.length === 0) return fail(`The manifest declares no inputs for ${command}. Nothing was run.`)
   const unreadable = [
@@ -309,9 +328,9 @@ export async function runCiExec(request: CiExecRequest, deps: CiExecDeps = {}): 
     )
   }
   // The manifest keeps `<APP>_SSH_KEY` optional because a workstation can use an ssh-agent or a store certificate. The
-  // CI child has neither, so here a deploy that declares the key cannot go on without it.
+  // CI child has neither, so here a deploy that declares the key cannot go on without it. A build declares no key.
   const sshKey = `${app.toUpperCase().replaceAll('-', '_')}_SSH_KEY`
-  const keyRecord = declared.find(input => input.name === sshKey)?.record
+  const keyRecord = kind === 'deploy' ? declared.find(input => input.name === sshKey)?.record : undefined
   if (keyRecord !== undefined && keyRecord !== null && resolved.values[sshKey] === undefined) {
     return fail(
       `${command} needs ${sshKey} in ${keyRecord} on the CI path (the job has no ssh-agent and no certificate), and the store holds none. Put it there with \`C rotate-deploy-key --app ${app}\` (add \`--github-copy\` while the GitHub copy still exists; docs/runbooks/vault.md), then run the deploy again. ${NO_FALLBACK}${revokeFailure}`,
@@ -342,7 +361,7 @@ export async function runCiExec(request: CiExecRequest, deps: CiExecDeps = {}): 
 }
 
 export async function ciExecAction(
-  request: {app: string | undefined; argv: readonly string[]},
+  request: {app: string | undefined; command?: string | undefined; argv: readonly string[]},
   ctx: ActionCtx,
   deps: CiExecDeps = {},
 ): Promise<void> {
@@ -351,7 +370,7 @@ export async function ciExecAction(
     ctx.process.exit(1)
     return
   }
-  const result = await runCiExec({app: request.app, argv: request.argv}, deps)
+  const result = await runCiExec({app: request.app, command: request.command, argv: request.argv}, deps)
   if (!result.ok) {
     ctx.console.error(result.message)
     ctx.process.exit(1)
@@ -361,18 +380,30 @@ export async function ciExecAction(
 }
 
 /** What the registered command calls. The test registers a recorder in its place, to see what the parser hands over. */
-type CiExecAction = (request: {app: string | undefined; argv: readonly string[]}, ctx: ActionCtx) => Promise<void>
+type CiExecAction = (
+  request: {app: string | undefined; command?: string | undefined; argv: readonly string[]},
+  ctx: ActionCtx,
+) => Promise<void>
 
 export function registerCiExec(cli: ReturnType<typeof goke>, action: CiExecAction = ciExecAction): void {
   cli
     .command(
       'ci exec',
-      "Run an app's deploy command inside a GitHub Actions job with the inputs the store holds for it. The job logs in to the store with its own GitHub ID token (role = the app), reads the records the input manifest declares for `deploy:<app>`, revokes its token, masks every line of every value in the run log, and starts the command after `--` with exactly those names, PATH and HOME. Any failure (not in Actions, the store sealed, unreachable or refusing, a missing input, a revoke the store does not confirm) stops before the command starts, names the cause, and never prints a value. There is no fallback to GitHub secrets. CLI-only: not an MCP tool.",
+      "Run an app's deploy command inside a GitHub Actions job with the inputs the store holds for it. The job logs in to the store with its own GitHub ID token (role = the app), reads the records the input manifest declares for `deploy:<app>` (`build:<app>` with --command build), revokes its token, masks every line of every value in the run log, and starts the command after `--` with exactly those names, PATH and HOME. Any failure (not in Actions, the store sealed, unreachable or refusing, a missing input, a revoke the store does not confirm) stops before the command starts, names the cause, and never prints a value. There is no fallback to GitHub secrets. CLI-only: not an MCP tool.",
     )
     .option(
       '--app [app]',
       z.string().describe('The app whose deploy inputs are read (the role of the same name logs in).'),
     )
+    .option(
+      '--command [command]',
+      z
+        .string()
+        .describe(
+          'Which step of the app to read inputs for: deploy (the default, `deploy:<app>`) or build (`build:<app>`, for an app that builds with a secret before it deploys).',
+        ),
+    )
     .example('infra ci exec --app umami -- bun --no-env-file src/deploy.ts')
-    .action((options, ctx) => action({app: options.app, argv: options['--'] ?? []}, ctx))
+    .example('infra ci exec --app keeweb --command build -- bun --no-env-file src/build.ts')
+    .action((options, ctx) => action({app: options.app, command: options.command, argv: options['--'] ?? []}, ctx))
 }

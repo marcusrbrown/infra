@@ -194,6 +194,26 @@ describe('parseInputManifest', () => {
     ).toThrow('APP_KEY')
   })
 
+  it('takes a build command next to the deploy: its inputs are selected apart from the deploy’s', () => {
+    const manifest = parse(raw => {
+      Object.assign(raw.inputs, {
+        APP_BUILD_SECRET: {
+          record: 'app/deploy',
+          requirement: 'required',
+          recovery: 're-entry',
+          uses: ['build:app'],
+        },
+      })
+    })
+    expect(inputsForCommand(manifest, 'build:app').map(input => input.name)).toEqual(['APP_BUILD_SECRET'])
+    expect(inputsForCommand(manifest, 'deploy:app').map(input => input.name)).not.toContain('APP_BUILD_SECRET')
+    expect(() =>
+      parse(raw => {
+        raw.inputs.APP_KEY.uses = ['compile:app']
+      }),
+    ).toThrow('<build|deploy|provision|daily|configure>:<app>')
+  })
+
   it('refuses an unknown requirement, recovery or skipped reason', () => {
     expect(() =>
       parse(raw => {

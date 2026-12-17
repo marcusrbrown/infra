@@ -34,6 +34,9 @@ concurrency:
       github.run_id
     }}
   cancel-in-progress: false
+  # Queue (not replace) a pending run, so a second @fro-bot mention on the same PR waits instead of replacing the
+  # first. Needs cancel-in-progress: false.
+  queue: max
 
 env:
   PR_REVIEW_PROMPT: |

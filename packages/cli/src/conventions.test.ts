@@ -4221,7 +4221,7 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
     name?: string
     on?: Record<string, unknown>
     permissions?: Record<string, string>
-    concurrency?: {group?: string; 'cancel-in-progress'?: boolean}
+    concurrency?: {group?: string; 'cancel-in-progress'?: boolean; queue?: string}
     env?: Record<string, string>
     jobs?: Record<string, FroBotJob>
   }
@@ -5222,6 +5222,8 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
       expect(parsed.concurrency?.group).toContain('github.event.issue.number')
       expect(parsed.concurrency?.group).toContain("'daily'")
       expect(parsed.concurrency?.['cancel-in-progress']).toBe(false)
+      // A second pending mention on the same PR waits instead of replacing the first.
+      expect(parsed.concurrency?.queue).toBe('max')
     })
 
     it('scopes the actionlint ignore to the one message about concurrency.queue', async () => {

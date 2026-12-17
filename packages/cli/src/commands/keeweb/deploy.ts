@@ -76,10 +76,10 @@ export function validateLocalPreconditions(options: {nginx?: boolean}): {
 
 /**
  * The remote deploy: dispatch the router with the keeweb target, so only the keeweb job runs. A dispatch that targets keeweb
- * includes the nginx config, as the workflow's own dispatch always did; `deploy_nginx=true` says so in the run's inputs.
+ * includes the nginx config on its own, as the workflow's own dispatch always did: the router has no nginx input.
  */
 export function getKewebRemoteDispatchCommand(): string[] {
-  return ['gh', 'workflow', 'run', ROUTER_WORKFLOW, '--repo', REPO, '-f', 'app=keeweb', '-f', 'deploy_nginx=true']
+  return ['gh', 'workflow', 'run', ROUTER_WORKFLOW, '--repo', REPO, '-f', 'app=keeweb']
 }
 
 export function validateRemotePreconditions(): void {
@@ -175,7 +175,7 @@ export function registerKeewebDeploy(cli: CliInstance): void {
 
       validateRemotePreconditions()
 
-      console.warn('Warning: a dispatch for keeweb includes nginx config deployment (deploy_nginx=true).')
+      console.warn('Warning: a dispatch for keeweb includes nginx config deployment.')
       console.warn('Warning: the workflow requires keeweb environment approval before jobs execute.')
 
       const child = Bun.spawn(getKewebRemoteDispatchCommand(), {

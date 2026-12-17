@@ -155,9 +155,9 @@ describe('keeweb deploy', () => {
         'marcusrbrown/infra',
         '-f',
         'app=keeweb',
-        '-f',
-        'deploy_nginx=true',
       ])
+      // The router has no nginx input: a dispatch for keeweb includes the nginx config on its own.
+      expect(getKewebRemoteDispatchCommand().join(' ')).not.toContain('deploy_nginx')
       expect(getKewebRemoteDispatchCommand().join(' ')).not.toContain('Deploy KeeWeb')
       expect(getKewebRemoteDispatchCommand().join(' ')).not.toContain('deploy-keeweb.yaml')
     })
@@ -195,7 +195,8 @@ describe('keeweb deploy', () => {
       expect(exitCode).toBe(0)
       expect(stderr).toBe('')
       expect(stdout).toContain('Dry run: remote KeeWeb deploy')
-      expect(stdout).toContain(`- command: ${getKewebRemoteDispatchCommand().join(' ')}`)
+      expect(stdout).toContain('- command: gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=keeweb\n')
+      expect(stdout).not.toContain('deploy_nginx')
       expect(stdout).toContain('actions/workflows/deploy.yaml')
     })
 

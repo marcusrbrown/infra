@@ -3582,7 +3582,7 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
 
   async function loadRouter(): Promise<{
     on: Record<string, {inputs?: Record<string, {type?: string; default?: unknown}>} | null>
-    jobs: Record<string, {if?: string; steps?: Step[]}>
+    jobs: Record<string, {if?: string; steps?: Step[]; with?: Record<string, unknown>}>
   }> {
     return parseYaml(await Bun.file(ROUTER).text()) as Awaited<ReturnType<typeof loadRouter>>
   }
@@ -3606,8 +3606,9 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
       app?: string
       version?: string
       digest?: string
-      deployNginx?: boolean
       changed?: string[]
+      /** The `keeweb_nginx` paths-filter output: a nginx file of KeeWeb changed. */
+      nginxChanged?: boolean
       message?: string
       vaultEnabled?: boolean
     },
@@ -3616,18 +3617,16 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
       github: {event_name: context.event, event: {head_commit: {message: context.message ?? 'feat: change'}}},
       inputs:
         context.event === 'workflow_dispatch'
-          ? {
-              app: context.app ?? '',
-              version: context.version ?? '',
-              digest: context.digest ?? '',
-              deploy_nginx: context.deployNginx === true,
-            }
+          ? {app: context.app ?? '', version: context.version ?? '', digest: context.digest ?? ''}
           : {},
       needs: {
         'detect-changes': {
-          outputs: Object.fromEntries(
-            APPS.map(name => [name, context.changed?.includes(name) === true ? 'true' : 'false']),
-          ),
+          outputs: {
+            ...Object.fromEntries(
+              APPS.map(name => [name, context.changed?.includes(name) === true ? 'true' : 'false']),
+            ),
+            keeweb_nginx: context.nginxChanged === true ? 'true' : 'false',
+          },
         },
       },
       vars: {VAULT_DEPLOY_ENABLED: context.vaultEnabled === false ? '' : 'true'},
@@ -3714,7 +3713,6 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
       DEPLOY_APP: ghaExpression('inputs.app'),
       DEPLOY_VERSION: ghaExpression('inputs.version'),
       DEPLOY_DIGEST: ghaExpression('inputs.digest'),
-      DEPLOY_NGINX: ghaExpression('inputs.deploy_nginx'),
       VAULT_DEPLOY_ENABLED: ghaExpression('vars.VAULT_DEPLOY_ENABLED'),
     })
     // Eight apps in one pattern, and `vault` apart: it is let through only while VAULT_DEPLOY_ENABLED is true.
@@ -3727,7 +3725,7 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
   async function validate(
     app: string,
     vaultEnabled: string,
-    release: {version?: string; digest?: string; nginx?: boolean} = {},
+    release: {version?: string; digest?: string} = {},
   ): Promise<{exitCode: number; output: string}> {
     const {jobs} = await loadRouter()
     const step = jobs['detect-changes']?.steps?.find(entry => entry.name === 'Validate the deploy target')
@@ -3737,7 +3735,6 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
         DEPLOY_APP: app,
         DEPLOY_VERSION: release.version ?? '',
         DEPLOY_DIGEST: release.digest ?? '',
-        DEPLOY_NGINX: String(release.nginx === true),
         VAULT_DEPLOY_ENABLED: vaultEnabled,
       },
       stdout: 'pipe',
@@ -3766,40 +3763,32 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
     const {jobs} = await loadRouter()
     const check = jobs['detect-changes']?.steps?.find(step => step.name === 'Validate the deploy target')
     const condition = check?.if ?? ''
-    const evaluate = (inputs: {app?: string; version?: string; digest?: string; deployNginx?: boolean}): boolean =>
+    const evaluate = (inputs: {app?: string; version?: string; digest?: string}): boolean =>
       runs(condition, {event: 'workflow_dispatch', ...inputs})
     expect(evaluate({}), 'no inputs').toBe(false)
     expect(evaluate({app: 'umami'}), 'a target').toBe(true)
     expect(evaluate({version: '2026.06.47'}), 'a version and no target').toBe(true)
     expect(evaluate({digest: 'sha256:abc'}), 'a digest and no target').toBe(true)
-    expect(evaluate({deployNginx: true}), 'deploy_nginx and no target').toBe(true)
     // A push carries no inputs: the step never runs for it.
     expect(runs(condition, {event: 'push'}), 'a push').toBe(false)
   })
 
-  // `deploy_nginx` is KeeWeb's. With any other target, or none, it would be dropped without a word and the run would go
-  // green, so it is refused before a deploy job is picked, the way a release input is.
-  it('adds a boolean input `deploy_nginx`, false by default, to the router dispatch', async () => {
+  // The router has no nginx input: a dispatch that targets keeweb, or no app, always includes the nginx config (as the
+  // standalone workflow's dispatch did), and a push includes it only when a nginx file changed.
+  it('has no deploy_nginx dispatch input: the nginx config is not the dispatcher’s choice', async () => {
     const {on} = await loadRouter()
-    expect(on.workflow_dispatch?.inputs?.deploy_nginx).toMatchObject({type: 'boolean', default: false})
+    expect(Object.keys(on.workflow_dispatch?.inputs ?? {}).toSorted()).toEqual(['app', 'digest', 'version'])
   })
 
-  it.each(['', 'umami', 'dashboard', 'vault', 'vpn', 'keewebs'])(
-    'refuses deploy_nginx for target [%s], naming the fix',
-    async app => {
-      const result = await validate(app, 'true', {nginx: true})
-      expect(result.exitCode).toBe(1)
-      expect(result.output).toContain('deploy_nginx')
-      expect(result.output).toContain('app=keeweb')
-    },
-  )
-
-  it('lets keeweb take deploy_nginx, or not, and no other app is held to it when it is off', async () => {
-    expect((await validate('keeweb', '', {nginx: true})).exitCode).toBe(0)
-    expect((await validate('keeweb', '')).exitCode).toBe(0)
-    for (const app of APPS.filter(name => name !== 'keeweb' && name !== 'vault')) {
-      expect((await validate(app, '')).exitCode, app).toBe(0)
-    }
+  it('keeweb: a dispatch for keeweb, or for no app, still includes the nginx config; a push does only when a nginx file changed', async () => {
+    const {jobs} = await loadRouter()
+    const expression = String(jobs['deploy-keeweb']?.with?.deploy_nginx)
+    expect(runs(expression, {event: 'workflow_dispatch', app: 'keeweb'}), 'dispatch for keeweb').toBe(true)
+    expect(runs(expression, {event: 'workflow_dispatch'}), 'dispatch for no app').toBe(true)
+    expect(runs(expression, {event: 'push', changed: ['keeweb']}), 'push, content only').toBe(false)
+    expect(runs(expression, {event: 'push', changed: ['keeweb'], nginxChanged: true}), 'push, nginx file').toBe(true)
+    // The only input the callee is given: nothing else of the dispatch's reaches it.
+    expect(Object.keys(jobs['deploy-keeweb']?.with ?? {})).toEqual(['deploy_nginx'])
   })
 
   it.each([

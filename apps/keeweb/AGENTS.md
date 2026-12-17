@@ -38,7 +38,7 @@ The deploy reads its inputs from the secret store (`infra ci exec`, role `keeweb
 2. **Deploy keeweb**: `ci exec --app keeweb -- bun --no-env-file src/deploy.ts`. `src/deploy.ts` writes `KEEWEB_SSH_KEY` to a `0600` file in a private temporary directory, runs `deploy.sh` with `KEEWEB_SSH_KEY_FILE` set, and removes the file in a `finally`. `deploy.sh` then adds `-i <file> -o IdentitiesOnly=yes` to every `ssh`, `scp` and `rsync -e`; with the variable unset it is unchanged (a workstation uses the ssh-agent). The key reaches no argument list and no other child.
 3. **Deploy nginx config**, only when the router asks (a dispatch for keeweb or for no app, or a push that changed the nginx files): the same `ci exec` with `--nginx`.
 
-No `DEPLOY_SSH_KEY` or `DROPBOX_APP_SECRET` GitHub secret is read; the `keeweb` Environment holds the approval gate only. Dispatch with `bunx @marcusrbrown/infra keeweb deploy` (the router with `app=keeweb` and `deploy_nginx=true`). The `deploy-kw` key is not rotated by `rotate-deploy-key`: rotate it by hand ([`docs/runbooks/vault.md`](../../docs/runbooks/vault.md#keeweb-deploy-key)): generate a key, append its public half to `/home/deploy-kw/.ssh/authorized_keys` with your own access to the box, `vault inputs set KEEWEB_SSH_KEY --stdin`, dispatch, then remove the old line.
+No `DEPLOY_SSH_KEY` or `DROPBOX_APP_SECRET` GitHub secret is read; the `keeweb` Environment holds the approval gate only. Dispatch with `bunx @marcusrbrown/infra keeweb deploy` (the router with `app=keeweb`; a dispatch always includes the nginx config). The `deploy-kw` key is not rotated by `rotate-deploy-key`: rotate it by hand ([`docs/runbooks/vault.md`](../../docs/runbooks/vault.md#keeweb-deploy-key)): generate a key, append its public half to `/home/deploy-kw/.ssh/authorized_keys` with your own access to the box, `vault inputs set KEEWEB_SSH_KEY --stdin`, dispatch, then remove the old line.
 
 ## DEPLOY FLOW
 
@@ -55,7 +55,7 @@ deploy.sh [--nginx]
 
 On `nginx -t` failure, the activation helper restores existing configuration backups and exits nonzero. This does not roll back site content, and a reload failure does not take the configuration-restore path. The deploy user stages files; only the privileged activation helper installs nginx configuration.
 
-The local script includes nginx config only when given `--nginx`. In GitHub Actions, a manual dispatch of the deploy router (for keeweb, or for no app) includes nginx config; its `deploy_nginx` input is KeeWeb's and is refused with any other target. On a push to `main`, the router requests nginx deployment when `config/kw.igg.ms.conf` or `config/kw-security-headers.conf` changes. Remote deploys require `keeweb` environment approval.
+The local script includes nginx config only when given `--nginx`. In GitHub Actions, a manual dispatch of the deploy router (for keeweb, or for no app) includes nginx config (the router has no nginx input). On a push to `main`, the router requests nginx deployment when `config/kw.igg.ms.conf` or `config/kw-security-headers.conf` changes. Remote deploys require `keeweb` environment approval.
 
 ## SERVER
 
@@ -70,7 +70,7 @@ The local script includes nginx config only when given `--nginx`. In GitHub Acti
 The `packages/cli/` provides wrapper commands for keeweb operations:
 
 - `bunx @marcusrbrown/infra keeweb status` — HTTP check, last deploy, content hash comparison
-- `bunx @marcusrbrown/infra keeweb deploy` — dispatches the deploy router for keeweb (`-f app=keeweb -f deploy_nginx=true`): content and nginx config, inputs read from the store
+- `bunx @marcusrbrown/infra keeweb deploy` — dispatches the deploy router for keeweb (`-f app=keeweb`): content and nginx config, inputs read from the store
 - `bunx @marcusrbrown/infra keeweb deploy --local` — runs `deploy.sh` directly (requires ssh-agent; it does not read the store, and the build it needs is yours to run); add `--nginx` to include nginx config
 - `bunx @marcusrbrown/infra keeweb open` — opens https://kw.igg.ms/ in default browser (fire-and-forget)
 

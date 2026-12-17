@@ -1108,7 +1108,7 @@ The names the step carries (the manifest's `ci-only` inputs, plus what `CI_APP_R
 | App | From the step |
 | --- | --- |
 | `umami`, `broker`, `cliproxy` | none (`CLIPROXY_MANAGEMENT_URL` of broker is optional and unset: the deploy defaults it) |
-| `keeweb` | none from the manifest; `ci exec` passes the runner's `CI` flag (`CI_APP_RUNTIME_ENV`), which `build.ts` reads to refuse an empty Dropbox secret. The workflow's `deploy_nginx` input only decides whether the nginx step runs |
+| `keeweb` | none from the manifest; `ci exec` passes the runner's `CI` flag (`CI_APP_RUNTIME_ENV`), which `build.ts` reads to refuse an empty Dropbox secret. The workflow's `deploy_nginx` input (the callee's, set by the router) only decides whether the nginx step runs |
 | `vpn` | `VPN_PEERS`, the roster, which stays a GitHub Environment secret (`vpn client add\|remove` sync it) |
 | `traces` | `TRACES_COLLECTOR_IMAGE`, from the digest the workflow's own `build-collector` job pushed |
 | `dashboard` | `DEPLOY_VERSION` and `DEPLOY_DIGEST` (the release inputs), and the runner's `GITHUB_OUTPUT` file |
@@ -1118,7 +1118,7 @@ The names the step carries (the manifest's `ci-only` inputs, plus what `CI_APP_R
 
 A sealed, unreachable or refusing store, a missing required input or a missing `id-token: write` stops it before the command starts, with the cause named and no value. **There is no fallback to the GitHub secrets.** A sealed store: `infra vault unseal`, then run the deploy again.
 
-Two ways in, both through the router: a push to `main` that changes the app's files, and a dispatch of the router for that app only, `gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=<app>` (`infra <app> deploy` does the same; the dashboard's `--image-version` and `--digest` become the router's `version` and `digest` inputs, which only the dashboard job receives, and `infra keeweb deploy` adds `-f deploy_nginx=true`, the KeeWeb job's input: the router refuses it with any other target, and a dispatch for keeweb, or for no app, includes the nginx config either way, as the standalone workflow's dispatch always did). The router's `app` input is empty for every app, as before. Do not run a local and a CI deploy of one app at the same time; there is no lock.
+Two ways in, both through the router: a push to `main` that changes the app's files, and a dispatch of the router for that app only, `gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=<app>` (`infra <app> deploy` does the same; the dashboard's `--image-version` and `--digest` become the router's `version` and `digest` inputs, which only the dashboard job receives; `infra keeweb deploy` sends `-f app=keeweb` and nothing else, because the router has no nginx input: a dispatch for keeweb, or for no app, always includes the nginx config, as the standalone workflow's dispatch did, and a push includes it only when a nginx file changed). The router's `app` input is empty for every app, as before. Do not run a local and a CI deploy of one app at the same time; there is no lock.
 
 Until the CLI release that carries this change, the published `infra <app> deploy` still dispatches the old per-app workflows, which no longer accept dispatches: use `gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=<app>` instead.
 

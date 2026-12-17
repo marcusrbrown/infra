@@ -3209,7 +3209,7 @@ async function runMain(opts: MainOpts): Promise<void> {
     ) {
       throw new Error(
         'The host already holds the operator push files, but none of the four push inputs was supplied, so this deploy would remove them and turn push off. Nothing was changed. ' +
-          `Either supply all four (${OPERATOR_PUSH_VAPID_SECRET_SPECS.map(spec => spec.envKey).join(', ')}): store each with \`infra vault inputs set <NAME>\`, then deploy again; or, to turn push off on purpose, run \`infra gateway deploy --local --disable-push\`.`,
+          `Either supply all four (${OPERATOR_PUSH_VAPID_SECRET_SPECS.map(spec => spec.envKey).join(', ')}): store each with \`infra vault inputs set <NAME>\`, then deploy again; or, to turn push off on purpose, unset them all and run \`infra gateway deploy --local --disable-push\` (with both image digest flags).`,
       )
     }
 

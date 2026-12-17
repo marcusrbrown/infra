@@ -203,13 +203,23 @@ Requirements: HTTPS (satisfied), a registered service worker (already shipped â€
 
 ## Rollback
 
-**Gateway:** the CI deploy and a local one take their inputs from the store, and both run with `--store-backed`: with all four push values empty they stop, before changing anything, if the host still has the push files. The workflow cannot pass `--disable-push`, so turn push off from the operator's machine. Remove the four values from the store, all four together:
+**Gateway:** the CI deploy and a local one take their inputs from the store, and both run with `--store-backed`: with all four push values empty they stop, before changing anything, if the host still has the push files. The workflow cannot pass `--disable-push`, so turn push off from the operator's machine, in this order:
 
-```bash
-bunx @marcusrbrown/infra vault inputs unset GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY \
-  GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION
-bunx @marcusrbrown/infra gateway deploy --local --disable-push
-```
+1. **Get and verify the image pair first.** A local deploy takes the images only from `--gateway-image-digest` and `--workspace-image-digest` (the store never holds them), so the rollback needs the pair the gateway runs now and the infra commit that built it. Follow steps 1, 2 and 4 of [Revert to a previous gateway and workspace pair](../../apps/gateway/AGENTS.md#revert-to-a-previous-gateway-and-workspace-pair): the digests come from the last successful `deploy-gateway` run's `build-images` outputs, check out the infra commit `<sha>` its tags name, and confirm they equal the live `RepoDigests` on the droplet. Do this before unsetting anything.
+2. **Remove the four values from the store, all four together:**
+
+   ```bash
+   bunx @marcusrbrown/infra vault inputs unset GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY \
+     GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION
+   ```
+
+3. **Deploy from that checkout, with the rollback flag and both digests:**
+
+   ```bash
+   bunx @marcusrbrown/infra gateway deploy --local --disable-push \
+     --gateway-image-digest sha256:<gateway digest> \
+     --workspace-image-digest sha256:<workspace digest>
+   ```
 
 `unset` removes only those four fields and leaves the rest of `gateway/deploy` exactly as it was; naming fewer than four is refused. Then the deploy: Without `--disable-push`, a local deploy whose four push inputs are empty stops, before it changes anything, if the host still has the push files: an input that was simply never stored must not switch push off by accident. `--disable-push` is the deliberate rollback: it skips that stop and the cleanup removes the four files. It is refused without `--local`, and refused (naming the flag, before the script starts) if the store still holds any of the four values.
 

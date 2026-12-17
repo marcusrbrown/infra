@@ -1042,7 +1042,12 @@ export async function runSetupCommand(options: SetupOptions, deps: RunSetupDeps 
       }
     }
 
-    const collisions = collectCollisions(plan.template, existingSecrets, existingVariables)
+    // The profile variable is overwritten like any other existing value. The plan already read it and compared the
+    // payload the way `agent plugin systematic` does (`update` = it exists and differs), so a new or identical profile
+    // is not a collision. A stored value that could not be read never gets here: the offer fails before any write.
+    const profileCollisions =
+      profileOffer.kind === 'publish' && profileOffer.change === 'update' ? [SYSTEMATIC_VARIABLE_NAME] : []
+    const collisions = [...collectCollisions(plan.template, existingSecrets, existingVariables), ...profileCollisions]
 
     if (collisions.length > 0) {
       if (options.force) {

@@ -54,6 +54,10 @@ interface Harness {
   notes: string[]
   /** The Systematic user config text; `undefined` = no file. */
   userConfig: string | undefined
+  /** Value `FRO_BOT_SYSTEMATIC_CONFIG` already holds on the repository; `undefined` = not set. */
+  profileVariable: string | undefined
+  /** Make listing repository variables through `gh` fail. */
+  variableListFails: boolean
 }
 
 const PROMPT = {
@@ -93,6 +97,8 @@ function makeHarness(overrides: Partial<Harness> = {}): Harness {
     ghCalls: 0,
     notes: [],
     userConfig: USER_CONFIG,
+    profileVariable: undefined,
+    variableListFails: false,
     ...overrides,
   }
 }
@@ -178,11 +184,16 @@ function makeDeps(world: Harness, interactive: boolean): RunSetupDeps {
       runGh: mock(async (args: string[]) => {
         touch(undefined)
         if (args[0] === 'variable' && args[1] === 'list') {
+          if (world.variableListFails) return {stdout: '', stderr: 'HTTP 502: Bad Gateway', exitCode: 1}
           // The write is read back, so a variable written earlier in the run must be listed.
           const written = world.writes
             .filter(write => write.startsWith(`${PROFILE_VARIABLE}=`))
             .map(write => ({name: PROFILE_VARIABLE, value: write.slice(PROFILE_VARIABLE.length + 1)}))
-          return {stdout: JSON.stringify(written), stderr: '', exitCode: 0}
+          const current =
+            world.profileVariable === undefined || written.length > 0
+              ? []
+              : [{name: PROFILE_VARIABLE, value: world.profileVariable}]
+          return {stdout: JSON.stringify([...current, ...written]), stderr: '', exitCode: 0}
         }
         return {stdout: '', stderr: 'unexpected gh command', exitCode: 1}
       }),
@@ -655,5 +666,72 @@ describe('agent setup flags: new flags without a TTY', () => {
     expect(world.prompts).toEqual([])
     expect(profileWrites(world)).toEqual([])
     expect(writtenModel(world)).toBeDefined()
+  })
+})
+
+// ─── The profile variable is part of the overwrite gate ───────────────────────
+
+describe('agent setup flags: --yes with a profile that overwrites an existing variable', () => {
+  const OTHER_PAYLOAD = JSON.stringify({
+    profile: 'other',
+    profiles: {other: {agents: {fixer: {model: 'anthropic/x-1'}}}},
+  })
+  const SAME_PAYLOAD = JSON.stringify({profile: 'mixed', profiles: {mixed: MIXED_BODY}})
+  // Only the profile variable exists: nothing in the harness template collides, so only the profile can trip the gate.
+  const gated: SetupOptions = {...ALL_FLAGS, force: false, yes: true, profile: 'mixed'}
+
+  it('asks before replacing a different profile, even with --yes', async () => {
+    world.profileVariable = OTHER_PAYLOAD
+    await run(gated, true)
+    expect(world.prompts).toEqual([PROMPT.overwrite])
+    expect(profileWrites(world)).toHaveLength(1)
+  })
+
+  it('writes nothing at all when the answer is no', async () => {
+    world.profileVariable = OTHER_PAYLOAD
+    world.confirmAnswers[PROMPT.overwrite] = false
+    await expect(run(gated, true)).rejects.toThrow('process.exit(0)')
+    expect(world.writes).toEqual([])
+    expect(world.createdKeys).toEqual([])
+  })
+
+  it('names the variable in the warning', async () => {
+    world.profileVariable = OTHER_PAYLOAD
+    await run(gated, true)
+    expect(warnSpy.mock.calls.flat().join('\n')).toContain(PROFILE_VARIABLE)
+  })
+
+  it('--force goes through without asking', async () => {
+    world.profileVariable = OTHER_PAYLOAD
+    await run({...gated, force: true}, true)
+    expect(world.prompts).toEqual([])
+    expect(profileWrites(world)).toHaveLength(1)
+  })
+
+  it('does not gate a profile that is new', async () => {
+    await run(gated, true)
+    expect(world.prompts).toEqual([])
+    expect(profileWrites(world)).toHaveLength(1)
+  })
+
+  it('does not gate a profile identical to the stored one, and does not rewrite it', async () => {
+    world.profileVariable = SAME_PAYLOAD
+    await run(gated, true)
+    expect(world.prompts).toEqual([])
+    expect(profileWrites(world)).toEqual([])
+  })
+
+  it('does not gate `--profile none` over an existing variable, which is left untouched', async () => {
+    world.profileVariable = OTHER_PAYLOAD
+    await run({...gated, profile: 'none'}, true)
+    expect(world.prompts).toEqual([])
+    expect(profileWrites(world)).toEqual([])
+  })
+
+  it('stops before any write when the stored value cannot be read', async () => {
+    world.profileVariable = OTHER_PAYLOAD
+    world.variableListFails = true
+    await expect(run(gated, true)).rejects.toThrow()
+    expect(world.writes).toEqual([])
   })
 })

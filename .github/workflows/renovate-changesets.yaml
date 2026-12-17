@@ -46,7 +46,7 @@ jobs:
           persist-credentials: false
 
       - name: Generate Renovate changesets
-        uses: bfra-me/.github/.github/actions/renovate-changesets@2350c2add88bc770414c305054c106c2eff4bb6c # renovate-changesets@0.4.3
+        uses: bfra-me/.github/.github/actions/renovate-changesets@ca14273e0f1808c48904e9b1a60fc3046b980df4 # renovate-changesets@0.4.4
         with:
           token: ${{ steps.get-app-token.outputs.token }}
           commit-back: 'true'

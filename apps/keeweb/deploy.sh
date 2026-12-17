@@ -15,6 +15,31 @@ WITH_NGINX=false
 
 log() { printf "\033[1;34m==>\033[0m %s\n" "$1"; }
 
+# The CI deploy (apps/keeweb/src/deploy.ts) hands the deploy key as a file: every ssh, scp and rsync below then names it and
+# nothing else (IdentitiesOnly), because the runner has no agent. With the variable unset (a workstation) the commands are
+# untouched and the ssh-agent decides. The path is the one deploy.ts made, so it is held to a plain-path alphabet:
+# rsync -e splits its command on whitespace.
+SSH_ID=()
+RSYNC_RSH=()
+if [ -n "${KEEWEB_SSH_KEY_FILE:-}" ]; then
+    case "$KEEWEB_SSH_KEY_FILE" in
+        *[!A-Za-z0-9/._+-]*)
+            echo "ERROR: KEEWEB_SSH_KEY_FILE holds a character outside A-Za-z0-9/._+-" >&2
+            exit 1
+            ;;
+    esac
+    if [ ! -f "$KEEWEB_SSH_KEY_FILE" ]; then
+        echo "ERROR: KEEWEB_SSH_KEY_FILE does not name a file" >&2
+        exit 1
+    fi
+    SSH_ID=(-i "$KEEWEB_SSH_KEY_FILE" -o IdentitiesOnly=yes)
+    RSYNC_RSH=(-e "ssh -i $KEEWEB_SSH_KEY_FILE -o IdentitiesOnly=yes")
+fi
+# The array expansions keep `set -u` quiet for an empty array on bash before 4.4 (macOS ships 3.2).
+ssh() { command ssh ${SSH_ID[@]+"${SSH_ID[@]}"} "$@"; }
+scp() { command scp ${SSH_ID[@]+"${SSH_ID[@]}"} "$@"; }
+rsync() { command rsync ${RSYNC_RSH[@]+"${RSYNC_RSH[@]}"} "$@"; }
+
 usage() {
     cat <<'EOF'
 Usage: bash deploy.sh [--nginx]

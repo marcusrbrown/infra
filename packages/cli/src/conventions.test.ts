@@ -1675,14 +1675,14 @@ describe('fro-bot.yaml: brokered-push app paths', () => {
     const text = await Bun.file(FRO_BOT_WORKFLOW).text()
     const parsed = parseYaml(text) as {
       jobs?: {
-        'fro-bot-content'?: {
+        'fro-bot'?: {
           steps?: {name?: string; with?: Record<string, unknown>}[]
         }
       }
     }
-    const runStep = parsed.jobs?.['fro-bot-content']?.steps?.find(step => step.name === 'Run Fro Bot')
+    const runStep = parsed.jobs?.['fro-bot']?.steps?.find(step => step.name === 'Run Fro Bot')
     const rawPaths = runStep?.with?.['brokered-push-extra-paths']
-    expect(typeof rawPaths, 'fro-bot-content Run Fro Bot must define brokered-push-extra-paths').toBe('string')
+    expect(typeof rawPaths, 'fro-bot Run Fro Bot must define brokered-push-extra-paths').toBe('string')
     if (typeof rawPaths !== 'string') return
 
     const appsDirectory = resolve(REPO_ROOT, 'apps')
@@ -4212,6 +4212,7 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
     environment?: string
     env?: Record<string, string>
     permissions?: Record<string, string>
+    concurrency?: {group?: string; 'cancel-in-progress'?: boolean; queue?: string}
     'timeout-minutes'?: number
     steps?: FroBotStep[]
   }
@@ -4255,13 +4256,16 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
     return extractDeployHealthCategory(parsed.env?.SCHEDULE_PROMPT ?? '')
   }
 
-  function storageSteps(parsed: FroBotWorkflow): FroBotStep[] {
-    return parsed.jobs?.['fro-bot-storage']?.steps ?? []
+  // The one agent job: the daily pass and every reactive event run here, so one session store serves both.
+  const AGENT_JOB = 'fro-bot'
+
+  function agentSteps(parsed: FroBotWorkflow): FroBotStep[] {
+    return parsed.jobs?.[AGENT_JOB]?.steps ?? []
   }
 
   async function contentSteps(): Promise<FroBotStep[]> {
     const {parsed} = await loadFroBotWorkflow()
-    return parsed.jobs?.['fro-bot-content']?.steps ?? []
+    return agentSteps(parsed)
   }
 
   function requireStep(steps: FroBotStep[], name: string): FroBotStep {
@@ -4362,12 +4366,12 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
         'workflow_dispatch',
       ].sort(),
     )
-    expect(Object.keys(parsed.jobs ?? {}).sort()).toEqual(['fro-bot-content', 'fro-bot-storage'])
+    expect(Object.keys(parsed.jobs ?? {})).toEqual([AGENT_JOB])
   })
 
   it('maps schedule, omitted, and exactly empty dispatch to daily-equivalent and every other fixture to custom', async () => {
     const {parsed} = await loadFroBotWorkflow()
-    const classify = requireStep(storageSteps(parsed), 'Classify run')
+    const classify = requireStep(agentSteps(parsed), 'Classify run')
     expect(classify.id).toBe('classify')
     const script = classify.run ?? ''
     expect(script).toContain('GITHUB_OUTPUT')
@@ -4409,7 +4413,7 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
 
   it('emits exactly one pre-agent classification output reused by prompt, skip-cache, and the reconciler guard', async () => {
     const {parsed} = await loadFroBotWorkflow()
-    const steps = storageSteps(parsed)
+    const steps = agentSteps(parsed)
     expect(steps.filter(step => step.id === 'classify')).toHaveLength(1)
 
     const agent = requireStep(steps, 'Run Fro Bot')
@@ -4441,30 +4445,32 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
     }
   })
 
-  it('orders setup, classification, the frozen date, AWS config, the agent, and the reconciler correctly', async () => {
+  it('orders setup, the PR-head anchor, classification, the frozen date, the agent, and the reconciler correctly', async () => {
     const {parsed} = await loadFroBotWorkflow()
-    const steps = storageSteps(parsed)
+    const steps = agentSteps(parsed)
+    const prehead = stepIndex(steps, 'Resolve same-repo PR-head ref')
+    const checkout = stepIndex(steps, 'Checkout repository')
     const classify = stepIndex(steps, 'Classify run')
     const freeze = stepIndex(steps, 'Freeze daily run identity')
-    const aws = stepIndex(steps, 'Configure AWS credentials')
     const agent = stepIndex(steps, 'Run Fro Bot')
     const reconcile = stepIndex(steps, 'Reconcile daily autoheal reports')
+    expect(prehead).toBeGreaterThan(-1)
     expect(classify).toBeGreaterThan(-1)
     expect(freeze).toBeGreaterThan(-1)
-    expect(aws).toBeGreaterThan(-1)
     expect(agent).toBeGreaterThan(-1)
     expect(reconcile).toBeGreaterThan(-1)
     expect(classify).toBeLessThan(freeze)
-    // Classification and the date freeze run before AWS credentials exist so
-    // those shell steps cannot inherit temporary AWS credentials.
-    expect(freeze).toBeLessThan(aws)
-    // AWS configuration stays immediately before the agent.
-    expect(aws).toBeLessThan(agent)
-    expect(aws + 1).toBe(agent)
+    // Classification and the date freeze run before the agent, which is the only step that holds the S3 keys.
+    expect(freeze).toBeLessThan(agent)
     expect(agent).toBeLessThan(reconcile)
+    // The reconciler is the last step: nothing runs after the agent but the reconciler.
+    expect(reconcile).toBe(steps.length - 1)
+    expect(steps.some(step => step.name === 'Configure AWS credentials')).toBe(false)
     // Setup/install ordering is preserved and classification runs after install.
-    expect(stepIndex(steps, 'Harden runner')).toBeLessThan(stepIndex(steps, 'Checkout repository'))
-    expect(stepIndex(steps, 'Checkout repository')).toBeLessThan(stepIndex(steps, 'Setup Node.js'))
+    expect(stepIndex(steps, 'Harden runner')).toBe(0)
+    expect(stepIndex(steps, 'Harden runner')).toBeLessThan(prehead)
+    expect(prehead).toBeLessThan(checkout)
+    expect(checkout).toBeLessThan(stepIndex(steps, 'Setup Node.js'))
     expect(stepIndex(steps, 'Setup Node.js')).toBeLessThan(stepIndex(steps, 'Setup Bun'))
     expect(stepIndex(steps, 'Setup Bun')).toBeLessThan(stepIndex(steps, 'Install dependencies'))
     expect(stepIndex(steps, 'Install dependencies')).toBeLessThan(classify)
@@ -4472,7 +4478,7 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
 
   it('freezes the UTC date once and builds the trusted daily prompt without interpolating custom input', async () => {
     const {parsed} = await loadFroBotWorkflow()
-    const freeze = requireStep(storageSteps(parsed), 'Freeze daily run identity')
+    const freeze = requireStep(agentSteps(parsed), 'Freeze daily run identity')
     expect(freeze.if).toContain(DAILY)
     const script = freeze.run ?? ''
     expect(script.match(/date -u \+%Y-%m-%d/g)?.length).toBe(1)
@@ -4982,13 +4988,13 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
     expect(schedulePrompt).not.toContain('gh label create autoheal-report')
     // The fixed heredoc delimiter must never collide with the static prompt.
     expect(schedulePrompt).not.toContain('FRO_BOT_DAILY_PROMPT_EOF')
-    const freeze = requireStep(storageSteps(parsed), 'Freeze daily run identity')
+    const freeze = requireStep(agentSteps(parsed), 'Freeze daily run identity')
     expect(freeze.run ?? '').toContain('daily_prompt<<FRO_BOT_DAILY_PROMPT_EOF')
   })
 
-  it('runs the reconciler immediately after a successful daily-equivalent agent step with scrubbed step-local env', async () => {
+  it('runs the reconciler immediately after a successful daily-equivalent agent step with step-local env', async () => {
     const {parsed, text} = await loadFroBotWorkflow()
-    const steps = storageSteps(parsed)
+    const steps = agentSteps(parsed)
     const reconcile = requireStep(steps, 'Reconcile daily autoheal reports')
     expect(reconcile.if).toBe("steps.classify.outputs.mode == 'daily-equivalent'")
     expect(reconcile.if).not.toContain('always()')
@@ -4997,30 +5003,19 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
       GITHUB_REPOSITORY: '$' + '{{ github.repository }}',
       AUTOHEAL_DATE: '$' + '{{ steps.freeze.outputs.date }}',
       AUTOHEAL_RUN_ID: '$' + '{{ github.run_id }}',
-      AWS_ACCESS_KEY_ID: '',
-      AWS_SECRET_ACCESS_KEY: '',
-      AWS_SESSION_TOKEN: '',
-      AWS_REGION: '',
-      AWS_DEFAULT_REGION: '',
     })
-    // configure-aws-credentials exports these to the job env; without an
-    // explicit blank the reconciler would inherit the temporary credentials.
-    for (const scrubbed of [
-      'AWS_ACCESS_KEY_ID',
-      'AWS_SECRET_ACCESS_KEY',
-      'AWS_SESSION_TOKEN',
-      'AWS_REGION',
-      'AWS_DEFAULT_REGION',
-    ]) {
-      expect(reconcile.env?.[scrubbed], `${scrubbed} must be scrubbed`).toBe('')
-    }
+    // The keys exist in the agent step's env only, so the reconciler has none to inherit and the agent
+    // verifier refuses AWS environment on any other step.
+    expect(Object.keys(reconcile.env ?? {}).filter(name => name.startsWith('AWS_'))).toEqual([])
     const run = reconcile.run ?? ''
     expect(run).toContain(RECONCILER_PATH)
     expect(run).toMatch(/^bun\s+run\s+/)
     expect(run).not.toMatch(/--token|GH_TOKEN=/)
-    expect(parsed.jobs?.['fro-bot-storage']?.env).toBeUndefined()
+    expect(parsed.jobs?.[AGENT_JOB]?.env).toBeUndefined()
     expect(JSON.stringify(parsed.env ?? {})).not.toContain('FRO_BOT_PAT')
-    expect(text.indexOf(RECONCILER_PATH)).toBeGreaterThan(text.indexOf('fro-bot-storage:'))
+    expect(text.indexOf(RECONCILER_PATH)).toBeGreaterThan(text.indexOf(`\n  ${AGENT_JOB}:`))
+    // The reconciler is the last step, so nothing runs after it with the daily run's credentials.
+    expect(agentSteps(parsed).at(-1)?.name).toBe('Reconcile daily autoheal reports')
     // The comment must not claim the PAT exists nowhere else in the job.
     const falseExclusivityClaim = ['The PAT is exposed only to', " this step's environment."].join('')
     expect(text).not.toContain(falseExclusivityClaim)
@@ -5028,13 +5023,13 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
 
   it('selects the prompt and skip-cache from the one classification and preserves the S3 inputs', async () => {
     const {parsed} = await loadFroBotWorkflow()
-    const agent = requireStep(storageSteps(parsed), 'Run Fro Bot')
+    const agent = requireStep(agentSteps(parsed), 'Run Fro Bot')
     const prompt = String(agent.env?.PROMPT ?? '')
     expect(prompt).toContain('steps.classify.outputs.mode')
     expect(prompt).toContain('github.event.inputs.prompt')
     expect(prompt).toContain('steps.freeze.outputs.daily_prompt')
     expect(String(agent.with?.['skip-cache'])).toBe('$' + "{{ steps.classify.outputs.mode == 'daily-equivalent' }}")
-    expect(agent.with?.['s3-backup']).toBe(true)
+    expect(agent.with?.['s3-backup']).toBe('true')
     expect(agent.with?.['s3-bucket']).toBe('$' + '{{ vars.FRO_BOT_S3_BUCKET }}')
     expect(agent.with?.['aws-region']).toBe('$' + '{{ vars.FRO_BOT_S3_REGION }}')
     expect(agent.with?.['s3-prefix']).toBe('$' + '{{ vars.FRO_BOT_S3_PREFIX }}')
@@ -5049,7 +5044,7 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
     const probed = [...new Set([...prompt.matchAll(/https:\/\/([a-z0-9-]+\.fro\.bot)\b/g)].map(match => match[1]))]
     expect(probed.length, 'the daily prompt names no fro.bot hosts').toBeGreaterThan(0)
 
-    const harden = requireStep(storageSteps(parsed), 'Harden runner')
+    const harden = requireStep(agentSteps(parsed), 'Harden runner')
     const allowed = String(harden.with?.['allowed-endpoints'] ?? '')
       .split(/\s+/)
       .filter(Boolean)
@@ -5060,20 +5055,53 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
     }
   })
 
-  it('preserves the storage-job safety envelope and the hardened egress allowlist', async () => {
+  it('keeps the one agent job safety envelope: read-only token, no OIDC, no Environment, 90-minute backstop', async () => {
     const {parsed, text} = await loadFroBotWorkflow()
-    const storage = parsed.jobs?.['fro-bot-storage']
-    expect(storage?.environment).toBe('fro-bot-storage')
-    expect(storage?.permissions).toEqual({contents: 'read', 'id-token': 'write'})
-    expect(storage?.['timeout-minutes']).toBe(90)
-    expect(storage?.if).toBe(
-      "github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')",
-    )
+    const job = parsed.jobs?.[AGENT_JOB]
+    // The daily pass lost `id-token` with the OIDC role; the reactive events keep their pull-request read.
+    expect(job?.permissions).toEqual({contents: 'read', 'pull-requests': 'read'})
+    expect(job?.environment, 'the job must not bind the fro-bot-storage Environment').toBeUndefined()
+    expect(job?.['timeout-minutes']).toBe(90)
     expect(parsed.permissions).toEqual({contents: 'read'})
+    // The single-workflow profile has no OIDC role, role-assume step or role variable anywhere.
+    expect(text).not.toMatch(/id-token/)
+    expect(text).not.toContain('FRO_BOT_S3_ROLE_TO_ASSUME')
+    expect(text).not.toContain('aws-actions/')
+    expect(text).not.toMatch(/^\s*environment:/m)
+    expect(text).not.toContain('fro-bot-storage')
+  })
 
-    const harden = requireStep(storageSteps(parsed), 'Harden runner')
+  it('runs the daily pass on schedule and main dispatch, and the reactive events through the content guard', async () => {
+    const {parsed} = await loadFroBotWorkflow()
+    const normalized = (parsed.jobs?.[AGENT_JOB]?.if ?? '').replaceAll(/\s+/g, ' ').trim()
+    expect(normalized).toContain(
+      "( github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ) ||",
+    )
+    // The reactive branch is OR'd in after the daily one; every reactive event name is still reachable.
+    for (const event of [
+      'issues',
+      'pull_request',
+      'issue_comment',
+      'pull_request_review_comment',
+      'discussion_comment',
+    ]) {
+      expect(normalized, `the job if: must still admit ${event}`).toContain(`'${event}'`)
+    }
+    // The reactive guard is not a top-level OR: a dispatch off main must not reach it.
+    expect(normalized.startsWith('( github.event_name')).toBe(true)
+  })
+
+  it('keeps the hardened egress allowlist as the union of both former jobs', async () => {
+    const {parsed} = await loadFroBotWorkflow()
+    const harden = requireStep(agentSteps(parsed), 'Harden runner')
     assertPinnedToRepo(harden.uses, 'step-security/harden-runner', 'Harden runner')
-    expect(harden.with?.['egress-policy']).toBe('block')
+    expect(agentSteps(parsed)[0]?.name, 'harden-runner must be the first step').toBe('Harden runner')
+    // Daily runs block; reactive runs ran with no egress policy before the merge, so they only audit.
+    const policy = String(harden.with?.['egress-policy'])
+    expect(policy).toContain("'block'")
+    expect(policy).toContain("'audit'")
+    expect(policy).toContain("github.event_name == 'schedule'")
+    expect(policy).toContain("github.event_name == 'workflow_dispatch'")
     expect(harden.with?.['disable-telemetry']).toBe(true)
     const allowed = String(harden.with?.['allowed-endpoints'] ?? '')
     for (const host of [
@@ -5082,38 +5110,35 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
       'metrics.fro.bot:443',
       'dashboard.fro.bot:443',
       'broker.fro.bot:443',
+      'traces.fro.bot:443',
+      'vault.fro.bot:443',
       'cliproxy.fro.bot:443',
       'models.opencode.ai:443',
       'sts.amazonaws.com:443',
+      's3.amazonaws.com:443',
+      '$' + '{{ vars.FRO_BOT_S3_BUCKET }}.s3.$' + '{{ vars.FRO_BOT_S3_REGION }}.amazonaws.com:443',
     ]) {
       expect(allowed, `egress allowlist missing ${host}`).toContain(host)
     }
+  })
 
-    const checkout = requireStep(storageSteps(parsed), 'Checkout repository')
+  it('pins every action in the job to a full SHA with a version comment', async () => {
+    const {parsed, text} = await loadFroBotWorkflow()
+    const checkout = requireStep(agentSteps(parsed), 'Checkout repository')
     assertPinnedToRepo(checkout.uses, 'actions/checkout', 'Checkout repository')
-    expect(checkout.with?.['persist-credentials']).toBe(false)
-    expect(checkout.with?.['fetch-depth']).toBe(0)
-    expect(checkout.with?.token).toBe('$' + '{{ secrets.FRO_BOT_PAT }}')
+    const agent = requireStep(agentSteps(parsed), 'Run Fro Bot')
+    assertPinnedToRepo(agent.uses, 'fro-bot/agent', 'Run Fro Bot')
 
-    const agent = requireStep(storageSteps(parsed), 'Run Fro Bot')
-    assertPinnedToRepo(agent.uses, 'fro-bot/agent', 'Run Fro Bot (storage job)')
-
-    // Every action used by the storage job must be pinned to a full SHA with a
-    // valid version comment. Action identity and pin discipline are proven,
-    // not the exact version, so a routine Renovate bump of any of these does
-    // not require touching this test. `fro-bot/agent` also appears in the
-    // `fro-bot-content` job, so the search below is scoped to the storage
-    // job's own text — from its job key to the next job key at the same indent
-    // (or end of file) — to prove the pin specifically in this job. The bound
-    // is computed rather than assuming `fro-bot-storage` is last, so appending
-    // a job later cannot silently widen this scope.
-    const storageJobStart = text.indexOf('\n  fro-bot-storage:')
-    expect(storageJobStart, 'could not locate the fro-bot-storage job in the workflow text').toBeGreaterThan(-1)
-    const afterStorageKey = storageJobStart + '\n  fro-bot-storage:'.length
-    const nextJobOffset = text.slice(afterStorageKey).search(/\n {2}[A-Z][\w-]*:/i)
-    const storageJobText =
-      nextJobOffset === -1 ? text.slice(storageJobStart) : text.slice(storageJobStart, afterStorageKey + nextJobOffset)
-    const storageUsesLines = [...storageJobText.matchAll(new RegExp(USES_SHA_LINE_RE.source, 'gm'))]
+    // Action identity and pin discipline are proven, not the exact version, so a routine Renovate bump of any of
+    // these does not require touching this test. The search is scoped to the job's own text, from its key to the
+    // next job key at the same indent (or end of file).
+    const jobKey = `\n  ${AGENT_JOB}:`
+    const jobStart = text.indexOf(jobKey)
+    expect(jobStart, 'could not locate the agent job in the workflow text').toBeGreaterThan(-1)
+    const afterJobKey = jobStart + jobKey.length
+    const nextJobOffset = text.slice(afterJobKey).search(/\n {2}[A-Z][\w-]*:/i)
+    const jobText = nextJobOffset === -1 ? text.slice(jobStart) : text.slice(jobStart, afterJobKey + nextJobOffset)
+    const usesLines = [...jobText.matchAll(new RegExp(USES_SHA_LINE_RE.source, 'gm'))]
 
     for (const repo of [
       'actions/checkout',
@@ -5121,37 +5146,105 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
       'oven-sh/setup-bun',
       'fro-bot/agent',
       'step-security/harden-runner',
-      'aws-actions/configure-aws-credentials',
     ]) {
-      const step = storageSteps(parsed).find(candidate => candidate.uses?.startsWith(`${repo}@`))
-      expect(step, `${repo} step missing from the fro-bot-storage job`).toBeDefined()
-      const {sha} = assertPinnedToRepo(step?.uses, repo, `${repo} (storage job)`)
+      const step = agentSteps(parsed).find(candidate => candidate.uses?.startsWith(`${repo}@`))
+      expect(step, `${repo} step missing from the agent job`).toBeDefined()
+      const {sha} = assertPinnedToRepo(step?.uses, repo, `${repo} (agent job)`)
 
-      const line = storageUsesLines.find(match => match[1] === repo && match[2] === sha)
-      expect(line, `${repo}@${sha} not found as a uses: line inside the fro-bot-storage job`).toBeDefined()
+      const line = usesLines.find(match => match[1] === repo && match[2] === sha)
+      expect(line, `${repo}@${sha} not found as a uses: line inside the agent job`).toBeDefined()
       const comment = line?.[3]
-      expect(comment, `${repo}@${sha} in the fro-bot-storage job has no trailing version comment`).toBeDefined()
+      expect(comment, `${repo}@${sha} in the agent job has no trailing version comment`).toBeDefined()
       expect(
         comment === undefined ? false : VERSION_COMMENT_RE.test(comment),
-        `${repo}@${sha} in the fro-bot-storage job has an invalid version comment: ${String(comment)}`,
+        `${repo}@${sha} in the agent job has an invalid version comment: ${String(comment)}`,
       ).toBe(true)
     }
 
     expect(findCrossOrgSecretsInherit(parsed)).toEqual([])
   })
 
-  it('keeps the reactive content job intact and unreconciled', async () => {
+  describe('single-workflow S3 session store', () => {
+    const KEY_ID = 'FRO_BOT_S3_ACCESS_KEY_ID'
+    const KEY_SECRET = 'FRO_BOT_S3_SECRET_ACCESS_KEY'
+
+    it('holds the two key secrets in exactly one step, the agent step, and only in its env', async () => {
+      const {parsed, text} = await loadFroBotWorkflow()
+      const steps = agentSteps(parsed)
+      const holders = steps.filter(
+        step => JSON.stringify(step).includes(KEY_ID) || JSON.stringify(step).includes(KEY_SECRET),
+      )
+      expect(holders.map(step => step.name)).toEqual(['Run Fro Bot'])
+
+      const agent = requireStep(steps, 'Run Fro Bot')
+      expect(agent.env?.AWS_ACCESS_KEY_ID).toBe('$' + `{{ secrets.${KEY_ID} }}`)
+      expect(agent.env?.AWS_SECRET_ACCESS_KEY).toBe('$' + `{{ secrets.${KEY_SECRET} }}`)
+      // Not forwarded as an action input, and nowhere else in the file (job env, workflow env, comments).
+      expect(JSON.stringify(agent.with ?? {})).not.toMatch(/FRO_BOT_S3_(ACCESS|SECRET)|AWS_/)
+      expect(text.match(new RegExp(KEY_ID, 'g')) ?? []).toHaveLength(1)
+      expect(text.match(new RegExp(KEY_SECRET, 'g')) ?? []).toHaveLength(1)
+      expect(parsed.env === undefined ? '' : JSON.stringify(parsed.env)).not.toMatch(/AWS_|FRO_BOT_S3/)
+      expect(parsed.jobs?.[AGENT_JOB]?.env).toBeUndefined()
+    })
+
+    it('gives no other step any AWS environment, the reconciler included', async () => {
+      const {parsed} = await loadFroBotWorkflow()
+      for (const step of agentSteps(parsed)) {
+        if (step.name === 'Run Fro Bot') continue
+        const aws = Object.keys(step.env ?? {}).filter(name => name.startsWith('AWS_'))
+        expect(aws, `${step.name} must not set AWS_*`).toEqual([])
+      }
+    })
+
+    it('keeps isolate-agent a literal true on the agent step, and nowhere forwarded', async () => {
+      const {parsed, text} = await loadFroBotWorkflow()
+      const agent = requireStep(agentSteps(parsed), 'Run Fro Bot')
+      expect(agent.with?.['isolate-agent']).toBe('true')
+      expect(text).toContain("isolate-agent: 'true'")
+      expect(text.match(/isolate-agent:/g) ?? []).toHaveLength(1)
+    })
+
+    it('encrypts with AES256 and turns the S3 backup on', async () => {
+      const {parsed} = await loadFroBotWorkflow()
+      const agent = requireStep(agentSteps(parsed), 'Run Fro Bot')
+      expect(agent.with?.['s3-sse-encryption']).toBe('AES256')
+      expect(agent.with?.['s3-backup']).toBe('true')
+    })
+
+    it('serializes session-store access in one queued job-level group and keeps the per-issue workflow group', async () => {
+      const {parsed, text} = await loadFroBotWorkflow()
+      expect(parsed.jobs?.[AGENT_JOB]?.concurrency).toEqual({
+        group: 'fro-bot-action-session-store',
+        'cancel-in-progress': false,
+        queue: 'max',
+      })
+      expect(text.match(/fro-bot-action-session-store/g) ?? []).toHaveLength(1)
+      expect(parsed.concurrency?.group).toContain('github.event.issue.number')
+      expect(parsed.concurrency?.group).toContain("'daily'")
+      expect(parsed.concurrency?.['cancel-in-progress']).toBe(false)
+    })
+
+    it('scopes the actionlint ignore to the one message about concurrency.queue', async () => {
+      const config = parseYaml(await Bun.file(resolve(REPO_ROOT, '.github/actionlint.yaml')).text()) as {
+        paths?: Record<string, {ignore?: string[]}>
+      }
+      const ignores = Object.values(config.paths ?? {}).flatMap(entry => entry.ignore ?? [])
+      expect(ignores).toEqual(['unexpected key "queue" for "concurrency" section'])
+    })
+  })
+
+  it('keeps the reactive events unreconciled and the prompt selected per event', async () => {
     const {parsed} = await loadFroBotWorkflow()
-    const content = parsed.jobs?.['fro-bot-content']
-    expect(content?.permissions).toEqual({contents: 'read', 'pull-requests': 'read'})
-    const steps = content?.steps ?? []
-    expect(steps.some(step => step.name === 'Reconcile daily autoheal reports')).toBe(false)
+    const steps = agentSteps(parsed)
+    const reconcile = requireStep(steps, 'Reconcile daily autoheal reports')
+    expect(reconcile.if).toBe("steps.classify.outputs.mode == 'daily-equivalent'")
     expect(steps.some(step => step.name === 'Resolve same-repo PR-head ref')).toBe(true)
     const agent = requireStep(steps, 'Run Fro Bot')
     expect(String(agent.env?.PROMPT)).toContain('env.PR_REVIEW_PROMPT')
+    expect(String(agent.env?.PROMPT)).toContain("github.event_name == 'pull_request'")
   })
 
-  describe('fro-bot-content checkout matches the brokered-push anchor', () => {
+  describe('the agent job checkout matches the brokered-push anchor', () => {
     const PREHEAD_REF = `\${{ steps.prehead.outputs.ref }}`
 
     it('resolves the PR head before checking out the repository', async () => {
@@ -5205,9 +5298,9 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
     })
   })
 
-  it('gates the fro-bot-content issues branch with the same author-association allowlist as comments (issue #1315)', async () => {
+  it('gates the reactive issues branch with the same author-association allowlist as comments (issue #1315)', async () => {
     const {parsed} = await loadFroBotWorkflow()
-    const content = parsed.jobs?.['fro-bot-content']
+    const content = parsed.jobs?.[AGENT_JOB]
     expect(content?.permissions).toEqual({contents: 'read', 'pull-requests': 'read'})
 
     const normalize = (expr: string): string => expr.replaceAll(/\s+/g, ' ').trim()
@@ -5260,14 +5353,14 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
 
     const {text} = await loadFroBotWorkflow()
     expect(text.match(/reconcile-autoheal-reports\.ts/g) ?? []).toHaveLength(1)
-    expect(text.indexOf(RECONCILER_PATH)).toBeGreaterThan(text.indexOf('fro-bot-storage:'))
+    expect(text.indexOf(RECONCILER_PATH)).toBeGreaterThan(text.indexOf(`\n  ${AGENT_JOB}:`))
   })
 })
 
 // ─── upstream gateway compose download step ───────────────────────────────────
 //
 // The diagram drift check reads fro-bot/agent's deploy/compose.yaml at the ref pinned in
-// apps/gateway/upstream.json. CI's test job and the autoheal storage job (whose agent runs
+// apps/gateway/upstream.json. CI's test job and the Fro Bot agent job (whose agent runs
 // `bun test --recursive`) each download that one data file before tests run, by calling the one
 // implementation: `bun run fetch:upstream-compose` -> apps/docs/scripts/fetch-upstream-compose.ts.
 // The step must stay a bare `run:` (no checkout action, no third-party code in the workspace, no
@@ -5281,7 +5374,7 @@ describe('upstream gateway compose download step', () => {
   const SCRIPT_PATH = 'apps/docs/scripts/fetch-upstream-compose.ts'
   const TARGETS = [
     {workflow: 'ci.yaml', job: 'test', after: 'Install dependencies', before: 'Run tests'},
-    {workflow: 'fro-bot.yaml', job: 'fro-bot-storage', after: 'Install dependencies', before: 'Run Fro Bot'},
+    {workflow: 'fro-bot.yaml', job: 'fro-bot', after: 'Install dependencies', before: 'Run Fro Bot'},
   ] as const
 
   interface StepCandidate {

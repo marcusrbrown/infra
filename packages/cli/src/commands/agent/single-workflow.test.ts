@@ -818,3 +818,16 @@ describe('unified diff and local files', () => {
     expect(await verifySingleWorkflowFiles(memoryFetcher(files), WORKFLOW)).not.toEqual([])
   })
 })
+
+describe("this repository's own .github/workflows/fro-bot.yaml", () => {
+  const REPO_ROOT = join(import.meta.dir, '..', '..', '..', '..', '..')
+
+  // Read unmodified: any full-SHA fro-bot/agent pin passes, so a Renovate bump needs no test or code edit. The
+  // release lookup is left out here (it needs `gh`); the conventions tests pin the agent step.
+  it('passes the single-workflow verifier with no edit left to plan', async () => {
+    const fetcher = localDirFetcher(REPO_ROOT)
+
+    expect(await verifySingleWorkflowFiles(fetcher, WORKFLOW, {repo: 'marcusrbrown/infra'})).toEqual([])
+    expect(await planSingleWorkflowEdits(fetcher, WORKFLOW)).toEqual([])
+  })
+})

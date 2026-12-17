@@ -1,8 +1,5 @@
 /// <reference types="bun" />
 
-import {readFileSync} from 'node:fs'
-import {join} from 'node:path'
-
 import {describe, expect, it, mock} from 'bun:test'
 
 import {inspectWorkflow, verifyWorkflow, type EnvironmentReadback, type WorkflowVerifyDeps} from './workflow-verify'
@@ -429,14 +426,6 @@ describe('workflow storage verifier', () => {
       )
 
       await expect(verifyWorkflow('owner/repo', manifest, makeDeps(unsafe))).rejects.toThrow(/static AWS/i)
-    })
-
-    it("accepts the repository's real .github/workflows/fro-bot.yaml with whatever full-SHA pin it carries", async () => {
-      const workflowPath = join(import.meta.dir, '..', '..', '..', '..', '..', '.github', 'workflows', 'fro-bot.yaml')
-      // Read unmodified: any full-SHA fro-bot/agent pin passes, so a Renovate bump needs no test or code edit.
-      const real = readFileSync(workflowPath, 'utf-8')
-
-      await expect(verifyWorkflow('owner/repo', manifest, makeDeps(real))).resolves.toBeUndefined()
     })
   })
 

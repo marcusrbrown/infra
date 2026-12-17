@@ -244,7 +244,7 @@ Storage for `fro-bot-storage` remains limited to the `fro-bot-storage` environme
 
 ### Daily autoheal reconciliation
 
-`scripts/reconcile-autoheal-reports.ts` is repo-local operational workflow code invoked only by the `fro-bot-storage` job of `.github/workflows/fro-bot.yaml`; it is not a CLI command, MCP tool, package export, or published file. One pre-agent classification selects the run mode:
+`scripts/reconcile-autoheal-reports.ts` is repo-local operational workflow code invoked only by the daily-equivalent path of the `fro-bot` job of `.github/workflows/fro-bot.yaml` (the one agent job; its last step); it is not a CLI command, MCP tool, package export, or published file. One pre-agent classification selects the run mode:
 
 - **daily-equivalent** — a `schedule` run, or a `workflow_dispatch` with an omitted or exactly empty prompt. Freezes the UTC date and run ID into the trusted daily prompt, skips session-cache restore while retaining the S3 backup, and runs the reconciler after a successful agent step.
 - **custom** — every non-empty prompt, including whitespace-only. Retains normal cache restore and never reconciles.

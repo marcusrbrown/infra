@@ -252,12 +252,46 @@ describe('setup-deploy-user: when the store instruction prints', () => {
     expect(probe).not.toContain('grep')
   })
 
+  it('prints a pinned login check, and prints it before any vault inputs set', async () => {
+    const host = fakeHost({key: false, authorized: undefined})
+    await run(host)
+    const text = host.out.join('\n')
+    const check = text.indexOf('-i "$KDIR/id" -o IdentitiesOnly=yes -o IdentityAgent=none')
+    const store = text.indexOf('vault inputs set KEEWEB_SSH_KEY --stdin')
+    expect(check).toBeGreaterThan(-1)
+    expect(store).toBeGreaterThan(-1)
+    // The check comes first: no agent or default identity can satisfy it, and a key that does not log in is never stored.
+    expect(check).toBeLessThan(store)
+    // The key reaches the operator's disk through a private directory, never a world-readable path, and goes there first.
+    expect(text).toContain('KDIR=$(mktemp -d)')
+    expect(text.indexOf('KDIR=$(mktemp -d)')).toBeLessThan(check)
+    expect(text).toContain('< "$KDIR/id"')
+    expect(text).toContain('rm -rf "$KDIR"')
+    // No unpinned login check is left anywhere in the output.
+    expect(text).not.toMatch(/ssh deploy-kw@\S+ 'id'/)
+    expect(text).not.toContain('Verify a login with this key: ssh deploy-kw@')
+  })
+
+  it('prints no login check at all where there is no authorized key to pin', async () => {
+    for (const host of [
+      fakeHost({key: false, authorized: `${ROTATED}\n`}),
+      fakeHost({key: true, authorized: `${ROTATED}\n`}),
+    ]) {
+      await run(host)
+      const text = host.out.join('\n')
+      expect(text).not.toMatch(/ssh [^\n]*deploy-kw@/)
+      expect(text).not.toContain('IdentityAgent')
+      expect(text).toContain('do nothing')
+    }
+  })
+
   it('describes the result as a check of authorized_keys, not as proof of a login', async () => {
     const yes = fakeHost({key: false, authorized: undefined})
     await run(yes)
     const text = yes.out.join('\n')
     expect(text).toContain('authorized_keys lists')
     expect(text).toContain('not a login test')
+    expect(text).toContain('step 1 proves a login')
     expect(text).not.toMatch(/the key the host accepts|host accepts it/)
   })
 })

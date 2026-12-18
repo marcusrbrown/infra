@@ -341,28 +341,34 @@ export async function provision(deps: SetupDeps = {}): Promise<void> {
     // The checkout CLI knows KEEWEB_SSH_KEY before the CLI release that carries the input ships; the published CLI works
     // once it is out.
     log(
-      `    authorized_keys lists the key derived from /home/${DEPLOY_USER}/.ssh/id_ed25519 (a check of the file, not a login test; step 3 proves a login).`,
+      `    authorized_keys lists the key derived from /home/${DEPLOY_USER}/.ssh/id_ed25519 (a check of the file, not a login test; step 1 proves a login).`,
     )
+    // The login check comes first and is pinned: -i names this key, IdentitiesOnly stops any other identity being offered, and
+    // IdentityAgent=none keeps an agent out, so nothing but this key can make it succeed. Only a key that logs in is stored.
+    log('    1. Fetch the private key to a private directory and prove it logs in (from the repository root):')
+    log('         KDIR=$(mktemp -d)')
+    log(`         ssh root@${HOST} 'cat /home/${DEPLOY_USER}/.ssh/id_ed25519' > "$KDIR/id" && chmod 600 "$KDIR/id"`)
+    log(`         ssh -i "$KDIR/id" -o IdentitiesOnly=yes -o IdentityAgent=none ${DEPLOY_USER}@${HOST} 'id'`)
+    log('    2. Only if step 1 printed the deploy-kw identity, store the key:')
     log(
-      `    1. Store the private key (from the repository root): ssh root@${HOST} 'cat /home/${DEPLOY_USER}/.ssh/id_ed25519' | bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs set KEEWEB_SSH_KEY --stdin`,
+      '         bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs set KEEWEB_SSH_KEY --stdin < "$KDIR/id"',
     )
     if (!generated)
       log('       Skip this if the store already holds this key (setup was run before and you stored it then).')
     log(
       '       Check it with: bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs status (the published CLI does the same once the release that carries KEEWEB_SSH_KEY is out)',
     )
-    log('    2. The CI deploy reads KEEWEB_SSH_KEY from the store (keeweb/deploy); no GitHub secret holds it')
-    log(`    3. Verify a login with this key: ssh ${DEPLOY_USER}@${HOST} 'id'`)
+    log('    3. Delete the local copy: rm -rf "$KDIR"')
+    log('       The CI deploy reads KEEWEB_SSH_KEY from the store (keeweb/deploy); no GitHub secret holds it')
   } else if (generated) {
     // A new pair beside a rotated key: authorized_keys was left alone, so it does not list this pair.
     log(
       `    - A new key pair was generated at /home/${DEPLOY_USER}/.ssh/id_ed25519, but its public key is NOT authorized: authorized_keys already holds other entries and was left untouched.`,
     )
     log('      The key CI uses is unchanged and the store is unchanged: do nothing. Do not store this private key.')
-    log(`      Verify: ssh ${DEPLOY_USER}@${HOST} 'id'`)
   } else {
     log(
-      `    - Nothing to store: the bootstrap key pair on the host is NOT authorized (a rotation retired it); the store is unchanged: do nothing. Verify: ssh ${DEPLOY_USER}@${HOST} 'id'`,
+      `    - Nothing to store: the bootstrap key pair on the host is NOT authorized (a rotation retired it); the store is unchanged: do nothing.`,
     )
   }
 }

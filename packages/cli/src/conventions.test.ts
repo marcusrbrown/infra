@@ -1335,6 +1335,11 @@ const SSH_UNMULTIPLEXED_ALLOWLIST: readonly SshUnmultiplexedEntry[] = [
       'KNOWN GAP: operator-run one-time setup of box.heatvision.co; about 20 remote commands, one connection each',
   },
   {
+    file: 'apps/keeweb/server/retire-deploy-key.ts',
+    maxSites: 1,
+    reason: 'one remote command: the retirement script on stdin, one connection per run',
+  },
+  {
     file: 'apps/vpn/server/provision.ts',
     maxSites: 1,
     reason: 'one remote command (WireGuard install); the key pin and the SSH wait are shared helpers outside this scan',

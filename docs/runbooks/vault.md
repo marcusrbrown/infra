@@ -1153,43 +1153,35 @@ Until the CLI release that carries this change, the published `infra <app> deplo
 
 `rotate-deploy-key` does not rotate this key: it connects with a store certificate, and the Mail-in-a-Box host has none. The key is the `deploy-kw` user's, stored as `KEEWEB_SSH_KEY` in `keeweb/deploy`. Rotate it by hand, with the old key still authorized until the new one has deployed:
 
-Run steps 1 to 5 in one shell: `KDIR` carries the directory from one step to the next.
+Run steps 1 to 5 in one shell: `KDIR` and `NEW_FP` carry the key directory and the new key's fingerprint from one step to the next.
 
-1. Generate a key in a private directory, and keep the directory in a variable (`mktemp -d` makes it `0700`):
+1. Generate a key in a private directory, keep the directory in a variable (`mktemp -d` makes it `0700`) and note the new key's fingerprint. The key's comment is the fixed word `infra-ci-keeweb`: step 5 finds the previous CI key by it.
 
    ```bash
    KDIR=$(mktemp -d) && echo "key directory: $KDIR"
-   ssh-keygen -q -t ed25519 -N "" -C "deploy-kw $(date +%Y-%m-%d)" -f "$KDIR/id"
+   ssh-keygen -q -t ed25519 -N "" -C infra-ci-keeweb -f "$KDIR/id"
+   NEW_FP=$(ssh-keygen -lf "$KDIR/id.pub" | awk '{print $2}') && echo "new key: $NEW_FP"
    ```
 
-2. Append the public key to `/home/deploy-kw/.ssh/authorized_keys` on `box.heatvision.co` with your own access to that box, for example `ssh root@box.heatvision.co 'cat >> /home/deploy-kw/.ssh/authorized_keys' < "$KDIR/id.pub"` (the old line stays). Then prove the new key logs in before you store it: `ssh -i "$KDIR/id" -o IdentitiesOnly=yes deploy-kw@box.heatvision.co true`. Note the new key's fingerprint, which you will need in step 5: `ssh-keygen -lf "$KDIR/id.pub"`.
+2. Append the public key to `/home/deploy-kw/.ssh/authorized_keys` on `box.heatvision.co` with your own access to that box. The line is rebuilt as `<type> <blob> infra-ci-keeweb`, so it ends in exactly that comment whatever the `.pub` file said, and a missing final newline in the file is added first (the old entries stay):
+
+   ```bash
+   awk '{print $1, $2, "infra-ci-keeweb"}' "$KDIR/id.pub" | ssh root@box.heatvision.co 'f=/home/deploy-kw/.ssh/authorized_keys; [ -z "$(tail -c1 "$f")" ] || echo >> "$f"; cat >> "$f"'
+   ```
+
+   Then prove the new key logs in before you store it, with no agent and no default identity able to stand in: `ssh -i "$KDIR/id" -o IdentitiesOnly=yes -o IdentityAgent=none deploy-kw@box.heatvision.co true`.
 3. Store the private key, from the repository root: `bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs set KEEWEB_SSH_KEY --stdin < "$KDIR/id"` (the published CLI, `bunx @marcusrbrown/infra vault inputs set …`, does the same once the release that carries `KEEWEB_SSH_KEY` is out; before that it rejects the name). It is written version-checked, byte for byte, and never printed.
-4. Dispatch a deploy and approve the `keeweb` Environment: `gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=keeweb` (`bunx @marcusrbrown/infra keeweb deploy` sends the same dispatch once the release is out; before it, the published command still dispatches the old workflow, which no longer accepts one). The log must show `ci exec: deploy:keeweb:` and the health check must pass. **Keep `$KDIR` until it does.**
-5. Only after the deploy has passed, retire the old entry, found by fingerprint (never by date or comment). List the fingerprints of the active entries with their line numbers (this prints public-key fingerprints only):
+4. Dispatch a deploy and approve the `keeweb` Environment: `gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=keeweb` (`bunx @marcusrbrown/infra keeweb deploy` sends the same dispatch once the release is out; before it, the published command still dispatches the old workflow, which no longer accepts one). The log must show `ci exec: deploy:keeweb:` and the health check must pass. **Keep `$KDIR` and `$NEW_FP` until it does.**
+5. Only after the deploy has passed, retire the previous key with the retirement script, which decides from the file and not from a guess. Look first, then do it:
 
    ```bash
-   ssh root@box.heatvision.co 'n=0; while IFS= read -r line; do n=$((n+1)); case "$line" in ""|"#"*) continue;; esac; printf "%s: " "$n"; printf "%s\n" "$line" | ssh-keygen -lf -; done < /home/deploy-kw/.ssh/authorized_keys'
+   bun --env-file=/dev/null apps/keeweb/server/retire-deploy-key.ts --new-fp "$NEW_FP" --dry-run
+   bun --env-file=/dev/null apps/keeweb/server/retire-deploy-key.ts --new-fp "$NEW_FP"
    ```
 
-   The new key's fingerprint (step 2) is the one to keep. If the old bootstrap `.pub` file still exists, `ssh root@box.heatvision.co 'ssh-keygen -lf /home/deploy-kw/.ssh/id_ed25519.pub'` names the old entry, otherwise it is the other one. Then remove every entry with that fingerprint and nothing else (blank and comment lines stay), writing a new file and moving it over the old one:
+   From the active entries (not blank, not `#`) it retires **every entry whose comment is exactly `infra-ci-keeweb` and whose fingerprint is not `$NEW_FP`** (the previous CI key), **plus the bootstrap entry if it is still authorized** (found by the fingerprint of `ssh-keygen -y` on the host's `id_ed25519`, never the `.pub` file, which stays on disk after the entry is gone). Any other entry stays, so an operator key you use for `--local` is never touched. It stops and changes nothing when `$NEW_FP` is not an active entry or when there is nothing to retire, keeps the file's mode and owner, and after the rewrite checks that every retired fingerprint is gone and `$NEW_FP` is still there, failing loudly otherwise. It prints fingerprints only, never a private key. Finish by proving the login once more, then delete the local key directory: `ssh -i "$KDIR/id" -o IdentitiesOnly=yes -o IdentityAgent=none deploy-kw@box.heatvision.co true`, then `rm -rf "$KDIR"` (and `unset KDIR NEW_FP`).
 
-   ```bash
-   OLD='SHA256:…'   # paste the old entry's fingerprint exactly, from the listing
-   ssh root@box.heatvision.co "OLD='$OLD' sh -s" <<'EOF'
-   f=/home/deploy-kw/.ssh/authorized_keys
-   t=$(mktemp "$f.XXXXXX") || exit 1
-   while IFS= read -r line; do
-     case "$line" in ""|"#"*) printf '%s\n' "$line" >> "$t"; continue;; esac
-     fp=$(printf '%s\n' "$line" | ssh-keygen -lf - | awk '{print $2}')
-     [ "$fp" = "$OLD" ] || printf '%s\n' "$line" >> "$t"
-   done < "$f"
-   chown --reference="$f" "$t"; chmod 600 "$t"; mv "$t" "$f"
-   EOF
-   ```
-
-   List again to check that only the new key (and any others you meant to keep) remain, and run `ssh -i "$KDIR/id" -o IdentitiesOnly=yes deploy-kw@box.heatvision.co true` once more. Then delete the local key directory: `rm -rf "$KDIR"` (and `unset KDIR`).
-
-**If the deploy in step 4 fails,** the old entry is still authorized and the store now holds the new key. The old private key may no longer exist anywhere (it was only ever on the host, or in the store, where the step 3 write replaced it), so do not plan on writing it back. Fix forward: find why the deploy failed with the new key (step 2 already proved that key logs in, so look at the store, the workflow or the host), fix it and dispatch again. If the new key itself is bad, generate another one with step 1 and repeat steps 2 to 4. Retire nothing until a deploy has passed.
+**If the deploy in step 4 fails,** the old entry is still authorized and the store now holds the new key. The old private key may no longer exist anywhere (it was only ever on the host, or in the store, where the step 3 write replaced it), so do not plan on writing it back. Fix forward: find why the deploy failed with the new key (step 2 already proved that key logs in, so look at the store, the workflow or the host), fix it and dispatch again. If the new key itself is bad, generate another one with step 1 and repeat steps 2 to 4 (a key from an abandoned attempt carries the same comment, so step 5 retires it with the previous one). Retire nothing until a deploy has passed.
 
 **Re-running `apps/keeweb/server/setup-deploy-user.ts` is safe after a rotation.** It installs the bootstrap key pair into `authorized_keys` only when that file is missing or holds no entry (first setup). A file with any entry is left exactly as it is: the rotated key stays authorized, the retired bootstrap key is not put back, and no entry is removed (retiring the old line stays your step 5). It prints the "store this private key" instruction only when an active entry of `authorized_keys` carries the key that the bootstrap private key derives (`ssh-keygen -y` on `~deploy-kw/.ssh/id_ed25519`, never the `.pub` file, which can be stale), which it asks the host at the end of the run. Blank lines and `#` comment lines never count, and the key's base64 blob must equal the field that follows the entry's key type (options before it are skipped), never a substring. This is a check of the file's content, not a login: step 3 of the printed instructions proves the login. So after a rotation, once the old bootstrap line is removed, it prints no instruction: if it had to generate a new pair beside the rotated key it says so, says that pair is NOT authorized and that the store is unchanged, and you do nothing. After an interrupted first setup that is run again, the pair it installed earlier is authorized, so it prints the instruction with a note to skip it if the store already holds that key. Its remote checks answer with a fixed word and exit 0, and an answer that is anything else (a dropped connection, an unreadable file) stops the run before it changes anything. The run still rewrites the activation script and the sudoers entry, as before.
 

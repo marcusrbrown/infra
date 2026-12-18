@@ -347,13 +347,25 @@ export async function provision(deps: SetupDeps = {}): Promise<void> {
     // IdentityAgent=none keep every other identity out, BatchMode and PreferredAuthentications=publickey stop a fallback to a
     // prompt or password, and StrictHostKeyChecking with the repository's pinned known_hosts rejects an unknown host key.
     // Nothing but this key can make it succeed. Only a key that logs in is stored.
+    // Storing the bootstrap key is a first seed. Once the store holds a rotated key, this key is not the one CI uses, and
+    // putting it in would replace the working key with a retired one, so the operator is sent to the rotation runbook.
+    log(
+      '    FIRST SEED ONLY: follow the steps below only when the store has no KEEWEB_SSH_KEY yet, or when this bootstrap key is the one CI uses.',
+    )
+    log(
+      '    Otherwise do not store it: rotate with docs/runbooks/vault.md, "KeeWeb deploy key" (and record the fingerprint of every key you store).',
+    )
     log('    1. Fetch the private key to a private directory and prove it logs in (from the repository root):')
     log('         KDIR=$(mktemp -d)')
     log(`         ssh root@${HOST} 'cat /home/${DEPLOY_USER}/.ssh/id_ed25519' > "$KDIR/id" && chmod 600 "$KDIR/id"`)
     log(
       `         ssh -F /dev/null -i "$KDIR/id" -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o PreferredAuthentications=publickey -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$PWD/.github/known_hosts" ${DEPLOY_USER}@${HOST} true`,
     )
-    log('    2. Only if step 1 exited 0, store the key:')
+    log(
+      '    2. Record the fingerprint of this exact key file (without printing the key) with the key in the password manager:',
+    )
+    log('         ssh-keygen -y -f "$KDIR/id" | ssh-keygen -lf -')
+    log('    3. Only if step 1 exited 0, store the key:')
     log(
       '         bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs set KEEWEB_SSH_KEY --stdin < "$KDIR/id"',
     )
@@ -362,7 +374,7 @@ export async function provision(deps: SetupDeps = {}): Promise<void> {
     log(
       '       Check it with: bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs status (the published CLI does the same once the release that carries KEEWEB_SSH_KEY is out)',
     )
-    log('    3. Delete the local copy: rm -rf "$KDIR"')
+    log('    4. Delete the local copy: rm -rf "$KDIR"')
     log('       The CI deploy reads KEEWEB_SSH_KEY from the store (keeweb/deploy); no GitHub secret holds it')
   } else if (generated) {
     // A new pair beside a rotated key: authorized_keys was left alone, so it does not list this pair.

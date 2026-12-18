@@ -272,8 +272,32 @@ describe('setup-deploy-user: when the store instruction prints', () => {
     // No unpinned login check is left anywhere in the output.
     expect(text).not.toMatch(/ssh deploy-kw@\S+ 'id'/)
     expect(text).not.toMatch(/ssh -i /)
-    expect(text).toContain('Only if step 1 exited 0')
+    expect(text).toContain('Only if step 1 exited 0, store the key:')
+    // The fingerprint of the stored file is recorded before it is stored, without printing the key.
+    expect(text).toContain('ssh-keygen -y -f "$KDIR/id" | ssh-keygen -lf -')
+    expect(text.indexOf('ssh-keygen -lf -')).toBeLessThan(store)
     expect(text).not.toContain('Verify a login with this key: ssh deploy-kw@')
+  })
+
+  it('says the store instruction is for a first seed only, and points to the rotation runbook otherwise', async () => {
+    const host = fakeHost({key: false, authorized: undefined})
+    await run(host)
+    const text = host.out.join('\n')
+    expect(text).toContain('FIRST SEED ONLY')
+    expect(text).toContain('the store has no KEEWEB_SSH_KEY yet')
+    expect(text).toContain('this bootstrap key is the one CI uses')
+    expect(text).toContain('docs/runbooks/vault.md, "KeeWeb deploy key"')
+    expect(text).toContain('record the fingerprint')
+    // The warning comes before the first step that fetches the key.
+    expect(text.indexOf('FIRST SEED ONLY')).toBeLessThan(text.indexOf('1. Fetch the private key'))
+    // Where nothing is printed to store, neither is the warning.
+    for (const quiet of [
+      fakeHost({key: false, authorized: `${ROTATED}\n`}),
+      fakeHost({key: true, authorized: `${ROTATED}\n`}),
+    ]) {
+      await run(quiet)
+      expect(quiet.out.join('\n')).not.toContain('FIRST SEED ONLY')
+    }
   })
 
   it('prints no login check at all where there is no authorized key to pin', async () => {

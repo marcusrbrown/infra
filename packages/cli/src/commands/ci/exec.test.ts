@@ -721,30 +721,11 @@ describe('infra ci exec: every failure stops before the child, names the cause, 
 
 const KEEWEB_RECORD = {DROPBOX_APP_SECRET: 'dropbox-secret-for-tests-0001', KEEWEB_SSH_KEY: SSH_KEY}
 
-const keewebManifest = (sshRequirement: 'required' | 'optional' = 'required') =>
-  parseInputManifest({
-    version: 1,
-    records: {'keeweb/deploy': {readers: ['operator', 'ci:keeweb']}},
-    inputs: {
-      DROPBOX_APP_SECRET: {
-        record: 'keeweb/deploy',
-        requirement: 'required',
-        recovery: 're-entry',
-        uses: ['build:keeweb'],
-      },
-      KEEWEB_SSH_KEY: {
-        record: 'keeweb/deploy',
-        requirement: sshRequirement,
-        recovery: 're-entry',
-        uses: ['deploy:keeweb'],
-      },
-    },
-  })
-
-function keewebHarness(record: Record<string, unknown> = KEEWEB_RECORD, sshRequirement?: 'required' | 'optional') {
+// The checked-in manifest (apps/vault/config/inputs.json), not a fixture: the shipped requirements are what the job meets.
+function keewebHarness(record: Record<string, unknown> = KEEWEB_RECORD) {
   return harness(
     {'GET kv/data/keeweb/deploy': kvReply(record)},
-    {manifest: keewebManifest(sshRequirement), env: {CI: 'true', GITHUB_ENV: '/home/runner/_temp/set_env_1'}},
+    {env: {CI: 'true', GITHUB_ENV: '/home/runner/_temp/set_env_1'}},
   )
 }
 
@@ -794,13 +775,12 @@ describe('infra ci exec: the build command', () => {
   })
 
   it('does not ask a build for the SSH key, and still asks a deploy for it, naming the record', async () => {
-    // Optional in the manifest, as umami keeps it: the requirement belongs to the deploy kind alone.
     const {KEEWEB_SSH_KEY: _key, ...withoutKey} = KEEWEB_RECORD
-    const build = keewebHarness(withoutKey, 'optional')
+    const build = keewebHarness(withoutKey)
     expect((await runCiExec({app: 'keeweb', command: 'build', argv: BUILD}, build.deps)).ok).toBe(true)
     expect(build.spawned).toHaveLength(1)
 
-    const deploy = keewebHarness(withoutKey, 'optional')
+    const deploy = keewebHarness(withoutKey)
     const result = await runCiExec({app: 'keeweb', command: 'deploy', argv: BUILD}, deploy.deps)
     expect(result.ok).toBe(false)
     expect(result.ok ? '' : result.message).toContain('KEEWEB_SSH_KEY')
@@ -808,25 +788,53 @@ describe('infra ci exec: the build command', () => {
     expect(deploy.spawned).toEqual([])
   })
 
+  it('keeps KEEWEB_SSH_KEY required in the shipped manifest, for the deploy and not the build', () => {
+    const manifest = loadInputManifest()
+    expect(manifest.inputs.KEEWEB_SSH_KEY).toMatchObject({requirement: 'required', uses: ['deploy:keeweb']})
+    expect(manifest.inputs.DROPBOX_APP_SECRET).toMatchObject({requirement: 'required', uses: ['build:keeweb']})
+  })
+
   // `rotate-deploy-key` signs for the apps that have a store certificate; the Mail-in-a-Box host has none, so for keeweb
-  // the advice would send the operator to a command that cannot rotate this key.
-  it('tells a missing KEEWEB_SSH_KEY to follow the manual runbook, and never recommends rotate-deploy-key for it', async () => {
-    const {KEEWEB_SSH_KEY: _key, ...withoutKey} = KEEWEB_RECORD
-    const h = keewebHarness(withoutKey, 'optional')
-    const result = await runCiExec({app: 'keeweb', argv: ['bun', 'src/deploy.ts']}, h.deps)
-    const message = result.ok ? '' : result.message
-    expect(result.ok).toBe(false)
-    expect(message).toContain('KEEWEB_SSH_KEY')
-    expect(message).toContain('KeeWeb deploy key')
-    expect(message).toContain('docs/runbooks/vault.md')
-    expect(message).toContain('vault inputs set KEEWEB_SSH_KEY --stdin')
-    expect(message).not.toContain('rotate-deploy-key')
-    expect(message).not.toContain('--github-copy')
-    expect(h.spawned).toEqual([])
-    // A blank one is the same case.
-    const blank = keewebHarness({...KEEWEB_RECORD, KEEWEB_SSH_KEY: ' \n'}, 'optional')
-    const blankResult = await runCiExec({app: 'keeweb', argv: ['bun', 'src/deploy.ts']}, blank.deps)
-    expect(blankResult.ok ? '' : blankResult.message).not.toContain('rotate-deploy-key')
+  // the advice would send the operator to a command that cannot rotate this key. The shipped manifest keeps the key
+  // required, so the production path reaches this message through the required-input check, not an optional-key branch.
+  describe.each([
+    ['missing', undefined],
+    ['blank', ' \n'],
+  ])('a %s KEEWEB_SSH_KEY, against the checked-in manifest', (_label, value) => {
+    const record =
+      value === undefined
+        ? {DROPBOX_APP_SECRET: KEEWEB_RECORD.DROPBOX_APP_SECRET}
+        : {...KEEWEB_RECORD, KEEWEB_SSH_KEY: value}
+
+    it('names the manual runbook section and vault inputs set, never rotate-deploy-key or --github-copy', async () => {
+      const h = keewebHarness(record)
+      const result = await runCiExec({app: 'keeweb', argv: ['bun', 'src/deploy.ts']}, h.deps)
+      const message = result.ok ? '' : result.message
+      expect(result.ok).toBe(false)
+      expect(message).toContain('KEEWEB_SSH_KEY')
+      expect(message).toContain('keeweb/deploy')
+      expect(message).toContain('KeeWeb deploy key')
+      expect(message).toContain('docs/runbooks/vault.md')
+      expect(message).toContain('vault inputs set KEEWEB_SSH_KEY --stdin')
+      expect(message).not.toContain('rotate-deploy-key')
+      expect(message).not.toContain('--github-copy')
+      expect(message).not.toContain('infra vault inputs set <NAME>')
+      expectNoSecret(message)
+      expect(h.spawned).toEqual([])
+      // The token is still ended, and the message is about the deploy: nothing started.
+      expect(h.store.calls.map(call => call.path)).toContain('auth/token/revoke-self')
+    })
+  })
+
+  it('leaves the generic required-input message for another app\u2019s missing required input, and the umami key message unchanged', async () => {
+    const generic = harness({'GET kv/data/umami/deploy': kvReply({...DEPLOY_RECORD, UMAMI_DB_PASSWORD: ''})})
+    const message = await stopped(generic)
+    expect(message).toContain('infra vault inputs set <NAME>')
+    expect(message).not.toContain('KeeWeb deploy key')
+    const {UMAMI_SSH_KEY: _key, ...rest} = DEPLOY_RECORD
+    const umamiKey = await stopped(harness({'GET kv/data/umami/deploy': kvReply(rest)}))
+    expect(umamiKey).toContain('rotate-deploy-key --app umami')
+    expect(umamiKey).not.toContain('KeeWeb deploy key')
   })
 
   it('stops a build whose secret is missing, by name, with the child never started', async () => {

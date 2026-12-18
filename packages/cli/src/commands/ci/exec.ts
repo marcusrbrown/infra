@@ -324,21 +324,33 @@ export async function runCiExec(request: CiExecRequest, deps: CiExecDeps = {}): 
       `The store could not give ${resolved.record} to ${command}: ${READ_FAILURE[resolved.reason]}. ${NO_FALLBACK}${revokeFailure}`,
     )
   }
+  const sshKey = `${app.toUpperCase().replaceAll('-', '_')}_SSH_KEY`
+  // `rotate-deploy-key` signs for the hosts that have a store certificate (CERT_APPS). KeeWeb's host, a Mail-in-a-Box
+  // server, has none: its key is put in and rotated by hand, and the manifest keeps it required, so a missing or blank key
+  // reaches the required-input check below, which would otherwise answer with the generic text.
+  const manualKey = kind === 'deploy' && !(CERT_APPS as readonly string[]).includes(app)
+  const manualRemedy = `That host has no store certificate, so no command makes this key: follow the "KeeWeb deploy key" section of docs/runbooks/vault.md, and put it there with \`vault inputs set ${sshKey} --stdin\``
   if (resolved.missing.required.length > 0) {
+    const keyRecordMissing = manualKey ? declared.find(input => input.name === sshKey)?.record : undefined
+    if (keyRecordMissing !== undefined && keyRecordMissing !== null && resolved.missing.required.includes(sshKey)) {
+      const others = resolved.missing.required.filter(name => name !== sshKey)
+      const also = others.length === 0 ? '' : ` It also holds no value for ${missingSentence(others, manifest)}.`
+      return fail(
+        `${command} needs ${sshKey} in ${keyRecordMissing} on the CI path (the job has no ssh-agent and no certificate), and the store holds none.${also} ${manualRemedy}, then run the deploy again. ${NO_FALLBACK}${revokeFailure}`,
+      )
+    }
     return fail(
       `The store holds no value for ${missingSentence(resolved.missing.required, manifest)}, which ${command} declares as required. Set it with \`infra vault inputs set <NAME>\`, then run the deploy again. ${NO_FALLBACK}${revokeFailure}`,
     )
   }
-  // The manifest keeps `<APP>_SSH_KEY` optional because a workstation can use an ssh-agent or a store certificate. The
-  // CI child has neither, so here a deploy that declares the key cannot go on without it. A build declares no key.
-  const sshKey = `${app.toUpperCase().replaceAll('-', '_')}_SSH_KEY`
+  // The manifest keeps `<APP>_SSH_KEY` optional for the apps whose workstation deploy can use an ssh-agent or a store
+  // certificate. The CI child has neither, so here a deploy that declares the key cannot go on without it. A build
+  // declares no key.
   const keyRecord = kind === 'deploy' ? declared.find(input => input.name === sshKey)?.record : undefined
   if (keyRecord !== undefined && keyRecord !== null && resolved.values[sshKey] === undefined) {
-    // `rotate-deploy-key` signs for the hosts that have a store certificate (CERT_APPS). KeeWeb's host, a Mail-in-a-Box
-    // server, has none: its key is put in and rotated by hand.
-    const remedy = (CERT_APPS as readonly string[]).includes(app)
-      ? `Put it there with \`C rotate-deploy-key --app ${app}\` (add \`--github-copy\` while the GitHub copy still exists; docs/runbooks/vault.md)`
-      : `That host has no store certificate, so no command makes this key: follow the "KeeWeb deploy key" section of docs/runbooks/vault.md, and put it there with \`vault inputs set ${sshKey} --stdin\``
+    const remedy = manualKey
+      ? manualRemedy
+      : `Put it there with \`C rotate-deploy-key --app ${app}\` (add \`--github-copy\` while the GitHub copy still exists; docs/runbooks/vault.md)`
     return fail(
       `${command} needs ${sshKey} in ${keyRecord} on the CI path (the job has no ssh-agent and no certificate), and the store holds none. ${remedy}, then run the deploy again. ${NO_FALLBACK}${revokeFailure}`,
     )

@@ -1,4 +1,4 @@
-import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {describe, expect, it} from 'bun:test'
@@ -344,13 +344,21 @@ describe('setup-deploy-user: the remote probes fail closed', () => {
 
 // A throwaway key pair from a real local `ssh-keygen` (in a temp directory, removed after), so the probe's `ssh-keygen -y`
 // and field matching run for real. No host is reached.
-async function keygen(dir: string, name: string): Promise<{priv: string; blob: string; line: string}> {
+async function keygen(
+  dir: string,
+  name: string,
+  env: Record<string, string | undefined> = process.env,
+): Promise<{priv: string; blob: string; line: string}> {
   const priv = join(dir, name)
   const proc = Bun.spawn(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', `${name}@test`, '-f', priv], {
     stdout: 'pipe',
     stderr: 'pipe',
+    env,
   })
   if ((await proc.exited) !== 0) throw new Error('ssh-keygen failed')
+  // Explicit, whatever the temp dir's default ACL or umask did: `ssh-keygen -y` refuses a private key that is group or
+  // world readable (a runner with an inherited default ACL hands out 0644 keys).
+  chmodSync(priv, 0o600)
   const line = readFileSync(`${priv}.pub`, 'utf8').trim()
   const blob = line.split(/\s+/)[1] ?? ''
   return {priv, blob, line}
@@ -363,6 +371,8 @@ interface DiskFiles {
   stalePub?: boolean
   /** Write the private key file as garbage: `ssh-keygen -y` cannot read it. */
   garbage?: boolean
+  /** Environment for the fixture's own ssh-keygen calls (a test puts a wrapper that loosens the key's mode on PATH). */
+  keygenEnv?: Record<string, string | undefined>
   /** `authorized_keys`, from the bootstrap line and a rotated key's line; undefined: no file. */
   authorized?: (key: {blob: string; line: string}, rotated: {blob: string; line: string}) => string
 }
@@ -371,8 +381,8 @@ async function probeOnDisk(files: DiskFiles) {
   const dir = mkdtempSync(join(tmpdir(), 'keeweb-probe-'))
   try {
     mkdirSync(join(dir, 'ssh'))
-    const boot = await keygen(join(dir, 'ssh'), 'id_ed25519')
-    const rotated = await keygen(dir, 'rotated')
+    const boot = await keygen(join(dir, 'ssh'), 'id_ed25519', files.keygenEnv)
+    const rotated = await keygen(dir, 'rotated', files.keygenEnv)
     if (files.key === false) rmSync(boot.priv)
     if (files.garbage === true) writeFileSync(boot.priv, 'not a key\n')
     if (files.stalePub === true) writeFileSync(`${boot.priv}.pub`, `${rotated.line}\n`)
@@ -445,5 +455,42 @@ describe('setup-deploy-user: the bootstrap probe script', () => {
       code: 2,
     })
     expect(await probeOnDisk({})).toEqual({stdout: '', code: 2})
+  })
+})
+
+function aclPath(dir: string): Record<string, string | undefined> {
+  const real = Bun.which('ssh-keygen') ?? '/usr/bin/ssh-keygen'
+  const bin = join(dir, 'acl-bin')
+  mkdirSync(bin)
+  writeFileSync(
+    join(bin, 'ssh-keygen'),
+    `#!/bin/sh\n'${real}' "$@" || exit $?\nfor a; do last=$a; done\n[ -f "$last" ] && chmod 644 "$last"\nexit 0\n`,
+    {mode: 0o755},
+  )
+  return {...process.env, PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`}
+}
+
+// A runner whose temp directory carries an inherited default ACL makes ssh-keygen leave the private key 0644, which
+// `ssh-keygen -y` then refuses. The fixture sets 0600 itself: this wraps ssh-keygen to do what such an ACL does.
+describe('setup-deploy-user: the probe fixtures do not depend on the temp directory\u2019s ACL', () => {
+  it('makes every generated private key 0600 even when ssh-keygen leaves it 0644', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'keeweb-acl-'))
+    try {
+      const key = await keygen(dir, 'k', aclPath(dir))
+      expect(statSync(key.priv).mode & 0o777).toBe(0o600)
+    } finally {
+      rmSync(dir, {recursive: true, force: true})
+    }
+  })
+
+  it('answers the probe correctly with keys that came out 0644', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'keeweb-acl-'))
+    try {
+      const env = aclPath(dir)
+      expect(await probeOnDisk({keygenEnv: env, authorized: boot => `${boot.line}\n`})).toEqual(AUTHORIZED)
+      expect(await probeOnDisk({keygenEnv: env, authorized: (_boot, rot) => `${rot.line}\n`})).toEqual(NOT_AUTHORIZED)
+    } finally {
+      rmSync(dir, {recursive: true, force: true})
+    }
   })
 })

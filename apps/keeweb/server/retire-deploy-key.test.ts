@@ -16,11 +16,17 @@ interface Key {
   fp: string
 }
 
-async function keygen(dir: string, name: string, comment: string): Promise<Key> {
+async function keygen(
+  dir: string,
+  name: string,
+  comment: string,
+  env: Record<string, string | undefined> = process.env,
+): Promise<Key> {
   const priv = join(dir, name)
   const proc = Bun.spawn(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', comment, '-f', priv], {
     stdout: 'pipe',
     stderr: 'pipe',
+    env,
   })
   if ((await proc.exited) !== 0) throw new Error('ssh-keygen failed')
   chmodSync(priv, 0o600)
@@ -39,13 +45,13 @@ interface Fixture {
   operator: Key
 }
 
-async function fixture(): Promise<Fixture> {
+async function fixture(env: Record<string, string | undefined> = process.env): Promise<Fixture> {
   const dir = mkdtempSync(join(tmpdir(), 'keeweb-retire-'))
   mkdirSync(join(dir, 'ssh'))
-  const bootstrap = await keygen(join(dir, 'ssh'), 'id_ed25519', 'deploy-kw@box')
-  const previous = await keygen(dir, 'previous', RETIRE_COMMENT)
-  const next = await keygen(dir, 'next', RETIRE_COMMENT)
-  const operator = await keygen(dir, 'operator', 'marcus@laptop')
+  const bootstrap = await keygen(join(dir, 'ssh'), 'id_ed25519', 'deploy-kw@box', env)
+  const previous = await keygen(dir, 'previous', RETIRE_COMMENT, env)
+  const next = await keygen(dir, 'next', RETIRE_COMMENT, env)
+  const operator = await keygen(dir, 'operator', 'marcus@laptop', env)
   return {dir, authorized: join(dir, 'authorized_keys'), bootstrap, previous, next, operator}
 }
 
@@ -350,5 +356,33 @@ describe('the runbook uses the tested script, not a copy of the logic', () => {
     expect(section).not.toContain("OLD='SHA256")
     expect(section).not.toContain('id_ed25519.pub')
     expect(section).not.toMatch(/the one whose comment is not today/)
+  })
+})
+
+// A runner whose temp directory carries an inherited default ACL makes ssh-keygen leave private keys 0644, which
+// `ssh-keygen -y` then refuses. This wraps ssh-keygen to do what such an ACL does: the fixture's chmod must still hold.
+describe('retire-deploy-key: the fixtures do not depend on the temp directory\u2019s ACL', () => {
+  it('retires correctly with keys that ssh-keygen left 0644', async () => {
+    const shim = mkdtempSync(join(tmpdir(), 'keeweb-retire-acl-'))
+    try {
+      const real = Bun.which('ssh-keygen') ?? '/usr/bin/ssh-keygen'
+      writeFileSync(
+        join(shim, 'ssh-keygen'),
+        `#!/bin/sh\n'${real}' "$@" || exit $?\nfor a; do last=$a; done\n[ -f "$last" ] && chmod 644 "$last"\nexit 0\n`,
+        {mode: 0o755},
+      )
+      const f = await fixture({...process.env, PATH: `${shim}:${process.env.PATH ?? '/usr/bin:/bin'}`})
+      try {
+        expect(statSync(f.bootstrap.priv).mode & 0o777).toBe(0o600)
+        write(f, [f.bootstrap.line, f.previous.line, f.operator.line, f.next.line])
+        const run = await runScript(f)
+        expect(run.code, run.stderr).toBe(0)
+        expect(run.after).toBe(`${f.operator.line}\n${f.next.line}\n`)
+      } finally {
+        rmSync(f.dir, {recursive: true, force: true})
+      }
+    } finally {
+      rmSync(shim, {recursive: true, force: true})
+    }
   })
 })

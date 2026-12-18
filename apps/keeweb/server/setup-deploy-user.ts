@@ -343,13 +343,17 @@ export async function provision(deps: SetupDeps = {}): Promise<void> {
     log(
       `    authorized_keys lists the key derived from /home/${DEPLOY_USER}/.ssh/id_ed25519 (a check of the file, not a login test; step 1 proves a login).`,
     )
-    // The login check comes first and is pinned: -i names this key, IdentitiesOnly stops any other identity being offered, and
-    // IdentityAgent=none keeps an agent out, so nothing but this key can make it succeed. Only a key that logs in is stored.
+    // The login check comes first and is pinned: no ssh config (-F /dev/null), -i names this key, IdentitiesOnly and
+    // IdentityAgent=none keep every other identity out, BatchMode and PreferredAuthentications=publickey stop a fallback to a
+    // prompt or password, and StrictHostKeyChecking with the repository's pinned known_hosts rejects an unknown host key.
+    // Nothing but this key can make it succeed. Only a key that logs in is stored.
     log('    1. Fetch the private key to a private directory and prove it logs in (from the repository root):')
     log('         KDIR=$(mktemp -d)')
     log(`         ssh root@${HOST} 'cat /home/${DEPLOY_USER}/.ssh/id_ed25519' > "$KDIR/id" && chmod 600 "$KDIR/id"`)
-    log(`         ssh -i "$KDIR/id" -o IdentitiesOnly=yes -o IdentityAgent=none ${DEPLOY_USER}@${HOST} 'id'`)
-    log('    2. Only if step 1 printed the deploy-kw identity, store the key:')
+    log(
+      `         ssh -F /dev/null -i "$KDIR/id" -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o PreferredAuthentications=publickey -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$PWD/.github/known_hosts" ${DEPLOY_USER}@${HOST} true`,
+    )
+    log('    2. Only if step 1 exited 0, store the key:')
     log(
       '         bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs set KEEWEB_SSH_KEY --stdin < "$KDIR/id"',
     )

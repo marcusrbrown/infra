@@ -256,7 +256,9 @@ describe('setup-deploy-user: when the store instruction prints', () => {
     const host = fakeHost({key: false, authorized: undefined})
     await run(host)
     const text = host.out.join('\n')
-    const check = text.indexOf('-i "$KDIR/id" -o IdentitiesOnly=yes -o IdentityAgent=none')
+    const pinned =
+      'ssh -F /dev/null -i "$KDIR/id" -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o PreferredAuthentications=publickey -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$PWD/.github/known_hosts" deploy-kw@box.heatvision.co true'
+    const check = text.indexOf(pinned)
     const store = text.indexOf('vault inputs set KEEWEB_SSH_KEY --stdin')
     expect(check).toBeGreaterThan(-1)
     expect(store).toBeGreaterThan(-1)
@@ -269,6 +271,8 @@ describe('setup-deploy-user: when the store instruction prints', () => {
     expect(text).toContain('rm -rf "$KDIR"')
     // No unpinned login check is left anywhere in the output.
     expect(text).not.toMatch(/ssh deploy-kw@\S+ 'id'/)
+    expect(text).not.toMatch(/ssh -i /)
+    expect(text).toContain('Only if step 1 exited 0')
     expect(text).not.toContain('Verify a login with this key: ssh deploy-kw@')
   })
 

@@ -129,20 +129,36 @@ const SENTINELS = {
 } as const
 
 const AUTHORIZED_KEYS = `/home/${DEPLOY_USER}/.ssh/authorized_keys`
-const BOOTSTRAP_PUB = `/home/${DEPLOY_USER}/.ssh/id_ed25519.pub`
+const BOOTSTRAP_PRIVATE = `/home/${DEPLOY_USER}/.ssh/id_ed25519`
 
 /**
- * Is the bootstrap public key an entry of `authorized_keys`? Matched on the key's base64 field as a fixed string (`grep -F`),
- * never as a pattern. No public key file means it cannot be authorized. An empty field, or a grep that could not read the
- * file (exit 2), is not an answer: the script exits 2 and the run stops.
+ * The awk program of the probe below: for each ACTIVE line of `authorized_keys` (not blank, first non-space character not `#`),
+ * drop the quoted option values, split into fields, find the first field that is a key type, and compare the field after it
+ * with the key's base64 blob by equality. The blob is never matched as a substring, so a comment, an option value or a
+ * longer key that merely contains it cannot count. It exits 0 when an entry carries the blob, 1 when none does.
  */
-export const bootstrapProbe = (pub: string, authorizedKeys: string): string =>
+const ENTRY_MATCH = [
+  '{ line = $0; sub(/^[[:space:]]+/, "", line); if (line == "" || substr(line, 1, 1) == "#") next;',
+  'gsub(/"[^"]*"/, "", line); n = split(line, f, /[[:space:]]+/);',
+  'for (i = 1; i < n; i++) if (f[i] ~ /^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-[a-z0-9-]+|sk-[a-z0-9@.-]+)$/) { if (f[i + 1] == k) found = 1; break } }',
+  'END { exit (found ? 0 : 1) }',
+].join(' ')
+
+/**
+ * Does an active entry of `authorized_keys` carry the key the bootstrap PRIVATE key derives (`ssh-keygen -y`, never the
+ * `.pub` file, which can be stale)? A check of the file's content, not a login. No private key means it cannot be
+ * authorized. A key `ssh-keygen` cannot read, an empty blob or an unreadable `authorized_keys` is no answer: the script
+ * exits 2 and the run stops.
+ */
+export const bootstrapProbe = (privateKey: string, authorizedKeys: string): string =>
   [
-    `if [ ! -e ${pub} ]; then echo BOOTSTRAP_NOT_AUTHORIZED; else`,
-    `k=$(awk 'NR==1 {print $2}' ${pub}); if [ -z "$k" ]; then exit 2; fi;`,
-    `grep -qF -- "$k" ${authorizedKeys}; case $? in 0) echo BOOTSTRAP_AUTHORIZED;; 1) echo BOOTSTRAP_NOT_AUTHORIZED;; *) exit 2;; esac; fi`,
+    `if [ ! -e ${privateKey} ]; then echo BOOTSTRAP_NOT_AUTHORIZED; else`,
+    `pub=$(ssh-keygen -y -P "" -f ${privateKey} 2>/dev/null) || exit 2;`,
+    String.raw`k=$(printf '%s\n' "$pub" | awk 'NR==1 {print $2}'); if [ -z "$k" ]; then exit 2; fi;`,
+    `if [ ! -r ${authorizedKeys} ]; then exit 2; fi;`,
+    `awk -v k="$k" '${ENTRY_MATCH}' ${authorizedKeys}; case $? in 0) echo BOOTSTRAP_AUTHORIZED;; 1) echo BOOTSTRAP_NOT_AUTHORIZED;; *) exit 2;; esac; fi`,
   ].join(' ')
-const BOOTSTRAP_PROBE = bootstrapProbe(BOOTSTRAP_PUB, AUTHORIZED_KEYS)
+const BOOTSTRAP_PROBE = bootstrapProbe(BOOTSTRAP_PRIVATE, AUTHORIZED_KEYS)
 
 /**
  * Provisions the deploy user. Safe to run again, after a key rotation included: the bootstrap key pair is installed into
@@ -296,8 +312,9 @@ export async function provision(deps: SetupDeps = {}): Promise<void> {
   )
 
   const identity = await capture(`id ${DEPLOY_USER}`)
-  // The only private key worth storing is one the host accepts. This is asked of the host after every change this run makes
-  // (an interrupted first setup retried later finds its own installed key here), and it fails closed.
+  // The only private key worth storing is one `authorized_keys` lists (a check of the file, not a login). This is asked of
+  // the host after every change this run makes (an interrupted first setup retried later finds its own installed key here),
+  // and it fails closed.
   const bootstrap = await probe(
     'Checking whether the bootstrap key is authorized',
     BOOTSTRAP_PROBE,
@@ -319,10 +336,13 @@ export async function provision(deps: SetupDeps = {}): Promise<void> {
   log('')
   log('  Next steps:')
   if (bootstrap === 'BOOTSTRAP_AUTHORIZED') {
-    // The pair's public key is an authorized entry at the end of the run, so its private key is the one the host accepts.
+    // An active entry of authorized_keys carries the key the private key derives. That is a check of the file, not a login.
     // A pair this run did not generate is an earlier run's (an interrupted first setup, retried): the store may hold it.
     // The checkout CLI knows KEEWEB_SSH_KEY before the CLI release that carries the input ships; the published CLI works
     // once it is out.
+    log(
+      `    authorized_keys lists the key derived from /home/${DEPLOY_USER}/.ssh/id_ed25519 (a check of the file, not a login test; step 3 proves a login).`,
+    )
     log(
       `    1. Store the private key (from the repository root): ssh root@${HOST} 'cat /home/${DEPLOY_USER}/.ssh/id_ed25519' | bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs set KEEWEB_SSH_KEY --stdin`,
     )
@@ -332,9 +352,9 @@ export async function provision(deps: SetupDeps = {}): Promise<void> {
       '       Check it with: bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs status (the published CLI does the same once the release that carries KEEWEB_SSH_KEY is out)',
     )
     log('    2. The CI deploy reads KEEWEB_SSH_KEY from the store (keeweb/deploy); no GitHub secret holds it')
-    log(`    3. Verify: ssh ${DEPLOY_USER}@${HOST} 'id'`)
+    log(`    3. Verify a login with this key: ssh ${DEPLOY_USER}@${HOST} 'id'`)
   } else if (generated) {
-    // A new pair beside a rotated key: authorized_keys was left alone, so the host will not accept this pair.
+    // A new pair beside a rotated key: authorized_keys was left alone, so it does not list this pair.
     log(
       `    - A new key pair was generated at /home/${DEPLOY_USER}/.ssh/id_ed25519, but its public key is NOT authorized: authorized_keys already holds other entries and was left untouched.`,
     )

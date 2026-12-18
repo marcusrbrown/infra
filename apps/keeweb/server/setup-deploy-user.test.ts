@@ -1,4 +1,4 @@
-import {mkdtempSync, rmSync, writeFileSync} from 'node:fs'
+import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {describe, expect, it} from 'bun:test'
@@ -17,8 +17,10 @@ interface HostState {
   site: boolean
   /** The bootstrap key pair at `~/.ssh/id_ed25519` (the private half is what `setup` once told the operator to store). */
   key: boolean
-  /** The base64 field of the pair's public key: what `authorized_keys` must hold for the pair to log in. */
+  /** The base64 field of the key the PRIVATE half derives (`ssh-keygen -y`): what `authorized_keys` must list for it to log in. */
   pubKey: string
+  /** The base64 field of `id_ed25519.pub` when it is stale (it no longer matches the private key). Default: the same key. */
+  pubFileKey?: string
   /** `authorized_keys`: absent, or its text. */
   authorized: string | undefined
 }
@@ -49,9 +51,11 @@ function fakeHost(initial: Partial<HostState> = {}, override: Partial<Record<Pro
   const hasEntry = (text: string): boolean => text.split('\n').some(line => /^\s*[^#\s]/.test(line))
   const exec = async (command: string): Promise<ExecResult> => {
     commands.push(command)
-    // Is the pair's public key (by its base64 field, as a fixed string) an entry of `authorized_keys`?
+    // Does an ACTIVE entry of `authorized_keys` carry the key the private key derives, as a whole field? (The probe script's
+    // own shell logic is exercised below, against real files and a real ssh-keygen.)
     if (command.includes('BOOTSTRAP_AUTHORIZED')) {
-      const authorized = state.key && state.authorized !== undefined && state.authorized.includes(state.pubKey)
+      const active = (state.authorized ?? '').split('\n').filter(line => /^\s*[^#\s]/.test(line))
+      const authorized = state.key && active.some(line => line.split(/\s+/).includes(state.pubKey))
       return reply('boot', authorized ? 'BOOTSTRAP_AUTHORIZED' : 'BOOTSTRAP_NOT_AUTHORIZED')
     }
     if (command.includes('SITE_PRESENT')) return reply('site', state.site ? 'SITE_PRESENT' : 'SITE_ABSENT')
@@ -66,10 +70,11 @@ function fakeHost(initial: Partial<HostState> = {}, override: Partial<Record<Pro
     if (command.includes('ssh-keygen -t ed25519')) {
       state.key = true
       state.pubKey = 'AAAAgenerated'
+      state.pubFileKey = undefined
     }
-    // The installer: copy the pair's public key over `authorized_keys`.
+    // The installer: copy the `.pub` file over `authorized_keys` (a stale one carries a stale key).
     if (command.includes('id_ed25519.pub') && command.includes('authorized_keys') && command.includes('cp ')) {
-      state.authorized = `ssh-ed25519 ${state.pubKey} deploy-kw@box\n`
+      state.authorized = `ssh-ed25519 ${state.pubFileKey ?? state.pubKey} deploy-kw@box\n`
     }
     if (command.includes('ssh-keygen -lf')) return {code: 0, stdout: '256 SHA256:fingerprint-for-tests', stderr: ''}
     if (command.startsWith('id ')) return {code: 0, stdout: 'uid=997(deploy-kw)', stderr: ''}
@@ -205,14 +210,55 @@ describe('setup-deploy-user: when the store instruction prints', () => {
     expect(text).toContain('NOT authorized')
   })
 
-  it('asks the host by the key\u2019s base64 field as a fixed string, never as a pattern', async () => {
+  it('does not print it when the only bootstrap line is commented out beside an active rotated key', async () => {
+    const host = fakeHost({key: true, authorized: `# ${BOOTSTRAP}\n   #${BOOTSTRAP}\n${ROTATED}\n`})
+    await run(host)
+    const text = host.out.join('\n')
+    expect(text).not.toContain(INSTRUCTION)
+    expect(text).toContain('NOT authorized')
+    expect(authorizedKeysWrites(host)).toEqual([])
+  })
+
+  it('decides by the key the private half derives, not by a stale id_ed25519.pub', async () => {
+    // The `.pub` still carries the retired key (and so does `authorized_keys`), but the private key is a different one.
+    const stale = fakeHost({
+      key: true,
+      pubKey: 'AAAAprivate',
+      pubFileKey: 'AAAAstale',
+      authorized: 'ssh-ed25519 AAAAstale deploy-kw@box\n',
+    })
+    await run(stale)
+    expect(stale.out.join('\n')).not.toContain(INSTRUCTION)
+    expect(stale.out.join('\n')).toContain('NOT authorized')
+    // And the other way: the private key's own entry is there, whatever the `.pub` file says.
+    const fresh = fakeHost({
+      key: true,
+      pubKey: 'AAAAprivate',
+      pubFileKey: 'AAAAstale',
+      authorized: `ssh-ed25519 AAAAprivate deploy-kw@box\n`,
+    })
+    await run(fresh)
+    expect(fresh.out.join('\n')).toContain(INSTRUCTION)
+  })
+
+  it('derives the key from the private key on the host and matches active entries only', async () => {
     const host = fakeHost({key: true, authorized: `${ROTATED}\n`})
     await run(host)
     const probe = host.commands.find(command => command.includes('BOOTSTRAP_AUTHORIZED')) ?? ''
-    expect(probe).toContain('grep -qF')
-    expect(probe).toContain('id_ed25519.pub')
+    expect(probe).toContain('ssh-keygen -y')
+    expect(probe).toContain('.ssh/id_ed25519 ')
+    expect(probe).not.toContain('id_ed25519.pub')
     expect(probe).toContain('authorized_keys')
-    expect(probe).toContain('awk')
+    expect(probe).not.toContain('grep')
+  })
+
+  it('describes the result as a check of authorized_keys, not as proof of a login', async () => {
+    const yes = fakeHost({key: false, authorized: undefined})
+    await run(yes)
+    const text = yes.out.join('\n')
+    expect(text).toContain('authorized_keys lists')
+    expect(text).toContain('not a login test')
+    expect(text).not.toMatch(/the key the host accepts|host accepts it/)
   })
 })
 
@@ -262,16 +308,43 @@ describe('setup-deploy-user: the remote probes fail closed', () => {
   })
 })
 
-const PUB = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIbootstrap+key/with.regex*chars deploy-kw@box\n'
+// A throwaway key pair from a real local `ssh-keygen` (in a temp directory, removed after), so the probe's `ssh-keygen -y`
+// and field matching run for real. No host is reached.
+async function keygen(dir: string, name: string): Promise<{priv: string; blob: string; line: string}> {
+  const priv = join(dir, name)
+  const proc = Bun.spawn(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', `${name}@test`, '-f', priv], {
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  if ((await proc.exited) !== 0) throw new Error('ssh-keygen failed')
+  const line = readFileSync(`${priv}.pub`, 'utf8').trim()
+  const blob = line.split(/\s+/)[1] ?? ''
+  return {priv, blob, line}
+}
 
-async function probeOnDisk(files: {pub?: string; authorized?: string}) {
+interface DiskFiles {
+  /** Make the bootstrap private key (and its .pub). Default true. */
+  key?: boolean
+  /** Replace the `.pub` with a stale one (another key). The probe must not read it. */
+  stalePub?: boolean
+  /** Write the private key file as garbage: `ssh-keygen -y` cannot read it. */
+  garbage?: boolean
+  /** `authorized_keys`, from the bootstrap line and a rotated key's line; undefined: no file. */
+  authorized?: (key: {blob: string; line: string}, rotated: {blob: string; line: string}) => string
+}
+
+async function probeOnDisk(files: DiskFiles) {
   const dir = mkdtempSync(join(tmpdir(), 'keeweb-probe-'))
   try {
-    const pub = join(dir, 'id_ed25519.pub')
+    mkdirSync(join(dir, 'ssh'))
+    const boot = await keygen(join(dir, 'ssh'), 'id_ed25519')
+    const rotated = await keygen(dir, 'rotated')
+    if (files.key === false) rmSync(boot.priv)
+    if (files.garbage === true) writeFileSync(boot.priv, 'not a key\n')
+    if (files.stalePub === true) writeFileSync(`${boot.priv}.pub`, `${rotated.line}\n`)
     const authorized = join(dir, 'authorized_keys')
-    if (files.pub !== undefined) writeFileSync(pub, files.pub)
-    if (files.authorized !== undefined) writeFileSync(authorized, files.authorized)
-    const proc = Bun.spawn(['sh', '-c', bootstrapProbe(pub, authorized)], {stdout: 'pipe', stderr: 'pipe'})
+    if (files.authorized !== undefined) writeFileSync(authorized, files.authorized(boot, rotated))
+    const proc = Bun.spawn(['sh', '-c', bootstrapProbe(boot.priv, authorized)], {stdout: 'pipe', stderr: 'pipe'})
     const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
     return {stdout: stdout.trim(), code}
   } finally {
@@ -279,35 +352,64 @@ async function probeOnDisk(files: {pub?: string; authorized?: string}) {
   }
 }
 
+const AUTHORIZED = {stdout: 'BOOTSTRAP_AUTHORIZED', code: 0}
+const NOT_AUTHORIZED = {stdout: 'BOOTSTRAP_NOT_AUTHORIZED', code: 0}
+
 // The probe's own script, run under a local `sh` against temp files (no host): the shell logic is what decides.
 describe('setup-deploy-user: the bootstrap probe script', () => {
-  it('answers AUTHORIZED when the key field is an entry, even with options before the type and other keys around it', async () => {
-    const result = await probeOnDisk({
-      pub: PUB,
-      authorized: `${ROTATED}\nrestrict,from="10.0.0.1" ${PUB}`,
+  it('answers AUTHORIZED for an active entry, with other keys around it', async () => {
+    expect(await probeOnDisk({authorized: (boot, rot) => `${rot.line}\n${boot.line}\n`})).toEqual(AUTHORIZED)
+    // No trailing newline on the last line.
+    expect(await probeOnDisk({authorized: boot => boot.line})).toEqual(AUTHORIZED)
+  })
+
+  it('answers AUTHORIZED with options before the key type, quoted values holding spaces and key-type words included', async () => {
+    const options = 'restrict,from="10.0.0.1, host with space",command="echo ssh-ed25519 decoy"'
+    expect(await probeOnDisk({authorized: boot => `${options} ${boot.line}\n`})).toEqual(AUTHORIZED)
+    expect(await probeOnDisk({authorized: boot => `no-pty,no-port-forwarding\t${boot.line}\n`})).toEqual(AUTHORIZED)
+  })
+
+  it('answers NOT_AUTHORIZED for a commented-out bootstrap line beside an active rotated key', async () => {
+    expect(await probeOnDisk({authorized: (boot, rot) => `# ${boot.line}\n${rot.line}\n`})).toEqual(NOT_AUTHORIZED)
+    expect(await probeOnDisk({authorized: (boot, rot) => `   #${boot.line}\n${rot.line}\n`})).toEqual(NOT_AUTHORIZED)
+    expect(await probeOnDisk({authorized: (boot, rot) => `\t# retired\n\n  \n${rot.line}\n#${boot.line}`})).toEqual(
+      NOT_AUTHORIZED,
+    )
+  })
+
+  it('answers NOT_AUTHORIZED when only other keys, blank lines or nothing at all are there', async () => {
+    expect(await probeOnDisk({authorized: (_boot, rot) => `${rot.line}\n`})).toEqual(NOT_AUTHORIZED)
+    expect(await probeOnDisk({authorized: () => ''})).toEqual(NOT_AUTHORIZED)
+    expect(await probeOnDisk({authorized: () => '\n\n'})).toEqual(NOT_AUTHORIZED)
+  })
+
+  it('matches the whole key field, never a substring of a comment, an option value or another key', async () => {
+    // The bootstrap blob appears, but only as a comment word, inside a quoted option value, or inside a longer field.
+    const asComment = (boot: {blob: string}, rot: {line: string}) => `${rot.line} ${boot.blob}\n`
+    expect(await probeOnDisk({authorized: asComment})).toEqual(NOT_AUTHORIZED)
+    const asOption = (boot: {blob: string}, rot: {line: string}) => `command="echo ${boot.blob}" ${rot.line}\n`
+    expect(await probeOnDisk({authorized: asOption})).toEqual(NOT_AUTHORIZED)
+    const longer = (boot: {blob: string}) => `ssh-ed25519 ${boot.blob}EXTRA other\nssh-ed25519 X${boot.blob} other\n`
+    expect(await probeOnDisk({authorized: longer})).toEqual(NOT_AUTHORIZED)
+  })
+
+  it('decides by the private key: a stale id_ed25519.pub is never read', async () => {
+    // `.pub` holds the rotated key. Only the private key's own entry makes it authorized; the stale `.pub`'s entry does not.
+    expect(await probeOnDisk({stalePub: true, authorized: boot => `${boot.line}\n`})).toEqual(AUTHORIZED)
+    expect(await probeOnDisk({stalePub: true, authorized: (_boot, rot) => `${rot.line}\n`})).toEqual(NOT_AUTHORIZED)
+  })
+
+  it('answers NOT_AUTHORIZED when there is no private key at all', async () => {
+    expect(await probeOnDisk({key: false, authorized: (boot, rot) => `${boot.line}\n${rot.line}\n`})).toEqual(
+      NOT_AUTHORIZED,
+    )
+  })
+
+  it('is no answer, with exit 2, when ssh-keygen cannot read the key or authorized_keys is unreadable', async () => {
+    expect(await probeOnDisk({garbage: true, authorized: (_boot, rot) => `${rot.line}\n`})).toEqual({
+      stdout: '',
+      code: 2,
     })
-    expect(result).toEqual({stdout: 'BOOTSTRAP_AUTHORIZED', code: 0})
-  })
-
-  it('answers NOT_AUTHORIZED when only other keys are there', async () => {
-    expect(await probeOnDisk({pub: PUB, authorized: `${ROTATED}\n`})).toEqual({
-      stdout: 'BOOTSTRAP_NOT_AUTHORIZED',
-      code: 0,
-    })
-  })
-
-  it('matches the field as a fixed string: regex characters in it match nothing else', async () => {
-    // As a pattern `.*` and `+` would match this other key; as a fixed string they must not.
-    const other = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIbootstrapkeyXwithYregexZZZchars other\n'
-    expect((await probeOnDisk({pub: PUB, authorized: other})).stdout).toBe('BOOTSTRAP_NOT_AUTHORIZED')
-  })
-
-  it('answers NOT_AUTHORIZED when there is no public key file at all', async () => {
-    expect(await probeOnDisk({authorized: `${ROTATED}\n`})).toEqual({stdout: 'BOOTSTRAP_NOT_AUTHORIZED', code: 0})
-  })
-
-  it('is no answer, with exit 2, for an empty key field or an authorized_keys it cannot read', async () => {
-    expect(await probeOnDisk({pub: '\n', authorized: `${ROTATED}\n`})).toEqual({stdout: '', code: 2})
-    expect(await probeOnDisk({pub: PUB})).toEqual({stdout: '', code: 2})
+    expect(await probeOnDisk({})).toEqual({stdout: '', code: 2})
   })
 })

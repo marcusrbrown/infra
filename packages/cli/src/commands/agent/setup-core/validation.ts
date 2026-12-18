@@ -3,7 +3,7 @@ import type {SetupOptions} from './index'
 import {fetchWithKey} from '@marcusrbrown/infra-shared/cliproxy/management'
 import {z} from 'zod'
 
-import {parseProviders, type ProviderId} from './providers'
+import {parseProviders, PROVIDER_DEFAULTS, type ProviderId} from './providers'
 
 // Permissive schema: unknown fields preserved via passthrough().
 // owned_by is optional — CLIProxyAPI v7 may omit it; provider is inferred from id instead.
@@ -61,28 +61,96 @@ function extractErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-export function validateSetupOptions(options: SetupOptions, isInteractive: boolean): void {
-  if (isInteractive) {
-    return
+/** Throws when a provider-prefixed model id names a provider outside the selected set. */
+export function assertModelMatchesProviders(model: string, providers: readonly ProviderId[]): void {
+  const slashIndex = model.indexOf('/')
+  const prefix = slashIndex === -1 ? model : model.slice(0, slashIndex)
+  if (!providers.includes(prefix as ProviderId)) {
+    throw new Error(
+      `Model prefix ${prefix} does not match selected providers (${providers.join(', ')}). Valid prefixes: ${providers.join(', ')}/`,
+    )
+  }
+}
+
+/** `--profile none` skips the Systematic profile offer. Reserved: a profile of that name cannot be picked by flag. */
+export const PROFILE_NONE = 'none'
+
+/** The rule for a new key's name, shared by the interactive prompt and `--key-name`. Returns the problem, if any. */
+export function keyNameProblem(value: string | undefined): string | undefined {
+  return (value ?? '').trim().length > 0 ? undefined : 'Key name is required.'
+}
+
+/**
+ * Checks the flags that were supplied, and the combinations of them, without requiring any to be present. Offline:
+ * `--dry-run` runs exactly this, so a preview refuses what the real run would.
+ *
+ * `--key-name`, `--profile` and `--yes` are checked here for usage only; whether a named profile exists is checked
+ * next, by the caller, because it reads the operator's config. `--providers` and `--model` are checked in both modes,
+ * so a bad value fails the same way on a TTY.
+ */
+export function validateSuppliedFlags(options: SetupOptions, isInteractive: boolean): void {
+  if (options.keyName !== undefined) {
+    if (options.key) {
+      throw new Error(
+        '--key-name names a new key and cannot be combined with --key, which reuses an existing key. Pass one or the other.',
+      )
+    }
+    const problem = keyNameProblem(options.keyName)
+    if (problem !== undefined) {
+      throw new Error(problem)
+    }
+    if (!isInteractive) {
+      throw new Error(
+        '--key-name is interactive-only: a run without a terminal cannot create a key. Pass --key with an existing CLIProxyAPI key value instead.',
+      )
+    }
+  }
+
+  if (options.profile !== undefined) {
+    const profile = options.profile.trim()
+    if (profile === '') {
+      throw new Error(
+        `--profile must not be empty. Pass a profile name from your Systematic config, or ${PROFILE_NONE} to skip the profile.`,
+      )
+    }
+    if (profile !== PROFILE_NONE) {
+      if (!isInteractive) {
+        throw new Error(
+          `--profile ${profile} needs an interactive terminal. Publish a profile without one with: infra agent plugin systematic --repo OWNER/REPO --profile ${profile}`,
+        )
+      }
+      if (options.harness !== undefined && options.harness !== 'opencode') {
+        throw new Error(
+          `--profile ${profile} applies only to the opencode harness, and --harness is ${options.harness}. Drop --profile or pass --profile ${PROFILE_NONE}.`,
+        )
+      }
+    }
   }
 
   // Validate providers/model first (independent of key/repo/harness)
   if (options.providers) {
     const providers = parseProviders(options.providers)
 
-    if (providers.length > 1 && !options.model) {
+    if (!isInteractive && providers.length > 1 && !options.model) {
       throw new Error('Pass --model <provider/model-id> when selecting multiple providers.')
     }
 
     if (options.model) {
-      const slashIndex = options.model.indexOf('/')
-      const prefix = slashIndex === -1 ? options.model : options.model.slice(0, slashIndex)
-      if (!providers.includes(prefix as ProviderId)) {
-        throw new Error(
-          `Model prefix ${prefix} does not match selected providers (${providers.join(', ')}). Valid prefixes: ${providers.join(', ')}/`,
-        )
-      }
+      assertModelMatchesProviders(options.model, providers)
     }
+  }
+}
+
+/**
+ * Validates the flags before any network or GitHub call: the supplied ones (`validateSuppliedFlags`), then, without a
+ * terminal, the required ones. Interactive runs prompt for whatever is missing; non-interactive runs have nobody to
+ * ask, so every required flag must be present.
+ */
+export function validateSetupOptions(options: SetupOptions, isInteractive: boolean): void {
+  validateSuppliedFlags(options, isInteractive)
+
+  if (isInteractive) {
+    return
   }
 
   if (!options.dryRun && !options.key) {
@@ -105,19 +173,25 @@ export function validateSetupOptions(options: SetupOptions, isInteractive: boole
 /**
  * Verifies that the required models are available on the proxy.
  *
- * Short-circuits immediately for anthropic-only setups — no fetch is made.
+ * `model` is the model the operator supplied (`--model`, or chosen at the prompt among several providers);
+ * `undefined` means none was supplied and the provider's built-in default applies. An Anthropic-only setup with no
+ * supplied model trusts that default and makes no fetch. Any supplied model is checked against `/v1/models`,
+ * Anthropic's included: the catalog lists bare ids (`claude-sonnet-4-6`), so a `provider/` prefix is stripped before
+ * the comparison, as it is for every provider.
+ *
  * Never echoes the Authorization header in any error message.
  */
 export async function verifyModelsAvailable(
   baseUrl: string,
   key: string,
   providers: ProviderId[],
-  model: string,
+  suppliedModel: string | undefined,
 ): Promise<void> {
-  // Anthropic-only: no fetch needed
-  if (providers.length === 1 && providers[0] === 'anthropic') {
+  const anthropicOnly = providers.length === 1 && providers[0] === 'anthropic'
+  if (anthropicOnly && suppliedModel === undefined) {
     return
   }
+  const model = suppliedModel ?? PROVIDER_DEFAULTS[providers[0] as ProviderId]
 
   const endpoint = `${baseUrl}/v1/models`
   const response = await fetchWithKey(endpoint, {

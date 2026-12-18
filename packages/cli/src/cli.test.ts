@@ -75,4 +75,18 @@ describe('infra CLI', () => {
     expect(stdout).toBe('')
     expect(stderr).toContain('--bogus')
   })
+  // A bare value flag must be a usage error: the optional `[value]` form drops a bare flag silently, and setup
+  // would then open the prompt the flag was meant to skip. `--dry-run` shows the error comes from parsing, before any work.
+  it.each([
+    ['agent setup', '--key-name'],
+    ['agent setup', '--profile'],
+    ['cliproxy setup', '--key-name'],
+  ])('%s: a bare %s is a usage error, not a prompt', async (command, flag) => {
+    const {stdout, stderr, exitCode} = await runCli(...command.split(' '), flag, '--dry-run')
+
+    expect(exitCode).not.toBe(0)
+    expect(stdout).toBe('')
+    expect(stderr).toContain(`${flag} <`)
+    expect(stderr).toContain('needs a value')
+  })
 })

@@ -113,13 +113,52 @@ describe('verifyModelsAvailable', () => {
   // Capture original before any test runs
   originalFetch = globalThis.fetch
 
-  it('anthropic-only short-circuit: returns immediately without calling fetch', async () => {
+  it('anthropic-only with no model supplied: returns immediately without calling fetch', async () => {
     const fetchSpy = mock(async () => new Response(JSON.stringify(MODELS_FIXTURE)))
     globalThis.fetch = fetchSpy as unknown as typeof fetch
 
-    await verifyModelsAvailable(BASE_URL, KEY, ['anthropic'], 'anthropic/claude-sonnet-4-6')
+    await verifyModelsAvailable(BASE_URL, KEY, ['anthropic'], undefined)
 
     expect(fetchSpy.mock.calls.length).toBe(0)
+  })
+
+  it('anthropic-only with an explicit model missing from the catalog: throws and names what is available', async () => {
+    globalThis.fetch = mock(async () => new Response(JSON.stringify(MODELS_FIXTURE))) as unknown as typeof fetch
+
+    await expect(
+      verifyModelsAvailable(BASE_URL, KEY, ['anthropic'], 'anthropic/claude-not-in-catalog'),
+    ).rejects.toThrow(
+      /Model "claude-not-in-catalog" not found on proxy\. Available anthropic: claude-3-7-sonnet-20250219, claude-sonnet-4-6/,
+    )
+  })
+
+  it('anthropic-only with an explicit model that is present: fetches once and passes', async () => {
+    const fetchSpy = mock(async () => new Response(JSON.stringify(MODELS_FIXTURE)))
+    globalThis.fetch = fetchSpy as unknown as typeof fetch
+
+    await expect(
+      verifyModelsAvailable(BASE_URL, KEY, ['anthropic'], 'anthropic/claude-sonnet-4-6'),
+    ).resolves.toBeUndefined()
+
+    expect(fetchSpy.mock.calls.length).toBe(1)
+  })
+
+  it('anthropic-only: a catalog that omits owned_by still matches the bare id', async () => {
+    globalThis.fetch = mock(
+      async () => new Response(JSON.stringify({data: [{id: 'claude-sonnet-4-6'}]})),
+    ) as unknown as typeof fetch
+
+    await expect(
+      verifyModelsAvailable(BASE_URL, KEY, ['anthropic'], 'anthropic/claude-sonnet-4-6'),
+    ).resolves.toBeUndefined()
+  })
+
+  it('a single non-anthropic provider with no model supplied checks its default', async () => {
+    globalThis.fetch = mock(
+      async () => new Response(JSON.stringify({data: [{id: 'gpt-5.5', owned_by: 'openai'}]})),
+    ) as unknown as typeof fetch
+
+    await expect(verifyModelsAvailable(BASE_URL, KEY, ['openai'], undefined)).rejects.toThrow(/gpt-5\.4-mini/)
   })
 
   it('happy path: openai-only, model present, owned_by openai — passes without throw', async () => {
@@ -615,7 +654,7 @@ describe('verifyModelsAvailable — opencode-go', () => {
     const fetchSpy = mock(async () => new Response('{}'))
     globalThis.fetch = fetchSpy as unknown as typeof fetch
 
-    await verifyModelsAvailable(BASE_URL, KEY, ['anthropic'], 'anthropic/claude-sonnet-4-6')
+    await verifyModelsAvailable(BASE_URL, KEY, ['anthropic'], undefined)
 
     expect(fetchSpy.mock.calls.length).toBe(0)
   })

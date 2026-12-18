@@ -1,6 +1,8 @@
 import type {ProviderId} from './providers'
 import type {Harness, HarnessTemplate} from './templates'
 
+import {PROFILE_NONE} from './validation'
+
 export interface DryRunPreviewOptions {
   repo: string
   harness: Harness
@@ -8,6 +10,8 @@ export interface DryRunPreviewOptions {
   model: string
   template: HarnessTemplate
   commandLabel?: string
+  /** The `--profile` value, if given. The preview stays offline, so a named profile is listed as unverified. */
+  profile?: string
 }
 
 /**
@@ -22,8 +26,17 @@ export function formatDryRunPreview(opts: DryRunPreviewOptions): string {
     `Repository: ${repo}`,
     `Providers: ${providers.join(', ')}`,
     `Model: ${model}`,
-    'Planned secrets:',
   ]
+
+  if (opts.profile !== undefined) {
+    lines.push(
+      opts.profile === PROFILE_NONE
+        ? `Systematic profile: ${PROFILE_NONE} (skipped)`
+        : `Systematic profile: ${opts.profile} (not verified: a dry run does not read your Systematic config)`,
+    )
+  }
+
+  lines.push('Planned secrets:')
 
   for (const secret of template.secrets) {
     const size = new TextEncoder().encode(secret.value).byteLength

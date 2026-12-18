@@ -17,15 +17,18 @@ Commands:
 
   keeweb open                                    Open KeeWeb in the default browser
   agent setup                                    Configure generalized Fro Bot agent model-credential setup and GitHub secrets and variables.
-    --key [key]                                  Existing CLIProxyAPI API key value. When provided, setup skips key creation and reuses this key for GitHub secrets.
-    --repo [repo]                                Target GitHub repository in owner/repo format. Skips the repository prompt when provided.
-    --harness [harness]                          Harness template to configure. Choose opencode, claude-code, or generic. Generic remains interactive-only.
-    --providers [providers]                      Comma-separated list of providers to enable. Default: anthropic. Supported values: anthropic, openai, opencode-go. Example: --providers anthropic,openai
-    --model [model]                              Override the default model. Must be provider-prefixed and lowercase. Required when multiple providers selected. Examples: anthropic/claude-sonnet-4-6, openai/gpt-4o, opencode-go/glm-5.3
-    --force                                      Overwrite existing GitHub secrets and variables without prompting.
+    --key [key]                                  Existing CLIProxyAPI API key value. When provided, setup skips key creation (and the key-name prompt) and reuses this key for GitHub secrets. Required when stdin is not a TTY.
+    --key-name <name>                            Name for the new CLIProxyAPI key. Skips the key-name prompt. Used when --key is absent; refused together with --key. Interactive only: a run without a terminal cannot create a key.
+    --repo [repo]                                Target GitHub repository in owner/repo format. Skips the repository prompt when provided. Required when stdin is not a TTY.
+    --harness [harness]                          Harness template to configure. Choose opencode, claude-code, or generic. Skips the harness prompt when provided. Required when stdin is not a TTY. Generic remains interactive-only.
+    --providers [providers]                      Comma-separated list of providers to enable. Skips the providers prompt when provided; without it, an interactive run asks and a non-interactive run uses anthropic. Supported values: anthropic, openai, opencode-go. Example: --providers anthropic,openai
+    --model [model]                              Override the default model. Skips the model prompt when provided. Must be provider-prefixed and lowercase. Required when multiple providers are given with --providers and stdin is not a TTY. Examples: anthropic/claude-sonnet-4-6, openai/gpt-4o, opencode-go/glm-5.3
+    --force                                      Overwrite existing GitHub secrets and variables without asking. Skips the overwrite confirmation on a TTY; required to overwrite when stdin is not a TTY.
     --dry-run                                    Print the plan without applying any changes.
     --verify-smoke                               Run a smoke test against the proxy after setup completes.
-    --ack-key-reuse                              Acknowledge that --key matches the bearer token inside the existing OPENCODE_AUTH_JSON. Required in non-interactive mode when --key is supplied for a repo with existing OPENCODE_AUTH_JSON. (default: false)
+    --profile <profile>                          Systematic routing profile to publish as FRO_BOT_SYSTEMATIC_CONFIG. Skips the profile picker. Must exist in your Systematic user config; pass none to skip the profile. Only on 'agent setup', for the opencode harness, on a terminal; without one use 'infra agent plugin systematic'.
+    -y, --yes                                    Skip the "Proceed with GitHub secret and variable updates?" confirmation. The plan is still printed. Does not imply --force or --ack-key-reuse.
+    --ack-key-reuse                              Acknowledge that --key matches the bearer token inside the existing OPENCODE_AUTH_JSON. Skips the key-reuse confirmation on a TTY; required when stdin is not a TTY and --key is supplied for a repo with existing OPENCODE_AUTH_JSON. (default: false)
 
   agent storage                                  Verify the provisioned S3 handoff and wire GitHub storage values: variables, plus the key secrets for the single-workflow profile. AWS readback requires AGENT_AWS_ACCESS_KEY_ID and AGENT_AWS_SECRET_ACCESS_KEY and ignores ambient AWS_* values.
     --repo [repo]                                Target GitHub repository in owner/repo format.
@@ -132,15 +135,18 @@ Commands:
     --json                                       Output auth records as JSON when used with --list.
 
   cliproxy setup                                 Interactively onboard a GitHub repository to CLIProxyAPI by creating or reusing a key and wiring the required GitHub secrets and variables.
-    --key [key]                                  Existing CLIProxyAPI API key value. When provided, setup skips key creation and reuses this key for GitHub secrets.
-    --repo [repo]                                Target GitHub repository in owner/repo format. Skips the repository prompt when provided.
-    --harness [harness]                          Harness template to configure. Choose opencode, claude-code, or generic. Generic remains interactive-only.
-    --providers [providers]                      Comma-separated list of providers to enable. Default: anthropic. Supported values: anthropic, openai, opencode-go. Example: --providers anthropic,openai
-    --model [model]                              Override the default model. Must be provider-prefixed and lowercase. Required when multiple providers selected. Examples: anthropic/claude-sonnet-4-6, openai/gpt-4o, opencode-go/glm-5.3
-    --force                                      Overwrite existing GitHub secrets and variables without prompting.
+    --key [key]                                  Existing CLIProxyAPI API key value. When provided, setup skips key creation (and the key-name prompt) and reuses this key for GitHub secrets. Required when stdin is not a TTY.
+    --key-name <name>                            Name for the new CLIProxyAPI key. Skips the key-name prompt. Used when --key is absent; refused together with --key. Interactive only: a run without a terminal cannot create a key.
+    --repo [repo]                                Target GitHub repository in owner/repo format. Skips the repository prompt when provided. Required when stdin is not a TTY.
+    --harness [harness]                          Harness template to configure. Choose opencode, claude-code, or generic. Skips the harness prompt when provided. Required when stdin is not a TTY. Generic remains interactive-only.
+    --providers [providers]                      Comma-separated list of providers to enable. Skips the providers prompt when provided; without it, an interactive run asks and a non-interactive run uses anthropic. Supported values: anthropic, openai, opencode-go. Example: --providers anthropic,openai
+    --model [model]                              Override the default model. Skips the model prompt when provided. Must be provider-prefixed and lowercase. Required when multiple providers are given with --providers and stdin is not a TTY. Examples: anthropic/claude-sonnet-4-6, openai/gpt-4o, opencode-go/glm-5.3
+    --force                                      Overwrite existing GitHub secrets and variables without asking. Skips the overwrite confirmation on a TTY; required to overwrite when stdin is not a TTY.
     --dry-run                                    Print the plan without applying any changes.
     --verify-smoke                               Run a smoke test against the proxy after setup completes.
-    --ack-key-reuse                              Acknowledge that --key matches the bearer token inside the existing OPENCODE_AUTH_JSON. Required in non-interactive mode when --key is supplied for a repo with existing OPENCODE_AUTH_JSON. (default: false)
+    --profile <profile>                          Systematic routing profile to publish as FRO_BOT_SYSTEMATIC_CONFIG. Skips the profile picker. Must exist in your Systematic user config; pass none to skip the profile. Only on 'agent setup', for the opencode harness, on a terminal; without one use 'infra agent plugin systematic'.
+    -y, --yes                                    Skip the "Proceed with GitHub secret and variable updates?" confirmation. The plan is still printed. Does not imply --force or --ack-key-reuse.
+    --ack-key-reuse                              Acknowledge that --key matches the bearer token inside the existing OPENCODE_AUTH_JSON. Skips the key-reuse confirmation on a TTY; required when stdin is not a TTY and --key is supplied for a repo with existing OPENCODE_AUTH_JSON. (default: false)
 
   broker status                                  Show operational health of the credential broker.
     --url [url]                                  Base URL for broker health checks. Falls back to BROKER_DOMAIN, BROKER_HOST, or https://broker.fro.bot.

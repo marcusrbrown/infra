@@ -2514,6 +2514,50 @@ describe('deploy-keeweb.yaml: nginx step condition', () => {
 // KeeWeb is store-fed like the others, with one difference: the Dropbox secret goes into `dist/config.json` at build time,
 // so the build is its own `ci exec` step (`--command build`, the names declared for `build:keeweb`) and the deploy step,
 // which holds the SSH key, comes after it. Neither step takes a GitHub secret.
+// The split is a narrowing of what a child process is handed, not isolation. Each `ci exec` logs in with the same job
+// identity, the role's policy grants the whole `keeweb/deploy` record, and `ci exec` reads all of it: only the environment
+// of the child it starts is filtered. Wording that calls the split a boundary, or says the build never holds the key, is wrong.
+describe('KeeWeb build/deploy split: described as an environment filter, never as isolation', () => {
+  const FILES = [
+    '.github/workflows/deploy-keeweb.yaml',
+    '.changeset/keeweb-store-fed.md',
+    'apps/keeweb/AGENTS.md',
+    'apps/keeweb/README.md',
+    'docs/runbooks/vault.md',
+    'AGENTS.md',
+    'packages/cli/AGENTS.md',
+    'packages/cli/src/commands/ci/exec.ts',
+    'packages/cli/src/commands/ci/exec.test.ts',
+    'packages/shared/vault/input-manifest.ts',
+    'packages/shared/vault/input-manifest.test.ts',
+  ]
+  const OVERSTATEMENTS: readonly RegExp[] = [
+    /never (?:holds?|sees?|has|gets?) (?:the |a |its |this )?(?:deploy(?:'s|’s)? )?(?:SSH )?key/i,
+    /holds? no SSH key/i,
+    /never left the store/i,
+    /(?:and )?never the SSH key/i,
+    /(?<!not (?:an? )?)(?:credential boundary|isolation)/i,
+  ]
+
+  it.each(FILES)('%s does not describe the split as isolation or as the build never holding the key', async file => {
+    const lines = (await Bun.file(resolve(REPO_ROOT, file)).text()).split('\n')
+    const hits = lines
+      .map((line, index) => ({line, number: index + 1}))
+      // Only the lines that talk about the KeeWeb build, the key or the split.
+      .filter(({line}) => /build|KEEWEB_SSH_KEY|SSH key/i.test(line))
+      .filter(({line}) => OVERSTATEMENTS.some(pattern => pattern.test(line)))
+    expect(hits.map(({number, line}) => `${file}:${number}: ${line.trim().slice(0, 120)}`)).toEqual([])
+  })
+
+  it('says in the runbook what the split is: the same job identity, the whole record read, only the child environment filtered', async () => {
+    const text = await Bun.file(resolve(REPO_ROOT, 'docs/runbooks/vault.md')).text()
+    expect(text).toContain('same job identity')
+    expect(text).toContain('whole `keeweb/deploy` record')
+    expect(text).toContain('only the environment of the child process is filtered')
+    expect(text).toContain('not a credential boundary')
+  })
+})
+
 describe('deploy-keeweb.yaml: the build and the deploy each read the store', () => {
   const WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy-keeweb.yaml')
   const EXEC = 'bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app keeweb'

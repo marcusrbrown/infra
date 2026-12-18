@@ -66,7 +66,8 @@ export const CI_APP_RUNTIME_ENV: Readonly<Record<string, readonly string[]>> = {
 /**
  * The two steps of one app's job that read the store: the `deploy` (the default) and, for an app that builds with a secret
  * before it deploys (KeeWeb: the Dropbox secret goes into `dist/config.json`), the `build`. Each is its own login, its own
- * declared names (`build:<app>`, `deploy:<app>`) and its own revoke, so a build step never holds the deploy's SSH key.
+ * declared names (`build:<app>`, `deploy:<app>`) and its own revoke. Both steps log in with the same job identity and read the
+ * whole record, so the split filters only the environment of the child each one starts: it is not a credential boundary.
  */
 export const CI_COMMANDS = ['deploy', 'build'] as const
 export type CiCommand = (typeof CI_COMMANDS)[number]

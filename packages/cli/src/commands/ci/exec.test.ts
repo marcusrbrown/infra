@@ -717,7 +717,7 @@ describe('infra ci exec: every failure stops before the child, names the cause, 
   })
 })
 
-// ─── the build command: a second step of one app's job, with its own login and its own declared names ───
+// ─── the build command: a second step of one app's job, with its own login (same job identity) and its own declared names ───
 
 const KEEWEB_RECORD = {DROPBOX_APP_SECRET: 'dropbox-secret-for-tests-0001', KEEWEB_SSH_KEY: SSH_KEY}
 
@@ -751,7 +751,7 @@ function keewebHarness(record: Record<string, unknown> = KEEWEB_RECORD, sshRequi
 const BUILD = ['bun', '--no-env-file', 'src/build.ts']
 
 describe('infra ci exec: the build command', () => {
-  it('gives a build step only the names declared for build:<app>, and never the SSH key', async () => {
+  it('hands a build step’s child only the names declared for build:<app>, and not the SSH key (an environment filter)', async () => {
     const h = keewebHarness()
     const result = await runCiExec({app: 'keeweb', command: 'build', argv: BUILD}, h.deps)
     expect(result).toEqual({ok: true, exitCode: 0})
@@ -764,7 +764,7 @@ describe('infra ci exec: the build command', () => {
     })
     expect(h.out.join('\n')).toContain('ci exec: build:keeweb: 1 input(s) from the store, by name: DROPBOX_APP_SECRET')
     expect(h.out.join('\n')).not.toContain('KEEWEB_SSH_KEY')
-    // The key is read out of the same record, so it is not masked here either: it never left the store for this step.
+    // The whole record is read with the same job identity, but only the declared names are masked and handed to the child.
     for (const line of SSH_KEY.split('\n').filter(entry => entry !== '')) {
       expect(h.out, line).not.toContain(`::add-mask::${line}`)
     }

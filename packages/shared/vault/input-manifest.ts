@@ -13,7 +13,8 @@ const RECORD_PATH = /^[a-z][a-z\d-]*(?:\/[A-Za-z\d][\w.-]*)+$/
 const INPUT_NAME = /^[A-Z][A-Z\d_]*$/
 /**
  * `<kind>:<app>`: the command or script that reads an input. `build` is the CI step that builds before the deploy (KeeWeb's
- * `dist/` carries a secret), so its inputs are opened apart from the deploy's: a build step never sees the SSH key.
+ * `dist/` carries a secret), so the child it starts is handed only the names declared for it, not the deploy's SSH key. That
+ * filters the child's environment; the step still reads the whole record with the same job identity.
  */
 const COMMAND_ID = /^(?:build|deploy|provision|daily|configure):([a-z][a-z\d-]*)$/
 const READER = /^(?:operator|status|(?:ci|service):[a-z][a-z\d-]*)$/

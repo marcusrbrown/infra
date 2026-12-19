@@ -145,12 +145,15 @@ jobs:
     if: >-
       (github.event_name == 'workflow_dispatch' && (inputs.app == '' || inputs.app == 'keeweb')) ||
       (github.event_name == 'push' && needs.detect-changes.outputs.keeweb == 'true')
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/deploy-keeweb.yaml
+    # A dispatch that targets keeweb, or no app, deploys the nginx config with the content; a push does it when the nginx
+    # files changed. The deploy inputs come from the store (`infra ci exec`), not from GitHub secrets.
     with:
       deploy_nginx: ${{ github.event_name == 'workflow_dispatch' || needs.detect-changes.outputs.keeweb_nginx == 'true' }}
     secrets:
-      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-      DROPBOX_APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
       DEPLOY_GATE_DISCORD_WEBHOOK: ${{ secrets.DEPLOY_GATE_DISCORD_WEBHOOK }}
 
   deploy-cliproxy:

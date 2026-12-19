@@ -3,8 +3,8 @@ name: Deploy KeeWeb
 permissions:
   contents: read
 
+# Called by the router (deploy.yaml) only: the store's role for keeweb accepts a run of this file through that caller.
 on:
-  workflow_dispatch:
   workflow_call:
     inputs:
       deploy_nginx:
@@ -13,10 +13,6 @@ on:
         type: boolean
         default: true
     secrets:
-      DEPLOY_SSH_KEY:
-        required: true
-      DROPBOX_APP_SECRET:
-        required: true
       DEPLOY_GATE_DISCORD_WEBHOOK:
         required: false
 
@@ -52,9 +48,14 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     environment: keeweb
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -62,40 +63,34 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile --ignore-scripts
 
-      - name: Validate required secrets
-        env:
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DROPBOX_APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
-        run: |
-          missing=()
-          [[ -n "${DEPLOY_SSH_KEY}" ]] || missing+=("DEPLOY_SSH_KEY")
-          [[ -n "${DROPBOX_APP_SECRET}" ]] || missing+=("DROPBOX_APP_SECRET")
-          if (( ${#missing[@]} > 0 )); then
-            echo "Missing required secret(s): ${missing[*]}"
-            exit 1
-          fi
-
-      - name: Build KeeWeb dist
-        run: bun run --cwd apps/keeweb build
-        env:
-          DROPBOX_APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
-
       - name: Configure SSH known_hosts
         run: mkdir -p ~/.ssh && cp .github/known_hosts ~/.ssh/known_hosts
 
-      - name: Setup SSH agent
-        uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
-        with:
-          ssh-private-key: ${{ secrets.DEPLOY_SSH_KEY }}
+      # The build and the deploy each read the store on their own: the job logs in with its own GitHub ID token for each
+      # step (the same job identity), and each `ci exec` reads the whole `keeweb/deploy` record. Only the environment of the
+      # child it starts is filtered, to the names the manifest declares for that step (`build:keeweb`: the Dropbox secret;
+      # `deploy:keeweb`: the SSH key). That narrows what the build's child process can see; it is not a boundary between the
+      # steps. No GitHub secret carries either value.
+      # No `.env` anywhere in the chain: each step runs from the app's directory, and both the CLI and the command it
+      # starts are told not to read one (`--no-env-file`; Bun before 1.3.3 ignores it silently, and setup-bun installs the latest).
+      - name: Build KeeWeb dist
+        working-directory: apps/keeweb
+        run: bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app keeweb --command build -- bun --no-env-file src/build.ts
 
-      - name: Deploy content
-        run: bash apps/keeweb/deploy.sh
-
-      - name: Deploy nginx config
-        if: >-
-          inputs.deploy_nginx ||
-          github.event_name == 'workflow_dispatch'
-        run: bash apps/keeweb/deploy.sh --nginx
+      # One `ci exec`, one login: content and nginx config are not two deploys. A second login for the nginx config
+      # could fail after the content went live and leave new content on the old nginx config, so the choice is made
+      # here, from the input, before anything starts. `deploy.sh --nginx` uploads the content too. Inside a reusable
+      # workflow `github.event_name` is the caller's event, so the input is what the router set (issue #1651).
+      - name: Deploy keeweb
+        working-directory: apps/keeweb
+        env:
+          DEPLOY_NGINX: ${{ inputs.deploy_nginx || github.event_name == 'workflow_dispatch' }}
+        run: |
+          if [[ "${DEPLOY_NGINX}" == 'true' ]]; then
+            bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app keeweb -- bun --no-env-file src/deploy.ts --nginx
+          else
+            bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app keeweb -- bun --no-env-file src/deploy.ts
+          fi
 
       - name: Post-deploy health check
         run: curl -sf -o /dev/null -w "%{http_code}" https://kw.igg.ms/ | grep -q "^200"

@@ -213,15 +213,16 @@ async function resolveCutoverHost(
   return checkedHost(read.values[field] ?? '')
 }
 
-export function secretNameFor(app: CertApp): string {
+export function secretNameFor(app: string): string {
   return `${app.toUpperCase()}_SSH_KEY`
 }
 
 /**
  * Where a store-fed rotation puts the key: the app's deploy record (`<app>/deploy`), for an app whose manifest declares `<APP>_SSH_KEY` in it. The vault
- * has none (its key comes from the offline kit, and its inputs never come from the store), so it is refused here.
+ * has none (its key comes from the offline kit, and its inputs never come from the store), so it is refused here. Any store-fed
+ * app has one, KeeWeb included, though `rotate-deploy-key` takes a `CertApp` only: KeeWeb's key is rotated by hand.
  */
-export function storeKeyTarget(app: CertApp): {name: string; record: string} | undefined {
+export function storeKeyTarget(app: string): {name: string; record: string} | undefined {
   const name = secretNameFor(app)
   const input = loadInputManifest().inputs[name]
   if (input === undefined || input.record !== `${app}/deploy`) return undefined

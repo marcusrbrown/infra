@@ -274,7 +274,11 @@ describe('infra ci exec: the run', () => {
   })
 
   it('adds the names one app reads from the step, to that app only: the dashboard release inputs and its step-output file', async () => {
-    expect(CI_APP_RUNTIME_ENV).toEqual({dashboard: ['DEPLOY_VERSION', 'DEPLOY_DIGEST', 'GITHUB_OUTPUT']})
+    expect(CI_APP_RUNTIME_ENV).toEqual({
+      dashboard: ['DEPLOY_VERSION', 'DEPLOY_DIGEST', 'GITHUB_OUTPUT'],
+      // `build.ts` fails closed when `CI` is set and the Dropbox secret is empty: the flag has to reach the build.
+      keeweb: ['CI'],
+    })
     const manifest = parseInputManifest({
       version: 1,
       records: {'dashboard/deploy': {readers: ['operator', 'ci:dashboard']}},
@@ -675,7 +679,7 @@ describe('infra ci exec: every failure stops before the child, names the cause, 
   })
 
   it('refuses an app with no declared deploy inputs, a bad app name, and an empty command', async () => {
-    for (const app of ['keeweb', 'Umami', '', 'umami/../vpn']) {
+    for (const app of ['nosuchapp', 'Umami', '', 'umami/../vpn']) {
       const h = harness()
       const result = await runCiExec({app, argv: DEPLOY}, h.deps)
       expect(result.ok, app).toBe(false)
@@ -710,6 +714,164 @@ describe('infra ci exec: every failure stops before the child, names the cause, 
       // Masks are the one place a value is named, and only on a run that went on.
       expectNoSecret(h.out.filter(line => !line.startsWith('::add-mask::')).join('\n'))
     }
+  })
+})
+
+// ─── the build command: a second step of one app's job, with its own login (same job identity) and its own declared names ───
+
+const KEEWEB_RECORD = {DROPBOX_APP_SECRET: 'dropbox-secret-for-tests-0001', KEEWEB_SSH_KEY: SSH_KEY}
+
+// The checked-in manifest (apps/vault/config/inputs.json), not a fixture: the shipped requirements are what the job meets.
+function keewebHarness(record: Record<string, unknown> = KEEWEB_RECORD) {
+  return harness(
+    {'GET kv/data/keeweb/deploy': kvReply(record)},
+    {env: {CI: 'true', GITHUB_ENV: '/home/runner/_temp/set_env_1'}},
+  )
+}
+
+const BUILD = ['bun', '--no-env-file', 'src/build.ts']
+
+describe('infra ci exec: the build command', () => {
+  it('hands a build step’s child only the names declared for build:<app>, and not the SSH key (an environment filter)', async () => {
+    const h = keewebHarness()
+    const result = await runCiExec({app: 'keeweb', command: 'build', argv: BUILD}, h.deps)
+    expect(result).toEqual({ok: true, exitCode: 0})
+    expect(h.spawned[0]?.argv).toEqual(BUILD)
+    expect(h.spawned[0]?.env).toEqual({
+      PATH: ENV.PATH,
+      HOME: ENV.HOME,
+      CI: 'true',
+      DROPBOX_APP_SECRET: KEEWEB_RECORD.DROPBOX_APP_SECRET,
+    })
+    expect(h.out.join('\n')).toContain('ci exec: build:keeweb: 1 input(s) from the store, by name: DROPBOX_APP_SECRET')
+    expect(h.out.join('\n')).not.toContain('KEEWEB_SSH_KEY')
+    // The whole record is read with the same job identity, but only the declared names are masked and handed to the child.
+    for (const line of SSH_KEY.split('\n').filter(entry => entry !== '')) {
+      expect(h.out, line).not.toContain(`::add-mask::${line}`)
+    }
+  })
+
+  it('gives the deploy step the SSH key and not the build’s secret, with the same login role', async () => {
+    const h = keewebHarness()
+    expect(await runCiExec({app: 'keeweb', argv: ['bun', 'src/deploy.ts']}, h.deps)).toEqual({ok: true, exitCode: 0})
+    expect(h.spawned[0]?.env).toEqual({PATH: ENV.PATH, HOME: ENV.HOME, CI: 'true', KEEWEB_SSH_KEY: SSH_KEY})
+    expect(h.out.join('\n')).toContain('ci exec: logged in to the store as role keeweb')
+    expect(h.out.join('\n')).toContain('ci exec: deploy:keeweb: 1 input(s) from the store')
+    // `deploy` is the default kind: naming it changes nothing.
+    const named = keewebHarness()
+    await runCiExec({app: 'keeweb', command: 'deploy', argv: ['bun', 'src/deploy.ts']}, named.deps)
+    expect(named.spawned[0]?.env).toEqual(h.spawned[0]?.env)
+  })
+
+  it('opens one login and spends one read and one revoke-self per step: the role’s two uses cover each', async () => {
+    for (const command of ['build', 'deploy'] as const) {
+      const h = keewebHarness()
+      await runCiExec({app: 'keeweb', command, argv: BUILD}, h.deps)
+      expect(
+        h.store.calls.map(call => `${call.method} ${call.path}`),
+        command,
+      ).toEqual(['POST auth/github-actions/login', 'GET kv/data/keeweb/deploy', 'POST auth/token/revoke-self'])
+    }
+  })
+
+  it('does not ask a build for the SSH key, and still asks a deploy for it, naming the record', async () => {
+    const {KEEWEB_SSH_KEY: _key, ...withoutKey} = KEEWEB_RECORD
+    const build = keewebHarness(withoutKey)
+    expect((await runCiExec({app: 'keeweb', command: 'build', argv: BUILD}, build.deps)).ok).toBe(true)
+    expect(build.spawned).toHaveLength(1)
+
+    const deploy = keewebHarness(withoutKey)
+    const result = await runCiExec({app: 'keeweb', command: 'deploy', argv: BUILD}, deploy.deps)
+    expect(result.ok).toBe(false)
+    expect(result.ok ? '' : result.message).toContain('KEEWEB_SSH_KEY')
+    expect(result.ok ? '' : result.message).toContain('keeweb/deploy')
+    expect(deploy.spawned).toEqual([])
+  })
+
+  it('keeps KEEWEB_SSH_KEY required in the shipped manifest, for the deploy and not the build', () => {
+    const manifest = loadInputManifest()
+    expect(manifest.inputs.KEEWEB_SSH_KEY).toMatchObject({requirement: 'required', uses: ['deploy:keeweb']})
+    expect(manifest.inputs.DROPBOX_APP_SECRET).toMatchObject({requirement: 'required', uses: ['build:keeweb']})
+  })
+
+  // `rotate-deploy-key` signs for the apps that have a store certificate; the Mail-in-a-Box host has none, so for keeweb
+  // the advice would send the operator to a command that cannot rotate this key. The shipped manifest keeps the key
+  // required, so the production path reaches this message through the required-input check, not an optional-key branch.
+  describe.each([
+    ['missing', undefined],
+    ['blank', ' \n'],
+  ])('a %s KEEWEB_SSH_KEY, against the checked-in manifest', (_label, value) => {
+    const record =
+      value === undefined
+        ? {DROPBOX_APP_SECRET: KEEWEB_RECORD.DROPBOX_APP_SECRET}
+        : {...KEEWEB_RECORD, KEEWEB_SSH_KEY: value}
+
+    it('names the manual runbook section and vault inputs set, never rotate-deploy-key or --github-copy', async () => {
+      const h = keewebHarness(record)
+      const result = await runCiExec({app: 'keeweb', argv: ['bun', 'src/deploy.ts']}, h.deps)
+      const message = result.ok ? '' : result.message
+      expect(result.ok).toBe(false)
+      expect(message).toContain('KEEWEB_SSH_KEY')
+      expect(message).toContain('keeweb/deploy')
+      expect(message).toContain('KeeWeb deploy key')
+      expect(message).toContain('docs/runbooks/vault.md')
+      expect(message).toContain('vault inputs set KEEWEB_SSH_KEY --stdin')
+      expect(message).not.toContain('rotate-deploy-key')
+      expect(message).not.toContain('--github-copy')
+      expect(message).not.toContain('infra vault inputs set <NAME>')
+      expectNoSecret(message)
+      expect(h.spawned).toEqual([])
+      // The token is still ended, and the message is about the deploy: nothing started.
+      expect(h.store.calls.map(call => call.path)).toContain('auth/token/revoke-self')
+    })
+  })
+
+  it('leaves the generic required-input message for another app\u2019s missing required input, and the umami key message unchanged', async () => {
+    const generic = harness({'GET kv/data/umami/deploy': kvReply({...DEPLOY_RECORD, UMAMI_DB_PASSWORD: ''})})
+    const message = await stopped(generic)
+    expect(message).toContain('infra vault inputs set <NAME>')
+    expect(message).not.toContain('KeeWeb deploy key')
+    const {UMAMI_SSH_KEY: _key, ...rest} = DEPLOY_RECORD
+    const umamiKey = await stopped(harness({'GET kv/data/umami/deploy': kvReply(rest)}))
+    expect(umamiKey).toContain('rotate-deploy-key --app umami')
+    expect(umamiKey).not.toContain('KeeWeb deploy key')
+  })
+
+  it('stops a build whose secret is missing, by name, with the child never started', async () => {
+    const h = keewebHarness({KEEWEB_SSH_KEY: SSH_KEY})
+    const result = await runCiExec({app: 'keeweb', command: 'build', argv: BUILD}, h.deps)
+    expect(result.ok).toBe(false)
+    expect(result.ok ? '' : result.message).toContain('DROPBOX_APP_SECRET')
+    expect(result.ok ? '' : result.message).toContain('build:keeweb')
+    expect(h.spawned).toEqual([])
+  })
+
+  it('refuses an unknown command kind before any request, naming the two it takes', async () => {
+    for (const command of ['provision', 'daily', 'Build', '']) {
+      const h = keewebHarness()
+      const result = await runCiExec({app: 'keeweb', command, argv: BUILD}, h.deps)
+      expect(result.ok, command).toBe(false)
+      const message = result.ok ? '' : result.message
+      expect(message, command).toContain('build')
+      expect(message, command).toContain('deploy')
+      expect(message, command).toContain('Nothing was run')
+      expect(h.store.calls, command).toEqual([])
+      expect(h.oidcRequests, command).toEqual([])
+    }
+  })
+
+  it('refuses a build for an app whose manifest declares none, before any request', async () => {
+    const h = harness()
+    const result = await runCiExec({app: 'umami', command: 'build', argv: BUILD}, h.deps)
+    expect(result.ok).toBe(false)
+    expect(result.ok ? '' : result.message).toContain('no inputs for build:umami')
+    expect(h.store.calls).toEqual([])
+  })
+
+  it('passes the CI flag to keeweb only: no other app’s child sees it', async () => {
+    const h = harness({}, {env: {CI: 'true'}})
+    await umami(h)
+    expect(Object.keys(h.spawned[0]?.env ?? {})).not.toContain('CI')
   })
 })
 
@@ -775,6 +937,19 @@ async function parsed(argv: string[]) {
 describe('infra ci exec: the registered command, with the workflow argv', () => {
   it('hands the app and the child argv to the action intact, flags after -- included', async () => {
     expect(await parsed(WORKFLOW_ARGV)).toEqual([{app: 'umami', argv: ['bun', 'run', '--cwd', 'apps/umami', 'deploy']}])
+  })
+
+  it('hands --command to the action: build or deploy, before the --', async () => {
+    const seen: unknown[] = []
+    const cli = goke('infra', {stdout: {write: () => {}}, stderr: {write: () => {}}, exit: () => {}})
+    registerCiExec(cli, async request => {
+      seen.push(request)
+    })
+    cli.parse(['bun', 'infra', 'ci', 'exec', '--app', 'keeweb', '--command', 'build', '--', 'bun', 'src/build.ts'], {
+      run: false,
+    })
+    await cli.runMatchedCommand()
+    expect(seen).toEqual([{app: 'keeweb', command: 'build', argv: ['bun', 'src/build.ts']}])
   })
 
   it('keeps a child flag that looks like ours: --app after -- belongs to the child', async () => {

@@ -324,8 +324,23 @@ env:
          only — no issue.
        - Verify kw.igg.ms is reachable: `curl -sf -o /dev/null -w
          "%{http_code}" https://kw.igg.ms` should return 200.
-       - Verify the keeweb environment exists with DEPLOY_SSH_KEY and
-         DROPBOX_APP_SECRET configured.
+       - Check that the last keeweb deploy ran from the store: the log
+         of its deploy job (the run its status links) holds the line
+         `ci exec: logged in to the store as role keeweb` and, after it,
+         `ci exec: build:keeweb: 1 input(s) from the store` (the build
+         step) and `ci exec: deploy:keeweb: 1 input(s) from the store`
+         (the deploy step). Report the source as "from the store" only
+         when all are there. A deploy from before the store migration
+         has none of them: report "not from the store" in the table
+         row, with no issue. A deploy that failed at `ci exec` before
+         either step ran (the store sealed, unreachable or refusing, or
+         an input missing) is the deploy failure above: diagnose it from
+         the step's message, which names the cause and never a value.
+         Do not look for DEPLOY_SSH_KEY or DROPBOX_APP_SECRET in the
+         keeweb environment: the deploy no longer reads them, and their
+         GitHub copies are deleted once the first store deploy passes.
+         The keeweb environment itself must still exist (it holds the
+         approval gate). Never print or paste a value from the log.
        - Check .github/known_hosts contains valid host keys for
          box.heatvision.co (ed25519, ecdsa, rsa entries).
 
@@ -1128,7 +1143,7 @@ env:
     | --- | --- | --- | --- |
     | keeweb | Last deploy-keeweb run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / ❔ Unknown | [run link] |
     | keeweb | kw.igg.ms reachable | ✅ 200 / ❌ Error | [HTTP status] |
-    | keeweb | Env secrets | ✅ Set / ⚠️ Missing | [details] |
+    | keeweb | Last deploy ran from the store | ✅ Yes / ⚠️ No (<reason>) / ❔ Unknown | [run link] |
     | keeweb | Host keys | ✅ Current / ⚠️ Stale | [details] |
     | cliproxy | Last deploy-cliproxy run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
     | cliproxy | cliproxy.fro.bot reachable | ✅ 401/200 / ❌ 5xx/timeout | [HTTP status] |

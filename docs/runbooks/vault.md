@@ -1058,7 +1058,7 @@ Hosts that still accept a static key keep working throughout; that is the rollba
 
 ## GitHub Actions sign-in (CI roles)
 
-A CI deploy job signs in to the store with its own GitHub OIDC token, at `auth/github-actions`, separate from the operator's Dex sign-in. This section is the store side: the mount, the rules every CI role must meet, the kill switch and what a restore changes. The deploys of `broker`, `cliproxy`, `dashboard`, `gateway`, `traces`, `umami` and `vpn` use it ([below](#store-fed-deploys)) (`docs/plans/2026-12-11-001-feat-vault-ci-gateway-oidc-plan.md`). The vault's own deploy, backup and status workflows never use it, and recovery and bootstrap never depend on it.
+A CI deploy job signs in to the store with its own GitHub OIDC token, at `auth/github-actions`, separate from the operator's Dex sign-in. This section is the store side: the mount, the rules every CI role must meet, the kill switch and what a restore changes. The deploys of `broker`, `cliproxy`, `dashboard`, `gateway`, `keeweb`, `traces`, `umami` and `vpn` use it ([below](#store-fed-deploys)) (`docs/plans/2026-12-11-001-feat-vault-ci-gateway-oidc-plan.md`). The vault's own deploy, backup and status workflows never use it, and recovery and bootstrap never depend on it.
 
 What the mount is:
 
@@ -1069,7 +1069,7 @@ What the mount is:
 - The policy is not a file. `vault configure` generates `ci-<app>` from `apps/vault/config/inputs.json`: `read` on exactly the records the manifest names for `ci:<app>`, `update` on `auth/token/revoke-self`, nothing else. It writes that text and compares it on every run, so a policy widened by hand is rewritten. A `policies/ci-<app>.hcl` file is refused. To change what an app reads, change the manifest, never a policy.
 - The apply runs the CI part in a fixed order: the CEL inventory, then the mount config, then the roles (declared ones created or repaired, undeclared ones deleted), then the `ci-*` policies no role file names (deleted: the apply converges to exactly the declared set, and a role removed never leaves its policy behind), and only then the `ci-<app>` policies. A refusal in an earlier step leaves every stored `ci-*` policy as it was; a refused policy delete stops the apply and names the policy. A role made again under a removed name therefore starts from no policy, and its token reads nothing until the new one is written. The same holds when a role is not live yet and a stored `ci-<app>` policy is found (a removed role whose policy delete was refused): the apply deletes that policy before it creates the role, and stops there, naming the policy, if the delete is refused. A role that is already live keeps the order above: its policy is rewritten last. A role whose policy is not stored yet only has fewer rights: OpenBao 2.7.3 accepts a role naming a policy that does not exist, and its token matches nothing until the policy is written (recorded on a real store).
 - `vault configure` checks all of that before any request. A role with a missing claim, a glob, a missing token limit, a leeway outside 1 to 60, another app's Environment or workflow, or the same identity as another role is refused, naming the file.
-- One role exists per migrated app (`ci-broker`, `ci-cliproxy`, `ci-dashboard`, `ci-gateway`, `ci-traces`, `ci-umami`, `ci-vpn`), each bound to the claims a router run of that app's deploy job carried (2026-12-15; the claim shape is the same for every app, only the Environment and the called file differ). The gateway's role is written to that shape without a capture of its own: its first router run is the check, and a refused login there (`refused the login ... for role gateway`) means a claim differs, so capture them as below. A role is added with the workflow change that moves its app. `ci:<app>` reads the records the manifest names for it, plus `config/hosts` for the host names (the status tier reads the same record), and `revoke-self`: `token_num_uses` is the number of records plus one.
+- One role exists per migrated app (`ci-broker`, `ci-cliproxy`, `ci-dashboard`, `ci-gateway`, `ci-keeweb`, `ci-traces`, `ci-umami`, `ci-vpn`), each bound to the claims a router run of that app's deploy job carried (2026-12-15; the claim shape is the same for every app, only the Environment and the called file differ). The gateway's role is written to that shape without a capture of its own: its first router run is the check, and a refused login there (`refused the login ... for role gateway`) means a claim differs, so capture them as below. A role is added with the workflow change that moves its app. `ci:<app>` reads the records the manifest names for it, plus `config/hosts` for the host names (the status tier reads the same record), and `revoke-self`: `token_num_uses` is the number of records plus one. The `keeweb` role reads one record (`keeweb/deploy`, no host record: the deploy has its default host), so its token has two uses. KeeWeb's job runs `ci exec` twice (the build, then the one deploy, with or without `--nginx`): each logs in on its own and gets its own token, so each token needs one read and one `revoke-self`, which the two uses cover. The role does not count steps.
 
 **A refused request spends a use** (recorded on OpenBao 2.7.3): the count drops before the policy check. A CI token that makes one request its policy refuses cannot also read its record and call `revoke-self`; the minute-long TTL then ends it. The deploy step must make only the requests its policy grants.
 
@@ -1095,12 +1095,12 @@ A role is created only from claims a protected run printed (decoded names and va
 
 ### Store-fed deploys
 
-`broker`, `cliproxy`, `dashboard`, `gateway`, `traces`, `umami` and `vpn` deploy from the store. Each `.github/workflows/deploy-<app>.yaml` is called by the router (`deploy.yaml`) only, and its deploy step runs `bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app <app> -- bun --no-env-file src/deploy.ts` from `apps/<app>` of the checked-out source. No store-held input reaches the workflow, and no `.env` is read anywhere in the chain: both Bun processes get `--no-env-file` (Bun before 1.3.3 ignores it silently; the job's `setup-bun` installs the latest, and `exec.test.ts` runs a real child beside a sentinel `.env` to see it hold). The checkout does not keep the job token (`persist-credentials: false`). Only the deploy job holds `id-token: write`, and its router caller grants it. `infra ci exec`:
+`broker`, `cliproxy`, `dashboard`, `gateway`, `keeweb`, `traces`, `umami` and `vpn` deploy from the store. Each `.github/workflows/deploy-<app>.yaml` is called by the router (`deploy.yaml`) only, and its deploy step runs `bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app <app> -- bun --no-env-file src/deploy.ts` from `apps/<app>` of the checked-out source. No store-held input reaches the workflow, and no `.env` is read anywhere in the chain: both Bun processes get `--no-env-file` (Bun before 1.3.3 ignores it silently; the job's `setup-bun` installs the latest, and `exec.test.ts` runs a real child beside a sentinel `.env` to see it hold). The checkout does not keep the job token (`persist-credentials: false`). Only the deploy job holds `id-token: write`, and its router caller grants it. `infra ci exec`:
 
 1. refuses outside GitHub Actions, then asks GitHub (in-process, a bounded 15 seconds) for an ID token for the audience above, and logs in to `auth/github-actions/login` as role `<app>`;
-2. reads the records the manifest declares for `deploy:<app>` (one read each), then ends its token with `revoke-self` before the deploy starts (the token lives about a minute, so it cannot be left to the end of a deploy). A revoke the store refuses or cannot answer stops the run before the command: the masks are printed first, and the message names the token's accessor so you can revoke it by hand (`infra auth revoke-all` ends every CI token);
+2. reads the records the manifest declares for `deploy:<app>` (one read each; `--command build` reads `build:<app>` instead, below), then ends its token with `revoke-self` before the deploy starts (the token lives about a minute, so it cannot be left to the end of a deploy). A revoke the store refuses or cannot answer stops the run before the command: the masks are printed first, and the message names the token's accessor so you can revoke it by hand (`infra auth revoke-all` ends every CI token);
 3. emits `::add-mask::` for every line of every value read, then prints `ci exec: logged in to the store as role <app>: token accessor <accessor>, run <id> attempt <n>` and the input names it read (never a value). The masking was verified on the umami pilot (run 49722590995), and `exec.test.ts` covers the `::add-mask::` lines;
-4. requires `<APP>_SSH_KEY` on this path (the manifest keeps it optional for a workstation, where an ssh-agent or a certificate stands in; the CI job has neither), so a store without it stops here, naming it, and starts nothing;
+4. requires `<APP>_SSH_KEY` on this path, for a deploy (the manifest keeps it optional for a workstation, where an ssh-agent or a certificate stands in; the CI job has neither), so a store without it stops here, naming it, and starts nothing. A `build` step declares no key and is not asked for one;
 5. starts the command with exactly `PATH`, `HOME`, the names the manifest declares for the deploy, and the names the step itself carries that the store cannot hold. Nothing goes to `$GITHUB_ENV`, a step output or an artifact, and the child holds no credential for the store or for GitHub.
 
 The names the step carries (the manifest's `ci-only` inputs, plus what `CI_APP_RUNTIME_ENV` in `ci/exec.ts` hands one app):
@@ -1108,14 +1108,17 @@ The names the step carries (the manifest's `ci-only` inputs, plus what `CI_APP_R
 | App | From the step |
 | --- | --- |
 | `umami`, `broker`, `cliproxy` | none (`CLIPROXY_MANAGEMENT_URL` of broker is optional and unset: the deploy defaults it) |
+| `keeweb` | none from the manifest; `ci exec` passes the runner's `CI` flag (`CI_APP_RUNTIME_ENV`), which `build.ts` reads to refuse an empty Dropbox secret. The workflow's `deploy_nginx` input (the callee's, set by the router) only decides whether the nginx step runs |
 | `vpn` | `VPN_PEERS`, the roster, which stays a GitHub Environment secret (`vpn client add\|remove` sync it) |
 | `traces` | `TRACES_COLLECTOR_IMAGE`, from the digest the workflow's own `build-collector` job pushed |
 | `dashboard` | `DEPLOY_VERSION` and `DEPLOY_DIGEST` (the release inputs), and the runner's `GITHUB_OUTPUT` file |
 | `gateway` | `GATEWAY_IMAGE_DIGEST` and `WORKSPACE_IMAGE_DIGEST`, from the digests the workflow's own `build-images` job pushed. The gateway's Environment variables (the binder allowlist and the VAPID public key, subject and key version) are store inputs too: none stays in GitHub |
 
+**KeeWeb builds with a secret, so it reads the store twice.** The Dropbox secret goes into `dist/config.json` at build time, and the deploy needs the SSH key. The job therefore runs `ci exec --app keeweb --command build -- bun --no-env-file src/build.ts` (names declared for `build:keeweb`: `DROPBOX_APP_SECRET` only), then `ci exec --app keeweb -- bun --no-env-file src/deploy.ts` (`deploy:keeweb`: `KEEWEB_SSH_KEY`), with `--nginx` added when the router's `deploy_nginx` says so. The split is not a credential boundary. Both steps log in with the same job identity, the role's policy grants the whole `keeweb/deploy` record, and each `ci exec` reads the whole `keeweb/deploy` record; only the environment of the child process is filtered, so the build's child is handed `DROPBOX_APP_SECRET` (and `CI`) and not `KEEWEB_SSH_KEY`. That narrows what the build tooling can see, nothing more. That is two logins in all, never three: the nginx choice is made before the deploy login starts, because `deploy.sh --nginx` uploads the content too, and a second login for the nginx config could fail after the content went live. `apps/keeweb/src/deploy.ts` writes the key to a `0600` file in a private temporary directory, runs `deploy.sh` with `KEEWEB_SSH_KEY_FILE` set (every `ssh`, `scp` and `rsync` then names that file with `IdentitiesOnly`), and removes the file whatever happened. Without the variable `deploy.sh` is unchanged, so `infra keeweb deploy --local` still uses your ssh-agent. KeeWeb is on `STORE_FED_APPS` and not on the certificate list: its host is the Mail-in-a-Box server, which has no store certificate, so the key is a static one, [rotated by hand](#keeweb-deploy-key).
+
 A sealed, unreachable or refusing store, a missing required input or a missing `id-token: write` stops it before the command starts, with the cause named and no value. **There is no fallback to the GitHub secrets.** A sealed store: `infra vault unseal`, then run the deploy again.
 
-Two ways in, both through the router: a push to `main` that changes the app's files, and a dispatch of the router for that app only, `gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=<app>` (`infra <app> deploy` does the same; the dashboard's `--image-version` and `--digest` become the router's `version` and `digest` inputs, which only the dashboard job receives). The router's `app` input is empty for every app, as before. Do not run a local and a CI deploy of one app at the same time; there is no lock.
+Two ways in, both through the router: a push to `main` that changes the app's files, and a dispatch of the router for that app only, `gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=<app>` (`infra <app> deploy` does the same; the dashboard's `--image-version` and `--digest` become the router's `version` and `digest` inputs, which only the dashboard job receives; `infra keeweb deploy` sends `-f app=keeweb` and nothing else, because the router has no nginx input: a dispatch for keeweb, or for no app, always includes the nginx config, as the standalone workflow's dispatch did, and a push includes it only when a nginx file changed). The router's `app` input is empty for every app, as before. Do not run a local and a CI deploy of one app at the same time; there is no lock.
 
 Until the CLI release that carries this change, the published `infra <app> deploy` still dispatches the old per-app workflows, which no longer accept dispatches: use `gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=<app>` instead.
 
@@ -1127,8 +1130,8 @@ Until the CLI release that carries this change, the published `infra <app> deplo
    bun packages/cli/src/cli.ts vault configure
    ```
 
-2. **Put the SSH key in the store.** The CI child has no ssh-agent and no certificate, so `ci exec` requires `<APP>_SSH_KEY` in `<app>/deploy`, and the live store very likely has none. `C rotate-deploy-key --app <app> --github-copy` (`C` is the function in [cert-ssh-cutover.md](cert-ssh-cutover.md#the-tool); run it with `--plan` first) opens the operator session once (one Touch ID), makes a new key, proves it on the host, writes it to `<app>/deploy` (check-and-set on the version it read before touching the host) and, because of `--github-copy`, sets the GitHub secret too, so the rollback copy holds the same key. With no `--host`, the host comes from the store (`config/hosts`, or `vpn/address` for the VPN box) through that same session. **After the GitHub copies are deleted, rotate without the flag.** A store write that is refused or whose outcome is not known stops before `gh` with the marker left (both keys authorized): follow the supersede procedure in [cert-ssh-cutover.md](cert-ssh-cutover.md), then retire the old key with `keys retire` once the new one is in the keep set.
-3. **Check the inputs:** `bunx @marcusrbrown/infra vault inputs status`. Every required input of `deploy:<app>` must be present; `vault inputs set <NAME>` fills a gap, and `vault inputs recover` reads what only a host or a GitHub variable holds.
+2. **Put the SSH key in the store.** (KeeWeb: skip `rotate-deploy-key`, which signs for the app hosts that have a store certificate. **Use the checkout CLI for every KeeWeb store command until the CLI release that carries this change is published:** the published CLI bundles the input manifest it was built with, so it rejects `KEEWEB_SSH_KEY` and `DROPBOX_APP_SECRET` as unknown names. Record the key file's fingerprint first (`ssh-keygen -y -f <file> | ssh-keygen -lf -`) and keep it with the key: [KeeWeb deploy key](#keeweb-deploy-key), "Seeding". From the repository root, put the existing `deploy-kw` key in with `bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs set KEEWEB_SSH_KEY --stdin < <file>`, byte for byte, and `DROPBOX_APP_SECRET` with `bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs set DROPBOX_APP_SECRET` at the hidden prompt. Both are `re-entry`: GitHub never gives a secret back. `apps/keeweb/server/setup-deploy-user.ts` made the key on the server, so `ssh root@box.heatvision.co 'cat /home/deploy-kw/.ssh/id_ed25519' | bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs set KEEWEB_SSH_KEY --stdin` moves it without a file on your disk; the Dropbox secret is the app's client secret in the Dropbox App Console. Once the release is out, `bunx @marcusrbrown/infra vault inputs set …` does the same.) The CI child has no ssh-agent and no certificate, so `ci exec` requires `<APP>_SSH_KEY` in `<app>/deploy`, and the live store very likely has none. `C rotate-deploy-key --app <app> --github-copy` (`C` is the function in [cert-ssh-cutover.md](cert-ssh-cutover.md#the-tool); run it with `--plan` first) opens the operator session once (one Touch ID), makes a new key, proves it on the host, writes it to `<app>/deploy` (check-and-set on the version it read before touching the host) and, because of `--github-copy`, sets the GitHub secret too, so the rollback copy holds the same key. With no `--host`, the host comes from the store (`config/hosts`, or `vpn/address` for the VPN box) through that same session. **After the GitHub copies are deleted, rotate without the flag.** A store write that is refused or whose outcome is not known stops before `gh` with the marker left (both keys authorized): follow the supersede procedure in [cert-ssh-cutover.md](cert-ssh-cutover.md), then retire the old key with `keys retire` once the new one is in the keep set.
+3. **Check the inputs:** `bunx @marcusrbrown/infra vault inputs status` (KeeWeb, until the release is out: `bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs status`). Every required input of `deploy:<app>` must be present; `vault inputs set <NAME>` fills a gap, and `vault inputs recover` reads what only a host or a GitHub variable holds.
 
    `inputs status` lists optional inputs under `optional, missing` but does not fail on them. Before the first run, check that list for the inputs below, which the manifest marks optional but the deploy needs:
 
@@ -1141,9 +1144,99 @@ Until the CLI release that carries this change, the published `infra <app> deplo
      - `GATEWAY_BINDER_ALLOWLIST`: empty means `/add-project` refuses everyone;
      - `WORKSPACE_OPENCODE_MODEL` and `WORKSPACE_OPENCODE_CONFIG` are optional in the manifest but the deploy stops without them;
      - `OBJECT_STORE_HOSTS` and `S3_PREFIX` are not recoverable (see the recovery table): re-enter them with `inputs set` if the host used them. `GATEWAY_SSH_KEY` is required on this path (step 2).
+   - **keeweb:** nothing optional. Check that `deploy-kw` accepts the stored key before the first dispatch, with the pinned login check and the fingerprint record in [KeeWeb deploy key](#keeweb-deploy-key) (`ssh -F /dev/null -i <file> -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o PreferredAuthentications=publickey -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$PWD/.github/known_hosts" deploy-kw@box.heatvision.co true`). The KeeWeb job needs no `config/hosts` entry: the host, user and site directory are `deploy.sh`'s defaults.
    - **traces:** the deploy opens ingest only when the store's `TRACES_INGEST_OPEN` is exactly `true`. Read the intended state from the repository variable (`gh variable get TRACES_INGEST_OPEN --repo marcusrbrown/infra`) and match it in the store: `bunx @marcusrbrown/infra vault inputs set TRACES_INGEST_OPEN` (type `true` only if ingest is meant to be open, otherwise `false`). Confirm the stored `TRACES_LANGFUSE_PUBLIC_KEY` and `TRACES_LANGFUSE_SECRET_KEY` are the live Application-role pair, not the bootstrap pair. After the run, and before step 5, check that the ingest state matches that intent: `bunx @marcusrbrown/infra traces ingest status`.
 4. **The first router-dispatched deploy is the check.** Dispatch it as above and approve the `<app>` Environment. The log must show the `ci exec:` lines, the accessor and the input count, and no value. `bunx @marcusrbrown/infra auth reads <accessor from the log> --policy ci-<app>` lists the reads the role allows; the result is PARTIAL by design (the token has ended), and the accessor line in the run log is how a CI read is traced.
-5. **Delete the GitHub copies** of what the deploy now reads (`gh secret delete <NAME> --env <app>`, and the Environment variables the manifest moved), except the named exceptions: `VPN_PEERS`, `CLIPROXY_API_KEY` (the auth monitor reads the repository secret: a rotation writes both) and, for `TRACES_INGEST_OPEN`, the repository variable (the monitor reads it: a change is written to both). `CLIPROXY_MANAGEMENT_KEY` is read by cliproxy and broker: delete its copy after both have deployed from the store. `GATEWAY_VPC_IP` is read by dashboard and gateway: delete its copy (and the router-level `GATEWAY_VPC_IP` and `DASHBOARD_VPC_IP`, if the repository holds them) after both have deployed from the store. For the gateway that includes its Environment variables: `GATEWAY_BINDER_ALLOWLIST` and the three public VAPID values. Never delete a copy before step 4 has passed for that app.
+5. **Delete the GitHub copies** of what the deploy now reads (`gh secret delete <NAME> --env <app>`, and the Environment variables the manifest moved), except the named exceptions: `VPN_PEERS`, `CLIPROXY_API_KEY` (the auth monitor reads the repository secret: a rotation writes both) and, for `TRACES_INGEST_OPEN`, the repository variable (the monitor reads it: a change is written to both). `CLIPROXY_MANAGEMENT_KEY` is read by cliproxy and broker: delete its copy after both have deployed from the store. `GATEWAY_VPC_IP` is read by dashboard and gateway: delete its copy (and the router-level `GATEWAY_VPC_IP` and `DASHBOARD_VPC_IP`, if the repository holds them) after both have deployed from the store. For the gateway that includes its Environment variables: `GATEWAY_BINDER_ALLOWLIST` and the three public VAPID values. Never delete a copy before step 4 has passed for that app. KeeWeb: `gh secret delete DEPLOY_SSH_KEY --env keeweb --repo marcusrbrown/infra` and `gh secret delete DROPBOX_APP_SECRET --env keeweb --repo marcusrbrown/infra`; the Environment itself stays (it holds the approval gate and the deployment branch policy).
+
+### KeeWeb deploy key
+
+`rotate-deploy-key` does not rotate this key: it connects with a store certificate, and the Mail-in-a-Box host has none. The key is the `deploy-kw` user's, stored as `KEEWEB_SSH_KEY` in `keeweb/deploy`. Rotation and retirement are manual and rare, and nothing is inferred: every key that goes into the store has its **fingerprint recorded**, and retiring a key means naming that recorded fingerprint. No script decides what to remove, and no comment tag on a key means anything.
+
+**The login check.** Every check below uses this one command, from the repository root, with `KEY` set to the private key file being proved. It reads no ssh config, offers no key but `$KEY`, uses no agent, and trusts only the host keys pinned in `.github/known_hosts` (`box.heatvision.co` is listed there; a changed host key stops it, so do not bypass it). It prints nothing and exits 0 when the key logs in:
+
+```bash
+ssh -F /dev/null -i "$KEY" -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o PreferredAuthentications=publickey -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$PWD/.github/known_hosts" deploy-kw@box.heatvision.co true
+```
+
+**The fingerprint record.** For the exact file that goes into the store, and without printing the key:
+
+```bash
+ssh-keygen -y -f "$KEY" | ssh-keygen -lf -
+```
+
+Store the `SHA256:...` it prints next to the key in the password manager. A retirement later needs it.
+
+**Seeding (the store has no `KEEWEB_SSH_KEY` yet).** The existing `deploy-kw` key is the one `setup-deploy-user.ts` made on the host. Fetch it to a private directory, prove it, record its fingerprint, then store it:
+
+```bash
+KDIR=$(mktemp -d) && KEY="$KDIR/id"
+ssh root@box.heatvision.co 'cat /home/deploy-kw/.ssh/id_ed25519' > "$KEY" && chmod 600 "$KEY"
+# the login check above, then:
+ssh-keygen -y -f "$KEY" | ssh-keygen -lf -     # record this fingerprint
+bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs set KEEWEB_SSH_KEY --stdin < "$KEY"
+rm -rf "$KDIR"
+```
+
+(The published CLI, `bunx @marcusrbrown/infra vault inputs set …`, does the same once the release that carries `KEEWEB_SSH_KEY` is out; before that it rejects the name.) The write is version-checked, byte for byte, and never printed.
+
+**Rotation.** Do it with the old key still authorized until the new one has deployed. Run steps 1 to 8 in one shell: `KDIR` carries the key directory from one step to the next. `OLD` is the fingerprint recorded for the key being replaced; if you do not have it, rotate anyway and treat retirement as blocked (see below).
+
+1. Generate the new key in a private directory (`mktemp -d` makes it `0700`):
+
+   ```bash
+   KDIR=$(mktemp -d) && KEY="$KDIR/id" && echo "key directory: $KDIR"
+   ssh-keygen -q -t ed25519 -N "" -C "keeweb-ci $(date +%F)" -f "$KEY"
+   ```
+
+   The comment is a label for you; nothing reads it.
+2. Append the public key to `/home/deploy-kw/.ssh/authorized_keys` as root. A missing final newline in the file is added first, and the old entries stay:
+
+   ```bash
+   ssh root@box.heatvision.co 'f=/home/deploy-kw/.ssh/authorized_keys; [ -z "$(tail -c1 "$f")" ] || echo >> "$f"; cat >> "$f"' < "$KEY.pub"
+   ```
+
+3. Run the login check above with the new key (`KEY="$KDIR/id"`). Do not store a key that fails it.
+4. Record the new fingerprint: `ssh-keygen -y -f "$KEY" | ssh-keygen -lf -`, and put it with the key in the password manager. This is `NEW` below.
+5. Store the key, from the repository root: `bun --env-file=/dev/null packages/cli/src/cli.ts vault inputs set KEEWEB_SSH_KEY --stdin < "$KEY"`.
+6. Dispatch the router deploy and approve the `keeweb` Environment: `gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=keeweb` (`bunx @marcusrbrown/infra keeweb deploy` sends the same dispatch once the release is out; before it, the published command still dispatches the old workflow, which no longer accepts one). The log must show `ci exec: deploy:keeweb:` and the health check must pass.
+7. Only after the deploy has passed, retire the old key (next section).
+8. Keep `$KDIR` until retirement is done. Then `rm -rf "$KDIR"` and `unset KDIR KEY`.
+9. **A failed deploy is fixed forward with the new key. Retire nothing.** The old entry is still authorized and the store now holds the new key. The old private key may no longer exist anywhere (it was only ever on the host, or in the store, where step 5 replaced it), so do not plan on writing it back. Step 3 already proved the new key logs in, so look at the store, the workflow or the host, fix it and dispatch again. If the new key itself is bad, repeat steps 1 to 6 with another key; its fingerprint is then an abandoned attempt that retirement can name.
+
+**Retirement.** The operator names the key to remove by its **recorded fingerprint**. Have `OLD` (the fingerprint recorded when the key being replaced was stored, plus any abandoned attempt you can name by fingerprint) and `NEW` (step 4) in front of you. Nothing here decides for you: you read the list, you pick the line numbers, you check the result.
+
+On the box, as root (`ssh root@box.heatvision.co`), paste the commands in order. None of them prints a private key.
+
+1. List the active entries as `line-number  fingerprint  comment ((type))`. Blank and `#` lines are skipped but still counted, so the numbers are the real line numbers of the file, and a last line with no trailing newline is listed too:
+
+   ```bash
+   F=/home/deploy-kw/.ssh/authorized_keys
+   list() { n=0; while IFS= read -r l || [ -n "$l" ]; do n=$((n+1)); case $l in ''|'#'*) continue;; esac; printf '%s  %s\n' "$n" "$(printf '%s\n' "$l" | ssh-keygen -lf - | cut -d' ' -f2-)"; done < "$F"; }
+   list
+   ```
+
+2. Read the list. Every `OLD` fingerprint must appear in the fingerprint column, and `NEW` must appear there too: compare the fingerprint column, not the comment. **If any of them is missing, or `OLD` is unknown, STOP and change nothing**: an unrecorded key stays authorized until you can name it. Otherwise note the line number of each `OLD` entry.
+3. Delete exactly those lines, here lines 4 and 7 (use your own numbers, `'<N>d;<M>d'`). The suffix makes `sed` keep the original as a backup:
+
+   ```bash
+   S=bak-$(date +%Y%m%d%H%M%S); B="$F.$S"
+   sed -i."$S" '4d;7d' "$F"
+   ```
+
+   GNU `sed -i` (Ubuntu's) writes the result to a temporary file in the same directory, gives it the original's owner, group and mode, and then renames it over `$F`, after renaming the original to `$B`. The live file is never truncated in place, and `$B` is the untouched original.
+4. Check the result. `diff` must show only the lines you meant to delete, `ls -l` must show the same owner, group and mode on both files, and the list must have `NEW` and not `OLD`:
+
+   ```bash
+   diff "$B" "$F"; ls -l "$B" "$F"
+   list
+   ```
+
+   If anything is wrong, restore the original with `cp -p "$B" "$F"` and stop.
+
+Then leave the box and, from the repository root, run the login check with the new key once more (`KEY="$KDIR/id"`); it must exit 0. If it does not, restore with `cp -p "$B" "$F"` as root and look again before you try anything else. The backup stays on the box until you delete it.
+
+**Re-running `apps/keeweb/server/setup-deploy-user.ts` is safe after a rotation.** It installs the bootstrap key pair into `authorized_keys` only when that file is missing or holds no entry (first setup). A file with any entry is left exactly as it is: the rotated key stays authorized, the retired bootstrap key is not put back, and no entry is removed (retirement stays the operator's step above). It prints the "store this private key" instruction only when an active entry of `authorized_keys` carries the key that the bootstrap private key derives (`ssh-keygen -y` on `~deploy-kw/.ssh/id_ed25519`, never the `.pub` file, which can be stale), which it asks the host at the end of the run; and that instruction is for the **first seed only**: it applies when the store has no `KEEWEB_SSH_KEY` yet, or when the bootstrap key is the one CI uses. Otherwise it points here, to the rotation. Blank lines and `#` comment lines never count, and the key's base64 blob must equal the field that follows the entry's key type (options before it are skipped), never a substring. This is a check of the file's content, not a login: step 1 of the printed instructions proves the login with the pinned check above, before anything is stored. So after a rotation, once the old bootstrap line is removed, it prints no instruction: if it had to generate a new pair beside the rotated key it says so, says that pair is NOT authorized and that the store is unchanged, and you do nothing. After an interrupted first setup that is run again, the pair it installed earlier is authorized, so it prints the instruction with a note to skip it if the store already holds that key. Its remote checks answer with a fixed word and exit 0, and an answer that is anything else (a dropped connection, an unreadable file) stops the run before it changes anything. The run still rewrites the activation script and the sudoers entry, as before.
 
 The denials (a wrong audience, another Environment, another called workflow, another repository or owner, a ref that is not `main`, an unprotected ref, an event the router does not have) are not tried live: `apps/vault/src/github-actions.integration.test.ts` tries each against a local OpenBao 2.7.3 with crafted claims, and `apps/vault/config/configuration.test.ts` pins every shipped role to the captured values.
 

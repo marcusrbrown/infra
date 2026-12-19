@@ -48,7 +48,7 @@ bun run --cwd apps/keeweb build
 
 - Never commit secret values to tracked files.
 - `config/config.json` must never be modified by CI or build scripts. Secrets are injected only into `dist/config.json`.
-- `DEPLOY_SSH_KEY` and `DROPBOX_APP_SECRET` are scoped to the `keeweb` GitHub Environment.
+- The KeeWeb deploy reads `DROPBOX_APP_SECRET` and `KEEWEB_SSH_KEY` from the secret store in CI (`infra ci exec`); the old `DEPLOY_SSH_KEY` and `DROPBOX_APP_SECRET` secrets in the `keeweb` GitHub Environment are leftovers kept for a revert.
 - Host keys are pinned in `.github/known_hosts`. Never use `ssh-keyscan`.
 
 ## Collaboration

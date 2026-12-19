@@ -5,8 +5,10 @@ import {z} from 'zod'
 import {findRepoRoot} from '../../lib/repo-root'
 
 const REPO = 'marcusrbrown/infra'
-const WORKFLOW_NAME = 'Deploy KeeWeb'
-const WORKFLOW_URL = 'https://github.com/marcusrbrown/infra/actions/workflows/deploy-keeweb.yaml'
+// The router is the only way into the KeeWeb deploy: the store's role for keeweb accepts a run of `deploy-keeweb.yaml`
+// through `deploy.yaml` as its caller, and the callee has no trigger of its own. A dispatch with `app=keeweb` runs only it.
+const ROUTER_WORKFLOW = 'deploy.yaml'
+const WORKFLOW_URL = 'https://github.com/marcusrbrown/infra/actions/workflows/deploy.yaml'
 
 const DEFAULT_HOST = 'box.heatvision.co'
 const DEFAULT_REMOTE_USER = 'deploy-kw'
@@ -72,6 +74,14 @@ export function validateLocalPreconditions(options: {nginx?: boolean}): {
   return {deployScriptPath, distIndexPath}
 }
 
+/**
+ * The remote deploy: dispatch the router with the keeweb target, so only the keeweb job runs. A dispatch that targets keeweb
+ * includes the nginx config on its own, as the workflow's own dispatch always did: the router has no nginx input.
+ */
+export function getKewebRemoteDispatchCommand(): string[] {
+  return ['gh', 'workflow', 'run', ROUTER_WORKFLOW, '--repo', REPO, '-f', 'app=keeweb']
+}
+
 export function validateRemotePreconditions(): void {
   if (!Bun.which('gh')) {
     throw new Error('gh CLI is required for remote deploy. Install gh and run `gh auth login`.')
@@ -82,7 +92,7 @@ export function registerKeewebDeploy(cli: CliInstance): void {
   cli
     .command(
       'keeweb deploy',
-      'Trigger KeeWeb deployment. Default mode dispatches the GitHub Deploy KeeWeb workflow. Use --local to run apps/keeweb/deploy.sh directly from this repo.',
+      'Trigger KeeWeb deployment. Default mode dispatches the GitHub Deploy router for keeweb only (the job reads its inputs from the store). Use --local to run apps/keeweb/deploy.sh directly from this repo.',
     )
     .option(
       '--local',
@@ -109,7 +119,7 @@ export function registerKeewebDeploy(cli: CliInstance): void {
           'Print planned actions without validating preconditions, executing deploy.sh, or triggering GitHub Actions.',
         ),
     )
-    .example('# Trigger GitHub Deploy KeeWeb workflow (default mode)')
+    .example('# Dispatch the Deploy router for keeweb (default mode); the store must be unsealed')
     .example('infra keeweb deploy')
     .example('# Preview local deploy plan without side effects')
     .example('infra keeweb deploy --local --dry-run')
@@ -158,29 +168,28 @@ export function registerKeewebDeploy(cli: CliInstance): void {
 
       if (options.dryRun) {
         console.log('Dry run: remote KeeWeb deploy')
-        console.log(`- command: gh workflow run ${WORKFLOW_NAME} --repo ${REPO}`)
+        console.log(`- command: ${getKewebRemoteDispatchCommand().join(' ')}`)
         console.log(`- workflow URL: ${WORKFLOW_URL}`)
         return
       }
 
       validateRemotePreconditions()
 
-      console.warn(
-        'Warning: the Deploy KeeWeb workflow includes nginx config deployment as part of workflow_dispatch logic.',
-      )
+      console.warn('Warning: a dispatch for keeweb includes nginx config deployment.')
       console.warn('Warning: the workflow requires keeweb environment approval before jobs execute.')
 
-      const child = Bun.spawn(['gh', 'workflow', 'run', WORKFLOW_NAME, '--repo', REPO], {
+      const child = Bun.spawn(getKewebRemoteDispatchCommand(), {
         stdout: 'inherit',
         stderr: 'inherit',
       })
 
       const exitCode = await child.exited
       if (exitCode !== 0) {
-        throw new Error(`Failed to trigger Deploy KeeWeb workflow (exit code ${exitCode})`)
+        throw new Error(`Failed to dispatch the Deploy router for keeweb (exit code ${exitCode})`)
       }
 
       console.log(`Workflow triggered: ${WORKFLOW_URL}`)
       console.log('Approve the keeweb environment deployment in GitHub Actions to continue.')
+      console.log('The deploy reads its inputs from the store: it stops before any host change if the store is sealed.')
     })
 }

@@ -93,6 +93,10 @@ path "kv/data/gateway/provision" {
   capabilities = ["create", "read", "update"]
 }
 
+path "kv/data/keeweb/deploy" {
+  capabilities = ["create", "read", "update"]
+}
+
 # The dedicated Discord MCP credential, read by the launcher's own service token (policy `mcp-discord`). Not the gateway
 # bot's token.
 path "kv/data/mcp/discord" {

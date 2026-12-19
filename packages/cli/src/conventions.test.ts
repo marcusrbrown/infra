@@ -2341,9 +2341,10 @@ function nginxFilesInstalledByDeployScript(): string[] {
 }
 
 // Inside a reusable workflow `github.event_name` is the caller's event, never `workflow_call`, so the
-// nginx step must key off `inputs.deploy_nginx` (issue #1651).
+// nginx choice must key off `inputs.deploy_nginx` (issue #1651). It is made once, before the single deploy `ci exec`
+// starts: a second login for the nginx config could fail after the content went live.
 describe('deploy-keeweb.yaml: nginx step condition', () => {
-  const NGINX_STEP_IF = "inputs.deploy_nginx || github.event_name == 'workflow_dispatch'"
+  const NGINX_EXPRESSION = "inputs.deploy_nginx || github.event_name == 'workflow_dispatch'"
 
   type IfContext = Record<'github.event_name' | 'inputs.deploy_nginx', string | boolean | undefined>
 
@@ -2364,17 +2365,79 @@ describe('deploy-keeweb.yaml: nginx step condition', () => {
     })
   }
 
-  async function nginxStepIf(): Promise<string> {
+  async function deployStep(): Promise<Record<string, unknown>> {
     const text = await Bun.file(resolve(REPO_ROOT, '.github/workflows/deploy-keeweb.yaml')).text()
     const parsed: unknown = parseYaml(text)
     const job = isRecord(parsed) && isRecord(parsed.jobs) ? parsed.jobs['deploy-keeweb'] : undefined
-    const step = stepsOf(job).find(candidate => candidate.name === 'Deploy nginx config')
-    if (typeof step?.if !== 'string') throw new Error('Deploy nginx config step has no string `if`')
-    return step.if.replaceAll(/\s+/g, ' ').trim()
+    const step = stepsOf(job).find(candidate => candidate.name === 'Deploy keeweb')
+    if (step === undefined) throw new Error('Deploy keeweb step is missing')
+    return step
   }
 
-  it('gates the Deploy nginx config step on inputs.deploy_nginx or a direct workflow_dispatch', async () => {
-    expect(await nginxStepIf()).toBe(NGINX_STEP_IF)
+  /** The expression the step puts in `DEPLOY_NGINX`, without the `${{ }}`. */
+  async function nginxStepIf(): Promise<string> {
+    const env = (await deployStep()).env
+    const value = isRecord(env) ? env.DEPLOY_NGINX : undefined
+    if (typeof value !== 'string' || !value.startsWith('${{') || !value.endsWith('}}')) {
+      throw new Error('The deploy step does not set DEPLOY_NGINX from an expression')
+    }
+    return value.slice(3, -2).replaceAll(/\s+/g, ' ').trim()
+  }
+
+  it('decides nginx from inputs.deploy_nginx or a direct workflow_dispatch, in one env binding of the one deploy step', async () => {
+    expect(await nginxStepIf()).toBe(NGINX_EXPRESSION)
+    const names = stepsOf(
+      (
+        parseYaml(await Bun.file(resolve(REPO_ROOT, '.github/workflows/deploy-keeweb.yaml')).text()) as {
+          jobs: Record<string, unknown>
+        }
+      ).jobs['deploy-keeweb'],
+    ).map(step => step.name)
+    // No separate nginx step: a second `ci exec` login could fail after the content was live.
+    expect(names).not.toContain('Deploy nginx config')
+    expect(names.filter(name => name === 'Deploy keeweb')).toHaveLength(1)
+    expect((await deployStep()).if).toBeUndefined()
+  })
+
+  // Runs the step's script under bash with a recording `bun`, as the runner would, and returns every command it made.
+  async function runDeployStep(deployNginx: string): Promise<string[]> {
+    const {mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync, readFileSync} = await import('node:fs')
+    const {tmpdir} = await import('node:os')
+    const dir = mkdtempSync(join(tmpdir(), 'keeweb-step-'))
+    try {
+      mkdirSync(join(dir, 'bin'))
+      const log = join(dir, 'calls.log')
+      writeFileSync(log, '')
+      writeFileSync(join(dir, 'bin', 'bun'), '#!/bin/sh\necho "$*" >> "$CALLS_LOG"\n')
+      chmodSync(join(dir, 'bin', 'bun'), 0o755)
+      const run = (await deployStep()).run
+      if (typeof run !== 'string') throw new Error('The deploy step has no run script')
+      const proc = Bun.spawn(['bash', '-e', '-c', run], {
+        env: {PATH: `${join(dir, 'bin')}:/usr/bin:/bin`, CALLS_LOG: log, DEPLOY_NGINX: deployNginx},
+        stdout: 'pipe',
+        stderr: 'pipe',
+      })
+      const [exitCode] = await Promise.all([
+        proc.exited,
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ])
+      expect(exitCode).toBe(0)
+      return readFileSync(log, 'utf8')
+        .split('\n')
+        .filter(line => line !== '')
+    } finally {
+      rmSync(dir, {recursive: true, force: true})
+    }
+  }
+
+  it('runs exactly one ci exec: with --nginx when DEPLOY_NGINX is true, content only otherwise', async () => {
+    const content =
+      '--no-env-file ../../packages/cli/src/cli.ts ci exec --app keeweb -- bun --no-env-file src/deploy.ts'
+    expect(await runDeployStep('true')).toEqual([`${content} --nginx`])
+    for (const value of ['false', '', 'TRUE', '1']) {
+      expect(await runDeployStep(value), value).toEqual([content])
+    }
   })
 
   const CASES: readonly {name: string; event: string; deployNginx: boolean | undefined; expected: boolean}[] = [
@@ -2388,6 +2451,8 @@ describe('deploy-keeweb.yaml: nginx step condition', () => {
     it(`evaluates the workflow's actual condition to ${expected} for ${name}`, async () => {
       const condition = await nginxStepIf()
       expect(evaluateIf(condition, {'github.event_name': event, 'inputs.deploy_nginx': deployNginx})).toBe(expected)
+      // The binding is read as the string 'true' or 'false': the script compares it to 'true'.
+      expect(String(expected)).toBe(expected ? 'true' : 'false')
     })
   }
 
@@ -2443,6 +2508,116 @@ describe('deploy-keeweb.yaml: nginx step condition', () => {
         expect(pathsFilterMatchesFile(twoEntries, `apps/keeweb/config/${name}`)).toBe(false)
       }
     })
+  })
+})
+
+// KeeWeb is store-fed like the others, with one difference: the Dropbox secret goes into `dist/config.json` at build time,
+// so the build is its own `ci exec` step (`--command build`, the names declared for `build:keeweb`) and the deploy step,
+// which holds the SSH key, comes after it. Neither step takes a GitHub secret.
+// The split is a narrowing of what a child process is handed, not isolation. Each `ci exec` logs in with the same job
+// identity, the role's policy grants the whole `keeweb/deploy` record, and `ci exec` reads all of it: only the environment
+// of the child it starts is filtered. Wording that calls the split a boundary, or says the build never holds the key, is wrong.
+describe('KeeWeb build/deploy split: described as an environment filter, never as isolation', () => {
+  const FILES = [
+    '.github/workflows/deploy-keeweb.yaml',
+    '.changeset/keeweb-store-fed.md',
+    'apps/keeweb/AGENTS.md',
+    'apps/keeweb/README.md',
+    'docs/runbooks/vault.md',
+    'AGENTS.md',
+    'packages/cli/AGENTS.md',
+    'packages/cli/src/commands/ci/exec.ts',
+    'packages/cli/src/commands/ci/exec.test.ts',
+    'packages/shared/vault/input-manifest.ts',
+    'packages/shared/vault/input-manifest.test.ts',
+  ]
+  const OVERSTATEMENTS: readonly RegExp[] = [
+    /never (?:holds?|sees?|has|gets?) (?:the |a |its |this )?(?:deploy(?:'s|’s)? )?(?:SSH )?key/i,
+    /holds? no SSH key/i,
+    /never left the store/i,
+    /(?:and )?never the SSH key/i,
+    /(?<!not (?:an? )?)(?:credential boundary|isolation)/i,
+  ]
+
+  it.each(FILES)('%s does not describe the split as isolation or as the build never holding the key', async file => {
+    const lines = (await Bun.file(resolve(REPO_ROOT, file)).text()).split('\n')
+    const hits = lines
+      .map((line, index) => ({line, number: index + 1}))
+      // Only the lines that talk about the KeeWeb build, the key or the split.
+      .filter(({line}) => /build|KEEWEB_SSH_KEY|SSH key/i.test(line))
+      .filter(({line}) => OVERSTATEMENTS.some(pattern => pattern.test(line)))
+    expect(hits.map(({number, line}) => `${file}:${number}: ${line.trim().slice(0, 120)}`)).toEqual([])
+  })
+
+  it('says in the runbook what the split is: the same job identity, the whole record read, only the child environment filtered', async () => {
+    const text = await Bun.file(resolve(REPO_ROOT, 'docs/runbooks/vault.md')).text()
+    expect(text).toContain('same job identity')
+    expect(text).toContain('whole `keeweb/deploy` record')
+    expect(text).toContain('only the environment of the child process is filtered')
+    expect(text).toContain('not a credential boundary')
+  })
+})
+
+describe('deploy-keeweb.yaml: the build and the deploy each read the store', () => {
+  const WORKFLOW = resolve(REPO_ROOT, '.github/workflows/deploy-keeweb.yaml')
+  const EXEC = 'bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app keeweb'
+
+  async function loadSteps(): Promise<Record<string, unknown>[]> {
+    const parsed: unknown = parseYaml(await Bun.file(WORKFLOW).text())
+    const job = isRecord(parsed) && isRecord(parsed.jobs) ? parsed.jobs['deploy-keeweb'] : undefined
+    return stepsOf(job)
+  }
+
+  it('names neither DEPLOY_SSH_KEY nor DROPBOX_APP_SECRET anywhere in the callee, or in the router job that calls it', async () => {
+    const callee = await Bun.file(WORKFLOW).text()
+    const router = parseYaml(await Bun.file(resolve(REPO_ROOT, '.github/workflows/deploy.yaml')).text())
+    const caller = isRecord(router) && isRecord(router.jobs) ? JSON.stringify(router.jobs['deploy-keeweb']) : ''
+    expect(caller).toContain('deploy-keeweb.yaml')
+    for (const name of ['DEPLOY_SSH_KEY', 'DROPBOX_APP_SECRET']) {
+      expect(callee, name).not.toContain(name)
+      expect(caller, name).not.toContain(name)
+    }
+    // No workflow reads either as a secret: the GitHub copies are leftovers kept for a revert, not an input.
+    for (const file of readdirSync(resolve(REPO_ROOT, '.github/workflows')).filter(name => name.endsWith('.yaml'))) {
+      const text = await Bun.file(resolve(REPO_ROOT, '.github/workflows', file)).text()
+      expect(text, file).not.toMatch(/secrets\.(?:DEPLOY_SSH_KEY|DROPBOX_APP_SECRET)\b/)
+    }
+  })
+
+  it('builds, then deploys content and nginx config in one ci exec, each step through its own ci exec, from the app directory', async () => {
+    const steps = await loadSteps()
+    const names = steps.map(step => step.name)
+    const at = (name: string): number => names.indexOf(name)
+    expect(at('Install dependencies')).toBeGreaterThan(-1)
+    expect(at('Configure SSH known_hosts')).toBeGreaterThan(-1)
+    expect(at('Build KeeWeb dist')).toBeGreaterThan(at('Install dependencies'))
+    expect(at('Deploy keeweb')).toBeGreaterThan(at('Build KeeWeb dist'))
+    expect(at('Post-deploy health check')).toBeGreaterThan(at('Deploy keeweb'))
+    expect(names).not.toContain('Deploy nginx config')
+
+    const byName = (name: string) => steps[at(name)] ?? {}
+    expect(byName('Build KeeWeb dist').run).toBe(`${EXEC} --command build -- bun --no-env-file src/build.ts`)
+    // The deploy step names both forms of the one command, and the nginx one only behind the DEPLOY_NGINX test.
+    const deployRun = String(byName('Deploy keeweb').run)
+    expect(deployRun).toContain(`${EXEC} -- bun --no-env-file src/deploy.ts --nginx`)
+    expect(deployRun.match(/ci exec/g)).toHaveLength(2)
+    expect(deployRun).toContain(`[[ "$` + `{DEPLOY_NGINX}" == 'true' ]]`)
+    for (const name of ['Build KeeWeb dist', 'Deploy keeweb']) {
+      expect(byName(name)['working-directory'], name).toBe('apps/keeweb')
+    }
+    // Nothing of the store, and nothing of the runner's secrets, goes in through the steps: the build takes no env, and the
+    // deploy step takes the one boolean choice.
+    expect(byName('Build KeeWeb dist').env).toBeUndefined()
+    expect(Object.keys((byName('Deploy keeweb').env ?? {}) as object)).toEqual(['DEPLOY_NGINX'])
+  })
+
+  it('keeps the nginx step on the build’s output: it deploys the dist the build wrote, not a second build', async () => {
+    const steps = await loadSteps()
+    expect(steps.filter(step => String(step.run).includes('src/build.ts'))).toHaveLength(1)
+    // And one deploy login: the only step that starts the deploy entry is the single `Deploy keeweb`.
+    expect(steps.filter(step => String(step.run).includes('src/deploy.ts')).map(step => step.name)).toEqual([
+      'Deploy keeweb',
+    ])
   })
 })
 
@@ -3267,13 +3442,22 @@ interface StoreFedSpec {
   stepEnv: string[]
   /** Arguments after the deploy script's name (`src/deploy.ts`). Default: none. */
   deployArgs?: string
+  /**
+   * A boolean the deploy step reads before it starts one `ci exec` (KeeWeb: content only, or `--nginx` too, in one login).
+   * The step's run then holds both forms of the command, and its env holds this name besides `stepEnv`.
+   */
+  choice?: {env: string; flag: string}
 }
 
 const STORE_FED_SPECS: Record<
-  'umami' | 'vpn' | 'traces' | 'dashboard' | 'broker' | 'cliproxy' | 'gateway',
+  'umami' | 'vpn' | 'traces' | 'dashboard' | 'broker' | 'cliproxy' | 'gateway' | 'keeweb',
   StoreFedSpec
 > = {
   umami: {secrets: [], inputs: [], stepEnv: []},
+  // The build step reads the store too (`ci exec --command build`), apart from the deploy step: the next describe pins it.
+  // The nginx choice is made before the one deploy login, from the router's input: a second login could fail after the
+  // content went live.
+  keeweb: {secrets: [], inputs: ['deploy_nginx'], stepEnv: [], choice: {env: 'DEPLOY_NGINX', flag: '--nginx'}},
   vpn: {secrets: ['VPN_PEERS'], inputs: [], stepEnv: ['VPN_PEERS']},
   traces: {secrets: [], inputs: [], stepEnv: ['TRACES_COLLECTOR_IMAGE']},
   dashboard: {
@@ -3379,14 +3563,28 @@ describe('store-fed deploy workflows: the deploy reads its inputs from the store
       expect(deploy).toBeGreaterThan(install)
       // No `.env` anywhere in the chain: `ci exec` runs from the app's directory with `--no-env-file`, and so does the child
       // (`bun --no-env-file`, a real flag on the pinned Bun, 1.4.5; Bun before 1.3.3 ignored it silently).
-      expect(steps[deploy]?.run).toBe(
-        `bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app ${app} -- bun --no-env-file src/deploy.ts${
-          spec.deployArgs === undefined ? '' : ` ${spec.deployArgs}`
-        }`,
-      )
+      const command = `bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app ${app} -- bun --no-env-file src/deploy.ts${
+        spec.deployArgs === undefined ? '' : ` ${spec.deployArgs}`
+      }`
+      if (spec.choice === undefined) {
+        expect(steps[deploy]?.run).toBe(command)
+      } else {
+        // One login, whichever form: the script holds the two forms of the one command and picks before it starts.
+        const lines = (steps[deploy]?.run ?? '').split('\n').map(line => line.trim())
+        expect(lines).toEqual([
+          `if [[ "\${${spec.choice.env}}" == 'true' ]]; then`,
+          `${command} ${spec.choice.flag}`,
+          'else',
+          command,
+          'fi',
+          '',
+        ])
+      }
       expect(steps[deploy]?.['working-directory']).toBe(`apps/${app}`)
       // The step holds no store value: its env is the ci-only names the manifest lists for this deploy, and nothing else.
-      expect(Object.keys(steps[deploy]?.env ?? {}).toSorted()).toEqual([...spec.stepEnv].toSorted())
+      expect(Object.keys(steps[deploy]?.env ?? {}).toSorted()).toEqual(
+        [...spec.stepEnv, ...(spec.choice === undefined ? [] : [spec.choice.env])].toSorted(),
+      )
       const ciOnly = inputsForCommand(manifest, `deploy:${app}`)
         .filter(input => input.record === null)
         .map(input => input.name)
@@ -3479,8 +3677,7 @@ describe('STORE_FED_APPS: the apps whose deploy runs `ci exec`', () => {
       // The deploy itself declares the key, so `ci exec` reads it for the job (it has no agent and no certificate).
       expect(loadInputManifest().inputs[`${app.toUpperCase()}_SSH_KEY`]?.uses, app).toContain(`deploy:${app}`)
     }
-    // keeweb has not moved, and the vault deploys from the offline kit: neither is store-fed.
-    expect(isStoreFedApp('keeweb')).toBe(false)
+    // The vault deploys from the offline kit: it is not store-fed.
     expect(isStoreFedApp('vault')).toBe(false)
   })
 })
@@ -3489,6 +3686,7 @@ describe('fro-bot.yaml: the daily report checks that the last deploy of each sto
   it('names the two log lines `ci exec` prints, and no longer asks for the app’s environment secrets', async () => {
     const text = await Bun.file(resolve(REPO_ROOT, '.github/workflows/fro-bot.yaml')).text()
     const headings: Record<string, [string, string]> = {
+      keeweb: ['       KeeWeb:\n', '       CLIProxy:\n'],
       umami: ['       Umami:\n', '       Dashboard:\n'],
       vpn: ['       VPN:\n', '       Broker:\n'],
       broker: ['       Broker:\n', '       Vault:\n'],
@@ -3523,7 +3721,7 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
 
   async function loadRouter(): Promise<{
     on: Record<string, {inputs?: Record<string, {type?: string; default?: unknown}>} | null>
-    jobs: Record<string, {if?: string; steps?: Step[]}>
+    jobs: Record<string, {if?: string; steps?: Step[]; with?: Record<string, unknown>}>
   }> {
     return parseYaml(await Bun.file(ROUTER).text()) as Awaited<ReturnType<typeof loadRouter>>
   }
@@ -3548,6 +3746,8 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
       version?: string
       digest?: string
       changed?: string[]
+      /** The `keeweb_nginx` paths-filter output: a nginx file of KeeWeb changed. */
+      nginxChanged?: boolean
       message?: string
       vaultEnabled?: boolean
     },
@@ -3560,9 +3760,12 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
           : {},
       needs: {
         'detect-changes': {
-          outputs: Object.fromEntries(
-            APPS.map(name => [name, context.changed?.includes(name) === true ? 'true' : 'false']),
-          ),
+          outputs: {
+            ...Object.fromEntries(
+              APPS.map(name => [name, context.changed?.includes(name) === true ? 'true' : 'false']),
+            ),
+            keeweb_nginx: context.nginxChanged === true ? 'true' : 'false',
+          },
         },
       },
       vars: {VAULT_DEPLOY_ENABLED: context.vaultEnabled === false ? '' : 'true'},
@@ -3705,6 +3908,26 @@ describe('deploy.yaml: the router targets one app on a dispatch', () => {
     expect(evaluate({app: 'umami'}), 'a target').toBe(true)
     expect(evaluate({version: '2026.06.47'}), 'a version and no target').toBe(true)
     expect(evaluate({digest: 'sha256:abc'}), 'a digest and no target').toBe(true)
+    // A push carries no inputs: the step never runs for it.
+    expect(runs(condition, {event: 'push'}), 'a push').toBe(false)
+  })
+
+  // The router has no nginx input: a dispatch that targets keeweb, or no app, always includes the nginx config (as the
+  // standalone workflow's dispatch did), and a push includes it only when a nginx file changed.
+  it('has no deploy_nginx dispatch input: the nginx config is not the dispatcher’s choice', async () => {
+    const {on} = await loadRouter()
+    expect(Object.keys(on.workflow_dispatch?.inputs ?? {}).toSorted()).toEqual(['app', 'digest', 'version'])
+  })
+
+  it('keeweb: a dispatch for keeweb, or for no app, still includes the nginx config; a push does only when a nginx file changed', async () => {
+    const {jobs} = await loadRouter()
+    const expression = String(jobs['deploy-keeweb']?.with?.deploy_nginx)
+    expect(runs(expression, {event: 'workflow_dispatch', app: 'keeweb'}), 'dispatch for keeweb').toBe(true)
+    expect(runs(expression, {event: 'workflow_dispatch'}), 'dispatch for no app').toBe(true)
+    expect(runs(expression, {event: 'push', changed: ['keeweb']}), 'push, content only').toBe(false)
+    expect(runs(expression, {event: 'push', changed: ['keeweb'], nginxChanged: true}), 'push, nginx file').toBe(true)
+    // The only input the callee is given: nothing else of the dispatch's reaches it.
+    expect(Object.keys(jobs['deploy-keeweb']?.with ?? {})).toEqual(['deploy_nginx'])
   })
 
   it.each([

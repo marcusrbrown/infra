@@ -339,6 +339,9 @@ describe('auth/github-actions.json', () => {
     broker: ['broker/deploy', 'config/hosts', 'shared/cliproxy-management'],
     cliproxy: ['cliproxy/deploy', 'config/hosts', 'shared/cliproxy-management'],
     gateway: ['config/hosts', 'gateway/deploy', 'shared/gateway-vpc'],
+    // One record: the build step and the deploy step each log in on their own (`ci exec --command build|deploy`), and each
+    // spends one read of it and the revoke-self, so the role's token covers one step with the two uses it already has.
+    keeweb: ['keeweb/deploy'],
   } as const
 
   it('ships the CI role of each migrated app only, and never a CI policy file: a role binds claims a protected run carried, its policy is generated', async () => {
@@ -398,6 +401,7 @@ describe('auth/github-actions.json', () => {
       'ci:cliproxy',
       'ci:dashboard',
       'ci:gateway',
+      'ci:keeweb',
       'ci:traces',
       'ci:umami',
       'ci:vpn',

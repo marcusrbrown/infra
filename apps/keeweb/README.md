@@ -36,7 +36,7 @@ The `--nginx` flag backs up the existing config, uploads the new one, runs `ngin
 Via the CLI (triggers GitHub Actions by default):
 
 ```bash
-bunx @marcusrbrown/infra keeweb deploy                  # remote (GitHub Actions)
+bunx @marcusrbrown/infra keeweb deploy                  # remote (the Deploy router, app=keeweb)
 bunx @marcusrbrown/infra keeweb deploy --local          # direct SSH (content only)
 bunx @marcusrbrown/infra keeweb deploy --local --nginx  # direct SSH + nginx config
 bunx @marcusrbrown/infra keeweb deploy --dry-run        # validate without triggering
@@ -56,14 +56,14 @@ Run locally via `bun run` (not `--cwd`); SSHes into the server directly.
 
 ## Configuration
 
-GitHub Environment: **`keeweb`**
+GitHub Environment: **`keeweb`** (the approval gate; it holds no deploy input). The CI deploy reads two inputs from the secret store, record `keeweb/deploy`, with the job's own GitHub ID token (`infra ci exec`):
 
-| Secret               | Description                                                    |
-| -------------------- | -------------------------------------------------------------- |
-| `DEPLOY_SSH_KEY`     | Ed25519 private key for `deploy-kw@box.heatvision.co`          |
-| `DROPBOX_APP_SECRET` | Dropbox app client credential injected into `dist/config.json` |
+| Input                | Step   | Description                                                    |
+| -------------------- | ------ | -------------------------------------------------------------- |
+| `DROPBOX_APP_SECRET` | build  | Dropbox app client credential injected into `dist/config.json` |
+| `KEEWEB_SSH_KEY`     | deploy | Ed25519 private key for `deploy-kw@box.heatvision.co`          |
 
-`DROPBOX_APP_SECRET` must be set and non-empty in CI — `build.ts` throws if it is absent. Locally, an empty value is tolerated (Dropbox storage disabled).
+Set them with `bunx @marcusrbrown/infra vault inputs set <NAME>` (the key with `--stdin`). `DROPBOX_APP_SECRET` must be set and non-empty in CI — `build.ts` throws if it is absent. Locally, an empty value is tolerated (Dropbox storage disabled). The key is rotated by hand: see [`apps/keeweb/AGENTS.md`](AGENTS.md) and `docs/runbooks/vault.md`.
 
 ## Operations
 
@@ -79,6 +79,6 @@ Key operational notes:
 
 ```bash
 bunx @marcusrbrown/infra keeweb status   # HTTP check, last deploy, content hash
-bunx @marcusrbrown/infra keeweb deploy   # trigger GitHub Actions workflow (default)
+bunx @marcusrbrown/infra keeweb deploy   # dispatch the Deploy router for keeweb (default)
 bunx @marcusrbrown/infra keeweb open     # open https://kw.igg.ms in default browser
 ```

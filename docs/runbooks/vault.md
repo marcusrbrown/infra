@@ -1204,30 +1204,37 @@ rm -rf "$KDIR"
 8. Keep `$KDIR` until retirement is done. Then `rm -rf "$KDIR"` and `unset KDIR KEY`.
 9. **A failed deploy is fixed forward with the new key. Retire nothing.** The old entry is still authorized and the store now holds the new key. The old private key may no longer exist anywhere (it was only ever on the host, or in the store, where step 5 replaced it), so do not plan on writing it back. Step 3 already proved the new key logs in, so look at the store, the workflow or the host, fix it and dispatch again. If the new key itself is bad, repeat steps 1 to 6 with another key; its fingerprint is then an abandoned attempt that retirement can name.
 
-**Retirement.** The operator names the key to remove by its **recorded fingerprint**. Have `OLD` (the fingerprint recorded when the key being replaced was stored; add any abandoned attempt you can name by fingerprint, space-separated) and `NEW` (step 4) in front of you. **If the old fingerprint is unknown, or it matches no active entry, stop and remove nothing**: an unrecorded key stays authorized until you can name it.
+**Retirement.** The operator names the key to remove by its **recorded fingerprint**. Have `OLD` (the fingerprint recorded when the key being replaced was stored, plus any abandoned attempt you can name by fingerprint) and `NEW` (step 4) in front of you. Nothing here decides for you: you read the list, you pick the line numbers, you check the result.
 
-On the box, as root (`ssh root@box.heatvision.co`), paste the commands in order. None of them prints a private key, and the file is rewritten in place, so it keeps its owner and mode.
+On the box, as root (`ssh root@box.heatvision.co`), paste the commands in order. None of them prints a private key.
 
-```bash
-F=/home/deploy-kw/.ssh/authorized_keys
-OLD='SHA256:...'   # recorded fingerprint(s) to remove, space-separated
-NEW='SHA256:...'   # recorded fingerprint of the key now in the store
-B="$F.bak.$(date +%Y%m%d%H%M%S)" && cp -p "$F" "$B" && ls -l "$F" "$B"
+1. List the active entries as `line-number  fingerprint  comment ((type))`. Blank and `#` lines are skipped but still counted, so the numbers are the real line numbers of the file, and a last line with no trailing newline is listed too:
 
-# 1. List the active entries with their fingerprints (line number, bits, fingerprint, comment)
-n=0; while IFS= read -r l || [ -n "$l" ]; do n=$((n+1)); case $l in ''|'#'*) continue;; esac; printf '%s  %s\n' "$n" "$(printf '%s\n' "$l" | ssh-keygen -lf -)"; done < "$F"
+   ```bash
+   F=/home/deploy-kw/.ssh/authorized_keys
+   list() { n=0; while IFS= read -r l || [ -n "$l" ]; do n=$((n+1)); case $l in ''|'#'*) continue;; esac; printf '%s  %s\n' "$n" "$(printf '%s\n' "$l" | ssh-keygen -lf - | cut -d' ' -f2-)"; done < "$F"; }
+   list
+   ```
 
-# 2. Build the file without the entries whose fingerprint is in OLD; write it only if something matched and NEW is still there
-T=$(mktemp); gone=0
-while IFS= read -r l || [ -n "$l" ]; do case $l in ''|'#'*) ;; *) fp=$(printf '%s\n' "$l" | ssh-keygen -lf - | awk '{print $2}'); case " $OLD " in *" $fp "*) gone=$((gone+1)); continue;; esac;; esac; printf '%s\n' "$l"; done < "$F" > "$T"
-if [ "$gone" -gt 0 ] && ssh-keygen -lf "$T" | grep -qF "$NEW"; then cat "$T" > "$F"; echo "removed $gone"; else echo "STOP: OLD matches no active entry, or NEW would be lost. Nothing removed."; fi; rm -f "$T"
+2. Read the list. Every `OLD` fingerprint must appear in the fingerprint column, and `NEW` must appear there too: compare the fingerprint column, not the comment. **If any of them is missing, or `OLD` is unknown, STOP and change nothing**: an unrecorded key stays authorized until you can name it. Otherwise note the line number of each `OLD` entry.
+3. Delete exactly those lines, here lines 4 and 7 (use your own numbers, `'<N>d;<M>d'`). The suffix makes `sed` keep the original as a backup:
 
-# 3. The diff against the backup, the file's owner and mode, and OLD no longer listed
-diff "$B" "$F"; ls -l "$F" "$B"
-for o in $OLD; do ssh-keygen -lf "$F" | grep -qF "$o" && echo "STILL LISTED: $o"; done; ssh-keygen -lf "$F"
-```
+   ```bash
+   S=bak-$(date +%Y%m%d%H%M%S); B="$F.$S"
+   sed -i."$S" '4d;7d' "$F"
+   ```
 
-Then leave the box and, from the repository root, run the login check with the new key once more (`KEY="$KDIR/id"`); it must exit 0. If it does not, restore the backup on the box (`cat "$B" > "$F"`, as root) and look again before you try anything else. The backup stays on the box until you delete it.
+   GNU `sed -i` (Ubuntu's) writes the result to a temporary file in the same directory, gives it the original's owner, group and mode, and then renames it over `$F`, after renaming the original to `$B`. The live file is never truncated in place, and `$B` is the untouched original.
+4. Check the result. `diff` must show only the lines you meant to delete, `ls -l` must show the same owner, group and mode on both files, and the list must have `NEW` and not `OLD`:
+
+   ```bash
+   diff "$B" "$F"; ls -l "$B" "$F"
+   list
+   ```
+
+   If anything is wrong, restore the original with `cp -p "$B" "$F"` and stop.
+
+Then leave the box and, from the repository root, run the login check with the new key once more (`KEY="$KDIR/id"`); it must exit 0. If it does not, restore with `cp -p "$B" "$F"` as root and look again before you try anything else. The backup stays on the box until you delete it.
 
 **Re-running `apps/keeweb/server/setup-deploy-user.ts` is safe after a rotation.** It installs the bootstrap key pair into `authorized_keys` only when that file is missing or holds no entry (first setup). A file with any entry is left exactly as it is: the rotated key stays authorized, the retired bootstrap key is not put back, and no entry is removed (retirement stays the operator's step above). It prints the "store this private key" instruction only when an active entry of `authorized_keys` carries the key that the bootstrap private key derives (`ssh-keygen -y` on `~deploy-kw/.ssh/id_ed25519`, never the `.pub` file, which can be stale), which it asks the host at the end of the run; and that instruction is for the **first seed only**: it applies when the store has no `KEEWEB_SSH_KEY` yet, or when the bootstrap key is the one CI uses. Otherwise it points here, to the rotation. Blank lines and `#` comment lines never count, and the key's base64 blob must equal the field that follows the entry's key type (options before it are skipped), never a substring. This is a check of the file's content, not a login: step 1 of the printed instructions proves the login with the pinned check above, before anything is stored. So after a rotation, once the old bootstrap line is removed, it prints no instruction: if it had to generate a new pair beside the rotated key it says so, says that pair is NOT authorized and that the store is unchanged, and you do nothing. After an interrupted first setup that is run again, the pair it installed earlier is authorized, so it prints the instruction with a note to skip it if the store already holds that key. Its remote checks answer with a fixed word and exit 0, and an answer that is anything else (a dropped connection, an unreadable file) stops the run before it changes anything. The run still rewrites the activation script and the sudoers entry, as before.
 

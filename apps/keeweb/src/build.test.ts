@@ -90,7 +90,7 @@ describe('verifyArchiveHash', () => {
 
     await copyFixture(archivePath)
 
-    expect(verifyArchiveHash(archivePath, 'deadbeef')).rejects.toThrow('SHA-256 mismatch')
+    await expect(verifyArchiveHash(archivePath, 'deadbeef')).rejects.toThrow('SHA-256 mismatch')
     expect(await Bun.file(archivePath).exists()).toBe(false)
   })
 

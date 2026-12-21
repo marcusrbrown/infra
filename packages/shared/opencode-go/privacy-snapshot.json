@@ -3,7 +3,7 @@
   "source": {
     "repo": "anomalyco/opencode",
     "path": "services/site/src/docs/content/console/go.mdx",
-    "commit": "1ddaf05d211ab150e0ff647a2a67efed10d470a3"
+    "commit": "b7df66701cbebc0dac5223017aa82b662e0e24e9"
   },
   "models": {
     "beam-contributor": {
@@ -121,19 +121,19 @@
       "agreementExpiry": null
     },
     "minimax-m3": {
-      "zeroRetention": false,
+      "zeroRetention": true,
       "trainsOnData": false,
       "regionGated": false,
       "agreementExpiry": null
     },
     "minimax-m3.1-flash": {
-      "zeroRetention": false,
+      "zeroRetention": true,
       "trainsOnData": false,
       "regionGated": false,
       "agreementExpiry": null
     },
     "minimax-m4": {
-      "zeroRetention": false,
+      "zeroRetention": true,
       "trainsOnData": false,
       "regionGated": false,
       "agreementExpiry": null

@@ -1416,9 +1416,7 @@ async function unwireGhNames(
       deps.log?.(`Would delete GitHub ${kind} ${name} from ${repo}.`)
       continue
     }
-    const args =
-      kind === 'variable' ? [kind, 'delete', name, '--repo', repo, '--yes'] : [kind, 'delete', name, '--repo', repo]
-    const deleteResult = await gh(args)
+    const deleteResult = await gh([kind, 'delete', name, '--repo', repo])
     if (
       deleteResult &&
       deleteResult.exitCode !== 0 &&

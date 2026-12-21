@@ -2520,7 +2520,6 @@ describe('deploy-keeweb.yaml: nginx step condition', () => {
 describe('KeeWeb build/deploy split: described as an environment filter, never as isolation', () => {
   const FILES = [
     '.github/workflows/deploy-keeweb.yaml',
-    '.changeset/keeweb-store-fed.md',
     'apps/keeweb/AGENTS.md',
     'apps/keeweb/README.md',
     'docs/runbooks/vault.md',

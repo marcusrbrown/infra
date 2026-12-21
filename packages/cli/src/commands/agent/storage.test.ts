@@ -647,7 +647,7 @@ describe('agent S3 durable storage unwire', () => {
     await unwireStorageVariables('owner/repo', {runGh})
 
     expect(calls.filter(args => args[1] === 'delete')).toEqual(
-      Object.values(STORAGE_VARIABLE_NAMES).map(name => ['variable', 'delete', name, '--repo', 'owner/repo', '--yes']),
+      Object.values(STORAGE_VARIABLE_NAMES).map(name => ['variable', 'delete', name, '--repo', 'owner/repo']),
     )
     expect(calls.some(args => args[0] === 'secret')).toBe(false)
     expect(calls.some(args => args.includes('FRO_BOT_MODEL'))).toBe(false)

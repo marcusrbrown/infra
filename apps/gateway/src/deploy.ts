@@ -75,6 +75,8 @@ export interface MainOpts {
   sshCertDir?: string | undefined
   /** Writes the key file of a CI run. Default: `writeFileSync`. Tests only. */
   writeFile?: typeof writeFileSync | undefined
+  /** The upstream pin file. Default: apps/gateway/upstream.json. Tests only. */
+  upstreamPinPath?: string | undefined
   env?: Record<string, string>
   args?: string[]
   fetch?: typeof globalThis.fetch
@@ -2911,7 +2913,7 @@ async function runMain(opts: MainOpts): Promise<void> {
   const validated = narrowValidatedEnv(env)
 
   // Phase 2: Resolve upstream pin
-  const {repo, ref} = resolveUpstreamPin()
+  const {repo, ref} = resolveUpstreamPin(opts.upstreamPinPath)
 
   // Phase 3 (pre-flight): Validate OBJECT_STORE_HOSTS before any SSH
   const objectStoreHosts = computeObjectStoreHosts(env)

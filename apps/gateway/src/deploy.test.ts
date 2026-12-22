@@ -1,12 +1,12 @@
 import type {DeleteObjectCommandInput, PutObjectCommandInput} from '@aws-sdk/client-s3'
-import type {SpawnFn, SpawnResult} from './deploy'
+import type {MainOpts, SpawnFn, SpawnResult} from './deploy'
 import {Buffer} from 'node:buffer'
 import {existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
 import {DeleteObjectCommand, PutObjectCommand} from '@aws-sdk/client-s3'
-import {afterEach, beforeEach, describe, expect, mock, test} from 'bun:test'
+import {afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test} from 'bun:test'
 
 import {
   expectCertArgv,
@@ -131,6 +131,21 @@ function writeUpstreamJson(content: object): string {
 }
 
 /**
+ * Gives the enclosing describe its own upstream pin in the per-test temporary directory. The `main` it returns reads
+ * that file, so no test writes the tracked apps/gateway/upstream.json.
+ */
+function mainWithUpstreamPin(ref: string): (opts?: MainOpts) => Promise<void> {
+  let upstreamPinPath: string
+  beforeEach(() => {
+    upstreamPinPath = writeUpstreamJson({repo: 'fro-bot/agent', ref})
+  })
+  return async opts => {
+    const {main} = await import('./deploy')
+    await main({...opts, upstreamPinPath})
+  }
+}
+
+/**
  * Build a spawn mock that records calls and returns success by default.
  * docker inspect commands return appropriate values so assertRunningImageDigest
  * passes in tests that don't override the handler.
@@ -234,6 +249,23 @@ const tcpConnectRefused = async (_host: string, _port: number): Promise<void> =>
 }
 
 // ─── Test setup ───────────────────────────────────────────────────────────────
+
+const TRACKED_PIN = join(import.meta.dir, '..', 'upstream.json')
+
+function readTrackedPinState(): {content: string; mtimeNs: bigint} {
+  return {content: readFileSync(TRACKED_PIN, 'utf-8'), mtimeNs: statSync(TRACKED_PIN, {bigint: true}).mtimeNs}
+}
+
+let trackedPinBefore: ReturnType<typeof readTrackedPinState>
+
+beforeAll(() => {
+  trackedPinBefore = readTrackedPinState()
+})
+
+// The mtime catches a write that was put back afterwards, which the content alone would miss.
+afterAll(() => {
+  expect(readTrackedPinState()).toEqual(trackedPinBefore)
+})
 
 beforeEach(() => {
   tmpDir = mkdtempSync(join(tmpdir(), 'gateway-deploy-test-'))
@@ -725,33 +757,9 @@ describe('pollRegistration', () => {
 // ─── main ─────────────────────────────────────────────────────────────────────
 
 describe('main', () => {
-  // main() resolves upstream.json via import.meta.dir. We write the fixture
-  // to the real apps/gateway/upstream.json for the duration of each test,
-  // then restore it.
-
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.44.0')
 
   test('happy path: all env present, spawn returns success → resolves', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
     const mockFetch = makeDiscordFetch([{name: 'ping'}])
 
@@ -774,7 +782,6 @@ describe('main', () => {
       calls.filter(cmd => MUTATING.some(word => (cmd.at(-1) ?? '').includes(word)))
 
     test('stops before any remote mutation when the inputs are all empty but the files are there, naming all four', async () => {
-      const {main} = await import('./deploy')
       const {spawnFn, calls} = makeSpawnMock(cmd =>
         (cmd.at(-1) ?? '').includes('PUSH_FILES_PROBE') ? makeSpawnResult({stdout: 'PUSH_PRESENT'}) : undefined,
       )
@@ -791,7 +798,6 @@ describe('main', () => {
     })
 
     test('the probe is read-only and runs before the first command that changes the host', async () => {
-      const {main} = await import('./deploy')
       const {spawnFn, calls} = makeSpawnMock()
       await main({
         env: makeEnv(),
@@ -809,7 +815,6 @@ describe('main', () => {
     })
 
     test('fails closed on a probe that is inconclusive: an ssh failure and an unrecognised answer both stop it', async () => {
-      const {main} = await import('./deploy')
       for (const answer of [
         makeSpawnResult({exitCode: 255, stderr: 'ssh: connect to host: Connection refused'}),
         makeSpawnResult({stdout: 'something else'}),
@@ -837,7 +842,6 @@ describe('main', () => {
     })
 
     test('the probe the deploy sends is the read-only script the probe tests run', async () => {
-      const {main} = await import('./deploy')
       const {buildPushFilesProbe} = await import('./deploy')
       const {spawnFn, calls} = makeSpawnMock()
       await main({
@@ -855,7 +859,6 @@ describe('main', () => {
       const present = (cmd: string[]) =>
         (cmd.at(-1) ?? '').includes('PUSH_FILES_PROBE') ? makeSpawnResult({stdout: 'PUSH_PRESENT'}) : undefined
       const run = async (args: string[], env: Record<string, string>) => {
-        const {main} = await import('./deploy')
         const {spawnFn, calls} = makeSpawnMock(present)
         const result = await main({
           env,
@@ -922,7 +925,6 @@ describe('main', () => {
     })
 
     test('with the four inputs set the probe is not needed and the files are kept', async () => {
-      const {main} = await import('./deploy')
       const {spawnFn, calls} = makeSpawnMock(cmd =>
         (cmd.at(-1) ?? '').includes('PUSH_FILES_PROBE') ? makeSpawnResult({stdout: 'PUSH_PRESENT'}) : undefined,
       )
@@ -938,7 +940,6 @@ describe('main', () => {
     })
 
     test('with the inputs empty and no files on the host, the deploy goes ahead and still clears nothing it must keep', async () => {
-      const {main} = await import('./deploy')
       const {spawnFn, calls} = makeSpawnMock()
       await main({
         env: makeEnv(),
@@ -951,7 +952,6 @@ describe('main', () => {
     })
 
     test('a dry run contacts no host, so it does not probe', async () => {
-      const {main} = await import('./deploy')
       const {spawnFn, calls} = makeSpawnMock()
       await main({
         env: makeEnv(),
@@ -965,7 +965,6 @@ describe('main', () => {
   })
 
   test('edge case (first deploy): .git absent → clone step invoked', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock(cmd => {
       // test -d .git sentinel probe → MISSING (not found)
       if (cmd.some(s => s.includes('test -d'))) {
@@ -984,7 +983,6 @@ describe('main', () => {
   })
 
   test('edge case (ref bump): .git present → fetch+reset+clean invoked', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock(cmd => {
       // test -d .git sentinel probe → EXISTS (present)
       if (cmd.some(s => s.includes('test -d'))) {
@@ -1010,7 +1008,6 @@ describe('main', () => {
   // not be read as "checkout absent" — that would trigger an unnecessary fresh clone attempt
   // on top of a broken connection. Mirrors readRemoteChecksum's fail-closed non-zero handling.
   test('RED: git-checkout probe non-zero exit throws naming the exit code, does not fall back to clone', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock(cmd => {
       if (cmd.some(s => s.includes('test -d')) && cmd.some(s => s.includes('.git'))) {
         return makeSpawnResult({
@@ -1032,7 +1029,7 @@ describe('main', () => {
   })
 
   test('edge case (secrets unchanged): checksum matches → no --force-recreate', async () => {
-    const {main, buildSecretFileList, computeSecretsChecksum, buildComposeOverride} = await import('./deploy')
+    const {buildSecretFileList, computeSecretsChecksum, buildComposeOverride} = await import('./deploy')
     const env = makeEnv()
     const secrets = buildSecretFileList(env)
     // Override is always included in checksum now
@@ -1064,8 +1061,6 @@ describe('main', () => {
   })
 
   test('edge case (secrets changed): checksum differs → --force-recreate added', async () => {
-    const {main} = await import('./deploy')
-
     const {spawnFn, calls} = makeSpawnMock(cmd => {
       const cmdStr = cmd.join(' ')
       if (cmdStr.includes('.secrets-checksum') && cmdStr.includes('cat')) {
@@ -1084,7 +1079,7 @@ describe('main', () => {
   })
 
   test('pulls prebuilt GHCR image on every deploy regardless of --force-recreate', async () => {
-    const {main, buildSecretFileList, computeSecretsChecksum, buildComposeOverride} = await import('./deploy')
+    const {buildSecretFileList, computeSecretsChecksum, buildComposeOverride} = await import('./deploy')
     const env = makeEnv()
     const secrets = buildSecretFileList(env)
     const overrideContent = buildComposeOverride({
@@ -1131,7 +1126,7 @@ describe('main', () => {
   })
 
   test('readRemoteChecksum: SSH exits 0 with checksum → returns checksum string', async () => {
-    const {main, buildSecretFileList, computeSecretsChecksum, buildComposeOverride} = await import('./deploy')
+    const {buildSecretFileList, computeSecretsChecksum, buildComposeOverride} = await import('./deploy')
     const env = makeEnv()
     const secrets = buildSecretFileList(env)
     const overrideContent = buildComposeOverride({
@@ -1160,8 +1155,6 @@ describe('main', () => {
   })
 
   test('readRemoteChecksum: SSH exits 0 with empty stdout (first deploy) → returns empty string, no force-recreate suppressed', async () => {
-    const {main} = await import('./deploy')
-
     const {spawnFn, calls} = makeSpawnMock(cmd => {
       const cmdStr = cmd.join(' ')
       if (cmdStr.includes('.secrets-checksum') && cmdStr.includes("cat '")) {
@@ -1180,8 +1173,6 @@ describe('main', () => {
   })
 
   test('readRemoteChecksum: SSH exits non-zero → throws with exit code and stderr', async () => {
-    const {main} = await import('./deploy')
-
     const {spawnFn} = makeSpawnMock(cmd => {
       const cmdStr = cmd.join(' ')
       // Match the read command: `cat '.secrets-checksum'` (not the write: `cat >`)
@@ -1201,7 +1192,6 @@ describe('main', () => {
   })
 
   test('error path (missing env): fails fast, no spawn invoked', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
     const env = makeEnv()
     delete (env as Record<string, string>).DISCORD_TOKEN
@@ -1212,7 +1202,6 @@ describe('main', () => {
   })
 
   test('error path (SSH unreachable): spawn exits non-zero → deploy fails', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn} = makeSpawnMock(() =>
       makeSpawnResult({exitCode: 255, stderr: 'ssh: connect to host gateway.fro.bot port 22: Connection refused'}),
     )
@@ -1223,7 +1212,6 @@ describe('main', () => {
   })
 
   test('error path (compose up fails): docker compose exits non-zero → deploy fails', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.some(s => s.includes('docker compose'))) {
         return makeSpawnResult({exitCode: 1, stderr: 'Error response from daemon: container failed to start'})
@@ -1237,7 +1225,6 @@ describe('main', () => {
   })
 
   test('error path (registration timeout): fails with app/guild IDs, not token', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn} = makeSpawnMock()
     const fetchMock = mock(async () => new Response(JSON.stringify([]), {status: 200}))
 
@@ -1262,7 +1249,6 @@ describe('main', () => {
   })
 
   test('happy path (--dry-run): no spawn invocations', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await main({env: makeEnv(), args: ['--dry-run'], spawn: spawnFn})
@@ -1271,7 +1257,6 @@ describe('main', () => {
   })
 
   test('edge case (SSH_AUTH_SOCK local mode): CI unset + SSH_AUTH_SOCK unset + no key → fails fast', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
     const env = makeEnv({CI: ''})
     delete (env as Record<string, string>).SSH_AUTH_SOCK
@@ -1285,7 +1270,6 @@ describe('main', () => {
   // ── checksum persists only after compose + registration both succeed ──────────────
 
   test('compose failure leaves checksum unwritten so next deploy still force-recreates', async () => {
-    const {main} = await import('./deploy')
     const checksumWrites: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -1317,7 +1301,6 @@ describe('main', () => {
   })
 
   test('pollRegistration failure leaves checksum unwritten', async () => {
-    const {main} = await import('./deploy')
     const checksumWrites: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -1349,7 +1332,6 @@ describe('main', () => {
   })
 
   test('checksum written only after successful compose + registration', async () => {
-    const {main} = await import('./deploy')
     const eventLog: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -1546,29 +1528,9 @@ describe('redactSecretsFromError', () => {
 // ─── T1: secret-write SSH failure — token confidentiality ────────────────────
 
 describe('T1 secret-write failure token confidentiality', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.44.0')
 
   test('SSH spawn failure on discord-token write: error does not contain token value', async () => {
-    const {main} = await import('./deploy')
     const TOKEN = 'tok-secret'
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -1605,7 +1567,6 @@ describe('T1 secret-write failure token confidentiality', () => {
   })
 
   test('S2: secret with shell metacharacters written via stdin, not argv', async () => {
-    const {main} = await import('./deploy')
     const TRICKY_TOKEN = "tok'with'quotes\nand newlines\n$VAR `backtick` ; && \\"
     const stdinContents: string[] = []
 
@@ -1987,29 +1948,9 @@ describe('main() — GATEWAY_HOST validation (B1)', () => {
 // ─── CI key-file contract ─────────────────────────────────────────────────────
 
 describe('CI key-file contract', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.44.0')
 
   test('CI mode: tmp key file written with mode 0o600', async () => {
-    const {main} = await import('./deploy')
     const KEY_CONTENT = 'fake-ssh-private-key-content'
     let writtenKeyPath: string | undefined
     let capturedMode: number | undefined
@@ -2040,7 +1981,6 @@ describe('CI key-file contract', () => {
   })
 
   test('CI mode: -i <path> and -o IdentitiesOnly=yes appear in every ssh argv', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await main({
@@ -2062,7 +2002,6 @@ describe('CI key-file contract', () => {
   })
 
   test('CI mode: key bytes do not appear in any ssh argv', async () => {
-    const {main} = await import('./deploy')
     const KEY_CONTENT = 'SUPER_SECRET_KEY_BYTES_THAT_MUST_NOT_LEAK'
     const {spawnFn, calls} = makeSpawnMock()
 
@@ -2081,7 +2020,6 @@ describe('CI key-file contract', () => {
   })
 
   test('CI mode: tmp file cleaned up even when main() throws mid-deploy', async () => {
-    const {main} = await import('./deploy')
     let capturedKeyPath: string | undefined
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -2131,7 +2069,6 @@ describe('CI key-file contract', () => {
     expect(() => realRmSync(keyTmpDir, {recursive: true, force: true})).not.toThrow()
   })
   test('CI mode: key file gets trailing newline appended when GH Actions strips it', async () => {
-    const {main} = await import('./deploy')
     // Simulate GitHub Actions stripping the trailing newline from the secret
     const KEY_WITHOUT_NEWLINE = '-----BEGIN OPENSSH PRIVATE KEY-----\nfake-key-bytes\n-----END OPENSSH PRIVATE KEY-----'
     let writtenKeyPath: string | undefined
@@ -2161,7 +2098,6 @@ describe('CI key-file contract', () => {
   })
 
   test('CI mode: key file is not double-newlined when secret already has trailing newline', async () => {
-    const {main} = await import('./deploy')
     // Key already has a trailing newline (e.g. from a local .env file)
     const KEY_WITH_NEWLINE = '-----BEGIN OPENSSH PRIVATE KEY-----\nfake-key-bytes\n-----END OPENSSH PRIVATE KEY-----\n'
     let writtenKeyPath: string | undefined
@@ -2191,7 +2127,6 @@ describe('CI key-file contract', () => {
   })
 
   test('local mode: no -i flag in ssh argv, SSH_AUTH_SOCK forwarded', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await main({
@@ -2212,7 +2147,6 @@ describe('CI key-file contract', () => {
   })
 
   test('local mode: SSH_AUTH_SOCK absent → fails fast before any spawn', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
     const env = makeEnv({CI: ''})
     delete (env as Record<string, string>).SSH_AUTH_SOCK
@@ -2226,29 +2160,9 @@ describe('CI key-file contract', () => {
 // ─── SSH ControlMaster multiplexing ──────────────────────────────────────────
 
 describe('SSH ControlMaster multiplexing', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.44.0')
 
   test('CI mode: every ssh argv includes ControlMaster=auto', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await main({
@@ -2271,7 +2185,6 @@ describe('SSH ControlMaster multiplexing', () => {
   test('CI mode: every ssh argv includes ControlPath under /tmp/gw-cm-* (not the key tmpdir)', async () => {
     // After the macOS ControlPath-length fix, the control socket lives under a short
     // /tmp-rooted dir (gw-cm-*) separate from the key tmpdir (gateway-deploy-key-*).
-    const {main} = await import('./deploy')
 
     const {spawnFn, calls} = makeSpawnMock()
 
@@ -2295,7 +2208,6 @@ describe('SSH ControlMaster multiplexing', () => {
   })
 
   test('CI mode: every ssh argv includes ControlPersist=300', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await main({
@@ -2315,7 +2227,6 @@ describe('SSH ControlMaster multiplexing', () => {
   })
 
   test('local mode: ssh argv still includes ControlMaster=auto when CI is unset', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await main({
@@ -2337,7 +2248,6 @@ describe('SSH ControlMaster multiplexing', () => {
   })
 
   test('local mode: ControlPath is set even without a CI key file', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await main({
@@ -2366,7 +2276,6 @@ describe('SSH ControlMaster multiplexing', () => {
     // Strategy: create a real long-named dir under the actual tmpdir so mkdtempSync
     // succeeds (simulating macOS where the long path exists), then assert the captured
     // ControlPath is rooted at /tmp/ and stays under 104 bytes.
-    const {main} = await import('./deploy')
     const {mkdtempSync: realMkdtemp, rmSync: realRmSync} = await import('node:fs')
     const {tmpdir: realTmpdir} = await import('node:os')
     const {join: realJoin} = await import('node:path')
@@ -2419,7 +2328,6 @@ describe('SSH ControlMaster multiplexing', () => {
   })
 
   test('deploy failure mid-way: tmpdir (and ControlPath socket) is cleaned up by finally', async () => {
-    const {main} = await import('./deploy')
     let capturedControlPath: string | undefined
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -2455,29 +2363,9 @@ describe('SSH ControlMaster multiplexing', () => {
 // ─── upstream stack validation (validate-stack.sh) ───────────────────────────
 
 describe('upstream stack validation (validate-stack.sh)', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.66.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.66.0')
 
   test('RED: deploy flow invokes deploy/validate-stack.sh after writing compose.override.yaml and before docker compose pull', async () => {
-    const {main} = await import('./deploy')
     const eventLog: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -2513,7 +2401,6 @@ describe('upstream stack validation (validate-stack.sh)', () => {
   })
 
   test('RED: validate-stack.sh command uses upstream script under DEPLOY_DIR (not a repo-local script)', async () => {
-    const {main} = await import('./deploy')
     const validateCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -2543,7 +2430,6 @@ describe('upstream stack validation (validate-stack.sh)', () => {
   })
 
   test('RED: non-zero validator exit aborts deploy before docker compose pull', async () => {
-    const {main} = await import('./deploy')
     const eventLog: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -2575,7 +2461,6 @@ describe('upstream stack validation (validate-stack.sh)', () => {
   })
 
   test('RED: non-zero validator exit aborts deploy before docker compose up', async () => {
-    const {main} = await import('./deploy')
     const composeCalls: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -2604,7 +2489,6 @@ describe('upstream stack validation (validate-stack.sh)', () => {
   })
 
   test('RED: non-zero validator exit aborts deploy before checksum persistence', async () => {
-    const {main} = await import('./deploy')
     const checksumWrites: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -3459,29 +3343,9 @@ describe('buildGatewayEnvFileContents — permission policy injection', () => {
 // ─── main() — negative integration tests (validation aborts before SSH) ───────
 
 describe('main() — validation aborts before any SSH mutation', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.44.0')
 
   test('invalid JSON CONFIG: spawn never called, promise rejects', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -3496,7 +3360,6 @@ describe('main() — validation aborts before any SSH mutation', () => {
   })
 
   test('CONFIG valid JSON but array: spawn never called, promise rejects', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -3511,7 +3374,6 @@ describe('main() — validation aborts before any SSH mutation', () => {
   })
 
   test('CONFIG missing model-provider baseURL: spawn never called, promise rejects', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -3526,7 +3388,6 @@ describe('main() — validation aborts before any SSH mutation', () => {
   })
 
   test('MODEL with embedded whitespace: spawn never called, promise rejects', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -3541,7 +3402,6 @@ describe('main() — validation aborts before any SSH mutation', () => {
   })
 
   test('MODEL with #: spawn never called, promise rejects', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -3949,29 +3809,9 @@ describe('main() — GATEWAY_BINDER_ALLOWLIST validation before any SSH', () => 
 // ─── main() — announce both-or-neither gate ───────────────────────────────────
 
 describe('main() — announce both-or-neither gate', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.44.0')
 
   test('only GATEWAY_WEBHOOK_SECRET set → rejects before any spawn naming GATEWAY_PRESENCE_CHANNEL_ID', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     const env = makeEnv({GATEWAY_WEBHOOK_SECRET: 'hmac-secret-value'})
@@ -3989,7 +3829,6 @@ describe('main() — announce both-or-neither gate', () => {
   })
 
   test('only GATEWAY_PRESENCE_CHANNEL_ID set → rejects before any spawn naming GATEWAY_WEBHOOK_SECRET', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     const env = makeEnv({GATEWAY_PRESENCE_CHANNEL_ID: '111222333444555666'})
@@ -4007,7 +3846,6 @@ describe('main() — announce both-or-neither gate', () => {
   })
 
   test('GATEWAY_WEBHOOK_SECRET whitespace-only + GATEWAY_PRESENCE_CHANNEL_ID set → rejects before any spawn', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -4307,29 +4145,9 @@ describe('buildCaddyfile', () => {
 // ─── compose.override.yaml + Caddyfile materialization in main() ──────────────
 
 describe('main() — announce override + Caddyfile materialization', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.44.0')
 
   test('announce disabled → compose.override.yaml IS written (carries image pins)', async () => {
-    const {main} = await import('./deploy')
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       // Capture stdin for SSH cat commands
@@ -4368,7 +4186,6 @@ describe('main() — announce override + Caddyfile materialization', () => {
   })
 
   test('announce disabled → writeRemoteFile NOT called for Caddyfile', async () => {
-    const {main} = await import('./deploy')
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
@@ -4401,7 +4218,6 @@ describe('main() — announce override + Caddyfile materialization', () => {
   })
 
   test('announce enabled → compose.override.yaml is written via writeRemoteFile', async () => {
-    const {main} = await import('./deploy')
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
@@ -4434,7 +4250,6 @@ describe('main() — announce override + Caddyfile materialization', () => {
   })
 
   test('announce enabled → Caddyfile is written via writeRemoteFile with correct host', async () => {
-    const {main} = await import('./deploy')
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
@@ -4509,29 +4324,9 @@ describe('computeSecretsChecksum — override + Caddyfile folded in', () => {
 // ─── compose-up args include --remove-orphans ─────────────────────────────────
 
 describe('main() — compose-up args', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.44.0')
 
   test('compose-up command always includes --remove-orphans', async () => {
-    const {main} = await import('./deploy')
     const composeCmds: string[][] = []
     const {spawnFn} = makeSpawnMock(cmd => {
       // Match the remote command string (last argv element) to avoid false positives from
@@ -4566,7 +4361,6 @@ describe('main() — compose-up args', () => {
   })
 
   test('compose-up command always includes --no-build (pulls prebuilt image, never builds on droplet)', async () => {
-    const {main} = await import('./deploy')
     const composeCmds: string[][] = []
     const {spawnFn} = makeSpawnMock(cmd => {
       // Match the remote command string (last argv element) to avoid false positives from
@@ -4605,29 +4399,9 @@ describe('main() — compose-up args', () => {
 // ─── Item 1: post-deploy HTTPS ingress probe (announce enabled) ───────────────
 
 describe('main() — post-deploy HTTPS ingress probe', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.44.0')
 
   test('announce disabled → probe fetch never called', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn} = makeSpawnMock()
     const fetchCalls: string[] = []
 
@@ -4649,7 +4423,6 @@ describe('main() — post-deploy HTTPS ingress probe', () => {
   })
 
   test('announce enabled + HTTP 400 → healthy (no warning logged, deploy succeeds)', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn} = makeSpawnMock()
     const warnMessages: string[] = []
     const origWarn = console.warn
@@ -4691,7 +4464,6 @@ describe('main() — post-deploy HTTPS ingress probe', () => {
   })
 
   test('announce enabled + connection error on all attempts → warning logged, deploy still succeeds', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn} = makeSpawnMock()
     const warnMessages: string[] = []
     const origWarn = console.warn
@@ -4734,7 +4506,6 @@ describe('main() — post-deploy HTTPS ingress probe', () => {
   })
 
   test('announce enabled + probe runs against https://<GATEWAY_HOST>/v1/announce', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn} = makeSpawnMock()
     const probedUrls: string[] = []
 
@@ -4761,7 +4532,6 @@ describe('main() — post-deploy HTTPS ingress probe', () => {
   })
 
   test('announce enabled + 2xx response → healthy (deploy succeeds, no warning)', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn} = makeSpawnMock()
     const warnMessages: string[] = []
     const origWarn = console.warn
@@ -4802,7 +4572,6 @@ describe('main() — post-deploy HTTPS ingress probe', () => {
     // A fetch that never resolves on its own must be bounded by the per-attempt AbortController:
     // it fires after probePerAttemptTimeoutMs, the attempt is treated as a connection error, and
     // the probe ends warning-only so the deploy still succeeds.
-    const {main} = await import('./deploy')
     const {spawnFn} = makeSpawnMock()
     const warnMessages: string[] = []
     const origWarn = console.warn
@@ -5056,29 +4825,9 @@ describe('buildComposeOverride — image pins always materialized', () => {
 })
 
 describe('main() — compose command sequence: pull-then-up-without-build', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.44.0')
 
   test('compose command sequence includes a pull step before up', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
     const mockFetch = makeDiscordFetch([{name: 'ping'}])
 
@@ -5098,7 +4847,6 @@ describe('main() — compose command sequence: pull-then-up-without-build', () =
   })
 
   test('compose up command does NOT contain --build', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
     const mockFetch = makeDiscordFetch([{name: 'ping'}])
 
@@ -5110,7 +4858,6 @@ describe('main() — compose command sequence: pull-then-up-without-build', () =
   })
 
   test('compose up command contains --no-build', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
     const mockFetch = makeDiscordFetch([{name: 'ping'}])
 
@@ -5122,7 +4869,6 @@ describe('main() — compose command sequence: pull-then-up-without-build', () =
   })
 
   test('compose up command retains --wait, --wait-timeout 600, --remove-orphans', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
     const mockFetch = makeDiscordFetch([{name: 'ping'}])
 
@@ -5138,7 +4884,7 @@ describe('main() — compose command sequence: pull-then-up-without-build', () =
   })
 
   test('--force-recreate absent when checksum unchanged and forceRecreate not set', async () => {
-    const {main, buildSecretFileList, computeSecretsChecksum} = await import('./deploy')
+    const {buildSecretFileList, computeSecretsChecksum} = await import('./deploy')
     const env = makeEnv()
     // Compute what the checksum will be with the override always included
     const secrets = buildSecretFileList(env)
@@ -5167,7 +4913,6 @@ describe('main() — compose command sequence: pull-then-up-without-build', () =
   })
 
   test('--force-recreate present when checksum changed', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock(cmd => {
       const cmdStr = cmd.join(' ')
       if (cmdStr.includes('.secrets-checksum') && cmdStr.includes('cat')) {
@@ -5184,7 +4929,6 @@ describe('main() — compose command sequence: pull-then-up-without-build', () =
   })
 
   test('--force-recreate present when --force-recreate arg passed', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
     const mockFetch = makeDiscordFetch([{name: 'ping'}])
 
@@ -5195,7 +4939,6 @@ describe('main() — compose command sequence: pull-then-up-without-build', () =
   })
 
   test('missing GATEWAY_IMAGE_DIGEST → throws before any SSH, no build fallback', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
     const env = makeEnv()
     delete (env as Record<string, string>).GATEWAY_IMAGE_DIGEST
@@ -5205,7 +4948,6 @@ describe('main() — compose command sequence: pull-then-up-without-build', () =
   })
 
   test('missing WORKSPACE_IMAGE_DIGEST → throws before any SSH, no build fallback', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
     const env = makeEnv()
     delete (env as Record<string, string>).WORKSPACE_IMAGE_DIGEST
@@ -5215,7 +4957,6 @@ describe('main() — compose command sequence: pull-then-up-without-build', () =
   })
 
   test('override is always written (announce-disabled path) and contains image pins', async () => {
-    const {main} = await import('./deploy')
     const overrideWrites: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -5289,33 +5030,13 @@ describe('assertRunningImageDigest — pure digest verification helper', () => {
 // ─── P1: image-inspect command targets IMAGE, not container ──────────────────
 
 describe('Phase 9c — running image digest verification (P1)', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.44.0')
 
   test('inspect command resolves container image ID first, then inspects image RepoDigests', async () => {
     // P1: the old code ran `docker inspect --format '{{json .RepoDigests}}' <container-id>`
     // which errors on containers (no .RepoDigests field). The fix must:
     //   1. Run `docker inspect --format '{{.Image}}' <container-id>` to get the image SHA
     //   2. Run `docker inspect --format '{{json .RepoDigests}}' <image-sha>` on the IMAGE
-    const {main} = await import('./deploy')
     const inspectCalls: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -5359,7 +5080,6 @@ describe('Phase 9c — running image digest verification (P1)', () => {
     // The old broken form embedded `$(docker compose ps -q svc)` directly in the RepoDigests inspect.
     // The fix: Step 1 resolves the image SHA via `{{.Image}}`; Step 2 passes that SHA to RepoDigests.
     // This test verifies Step 2's command contains the image SHA from Step 1's stdout.
-    const {main} = await import('./deploy')
     const inspectCalls: string[] = []
     const IMAGE_SHA = 'sha256:verifiableimagesha00000000000000000000000000000000000000000000'
 
@@ -5400,7 +5120,6 @@ describe('Phase 9c — running image digest verification (P1)', () => {
 
   test('deploy fails when image RepoDigests do not contain the expected digest', async () => {
     // Regression guard: assertRunningImageDigest must still throw when digest mismatches
-    const {main} = await import('./deploy')
 
     const {spawnFn} = makeSpawnMock(cmd => {
       const cmdStr = cmd.join(' ')
@@ -5430,41 +5149,21 @@ describe('Phase 9c — running image digest verification (P1)', () => {
 
 // ─── Phase 9d: running workspace memory limit readback ───────────────────────
 
-async function runDeploy(spawnFn: SpawnFn): Promise<void> {
-  const {main} = await import('./deploy')
-  await main({
-    env: makeEnv(),
-    args: [],
-    fetch: makeDiscordFetch([{name: 'ping'}]),
-    sleep: async () => {},
-    spawn: spawnFn,
-  })
-}
-
 describe('Phase 9d — running workspace memory limit readback', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
+  const main = mainWithUpstreamPin('v0.44.0')
+
+  async function runDeploy(spawnFn: SpawnFn): Promise<void> {
+    await main({
+      env: makeEnv(),
+      args: [],
+      fetch: makeDiscordFetch([{name: 'ping'}]),
+      sleep: async () => {},
+      spawn: spawnFn,
+    })
+  }
 
   const CONTAINER_ID = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2'
   const OTHER_CONTAINER_ID = '0f1e2d3c4b5a0f1e2d3c4b5a0f1e2d3c4b5a0f1e2d3c4b5a0f1e2d3c4b5a0f1e'
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
 
   /**
    * Spawn mock for the readback. `ids` is the stdout of `docker compose ps -q workspace`;
@@ -5676,29 +5375,9 @@ describe('Phase 9d — running workspace memory limit readback', () => {
 // ─── P2: digest format validation ────────────────────────────────────────────
 
 describe('Phase 3c — digest format validation (P2)', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.44.0')
 
   test('malformed GATEWAY_IMAGE_DIGEST (partial hex) → throws before any spawn', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -5713,7 +5392,6 @@ describe('Phase 3c — digest format validation (P2)', () => {
   })
 
   test('malformed GATEWAY_IMAGE_DIGEST (tag-only, no sha256:) → throws before any spawn', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -5728,7 +5406,6 @@ describe('Phase 3c — digest format validation (P2)', () => {
   })
 
   test('malformed GATEWAY_IMAGE_DIGEST (sha256: prefix but wrong length) → throws before any spawn', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -5743,7 +5420,6 @@ describe('Phase 3c — digest format validation (P2)', () => {
   })
 
   test('malformed GATEWAY_IMAGE_DIGEST (shell metacharacters) → throws before any spawn', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -5758,7 +5434,6 @@ describe('Phase 3c — digest format validation (P2)', () => {
   })
 
   test('malformed WORKSPACE_IMAGE_DIGEST (partial hex) → throws before any spawn', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -5773,7 +5448,6 @@ describe('Phase 3c — digest format validation (P2)', () => {
   })
 
   test('malformed WORKSPACE_IMAGE_DIGEST (tag-only) → throws before any spawn', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -5788,7 +5462,6 @@ describe('Phase 3c — digest format validation (P2)', () => {
   })
 
   test('valid sha256 digests (64 hex chars) → passes validation, proceeds to SSH', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     // Valid digests — should NOT throw from validation; will reach SSH phase
@@ -5811,30 +5484,9 @@ describe('Phase 3c — digest format validation (P2)', () => {
 // ─── P2: JSON narrowing for docker inspect output ────────────────────────────
 
 describe('Phase 9c — JSON narrowing for docker inspect RepoDigests output', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.44.0')
 
   test('docker inspect returning null → treated as empty → assertRunningImageDigest throws mismatch (not TypeError)', async () => {
-    const {main} = await import('./deploy')
-
     const {spawnFn} = makeSpawnMock(cmd => {
       const cmdStr = cmd.join(' ')
       if (cmdStr.includes('docker inspect') && cmdStr.includes('{{.Image}}')) {
@@ -5867,8 +5519,6 @@ describe('Phase 9c — JSON narrowing for docker inspect RepoDigests output', ()
   })
 
   test('docker inspect returning a plain string → treated as empty → assertRunningImageDigest throws mismatch', async () => {
-    const {main} = await import('./deploy')
-
     const {spawnFn} = makeSpawnMock(cmd => {
       const cmdStr = cmd.join(' ')
       if (cmdStr.includes('docker inspect') && cmdStr.includes('{{.Image}}')) {
@@ -5892,8 +5542,6 @@ describe('Phase 9c — JSON narrowing for docker inspect RepoDigests output', ()
   })
 
   test('docker inspect returning an object {} → treated as empty → assertRunningImageDigest throws mismatch', async () => {
-    const {main} = await import('./deploy')
-
     const {spawnFn} = makeSpawnMock(cmd => {
       const cmdStr = cmd.join(' ')
       if (cmdStr.includes('docker inspect') && cmdStr.includes('{{.Image}}')) {
@@ -5917,8 +5565,6 @@ describe('Phase 9c — JSON narrowing for docker inspect RepoDigests output', ()
   })
 
   test('docker inspect returning array of non-strings [123] → treated as empty → assertRunningImageDigest throws mismatch', async () => {
-    const {main} = await import('./deploy')
-
     const {spawnFn} = makeSpawnMock(cmd => {
       const cmdStr = cmd.join(' ')
       if (cmdStr.includes('docker inspect') && cmdStr.includes('{{.Image}}')) {
@@ -6011,29 +5657,9 @@ describe('buildGatewayEnvFileContents — WORKSPACE_OPENCODE_READY_TIMEOUT_MS', 
 })
 
 describe('main() — WORKSPACE_OPENCODE_READY_TIMEOUT_MS validation', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.55.2'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.55.2')
 
   test('WORKSPACE_OPENCODE_READY_TIMEOUT_MS absent → deploy proceeds normally', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
     const env = makeEnv()
     delete (env as Record<string, string>).WORKSPACE_OPENCODE_READY_TIMEOUT_MS
@@ -6043,7 +5669,6 @@ describe('main() — WORKSPACE_OPENCODE_READY_TIMEOUT_MS validation', () => {
   })
 
   test('WORKSPACE_OPENCODE_READY_TIMEOUT_MS=120000 → deploy proceeds normally', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await main({
@@ -6057,7 +5682,6 @@ describe('main() — WORKSPACE_OPENCODE_READY_TIMEOUT_MS validation', () => {
   })
 
   test('WORKSPACE_OPENCODE_READY_TIMEOUT_MS=0 → throws before any SSH', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -6072,7 +5696,6 @@ describe('main() — WORKSPACE_OPENCODE_READY_TIMEOUT_MS validation', () => {
   })
 
   test('WORKSPACE_OPENCODE_READY_TIMEOUT_MS=not-a-number → throws before any SSH', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -6087,7 +5710,6 @@ describe('main() — WORKSPACE_OPENCODE_READY_TIMEOUT_MS validation', () => {
   })
 
   test('WORKSPACE_OPENCODE_READY_TIMEOUT_MS=120000 → .env written with WORKSPACE_OPENCODE_READY_TIMEOUT_MS line', async () => {
-    const {main} = await import('./deploy')
     const envWrites: Record<string, string> = {}
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -6665,29 +6287,9 @@ describe('buildCaddyfile — operator routing', () => {
 // ─── main() — operator config validation before SSH ──────────────────────────
 
 describe('main() — operator config validation before SSH', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.44.0')
 
   test('partial operator config (only BIND_HOST set) → rejects before any spawn', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     const env = makeEnv({GATEWAY_OPERATOR_BIND_HOST: '172.21.0.2'})
@@ -6706,7 +6308,6 @@ describe('main() — operator config validation before SSH', () => {
   })
 
   test('partial operator config (only BIND_PORT set) → rejects before any spawn', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     const env = makeEnv({GATEWAY_OPERATOR_BIND_PORT: '9300'})
@@ -6725,7 +6326,6 @@ describe('main() — operator config validation before SSH', () => {
   })
 
   test('partial operator config (only PUBLIC_ORIGIN set) → rejects before any spawn', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     const env = makeEnv({GATEWAY_OPERATOR_PUBLIC_ORIGIN: 'https://dashboard.fro.bot'})
@@ -6744,7 +6344,6 @@ describe('main() — operator config validation before SSH', () => {
   })
 
   test('unsafe bind host (0.0.0.0) → rejects before any spawn', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -6763,7 +6362,6 @@ describe('main() — operator config validation before SSH', () => {
   })
 
   test('loopback bind host (127.0.0.1) → rejects before any spawn', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -6782,7 +6380,6 @@ describe('main() — operator config validation before SSH', () => {
   })
 
   test('sandbox-net bind host (10.x.x.x) → rejects before any spawn', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -6801,7 +6398,6 @@ describe('main() — operator config validation before SSH', () => {
   })
 
   test('non-HTTPS public origin → rejects before any spawn', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -6820,7 +6416,6 @@ describe('main() — operator config validation before SSH', () => {
   })
 
   test('complete valid operator config → deploy proceeds (spawn called)', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await main({
@@ -6836,7 +6431,6 @@ describe('main() — operator config validation before SSH', () => {
   })
 
   test('no operator vars → deploy proceeds without operator topology (spawn called)', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
     const env = makeEnv()
     delete (env as Record<string, string>).GATEWAY_OPERATOR_BIND_HOST
@@ -6858,31 +6452,11 @@ describe('main() — operator config validation before SSH', () => {
 // ─── main() — operator health probe ──────────────────────────────────────────
 
 describe('main() — operator health probe', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.44.0')
 
   test('operator enabled: fetch called with the public-origin /operator/health URL (not the gateway host)', async () => {
     // The daemon rejects forwarded headers from the gateway-side Caddy (its peer is untrusted), so the
     // probe goes through GATEWAY_OPERATOR_PUBLIC_ORIGIN, whose Caddy is the trusted proxy.
-    const {main} = await import('./deploy')
     const {spawnFn} = makeSpawnMock()
     const fetchedUrls: string[] = []
 
@@ -6912,7 +6486,6 @@ describe('main() — operator health probe', () => {
   })
 
   test('operator disabled: fetch NOT called with /operator/health URL', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn} = makeSpawnMock()
     const fetchedUrls: string[] = []
 
@@ -6939,7 +6512,6 @@ describe('main() — operator health probe', () => {
   })
 
   test('operator health probe failure (connection error) → deploy still succeeds (warning only)', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn} = makeSpawnMock()
 
     const fetchMock = mock(async (url: string) => {
@@ -7234,29 +6806,9 @@ describe('buildComposeOverride — deterministic network/IPAM for static operato
 
 // Blocker: deploy flow writes Caddyfile when operator enabled even if announce disabled
 describe('main() — Caddyfile written when operator enabled (announce disabled) (blocker 2)', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.44.0')
 
   test('operator enabled, announce disabled → Caddyfile IS written', async () => {
-    const {main} = await import('./deploy')
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
@@ -7287,7 +6839,6 @@ describe('main() — Caddyfile written when operator enabled (announce disabled)
   })
 
   test('operator enabled, announce disabled → Caddyfile contains /operator/* route', async () => {
-    const {main} = await import('./deploy')
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
@@ -7318,7 +6869,6 @@ describe('main() — Caddyfile written when operator enabled (announce disabled)
   })
 
   test('operator enabled, announce disabled → Caddyfile does NOT contain /v1/announce route', async () => {
-    const {main} = await import('./deploy')
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
@@ -7349,7 +6899,6 @@ describe('main() — Caddyfile written when operator enabled (announce disabled)
   })
 
   test('neither enabled → Caddyfile NOT written', async () => {
-    const {main} = await import('./deploy')
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
@@ -7386,7 +6935,6 @@ describe('main() — Caddyfile written when operator enabled (announce disabled)
   })
 
   test('announce enabled, operator disabled → Caddyfile contains /v1/announce, no /operator/*', async () => {
-    const {main} = await import('./deploy')
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
@@ -7596,29 +7144,9 @@ describe('validateOperatorConfig — dashboard-origin convention (issue 2)', () 
 // ─── Issue 3: operator health probe requires HTTP 200 ─────────────────────────
 
 describe('main() — operator health probe requires HTTP 200 (issue 3)', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.66.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.66.0')
 
   test('operator health probe: HTTP 200 with a contractVersion → success logged with the version', async () => {
-    const {main} = await import('./deploy')
     const warnMessages: string[] = []
     const origWarn = console.warn
     console.warn = (...args: unknown[]) => warnMessages.push(args.join(' '))
@@ -7655,7 +7183,6 @@ describe('main() — operator health probe requires HTTP 200 (issue 3)', () => {
     overrides: Record<string, string> = {},
     probeAttempts = 3,
   ): Promise<{warnMessages: string[]; healthUrls: string[]}> {
-    const {main} = await import('./deploy')
     const warnMessages: string[] = []
     const healthUrls: string[] = []
     const origWarn = console.warn
@@ -7742,7 +7269,6 @@ describe('main() — operator health probe requires HTTP 200 (issue 3)', () => {
   })
 
   test('operator health probe: HTTP 404 → NOT success (warns, does not log success)', async () => {
-    const {main} = await import('./deploy')
     const warnMessages: string[] = []
     const origWarn = console.warn
     console.warn = (...args: unknown[]) => warnMessages.push(args.join(' '))
@@ -7775,7 +7301,6 @@ describe('main() — operator health probe requires HTTP 200 (issue 3)', () => {
   })
 
   test('operator health probe: HTTP 301 redirect → NOT success (warns)', async () => {
-    const {main} = await import('./deploy')
     const warnMessages: string[] = []
     const origWarn = console.warn
     console.warn = (...args: unknown[]) => warnMessages.push(args.join(' '))
@@ -7809,29 +7334,9 @@ describe('main() — operator health probe requires HTTP 200 (issue 3)', () => {
 // ─── Issue 4: infra rendered-config validation gate ───────────────────────────
 
 describe('infra rendered-config validation gate (issue 4)', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.66.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.66.0')
 
   test('operator enabled: infra rendered-config validation runs after upstream validate-stack.sh and before docker compose pull', async () => {
-    const {main} = await import('./deploy')
     const eventLog: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -7868,7 +7373,6 @@ describe('infra rendered-config validation gate (issue 4)', () => {
   })
 
   test('operator enabled: non-zero rendered-config exit aborts before docker compose pull', async () => {
-    const {main} = await import('./deploy')
     const eventLog: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -7899,7 +7403,6 @@ describe('infra rendered-config validation gate (issue 4)', () => {
   })
 
   test('operator enabled: non-zero rendered-config exit aborts before docker compose up', async () => {
-    const {main} = await import('./deploy')
     const composeCalls: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -7928,7 +7431,6 @@ describe('infra rendered-config validation gate (issue 4)', () => {
   })
 
   test('operator enabled: non-zero rendered-config exit aborts before checksum persistence', async () => {
-    const {main} = await import('./deploy')
     const checksumWrites: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -7957,7 +7459,6 @@ describe('infra rendered-config validation gate (issue 4)', () => {
   })
 
   test('operator disabled: infra rendered-config validation is NOT invoked', async () => {
-    const {main} = await import('./deploy')
     const renderedConfigCalls: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -7984,29 +7485,9 @@ describe('infra rendered-config validation gate (issue 4)', () => {
 // ─── CE Review Findings: Phase 5d shell quoting + Bun dependency ─────────────
 
 describe('Phase 5d rendered-config validation — safe shell quoting (CE review finding 1)', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.66.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.66.0')
 
   test('Phase 5d command does NOT use bun --eval (no host-Bun dependency)', async () => {
-    const {main} = await import('./deploy')
     const renderedConfigCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -8037,7 +7518,6 @@ describe('Phase 5d rendered-config validation — safe shell quoting (CE review 
   })
 
   test('Phase 5d command uses single-quoted heredoc or equivalent no-expansion mechanism (no outer $VAR expansion)', async () => {
-    const {main} = await import('./deploy')
     const sshCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -8083,7 +7563,6 @@ describe('Phase 5d rendered-config validation — safe shell quoting (CE review 
     // The old form was: sshCommand(host, `bash -c ${JSON.stringify(validateScript)}`, ...)
     // This is broken because the outer shell expands $CONFIG before inner bash runs.
     // The fix must use a heredoc or stdin-based approach.
-    const {main} = await import('./deploy')
     const sshCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -8448,30 +7927,9 @@ describe('Phase 5d rendered-config validation — full invariant coverage', () =
   // These tests inspect the validateScript string that main() passes to SSH.
   // We capture the SSH command for the infra rendered-config validation step
   // and assert the script body contains the required checks.
-
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.66.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.66.0')
 
   test('Phase 5d script checks gateway keeps sandbox-net', async () => {
-    const {main} = await import('./deploy')
     const capturedCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -8495,7 +7953,6 @@ describe('Phase 5d rendered-config validation — full invariant coverage', () =
   })
 
   test('Phase 5d script checks workspace is sandbox-net only (not gateway-net or egress-net)', async () => {
-    const {main} = await import('./deploy')
     const capturedCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -8521,7 +7978,6 @@ describe('Phase 5d rendered-config validation — full invariant coverage', () =
   })
 
   test('Phase 5d script checks caddy is gateway-net only', async () => {
-    const {main} = await import('./deploy')
     const capturedCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -8546,7 +8002,6 @@ describe('Phase 5d rendered-config validation — full invariant coverage', () =
   })
 
   test('Phase 5d script checks caddy publishes only ports 80 and 443', async () => {
-    const {main} = await import('./deploy')
     const capturedCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -8572,7 +8027,6 @@ describe('Phase 5d rendered-config validation — full invariant coverage', () =
   })
 
   test('Phase 5d script uses single-quoted heredoc (no outer shell expansion)', async () => {
-    const {main} = await import('./deploy')
     const capturedCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -8599,7 +8053,6 @@ describe('Phase 5d rendered-config validation — full invariant coverage', () =
   })
 
   test('Phase 5d script does not use bun --eval', async () => {
-    const {main} = await import('./deploy')
     const capturedCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -8624,7 +8077,6 @@ describe('Phase 5d rendered-config validation — full invariant coverage', () =
   })
 
   test('Phase 5d script does not swallow parse errors with 2>/dev/null || true', async () => {
-    const {main} = await import('./deploy')
     const capturedCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -8648,7 +8100,6 @@ describe('Phase 5d rendered-config validation — full invariant coverage', () =
   })
 
   test('Phase 5d script checks gateway-net IPAM subnet is 172.21.0.0/16', async () => {
-    const {main} = await import('./deploy')
     const capturedCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -8673,7 +8124,6 @@ describe('Phase 5d rendered-config validation — full invariant coverage', () =
   })
 
   test('Phase 5d script embeds the expected operator bind host (172.21.0.2) from env', async () => {
-    const {main} = await import('./deploy')
     const capturedCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -8700,7 +8150,6 @@ describe('Phase 5d rendered-config validation — full invariant coverage', () =
   })
 
   test('Phase 5d non-zero exit (sandbox-net missing from gateway) aborts deploy before compose pull', async () => {
-    const {main} = await import('./deploy')
     const eventLog: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -8738,31 +8187,11 @@ describe('Phase 5d rendered-config validation — full invariant coverage', () =
 // has a trailing slash (e.g. "https://gateway.fro.bot/"). Fix: use new URL().
 
 describe('operator health URL — trailing-slash origin normalization', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.66.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.66.0')
 
   test('bare origin probes /operator/health with no double slash', async () => {
     // The probe URL is built with new URL('/operator/health', origin), so neither a bare origin nor
     // one with a trailing slash can produce a '//operator' path.
-    const {main} = await import('./deploy')
     const {spawnFn} = makeSpawnMock()
     const probedUrls: string[] = []
 
@@ -8795,7 +8224,6 @@ describe('operator health URL — trailing-slash origin normalization', () => {
   test('operator health probe URL uses GATEWAY_OPERATOR_PUBLIC_ORIGIN, not GATEWAY_HOST', async () => {
     // The daemon rejects forwarded headers from the gateway-side Caddy (untrusted peer), so the probe
     // goes through the public origin whose Caddy is the trusted proxy.
-    const {main} = await import('./deploy')
     const {spawnFn} = makeSpawnMock()
     const probedUrls: string[] = []
 
@@ -8833,29 +8261,9 @@ describe('operator health URL — trailing-slash origin normalization', () => {
 // The final verify curl URL may still appear (existing tests/docs expect it).
 
 describe('operator health probe — initial log does not expose URL', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.66.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.66.0')
 
   test('initial operator health probe log uses static message, not the full URL', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn} = makeSpawnMock()
     const warnMessages: string[] = []
     const origWarn = console.warn
@@ -8916,29 +8324,9 @@ describe('operator health probe — initial log does not expose URL', () => {
 // deploy.ts comments) and the `gateway-net` network key in the compose file.
 
 describe('stale gateway-net cleanup (operator subnet migration)', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.66.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.66.0')
 
   test('operator mode: stale gateway-net (172.20.0.0/16) is removed after docker compose pull and before docker compose up', async () => {
-    const {main} = await import('./deploy')
     const eventLog: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -8995,7 +8383,6 @@ describe('stale gateway-net cleanup (operator subnet migration)', () => {
   })
 
   test('operator mode: cleanup runs after compose.override.yaml write, rendered-config validation, and docker compose pull', async () => {
-    const {main} = await import('./deploy')
     const eventLog: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -9064,7 +8451,6 @@ describe('stale gateway-net cleanup (operator subnet migration)', () => {
   })
 
   test('operator mode: network with correct subnet (172.21.0.0/16) is NOT removed', async () => {
-    const {main} = await import('./deploy')
     const networkRmCalls: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -9095,7 +8481,6 @@ describe('stale gateway-net cleanup (operator subnet migration)', () => {
   })
 
   test('operator mode: missing network (inspect exits non-zero) is treated as OK — no removal', async () => {
-    const {main} = await import('./deploy')
     const networkRmCalls: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -9124,7 +8509,6 @@ describe('stale gateway-net cleanup (operator subnet migration)', () => {
   })
 
   test('operator mode: stale network removal failure fails closed before docker compose up (pull already ran)', async () => {
-    const {main} = await import('./deploy')
     const composePullCalls: string[] = []
     const composeUpCalls: string[] = []
     const composeStopCalls: string[] = []
@@ -9175,7 +8559,6 @@ describe('stale gateway-net cleanup (operator subnet migration)', () => {
   })
 
   test('operator mode: non-active-endpoint network rm failure fails closed without stopping services (pull already ran)', async () => {
-    const {main} = await import('./deploy')
     const composePullCalls: string[] = []
     const composeUpCalls: string[] = []
     const composeStopCalls: string[] = []
@@ -9226,7 +8609,6 @@ describe('stale gateway-net cleanup (operator subnet migration)', () => {
   })
 
   test('operator mode: targets fro-bot_gateway-net (not bare gateway-net)', async () => {
-    const {main} = await import('./deploy')
     const networkInspectCmds: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -9261,7 +8643,6 @@ describe('stale gateway-net cleanup (operator subnet migration)', () => {
   })
 
   test('non-operator mode: gateway-net inspection still runs (cleanup is unconditional)', async () => {
-    const {main} = await import('./deploy')
     const networkInspectCmds: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -9288,7 +8669,6 @@ describe('stale gateway-net cleanup (operator subnet migration)', () => {
   })
 
   test('non-operator mode: stale gateway-net (172.20.0.0/16) is removed after docker compose pull and before docker compose up', async () => {
-    const {main} = await import('./deploy')
     const eventLog: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -9338,7 +8718,6 @@ describe('stale gateway-net cleanup (operator subnet migration)', () => {
   })
 
   test('operator mode: stale network removal does not use shell metacharacters in network name', async () => {
-    const {main} = await import('./deploy')
     const networkRmCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -9611,7 +8990,6 @@ describe('stale gateway-net cleanup (operator subnet migration)', () => {
   })
 
   test('active endpoints: removes gateway+caddy containers (docker rm -f) then retries rm, deploy continues to up (pull already ran)', async () => {
-    const {main} = await import('./deploy')
     const eventLog: string[] = []
     let rmCallCount = 0
 
@@ -9675,7 +9053,6 @@ describe('stale gateway-net cleanup (operator subnet migration)', () => {
   })
 
   test('active endpoints: container removal failure fails closed before docker compose up (pull already ran)', async () => {
-    const {main} = await import('./deploy')
     const composePullCalls: string[] = []
     const composeUpCalls: string[] = []
 
@@ -9723,7 +9100,6 @@ describe('stale gateway-net cleanup (operator subnet migration)', () => {
   })
 
   test('active endpoints: second rm failure after container removal fails closed before docker compose up (pull already ran)', async () => {
-    const {main} = await import('./deploy')
     const composePullCalls: string[] = []
     const composeUpCalls: string[] = []
     let rmCallCount = 0
@@ -9776,7 +9152,6 @@ describe('stale gateway-net cleanup (operator subnet migration)', () => {
   })
 
   test('active endpoints: no container removal when network is missing (inspect exits non-zero)', async () => {
-    const {main} = await import('./deploy')
     const containerRmCalls: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -9805,7 +9180,6 @@ describe('stale gateway-net cleanup (operator subnet migration)', () => {
   })
 
   test('active endpoints: no container removal when network already has correct subnet', async () => {
-    const {main} = await import('./deploy')
     const containerRmCalls: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -9844,7 +9218,6 @@ describe('stale gateway-net cleanup (operator subnet migration)', () => {
   // any container disruption occurs.
 
   test('RED: stale network cleanup runs AFTER docker compose pull and BEFORE docker compose up', async () => {
-    const {main} = await import('./deploy')
     const eventLog: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -9892,7 +9265,6 @@ describe('stale gateway-net cleanup (operator subnet migration)', () => {
   })
 
   test('stale network cleanup (active-endpoint path) runs AFTER docker compose pull and BEFORE docker compose up', async () => {
-    const {main} = await import('./deploy')
     const eventLog: string[] = []
     let rmCallCount = 0
 
@@ -9956,7 +9328,6 @@ describe('stale gateway-net cleanup (operator subnet migration)', () => {
   })
 
   test('active endpoints: rm retry count is exactly 2 (first fails with active endpoints, second succeeds)', async () => {
-    const {main} = await import('./deploy')
     let rmCallCount = 0
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -10120,7 +9491,6 @@ describe('stale gateway-net cleanup (operator subnet migration)', () => {
   test('caddy-disabled: full deploy reaches docker compose up --remove-orphans after orphan caddy endpoint release', async () => {
     // RED: when caddy is absent from current compose config and active endpoints
     // include orphan caddy, the deploy must still reach `docker compose up --remove-orphans`.
-    const {main} = await import('./deploy')
     const eventLog: string[] = []
     let networkRmCount = 0
 
@@ -10695,29 +10065,9 @@ describe('computeSecretsChecksum — operator auth/config rotation sensitivity',
 // ─── main() fail-fast for partial operator auth config ────────────────
 
 describe('main() — operator auth/config fail-fast gate', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.44.0')
 
   test('operator listener enabled + only one auth var set → throws before any spawn', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
     const env = makeEnv({
       GATEWAY_OPERATOR_BIND_HOST: '172.21.0.2',
@@ -10732,7 +10082,6 @@ describe('main() — operator auth/config fail-fast gate', () => {
   })
 
   test('operator listener enabled + three of four auth vars set → throws before any spawn', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
     const env = makeEnv({
       GATEWAY_OPERATOR_BIND_HOST: '172.21.0.2',
@@ -10749,7 +10098,6 @@ describe('main() — operator auth/config fail-fast gate', () => {
   })
 
   test('operator listener enabled + all four auth vars valid → deploy proceeds (spawn called)', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await main({
@@ -10765,7 +10113,6 @@ describe('main() — operator auth/config fail-fast gate', () => {
   })
 
   test('operator listener enabled + all four auth vars absent → throws before any spawn', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
     // Listener trio present, all four auth vars absent — invalid per v0.69.0 contract
     const env = makeEnv({
@@ -10781,7 +10128,6 @@ describe('main() — operator auth/config fail-fast gate', () => {
   })
 
   test('operator listener disabled + auth vars absent → deploy proceeds (no auth gate triggered)', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
     const env = makeEnv()
     // No operator vars at all
@@ -10798,7 +10144,6 @@ describe('main() — operator auth/config fail-fast gate', () => {
   })
 
   test('operator listener enabled + invalid CSRF secret → throws before any spawn', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -10812,7 +10157,6 @@ describe('main() — operator auth/config fail-fast gate', () => {
   })
 
   test('operator listener enabled + invalid allowlist (non-numeric line) → throws before any spawn', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -11038,29 +10382,9 @@ describe('buildComposeOverride — operator auth _FILE env vars and bind mounts'
 // ─── main() dry-run with operator auth → prints callback preflight ────
 
 describe('main() — dry-run with operator auth enabled → callback URL preflight', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.44.0')
 
   test('dry-run with operator auth enabled → console output contains expected OAuth callback URL from GATEWAY_OPERATOR_PUBLIC_ORIGIN', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn} = makeSpawnMock()
     const warnMessages: string[] = []
     const origWarn = console.warn
@@ -11299,29 +10623,9 @@ function makeVpcOperatorEnv(overrides: Record<string, string> = {}): Record<stri
 }
 
 describe('Phase 5d rendered-config gate — VPC-scoped port allowlist', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.66.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.66.0')
 
   test('Phase 5d script accepts exact VPC-scoped publish (10.116.0.3:9300:9300)', async () => {
-    const {main} = await import('./deploy')
     const capturedCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -11346,7 +10650,6 @@ describe('Phase 5d rendered-config gate — VPC-scoped port allowlist', () => {
   })
 
   test('Phase 5d script rejects 0.0.0.0:9300:9300 (all-interface publish)', async () => {
-    const {main} = await import('./deploy')
     const capturedCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -11370,7 +10673,6 @@ describe('Phase 5d rendered-config gate — VPC-scoped port allowlist', () => {
   })
 
   test('Phase 5d script rejects bare 9300:9300 (no host-bind)', async () => {
-    const {main} = await import('./deploy')
     const capturedCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -11395,7 +10697,6 @@ describe('Phase 5d rendered-config gate — VPC-scoped port allowlist', () => {
   })
 
   test('Phase 5d script embeds the gateway VPC IP from env', async () => {
-    const {main} = await import('./deploy')
     const capturedCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -11419,7 +10720,6 @@ describe('Phase 5d rendered-config gate — VPC-scoped port allowlist', () => {
   })
 
   test('Phase 5d script is present when VPC state is enabled', async () => {
-    const {main} = await import('./deploy')
     const capturedCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -11444,29 +10744,9 @@ describe('Phase 5d rendered-config gate — VPC-scoped port allowlist', () => {
 // ─── main() — GATEWAY_VPC_IP validation before SSH ───────────────────────────
 
 describe('main() — GATEWAY_VPC_IP validation before SSH', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.66.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.66.0')
 
   test('GATEWAY_VPC_IP=0.0.0.0 with operator enabled → throws before any SSH', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -11484,7 +10764,6 @@ describe('main() — GATEWAY_VPC_IP validation before SSH', () => {
   })
 
   test('GATEWAY_VPC_IP=-oProxyCommand=evil with operator enabled → throws before any SSH', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -11502,7 +10781,6 @@ describe('main() — GATEWAY_VPC_IP validation before SSH', () => {
   })
 
   test('GATEWAY_VPC_IP=not-an-ip with operator enabled → throws before any SSH', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -11520,7 +10798,6 @@ describe('main() — GATEWAY_VPC_IP validation before SSH', () => {
   })
 
   test('getOperatorVpcState=invalid (only GATEWAY_VPC_IP set) with operator enabled → throws before any SSH', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -11575,29 +10852,9 @@ function captureDockerUserReadbackCmd(calls: string[][]): string | undefined {
 }
 
 describe('DOCKER-USER source restriction — main() integration', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.66.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.66.0')
 
   test('happy path: operator+VPC enabled → spawns DOCKER-USER apply with ALLOW source=DASHBOARD_VPC_IP dport 9300', async () => {
-    const {main} = await import('./deploy')
     const capturedCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -11651,7 +10908,6 @@ describe('DOCKER-USER source restriction — main() integration', () => {
   })
 
   test('happy path: DOCKER-USER apply command runs AFTER docker compose up', async () => {
-    const {main} = await import('./deploy')
     const eventLog: string[] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -11704,7 +10960,6 @@ describe('DOCKER-USER source restriction — main() integration', () => {
   })
 
   test('edge: operator disabled → no iptables command spawned', async () => {
-    const {main} = await import('./deploy')
     const iptablesCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -11728,7 +10983,6 @@ describe('DOCKER-USER source restriction — main() integration', () => {
   })
 
   test('edge: operator enabled but no VPC IPs → fails closed before any SSH (no iptables command spawned)', async () => {
-    const {main} = await import('./deploy')
     const iptablesCmds: string[][] = []
 
     const {spawnFn, calls} = makeSpawnMock(cmd => {
@@ -11756,8 +11010,6 @@ describe('DOCKER-USER source restriction — main() integration', () => {
   })
 
   test('error: VPC interface not detectable → deploy fails closed before declaring success', async () => {
-    const {main} = await import('./deploy')
-
     const {spawnFn} = makeSpawnMock(cmd => {
       const last = cmd.at(-1) ?? ''
       // ip route get returns empty (no route found)
@@ -11780,8 +11032,6 @@ describe('DOCKER-USER source restriction — main() integration', () => {
   })
 
   test('error: VPC interface detected but no dev name in output → fails closed', async () => {
-    const {main} = await import('./deploy')
-
     const {spawnFn} = makeSpawnMock(cmd => {
       const last = cmd.at(-1) ?? ''
       // ip route get returns output without "dev <iface>" — no "dev" word at all
@@ -11804,7 +11054,6 @@ describe('DOCKER-USER source restriction — main() integration', () => {
   })
 
   test('readback: deploy issues iptables -nvL DOCKER-USER and asserts ALLOW rule has correct source', async () => {
-    const {main} = await import('./deploy')
     const capturedCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -11843,8 +11092,6 @@ describe('DOCKER-USER source restriction — main() integration', () => {
   })
 
   test('readback: wrong source IP in DOCKER-USER rule → deploy fails', async () => {
-    const {main} = await import('./deploy')
-
     const {spawnFn} = makeSpawnMock(cmd => {
       const last = cmd.at(-1) ?? ''
       if (last.includes('ip route get') && last.includes('10.116.0.5')) {
@@ -11878,8 +11125,6 @@ describe('DOCKER-USER source restriction — main() integration', () => {
   })
 
   test('readback: ALLOW rule missing from DOCKER-USER chain → deploy fails', async () => {
-    const {main} = await import('./deploy')
-
     const {spawnFn} = makeSpawnMock(cmd => {
       const last = cmd.at(-1) ?? ''
       if (last.includes('ip route get') && last.includes('10.116.0.5')) {
@@ -11912,7 +11157,6 @@ describe('DOCKER-USER source restriction — main() integration', () => {
   })
 
   test('readback: ALLOW rule appears before DROP rule in DOCKER-USER chain', async () => {
-    const {main} = await import('./deploy')
     const capturedCmds: string[][] = []
 
     const {spawnFn} = makeSpawnMock(cmd => {
@@ -11949,7 +11193,6 @@ describe('DOCKER-USER source restriction — main() integration', () => {
   })
 
   test('DASHBOARD_VPC_IP is validated before SSH (malformed value → throws before any SSH)', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -11967,7 +11210,6 @@ describe('DOCKER-USER source restriction — main() integration', () => {
   })
 
   test('DASHBOARD_VPC_IP=0.0.0.0 with operator+VPC enabled → throws before any SSH', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -11992,31 +11234,11 @@ describe('DOCKER-USER source restriction — main() integration', () => {
 // the deploy must fail.
 
 describe('DOCKER-USER readback — interface assertion (P1 fix)', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.69.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.69.0')
 
   test('ALLOW rule bound to wrong interface → deploy fails closed', async () => {
     // ip route get returns eth1 as the VPC interface, but the ALLOW rule in the chain
     // is bound to eth0 (wrong interface). The readback must detect this and fail.
-    const {main} = await import('./deploy')
 
     const {spawnFn} = makeSpawnMock(cmd => {
       const cmdStr = cmd.join(' ')
@@ -12053,7 +11275,6 @@ describe('DOCKER-USER readback — interface assertion (P1 fix)', () => {
 
   test('ALLOW rule bound to correct interface → deploy passes', async () => {
     // ip route get returns eth1, ALLOW rule is on eth1 — should pass
-    const {main} = await import('./deploy')
 
     const {spawnFn} = makeSpawnMock(cmd => {
       const cmdStr = cmd.join(' ')
@@ -12122,30 +11343,9 @@ describe('validateVpcIp — octet range check (P2 fix)', () => {
 // The MainOpts interface must expose a tcpConnect injectable for testing.
 
 describe('gateway verification: public-denied probe uses TCP connect (P2 fix)', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.69.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.69.0')
 
   test('TCP connect refused → pass (port is not publicly reachable)', async () => {
-    const {main} = await import('./deploy')
-
     // tcpConnect throws (connection refused) → port is not reachable → deploy passes
     const tcpConnect = mock(async (_host: string, _port: number) => {
       throw new Error('connect ECONNREFUSED')
@@ -12166,8 +11366,6 @@ describe('gateway verification: public-denied probe uses TCP connect (P2 fix)', 
   })
 
   test('TCP connect succeeds → fail closed (port is publicly reachable)', async () => {
-    const {main} = await import('./deploy')
-
     // tcpConnect resolves (connection established) → port is reachable → deploy fails
     const tcpConnect = mock(async (_host: string, _port: number) => {
       // Connection established — port is open
@@ -12188,8 +11386,6 @@ describe('gateway verification: public-denied probe uses TCP connect (P2 fix)', 
   })
 
   test('TCP connect timeout → pass (port is not publicly reachable)', async () => {
-    const {main} = await import('./deploy')
-
     // tcpConnect throws with timeout error → port is not reachable → deploy passes
     const tcpConnect = mock(async (_host: string, _port: number) => {
       throw new Error('connect ETIMEDOUT')
@@ -12213,29 +11409,9 @@ describe('gateway verification: public-denied probe uses TCP connect (P2 fix)', 
 // ─── disk-reclaim (docker prune) before pull ─────────────────────────────────
 
 describe('disk-reclaim prune before pull', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.44.0')
 
   test('deploy spawns docker image prune -af and docker builder prune -af before docker compose pull', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await main({
@@ -12263,7 +11439,6 @@ describe('disk-reclaim prune before pull', () => {
   })
 
   test('docker image prune uses -af flag (all unused images, force)', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await main({
@@ -12289,7 +11464,6 @@ describe('disk-reclaim prune before pull', () => {
   })
 
   test('docker builder prune uses -af flag (all cache, force)', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await main({
@@ -12308,7 +11482,6 @@ describe('disk-reclaim prune before pull', () => {
   })
 
   test('prune failure is best-effort: docker compose pull still runs when image prune exits non-zero', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock(cmd => {
       const last = cmd.at(-1) ?? ''
       // Fail the image prune step
@@ -12333,7 +11506,6 @@ describe('disk-reclaim prune before pull', () => {
   })
 
   test('prune failure is best-effort: docker compose pull still runs when builder prune exits non-zero', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock(cmd => {
       const last = cmd.at(-1) ?? ''
       // Fail the builder prune step
@@ -13069,29 +12241,9 @@ describe('buildComposeOverride — GATEWAY_OPERATOR_TRUSTED_PROXIES', () => {
 })
 
 describe('main() — operator listener requires DASHBOARD_VPC_IP (trusted proxy)', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.66.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
-  })
+  const main = mainWithUpstreamPin('v0.66.0')
 
   test('operator enabled + DASHBOARD_VPC_IP missing (GATEWAY_VPC_IP set) → fails before any SSH, naming DASHBOARD_VPC_IP and the trusted-proxy reason', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     const attempt = main({
@@ -13107,7 +12259,6 @@ describe('main() — operator listener requires DASHBOARD_VPC_IP (trusted proxy)
   })
 
   test('operator enabled + no VPC IPs at all → fails before any SSH naming DASHBOARD_VPC_IP', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -13121,7 +12272,6 @@ describe('main() — operator listener requires DASHBOARD_VPC_IP (trusted proxy)
   })
 
   test('operator enabled + DASHBOARD_VPC_IP set but GATEWAY_VPC_IP missing → fails before any SSH naming GATEWAY_VPC_IP', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -13142,7 +12292,6 @@ describe('main() — operator listener requires DASHBOARD_VPC_IP (trusted proxy)
     ['hostname', 'dashboard.fro.bot'],
     ['dash-prefixed', '-oProxyCommand=evil'],
   ])('operator enabled + DASHBOARD_VPC_IP %s (%s) → fails before any SSH', async (_label, value) => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -13156,7 +12305,6 @@ describe('main() — operator listener requires DASHBOARD_VPC_IP (trusted proxy)
   })
 
   test('dry-run with operator enabled + DASHBOARD_VPC_IP missing → also fails closed (preflight precedes dry-run)', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
@@ -13166,7 +12314,6 @@ describe('main() — operator listener requires DASHBOARD_VPC_IP (trusted proxy)
   })
 
   test('operator disabled → DASHBOARD_VPC_IP is not required and an invalid value is ignored', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
 
     await main({
@@ -13180,7 +12327,6 @@ describe('main() — operator listener requires DASHBOARD_VPC_IP (trusted proxy)
   })
 
   test('operator enabled: written compose.override.yaml carries GATEWAY_OPERATOR_TRUSTED_PROXIES = DASHBOARD_VPC_IP', async () => {
-    const {main} = await import('./deploy')
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
@@ -13217,7 +12363,6 @@ describe('main() — operator listener requires DASHBOARD_VPC_IP (trusted proxy)
   })
 
   test('operator disabled: written compose.override.yaml has no GATEWAY_OPERATOR_TRUSTED_PROXIES', async () => {
-    const {main} = await import('./deploy')
     const stdinCaptures: Record<string, string> = {}
     const {spawnFn} = makeSpawnMock(cmd => {
       if (cmd.join(' ').includes('cat >')) {
@@ -13248,7 +12393,6 @@ describe('main() — operator listener requires DASHBOARD_VPC_IP (trusted proxy)
   })
 
   test('dry-run plan reports --wait-timeout 600', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn} = makeSpawnMock()
     const warnMessages: string[] = []
     const origWarn = console.warn
@@ -13267,49 +12411,36 @@ describe('main() — operator listener requires DASHBOARD_VPC_IP (trusted proxy)
 })
 
 /** Run main() with VPC operator env and return the Phase 5d rendered-config gate script. */
-async function captureGateScript(): Promise<string> {
-  const {main} = await import('./deploy')
-  const capturedCmds: string[][] = []
-  const {spawnFn} = makeSpawnMock(cmd => {
-    capturedCmds.push(cmd)
-    return undefined
-  })
-  await main({
-    env: makeVpcOperatorEnv(),
-    args: [],
-    fetch: makeDiscordFetch([{name: 'ping'}]),
-    sleep: async () => {},
-    spawn: spawnFn,
-    tcpConnect: tcpConnectRefused,
-  })
-  const script = captureValidateScript(capturedCmds)
-  expect(script, 'Phase 5d script must be present for operator deploys').toBeDefined()
-  return script ?? ''
-}
-
 describe('Phase 5d rendered-config gate — GATEWAY_OPERATOR_TRUSTED_PROXIES', () => {
-  let upstreamPath: string
-  let originalUpstream: string | undefined
+  const main = mainWithUpstreamPin('v0.66.0')
+
+  async function captureGateScript(): Promise<string> {
+    const capturedCmds: string[][] = []
+    const {spawnFn} = makeSpawnMock(cmd => {
+      capturedCmds.push(cmd)
+      return undefined
+    })
+    await main({
+      env: makeVpcOperatorEnv(),
+      args: [],
+      fetch: makeDiscordFetch([{name: 'ping'}]),
+      sleep: async () => {},
+      spawn: spawnFn,
+      tcpConnect: tcpConnectRefused,
+    })
+    const script = captureValidateScript(capturedCmds)
+    expect(script, 'Phase 5d script must be present for operator deploys').toBeDefined()
+    return script ?? ''
+  }
+
   let shimDir: string
 
   beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.66.0'}))
     shimDir = mkdtempSync(join(tmpdir(), 'gateway-gate-shim-'))
   })
 
   afterEach(() => {
     rmSync(shimDir, {recursive: true, force: true})
-    if (originalUpstream === undefined) {
-      try {
-        rmSync(upstreamPath)
-      } catch {
-        // ignore
-      }
-    } else {
-      writeFileSync(upstreamPath, originalUpstream)
-    }
   })
 
   /** Execute the real gate script with a `docker` shim that prints the given merged-config JSON. */
@@ -13383,21 +12514,9 @@ describe('main: CA trust reconcile', () => {
   const CA_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl vault-ssh-ca'
   const caFetch = async (): Promise<Response> => new Response(CA_KEY)
 
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream !== undefined) writeFileSync(upstreamPath, originalUpstream)
-  })
+  const main = mainWithUpstreamPin('v0.44.0')
 
   async function run(answers: string[], caTrust?: {fetch: typeof caFetch}) {
-    const {main} = await import('./deploy')
     const queue = [...answers]
     const trust: {cmd: string[]; result: ReturnType<typeof makeSpawnResult>}[] = []
     const {spawnFn, calls} = makeSpawnMock(cmd => {
@@ -13470,10 +12589,14 @@ describe('main: CA trust reconcile', () => {
 
 // ─── Certificate run ──────────────────────────────────────────────────────────
 
-async function runCertMain(sshCertDir?: string, env: Record<string, string> = makeEnv()): Promise<string[][]> {
-  const {main} = await import('./deploy')
+async function runCertMain(
+  sshCertDir?: string,
+  env: Record<string, string> = makeEnv(),
+  pinnedMain?: (opts: MainOpts) => Promise<void>,
+): Promise<string[][]> {
+  const run = pinnedMain ?? (await import('./deploy')).main
   const {spawnFn, calls} = makeSpawnMock()
-  await main({
+  await run({
     env,
     args: [],
     fetch: makeDiscordFetch([{name: 'ping'}]),
@@ -13500,36 +12623,25 @@ describe('main: closing the shared master', () => {
 })
 
 describe('main: a certificate run', () => {
+  const main = mainWithUpstreamPin('v0.44.0')
+
   test('needs neither a static key nor an agent: the issued certificate is the SSH context', async () => {
     const cert = makeCertDir()
     try {
       const env = makeEnv()
       delete (env as Record<string, string>).SSH_AUTH_SOCK
       delete (env as Record<string, string>).GATEWAY_SSH_KEY
-      const calls = (await runCertMain(cert.dir, env)).filter(isSshChild)
+      const calls = (await runCertMain(cert.dir, env, main)).filter(isSshChild)
       expect(calls.length).toBeGreaterThan(5)
     } finally {
       cert.cleanup()
     }
   })
 
-  let upstreamPath: string
-  let originalUpstream: string | undefined
-
-  beforeEach(() => {
-    upstreamPath = join(import.meta.dir, '..', 'upstream.json')
-    originalUpstream = existsSync(upstreamPath) ? readFileSync(upstreamPath, 'utf-8') : undefined
-    writeFileSync(upstreamPath, JSON.stringify({repo: 'fro-bot/agent', ref: 'v0.44.0'}))
-  })
-
-  afterEach(() => {
-    if (originalUpstream !== undefined) writeFileSync(upstreamPath, originalUpstream)
-  })
-
   test('gives every ssh the issued identity and no user config, agent or static key', async () => {
     const cert = makeCertDir()
     try {
-      const calls = (await runCertMain(cert.dir)).filter(isSshChild)
+      const calls = (await runCertMain(cert.dir, undefined, main)).filter(isSshChild)
       expect(calls.length).toBeGreaterThan(5)
       for (const argv of calls) expectCertArgv(argv, cert.dir, '/tmp')
     } finally {
@@ -13538,14 +12650,13 @@ describe('main: a certificate run', () => {
   })
 
   test('leaves the argv of a run with no certificate directory as it was', async () => {
-    for (const argv of (await runCertMain()).filter(isSshChild)) {
+    for (const argv of (await runCertMain(undefined, undefined, main)).filter(isSshChild)) {
       expect(argv).not.toContain('-F')
       expect(argv.join(' ')).not.toContain('IdentityAgent')
     }
   })
 
   test('stops before any ssh when the certificate directory is unusable', async () => {
-    const {main} = await import('./deploy')
     const {spawnFn, calls} = makeSpawnMock()
     await expect(
       main({

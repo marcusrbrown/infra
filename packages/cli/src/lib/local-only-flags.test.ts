@@ -53,6 +53,11 @@ describe('the deploy commands refuse a local-only flag without --local', () => {
     ],
     ['vault', ['vault', 'deploy', '--kit-file', '/nonexistent/kit.env'], '--kit-file'],
     ['vault', ['vault', 'deploy', '--kit-prompt'], '--kit-prompt'],
+    ['vpn', ['vpn', 'deploy', '--force-server-key'], '--force-server-key'],
+    ['cliproxy', ['cliproxy', 'deploy', '--force-config'], '--force-config'],
+    ['cliproxy', ['cliproxy', 'deploy', '--force-config', '--dry-run'], '--force-config'],
+    ['gateway', ['gateway', 'deploy', '--force-recreate'], '--force-recreate'],
+    ['gateway', ['gateway', 'deploy', '--force-recreate', '--dry-run'], '--force-recreate'],
   ])('%s: %s', async (_app, args, flag) => {
     const result = await run(args)
     expect(result.exitCode).toBe(1)
@@ -61,6 +66,21 @@ describe('the deploy commands refuse a local-only flag without --local', () => {
     // It never got as far as asking for gh or dispatching.
     expect(result.stderr).not.toContain('gh CLI is required')
     expect(result.stdout).not.toContain('Workflow triggered')
+    expect(result.stdout).not.toContain('Dry run')
+  })
+
+  it.each([
+    [[], 'infra vpn deploy --local --force-server-key'],
+    // A suggestion that dropped --dry-run would turn a rehearsal into a real rotation.
+    [['--dry-run'], 'infra vpn deploy --local --force-server-key --dry-run'],
+  ])('vpn: the refusal of %p suggests exactly %s', async (extra, rerun) => {
+    const result = await run(['vpn', 'deploy', '--force-server-key', ...extra])
+    expect(result.exitCode).toBe(1)
+    expect(result.stderr).toContain('only applies to a local deploy')
+    expect(result.stderr).toContain('Nothing was dispatched.')
+    expect(/ Run: (.*)$/m.exec(result.stderr)?.[1]).toBe(rerun)
+    expect(result.stderr).not.toContain('gh CLI is required')
+    expect(result.stdout).not.toContain('Dry run')
   })
 
   it('a dry run is refused the same way', async () => {

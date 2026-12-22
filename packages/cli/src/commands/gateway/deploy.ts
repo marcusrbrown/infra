@@ -184,10 +184,7 @@ export function registerGatewayDeploy(cli: CliInstance): void {
           'Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow.',
         ),
     )
-    .option(
-      '--force-recreate',
-      z.boolean().default(false).describe('Force recreate containers. Forwarded only in local mode.'),
-    )
+    .option('--force-recreate', z.boolean().default(false).describe('Force recreate containers. Requires --local.'))
     .option(
       '--disable-push',
       z
@@ -232,6 +229,7 @@ export function registerGatewayDeploy(cli: CliInstance): void {
     .example('infra gateway deploy --local')
     .action(async options => {
       assertLocalOnlyFlags(options.local, [
+        {flag: '--force-recreate', given: options.forceRecreate},
         {flag: '--gateway-image-digest', given: options.gatewayImageDigest !== undefined},
         {flag: '--workspace-image-digest', given: options.workspaceImageDigest !== undefined},
         {flag: '--disable-push', given: options.disablePush},

@@ -40,7 +40,7 @@
       "col": 1,
       "type": "backend",
       "label": "Run the deploy",
-      "sublabel": "vpn deploy --force-server-key"
+      "sublabel": "vpn deploy --local --force-server-key"
     },
     {
       "id": "wipe-guard",
@@ -107,7 +107,7 @@
   ],
   "edges": [
     {"id": "decide-run", "from": "decide", "to": "run", "label": "yes", "variant": "emphasis"},
-    {"id": "run-guard", "from": "run", "to": "wipe-guard", "label": "CI deploy"},
+    {"id": "run-guard", "from": "run", "to": "wipe-guard", "label": "local deploy"},
     {"id": "guard-rotate", "from": "wipe-guard", "to": "rotate", "label": "roster ok", "variant": "emphasis"},
     {
       "id": "guard-abort",

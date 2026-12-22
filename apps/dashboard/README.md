@@ -37,7 +37,7 @@ After provisioning, commit the updated `.github/known_hosts` before the first CI
 
 ## Configuration
 
-GitHub Environment: **`dashboard`**
+GitHub Environment: **`dashboard`** (the approval gate; it holds no deploy input). The deploy inputs live in the secret store only (`dashboard/deploy`, `config/hosts`, `shared/gateway-vpc`); set or rotate one with `bunx @marcusrbrown/infra vault inputs set <NAME>`.
 
 | Secret | Description |
 | --- | --- |
@@ -96,7 +96,7 @@ Order matters: add and verify the new key **before** deleting the old one to avo
 
 1. **Generate a new key.** In the GitHub App settings for Fro Bot Agent → _Private keys_ → _Generate a private key_. GitHub downloads a new PEM. This does not invalidate any existing key.
 
-2. **Update the secret.** Set `DASHBOARD_GITHUB_APP_KEY` in the `dashboard` GitHub Environment to the new PEM content. Update your local `.env` to match.
+2. **Update the store.** `bunx @marcusrbrown/infra vault inputs set DASHBOARD_GITHUB_APP_KEY --stdin < new-private-key.pem`.
 
 3. **Redeploy.**
 

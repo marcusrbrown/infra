@@ -13,13 +13,13 @@ Gateway — four **store fields** (`gateway/deploy`), which the store-fed gatewa
 - `GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION`
 - `GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY`
 
-The `gateway` Environment variables and secret of the same names are only rollback copies while they exist: the deploy no longer reads them.
+They live in the store only.
 
 Dashboard — one **store field** (`dashboard/deploy`), which the store-fed dashboard deploy reads in CI and locally:
 
 - `DASHBOARD_OPERATOR_PUSH_ENABLED`
 
-The `dashboard` Environment variable of the same name is only the rollback copy while it exists: the deploy no longer reads it.
+It lives in the store only.
 
 **Never set `GATEWAY_OPERATOR_PUSH_ENABLED`.** There is no GitHub-stored derived flag by that name — the gateway deploy computes it from the quartet above and injects `GATEWAY_OPERATOR_PUSH_ENABLED: true` into the compose env itself.
 
@@ -179,7 +179,7 @@ bunx @marcusrbrown/infra vault inputs set DASHBOARD_OPERATOR_PUSH_ENABLED   # ty
 bunx @marcusrbrown/infra dashboard deploy
 ```
 
-The deploy reads the flag from the store, so the store field is what turns push on; a `dashboard` Environment variable is not read (while it exists, set it too, only as the rollback copy). Approve the environment gate.
+The deploy reads the flag from the store, so the store field is what turns push on. Approve the environment gate.
 
 ### Step 5: Verify end-to-end in the browser
 
@@ -223,7 +223,7 @@ Requirements: HTTPS (satisfied), a registered service worker (already shipped �
 
 `unset` removes only those four fields and leaves the rest of `gateway/deploy` exactly as it was; naming fewer than four is refused. Then the deploy: Without `--disable-push`, a local deploy whose four push inputs are empty stops, before it changes anything, if the host still has the push files: an input that was simply never stored must not switch push off by accident. `--disable-push` is the deliberate rollback: it skips that stop and the cleanup removes the four files. It is refused without `--local`, and refused (naming the flag, before the script starts) if the store still holds any of the four values.
 
-**Dashboard:** set `DASHBOARD_OPERATOR_PUSH_ENABLED` to the exact string `false` and redeploy the dashboard. From the operator's machine that is `infra vault inputs set DASHBOARD_OPERATOR_PUSH_ENABLED` (type `false`; it is required for a local deploy, so removing it would stop the next deploy rather than disable push), then `infra dashboard deploy --local`. The CI deploy reads the same store field, so `infra dashboard deploy` (the router, `app=dashboard`) disables push after that `set` too. Remove nothing from GitHub to disable it; a leftover `dashboard` Environment variable is not read. Any value other than `true` or `false` is refused by the deploy.
+**Dashboard:** set `DASHBOARD_OPERATOR_PUSH_ENABLED` to the exact string `false` and redeploy the dashboard. From the operator's machine that is `infra vault inputs set DASHBOARD_OPERATOR_PUSH_ENABLED` (type `false`; it is required for a local deploy, so removing it would stop the next deploy rather than disable push), then `infra dashboard deploy --local`. The CI deploy reads the same store field, so `infra dashboard deploy` (the router, `app=dashboard`) disables push after that `set` too. Any value other than `true` or `false` is refused by the deploy.
 
 **Durable subscription records are not removed by disabling either side.** They persist in the object store until explicitly deleted. Disabling push stops delivery; it does not clean up storage.
 

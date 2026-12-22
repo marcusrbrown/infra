@@ -47,7 +47,7 @@ After provisioning, commit the updated `.github/known_hosts`.
 
 ## Configuration
 
-GitHub Environment: **`cliproxy`**
+GitHub Environment: **`cliproxy`** (the approval gate; it holds no deploy input). The deploy inputs live in the secret store only (`cliproxy/deploy`, `config/hosts`, `shared/cliproxy-management`); set or rotate one with `bunx @marcusrbrown/infra vault inputs set <NAME>`.
 
 | Secret                    | Description                                                                  |
 | ------------------------- | ---------------------------------------------------------------------------- |
@@ -55,7 +55,7 @@ GitHub Environment: **`cliproxy`**
 | `CLIPROXY_MANAGEMENT_KEY` | Management API bearer token — must match the droplet's `MANAGEMENT_PASSWORD` |
 | `CLIPROXY_DOMAIN`         | FQDN of the CLIProxyAPI instance                                             |
 
-Repository secrets: `DIGITALOCEAN_ACCESS_TOKEN` (used by the provision script), `CLIPROXY_OPENCODE_GO_KEY` (the OpenCode Go key for the `opencode-go` upstream) and `CLIPROXY_API_KEY`. See [OpenCode Go upstream](AGENTS.md#opencode-go-upstream) and [`docs/runbooks/cliproxy-opencode-go.md`](../../docs/runbooks/cliproxy-opencode-go.md).
+The store also holds `CLIPROXY_OPENCODE_GO_KEY` (the OpenCode Go key for the `opencode-go` upstream) and `CLIPROXY_API_KEY`. Repository secrets: `DIGITALOCEAN_ACCESS_TOKEN` (used by the provision script) and a second copy of `CLIPROXY_API_KEY` for the auth monitor; a rotation of that key writes both. See [OpenCode Go upstream](AGENTS.md#opencode-go-upstream) and [`docs/runbooks/cliproxy-opencode-go.md`](../../docs/runbooks/cliproxy-opencode-go.md).
 
 Local `.env`: `CLIPROXY_MANAGEMENT_KEY` must match the `MANAGEMENT_PASSWORD` set during provisioning (printed once at provision time).
 

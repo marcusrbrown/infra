@@ -45,7 +45,7 @@ After provisioning, commit the updated `.github/known_hosts` before the first CI
 
 ## Configuration
 
-GitHub Environment: **`umami`**
+GitHub Environment: **`umami`** (the approval gate; it holds no deploy input). The deploy inputs live in the secret store only (`umami/deploy`, `config/hosts`); set or rotate one with `bunx @marcusrbrown/infra vault inputs set <NAME>`.
 
 | Secret                 | Description                                                                  |
 | ---------------------- | ---------------------------------------------------------------------------- |

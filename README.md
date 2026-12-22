@@ -117,9 +117,11 @@ Manual deploys are available either per-app (`workflow_dispatch` on each dedicat
 
 ### Required Secrets
 
-**`keeweb` environment:** holds the approval gate only. The deploy reads `DROPBOX_APP_SECRET` (the build) and `KEEWEB_SSH_KEY` (the `deploy-kw@box.heatvision.co` key, the deploy) from the secret store (`keeweb/deploy`); the Environment's old `DEPLOY_SSH_KEY` and `DROPBOX_APP_SECRET` secrets are leftovers kept for a revert and deleted once the first router-dispatched store deploy passes. See [`apps/keeweb/AGENTS.md`](apps/keeweb/AGENTS.md).
+Every per-app deploy except `vault` reads its inputs from the secret store, and a rotation writes the store: `bunx @marcusrbrown/infra vault inputs set <NAME>`. Those Environments hold the approval gate and no deploy input, except `VPN_PEERS` in `vpn`. The tables below list each app's main inputs.
 
-**`cliproxy` environment:**
+**`keeweb`:** `DROPBOX_APP_SECRET` (the build) and `KEEWEB_SSH_KEY` (the `deploy-kw@box.heatvision.co` key, the deploy), record `keeweb/deploy`. See [`apps/keeweb/AGENTS.md`](apps/keeweb/AGENTS.md).
+
+**`cliproxy`:**
 
 | Secret                    | Description                                                  |
 | ------------------------- | ------------------------------------------------------------ |
@@ -127,7 +129,7 @@ Manual deploys are available either per-app (`workflow_dispatch` on each dedicat
 | `CLIPROXY_MANAGEMENT_KEY` | Management API bearer token for runtime config / key updates |
 | `CLIPROXY_DOMAIN`         | FQDN of the CLIProxyAPI instance                             |
 
-**`gateway` environment:**
+**`gateway`:**
 
 | Secret | Required | Description |
 | --- | --- | --- |
@@ -151,11 +153,11 @@ Manual deploys are available either per-app (`workflow_dispatch` on each dedicat
 | `OBJECT_STORE_HOSTS` |  | Comma-separated hostnames allowed through mitmproxy egress filter |
 | `GATEWAY_WEBHOOK_SECRET` |  | HMAC key for the announce webhook (set with `GATEWAY_PRESENCE_CHANNEL_ID`) |
 | `GATEWAY_PRESENCE_CHANNEL_ID` |  | Discord channel ID for presence embeds (set with `GATEWAY_WEBHOOK_SECRET`) |
-| `GATEWAY_BINDER_ALLOWLIST` |  | Discord user IDs allowed to run `/add-project` (an Environment variable, not a secret; unset keeps it disabled) |
+| `GATEWAY_BINDER_ALLOWLIST` |  | Discord user IDs allowed to run `/add-project` (not a secret; unset keeps it disabled) |
 
 See [`apps/gateway/README.md`](apps/gateway/README.md) for the complete contract including CI-injected image digests and OpenCode supervisor tuning.
 
-**`umami` environment:**
+**`umami`:**
 
 | Secret                 | Required | Description                                                                   |
 | ---------------------- | -------- | ----------------------------------------------------------------------------- |
@@ -167,7 +169,7 @@ See [`apps/gateway/README.md`](apps/gateway/README.md) for the complete contract
 
 See [`apps/umami/README.md`](apps/umami/README.md) and [`apps/umami/AGENTS.md`](apps/umami/AGENTS.md) for the DB-password rotation runbook.
 
-**`dashboard` environment:**
+**`dashboard`:**
 
 | Secret | Required | Description |
 | --- | --- | --- |
@@ -184,7 +186,7 @@ See [`apps/umami/README.md`](apps/umami/README.md) and [`apps/umami/AGENTS.md`](
 
 See [`apps/dashboard/AGENTS.md`](apps/dashboard/AGENTS.md) for the operator runbook.
 
-**`vpn` environment:**
+**`vpn`** (`VPN_PEERS` is a `vpn` Environment secret; the others are in the store):
 
 | Secret        | Required | Description                                                                      |
 | ------------- | -------- | -------------------------------------------------------------------------------- |
@@ -194,7 +196,7 @@ See [`apps/dashboard/AGENTS.md`](apps/dashboard/AGENTS.md) for the operator runb
 
 AWS provisioning credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`) are operator-local only — not in the `vpn` Environment and not used by deploy or status. See [`apps/vpn/README.md`](apps/vpn/README.md) and [`apps/vpn/AGENTS.md`](apps/vpn/AGENTS.md).
 
-**`broker` environment:**
+**`broker`:**
 
 | Name | Kind | Required | Description |
 | --- | --- | --- | --- |
@@ -205,7 +207,7 @@ AWS provisioning credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`) are 
 
 See [`apps/broker/README.md`](apps/broker/README.md) and [`apps/broker/AGENTS.md`](apps/broker/AGENTS.md).
 
-**`traces` environment**:
+**`traces`**:
 
 | Name | Kind | Required | Description |
 | --- | --- | --- | --- |
@@ -218,9 +220,11 @@ See [`apps/broker/README.md`](apps/broker/README.md) and [`apps/broker/AGENTS.md
 | `TRACES_LANGFUSE_PUBLIC_KEY`, `TRACES_LANGFUSE_SECRET_KEY` | secret |  | The Application-role key the collector uses; unset on the first deploy |
 | `TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY`, `TRACES_LANGFUSE_BOOTSTRAP_SECRET_KEY` | secret |  | First deploy only; deleted after bootstrap |
 
-`TRACES_DOMAIN` and `TRACES_INGEST_OPEN` are repository variables, listed below. Sender tokens are not stored in this repository's GitHub settings. See [`apps/traces/README.md`](apps/traces/README.md) and [`apps/traces/AGENTS.md`](apps/traces/AGENTS.md).
+`TRACES_DOMAIN` and `TRACES_INGEST_OPEN` are repository variables, listed below, that the monitor reads; the deploy reads the store, so a change to `TRACES_INGEST_OPEN` writes both. Sender tokens are not stored in this repository's GitHub settings. See [`apps/traces/README.md`](apps/traces/README.md) and [`apps/traces/AGENTS.md`](apps/traces/AGENTS.md).
 
 **`apps/agent` has no GitHub Environment or deploy secrets.** It is a local-only provisioner; its `AGENT_AWS_*` and `AGENT_S3_*` inputs live in the secret store only (read by `infra run`) and are never written to GitHub; the repository comes from `--repo OWNER/REPO`. See [`apps/agent/AGENTS.md`](apps/agent/AGENTS.md).
+
+**`vault`** is the one app whose deploy inputs are `vault` Environment secrets; see [`apps/vault/AGENTS.md`](apps/vault/AGENTS.md).
 
 **Repository secrets:**
 
@@ -233,8 +237,7 @@ See [`apps/broker/README.md`](apps/broker/README.md) and [`apps/broker/AGENTS.md
 | `NPM_TOKEN` | npm publish token for `@marcusrbrown/infra` package |
 | `OPENCODE_AUTH_JSON` | LLM provider credentials JSON injected into Fro Bot runs |
 | `OPENCODE_CONFIG` | OpenCode provider config JSON (e.g. Anthropic `baseURL` override) |
-| `CLIPROXY_API_KEY` | Downstream API key for the monitor probes and the deploy's Go checks |
-| `CLIPROXY_OPENCODE_GO_KEY` | OpenCode Go API key for the cliproxy `opencode-go` upstream |
+| `CLIPROXY_API_KEY` | Downstream API key for the monitor probes; the deploy reads its own copy from the store, so a rotation writes both |
 | `CLIPROXY_AUTH_MONITOR_DISCORD_WEBHOOK` | Dedicated outbound Discord webhook for monitor transitions |
 | `TRACES_SNAPSHOT_DO_TOKEN` | DigitalOcean token with `droplet:read`, `block_storage:read`, `block_storage_snapshot:create`, `block_storage_snapshot:delete`, `snapshot:read`, `tag:create` and `tag:read`; read only by `Traces Backup` |
 

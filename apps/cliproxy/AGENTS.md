@@ -188,7 +188,7 @@ A repo lists only the providers it selected. Anthropic-only repos use the single
 
 ## NOTES
 
-- **Secrets**: the CI deploy reads `CLIPROXY_SSH_KEY`, `CLIPROXY_MANAGEMENT_KEY`, `CLIPROXY_DOMAIN`, `CLIPROXY_OPENCODE_GO_KEY` and `CLIPROXY_API_KEY` from the secret store (GitHub OIDC role `cliproxy`); the `cliproxy` Environment copies are leftovers kept for a revert until the first router-dispatched store deploy has passed. `DIGITALOCEAN_ACCESS_TOKEN` is repo-level, as is the monitor's copy of `CLIPROXY_API_KEY`.
+- **Secrets**: the CI deploy reads `CLIPROXY_SSH_KEY`, `CLIPROXY_MANAGEMENT_KEY`, `CLIPROXY_DOMAIN`, `CLIPROXY_OPENCODE_GO_KEY` and `CLIPROXY_API_KEY` from the secret store (GitHub OIDC role `cliproxy`); they live in the store only, and a rotation writes the store (`CLIPROXY_API_KEY` also writes the repository secret). `DIGITALOCEAN_ACCESS_TOKEN` is repo-level, as is the monitor's copy of `CLIPROXY_API_KEY`.
 - **Local `.env`**: `CLIPROXY_MANAGEMENT_KEY` must match the droplet's `MANAGEMENT_PASSWORD` (set during provisioning, printed once).
 - **Provisioning SSH key**: `provision-droplet.ts` looks up the DigitalOcean SSH key by name. Default is `fro-bot-cliproxy`; override with `CLIPROXY_SSH_KEY_NAME` env var. Shared helper lives in `packages/shared/server/droplet-helpers.ts`.
 - **Provisioning SSH auth**: when `CLIPROXY_SSH_KEY` is set, `provision-droplet.ts` materializes it to a `0600` temp key file and pins it with `-i` + `IdentitiesOnly=yes` (no ssh-agent needed; cleaned up after); when unset, it falls back to ssh-agent.

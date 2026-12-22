@@ -64,7 +64,7 @@ Rotation is a linear, containment-first sequence. Do not skip steps or reorder t
    bunx @marcusrbrown/infra vault inputs set DISCORD_TOKEN
    ```
 
-   Never use shell substitution for a secret (`--body "$(cat ...)"`): it corrupts values with trailing newlines and exposes them in process argv. See [`docs/solutions/workflow-issues/gateway-first-deploy-cascade-2026-05-20.md`](../solutions/workflow-issues/gateway-first-deploy-cascade-2026-05-20.md) for why. While the `gateway` Environment still holds a GitHub copy of `DISCORD_TOKEN` (kept as the rollback copy until the first store deploy has passed), write it there too, from stdin: `printf '%s' '<new-token>' | gh secret set --env gateway DISCORD_TOKEN`. After the copies are deleted, the store is the only place.
+   Never use shell substitution for a secret (`--body "$(cat ...)"`): it corrupts values with trailing newlines and exposes them in process argv. See [`docs/solutions/workflow-issues/gateway-first-deploy-cascade-2026-05-20.md`](../solutions/workflow-issues/gateway-first-deploy-cascade-2026-05-20.md) for why. The store is the only place the deploy reads it from: there is no GitHub copy to write.
 
 4. **Trigger the deploy** (it dispatches the router for gateway only):
 

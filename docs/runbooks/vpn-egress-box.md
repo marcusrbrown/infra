@@ -30,16 +30,13 @@ Before running provisioning:
 
    Pre-create before merging the VPN feature branch — GitHub auto-creates environments ungated on first workflow reference.
 
-4. **Seed the repo-root `.env`** with:
+4. **Put the provisioning inputs in the secret store** (`infra vault inputs set <NAME>`, at a hidden prompt; the private key with `--stdin`): `VPN_AWS_ACCESS_KEY_ID`, `VPN_AWS_SECRET_ACCESS_KEY`, `VPN_SSH_KEY` (`~/.ssh/wg-egress`), `VPN_PUBLIC_KEY` (`~/.ssh/wg-egress.pub`) and, optionally, `VPN_AWS_REGION` (default `eu-west-1`).
 
    ```bash
-   VPN_AWS_ACCESS_KEY_ID=<provisioning-iam-access-key>
-   VPN_AWS_SECRET_ACCESS_KEY=<provisioning-iam-secret-key>
-   # VPN_AWS_REGION=eu-west-1  # optional; defaults to eu-west-1
-   VPN_SSH_KEY=<contents of ~/.ssh/wg-egress>
+   bunx @marcusrbrown/infra vault inputs set VPN_SSH_KEY --stdin < ~/.ssh/wg-egress
    ```
 
-   `VPN_AWS_*` credentials are provisioning-only and distinct from the gateway's `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (S3-scoped). They are not seeded into the `vpn` GitHub Environment.
+   `VPN_AWS_*` credentials are provisioning-only and distinct from the gateway's `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (S3-scoped).
 
 ---
 
@@ -66,15 +63,10 @@ The script:
 
 ### Step 2: Seed `VPN_HOST`
 
-Take the printed static IP and seed it:
+Take the printed static IP and put it in the store. The deploy reads it from `vpn/address`:
 
 ```bash
-# In the repo-root .env:
-VPN_HOST=<printed-static-ip>
-
-# In the vpn GitHub Environment (via gh CLI or the GitHub UI):
-printf '%s' '<printed-static-ip>' | gh secret set --env vpn VPN_HOST
-printf '%s' "$(cat ~/.ssh/wg-egress)" | gh secret set --env vpn VPN_SSH_KEY
+bunx @marcusrbrown/infra vault inputs set VPN_HOST
 ```
 
 ### Step 3: Commit `.github/known_hosts`
@@ -283,7 +275,12 @@ Run every command from the repository root. `C`, `I` and `L` are the shell funct
    BOOT=$(mktemp -d) && ssh-keygen -t ed25519 -f "$BOOT/wg-egress" -C wg-egress -N ''
    ```
 
-2. **Set the provisioning inputs** in the repo-root `.env`: `VPN_PUBLIC_KEY` is the public half (`$BOOT/wg-egress.pub`, one line), and `VPN_SSH_KEY` is the private half (`$BOOT/wg-egress`). Provisioning logs in with `VPN_SSH_KEY` to install WireGuard.
+2. **Set the provisioning inputs** in the store. Provisioning logs in with `VPN_SSH_KEY` to install WireGuard, and the CI deploy reads the same record:
+
+   ```bash
+   I vault inputs set VPN_SSH_KEY --stdin < "$BOOT/wg-egress"
+   printf '%s' "$(cat "$BOOT/wg-egress.pub")" | I vault inputs set VPN_PUBLIC_KEY --stdin
+   ```
 
 3. **Delete the old Lightsail key pair first.** `provision:vpn` imports `VPN_PUBLIC_KEY` as a key pair with the fixed name `wg-egress-key`, skips the import when that name already exists (`already exists — skipping import`), and creates the instance with the pair by name. The retired key's pair still holds the name, so without this the replacement boots with the retired key and `VPN_SSH_KEY` cannot log in. The provisioning IAM user can import key pairs but not delete them: in the Lightsail console (Ireland) open Account, SSH keys, and delete `wg-egress-key`.
 
@@ -295,10 +292,9 @@ Run every command from the repository root. `C`, `I` and `L` are the shell funct
 
    The static IP is re-attached, so `VPN_HOST` and `VPN_PROBE_HOST` do not change. Provisioning pins the new box's host key in `.github/known_hosts`: copy that file over `packages/cli/src/resources/known_hosts` (the two must stay byte-identical), commit both, and open a PR. Merge it before step 5: the CI deploy runs only on `main` and copies `.github/known_hosts` from the checkout (`.github/workflows/deploy-vpn.yaml`), so until the new pins are on `main` it rejects the replacement. The checkout CLI (`I`, `C`) reads the local commit, so steps 6 and 7 do not wait for the merge.
 
-5. **Let CI deploy**, once the pins are on `main`. Set the private half as the Environment secret, then run the first deploy and approve the `vpn` gate:
+5. **Let CI deploy**, once the pins are on `main`. The store holds the bootstrap key from step 2. Run the first deploy and approve the `vpn` gate:
 
    ```bash
-   gh secret set VPN_SSH_KEY --env vpn --repo marcusrbrown/infra < "$BOOT/wg-egress"
    I vpn deploy
    ```
 
@@ -324,7 +320,7 @@ Run every command from the repository root. `C`, `I` and `L` are the shell funct
 
 7. **Verify:** `C verify --app vpn`. Every step prints `PASS`.
 
-8. **Rotate the bootstrap key away.** Run cutover steps 3 to 5 again for `A=vpn`: `C rotate-deploy-key --app vpn`, the two deploy paths (`L vpn deploy --local`, `C logins --app vpn --serial N --after-cursor 'X'`, `I vpn deploy`), then `C keys retire --app vpn --keep SHA256:<new CI key>`, `C static-refused --app vpn` and `C expired --app vpn`. The retire removes the bootstrap key, so Option A's restore, redeploy and key check must already be done. Then remove the `VPN_SSH_KEY` line from `.env` and run `rm -rf "$BOOT"`.
+8. **Rotate the bootstrap key away.** Run cutover steps 3 to 5 again for `A=vpn`: `C rotate-deploy-key --app vpn`, the two deploy paths (`L vpn deploy --local`, `C logins --app vpn --serial N --after-cursor 'X'`, `I vpn deploy`), then `C keys retire --app vpn --keep SHA256:<new CI key>`, `C static-refused --app vpn` and `C expired --app vpn`. The retire removes the bootstrap key, so Option A's restore, redeploy and key check must already be done. Then run `rm -rf "$BOOT"`.
 
 9. **Check:** `I vpn status` connects with a status certificate and shows the server public key (compare it with the value from before the reprovision when you restored the old key).
 
@@ -336,7 +332,7 @@ Run every command from the repository root. `C`, `I` and `L` are the shell funct
 
 1. Generate a new `wg-egress` Ed25519 keypair.
 2. Add the new public key to the box's `~/.ssh/authorized_keys` (while the old key still works).
-3. Update `VPN_SSH_KEY` in the `vpn` GitHub Environment.
+3. Update `VPN_SSH_KEY` in the store: `bunx @marcusrbrown/infra vault inputs set VPN_SSH_KEY --stdin < <new private key>`.
 4. Trigger a deploy to verify the new key works.
 5. Remove the old public key from the box's `authorized_keys`.
 

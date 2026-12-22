@@ -2576,7 +2576,7 @@ describe('deploy-keeweb.yaml: the build and the deploy each read the store', () 
       expect(callee, name).not.toContain(name)
       expect(caller, name).not.toContain(name)
     }
-    // No workflow reads either as a secret: the GitHub copies are leftovers kept for a revert, not an input.
+    // No workflow reads either as a secret: both are store inputs.
     for (const file of readdirSync(resolve(REPO_ROOT, '.github/workflows')).filter(name => name.endsWith('.yaml'))) {
       const text = await Bun.file(resolve(REPO_ROOT, '.github/workflows', file)).text()
       expect(text, file).not.toMatch(/secrets\.(?:DEPLOY_SSH_KEY|DROPBOX_APP_SECRET)\b/)

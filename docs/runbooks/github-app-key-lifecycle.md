@@ -1,6 +1,6 @@
 # GitHub App Key Lifecycle
 
-The GitHub App private key is the credential the Fro Bot gateway uses to clone repos for `/fro-bot add-project owner/repo`. The App (owned by the `fro-bot` account, public, `contents: read` only) mints short-lived installation tokens from this key at request time — the key itself never leaves the droplet or the GitHub Environment. This runbook covers storage, routine rotation, and emergency revocation for `GH_APP_ID` / `GH_APP_PRIVATE_KEY`.
+The GitHub App private key is the credential the Fro Bot gateway uses to clone repos for `/fro-bot add-project owner/repo`. The App (owned by the `fro-bot` account, public, `contents: read` only) mints short-lived installation tokens from this key at request time — the key itself never leaves the droplet or the secret store. This runbook covers storage, routine rotation, and emergency revocation for `GH_APP_ID` / `GH_APP_PRIVATE_KEY`.
 
 ---
 
@@ -14,7 +14,7 @@ The GitHub App private key is the credential the Fro Bot gateway uses to clone r
 | Local deploys | the same record, read through your operator session by `bun run deploy:gateway` (no `.env`) |
 | Droplet | `/opt/gateway/deploy/secrets/github-app-id` and `/opt/gateway/deploy/secrets/github-app-private-key` |
 
-GitHub rejects secret names prefixed `GITHUB_`, which is why the Environment secrets are named `GH_APP_ID` / `GH_APP_PRIVATE_KEY` rather than matching the upstream container env vars (`GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY`) directly. Both are validated as required in `REQUIRED_ENV_VARS` (`apps/gateway/src/deploy.ts` line 176) — the deploy aborts before any SSH if either is missing or empty.
+GitHub rejects secret names prefixed `GITHUB_`, which is why the inputs are named `GH_APP_ID` / `GH_APP_PRIVATE_KEY` rather than matching the upstream container env vars (`GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY`) directly. Both are validated as required in `REQUIRED_ENV_VARS` (`apps/gateway/src/deploy.ts` line 176) — the deploy aborts before any SSH if either is missing or empty.
 
 Secret bytes enter via SSH stdin only, never argv. `writeRemoteFile()` (`apps/gateway/src/deploy.ts` lines 1778–1800) runs `umask 077; cat > '<remotePath>'` over SSH with the content piped to stdin, so each file lands `root:root` mode `0600`.
 
@@ -27,7 +27,7 @@ Secret bytes enter via SSH stdin only, never argv. `writeRemoteFile()` (`apps/ga
 
 `buildSecretFileList()` (`apps/gateway/src/deploy.ts` lines 1090–1103) maps `GH_APP_ID` → `github-app-id` and `GH_APP_PRIVATE_KEY` → `github-app-private-key`, with the latter run through `normalizePemPrivateKey()` (`apps/gateway/src/deploy.ts` lines 1069–1079) before being written.
 
-**PEM newline normalization:** `normalizePemPrivateKey()` accepts either a real multi-line PEM (the shape the store holds, written with `vault inputs set GH_APP_PRIVATE_KEY --stdin`) or a single-line value with literal `\n` escape sequences (an older shape of a `.env` file). If the value contains a literal `\n`, it unescapes `\r\n` and `\n` into real newlines; either way it ensures the result ends with a trailing newline (repairing GitHub Actions' habit of stripping trailing whitespace from secret values). A valid PEM body is never itself a literal backslash-n, so this is a no-op when the input already has real newlines. Both `.env`-local and GitHub-Environment-sourced keys converge on the same on-disk format.
+**PEM newline normalization:** `normalizePemPrivateKey()` accepts either a real multi-line PEM (the shape the store holds, written with `vault inputs set GH_APP_PRIVATE_KEY --stdin`) or a single-line value with literal `\n` escape sequences (an older shape of a `.env` file). If the value contains a literal `\n`, it unescapes `\r\n` and `\n` into real newlines; either way it ensures the result ends with a trailing newline (repairing GitHub Actions' habit of stripping trailing whitespace from secret values). A valid PEM body is never itself a literal backslash-n, so this is a no-op when the input already has real newlines. Both shapes converge on the same on-disk format.
 
 The secrets checksum change from a key rotation triggers `--force-recreate` on the next deploy, same as any other secret file (see `docs/runbooks/discord-token-lifecycle.md` for the checksum mechanism shared across all gateway secrets).
 
@@ -45,7 +45,7 @@ GitHub Apps support multiple simultaneously active private keys — this is what
    bunx @marcusrbrown/infra vault inputs set GH_APP_PRIVATE_KEY --stdin < new-private-key.pem
    ```
 
-   One write serves the CI deploy and a local one. While the `gateway` Environment still holds a GitHub copy (kept for a revert until the first store deploy has passed), write it too: `gh secret set --env gateway GH_APP_PRIVATE_KEY < new-private-key.pem`. Delete the downloaded PEM file (`rm -f new-private-key.pem`) once seeded.
+   One write serves the CI deploy and a local one. The key lives in the store only. Delete the downloaded PEM file (`rm -f new-private-key.pem`) once seeded.
 
 3. **Deploy:**
 

@@ -84,9 +84,9 @@ After provisioning: commit the updated `.github/known_hosts` before the first CI
 
 ### Bootstrap ordering
 
-1. Seed `BROKER_SSH_KEY`, `CLIPROXY_MANAGEMENT_KEY`, `BROKER_AUD` into `.env`
+1. Put `BROKER_SSH_KEY`, `CLIPROXY_MANAGEMENT_KEY` and `BROKER_AUD` in the store (`infra vault inputs set <NAME>`; the key with `--stdin`)
 2. `bun run provision:broker` — provisions the droplet and pins host keys
-3. Seed `BROKER_HOST` into `.env` + the `broker` GitHub Environment, matching the `BROKER_DOMAIN` used during provisioning (defaults to `broker.fro.bot`). For a custom FQDN, set `BROKER_DOMAIN` in `.env` before step 2; provisioning does not read `BROKER_HOST`.
+3. Put `BROKER_HOST` in the store (`infra vault inputs set BROKER_HOST`), matching the `BROKER_DOMAIN` used during provisioning (defaults to `broker.fro.bot`). For a custom FQDN, set `BROKER_DOMAIN` in `apps/vault/config/hosts.json` and run `vault configure` before step 2; provisioning does not read `BROKER_HOST`.
 4. Commit the updated `.github/known_hosts`
 5. First deploy: `bunx @marcusrbrown/infra broker deploy`
 
@@ -99,7 +99,7 @@ After provisioning: commit the updated `.github/known_hosts` before the first CI
 | `CLIPROXY_MANAGEMENT_KEY` | `shared/cliproxy-management` | ✓ | cliproxy management key — broker uses this to mint/revoke `api-keys` via the cliproxy management API |
 | `BROKER_AUD` | `broker/deploy` | ✓ | OIDC audience value for the broker. Not a secret — it is a cross-context replay defense. |
 
-The CI deploy reads all four from the secret store (`infra ci exec --app broker`, GitHub OIDC role `broker`); `deploy-broker.yaml` takes none of them and has no direct trigger, only the router (`deploy.yaml` with `app=broker`) reaches it. The `broker` Environment secrets and the `BROKER_AUD` variable are leftovers kept for a revert until the first router-dispatched store deploy has passed. `BROKER_AUD` also flows at provision time (written to the droplet `.env` by `provision-droplet.ts`).
+The CI deploy reads all four from the secret store (`infra ci exec --app broker`, GitHub OIDC role `broker`); `deploy-broker.yaml` takes none of them and has no direct trigger, only the router (`deploy.yaml` with `app=broker`) reaches it. The values live in the store only (the `broker` Environment holds the approval gate alone), and a rotation writes the store. `BROKER_AUD` also flows at provision time (written to the droplet `.env` by `provision-droplet.ts`).
 
 ## CLI COMMANDS
 
@@ -161,12 +161,11 @@ Decision values:
 
 If `CLIPROXY_MANAGEMENT_KEY` must be rotated:
 
-1. Update the key in the `broker` GitHub Environment secret.
-2. Update the key in the local `.env`.
-3. Run `bunx @marcusrbrown/infra broker deploy` — the deploy writes the new key to the droplet `.env` via SSH stdin.
-4. Verify with `bunx @marcusrbrown/infra broker status`.
+1. Update the key in the store: `bunx @marcusrbrown/infra vault inputs set CLIPROXY_MANAGEMENT_KEY`. The record is shared with cliproxy.
+2. Run `bunx @marcusrbrown/infra broker deploy` — the deploy writes the new key to the droplet `.env` via SSH stdin.
+3. Verify with `bunx @marcusrbrown/infra broker status`.
 
-Do not edit the `.env` on the droplet directly — the next deploy overwrites it. Do not rotate the key in-place without updating the GitHub Environment secret first (the next CI deploy would revert to the old value).
+Do not edit the `.env` on the droplet directly — the next deploy overwrites it. Do not rotate the key in-place without updating the store first (the next deploy would revert to the old value).
 
 ### Monitoring
 
@@ -192,7 +191,7 @@ Do not edit the `.env` on the droplet directly — the next deploy overwrites it
 - **Trust policy**: `BROKER_TRUST_POLICY` in `apps/broker/src/policy.ts` pins the `fro-bot/agent` harness integrate identity — `repository_id` `1126485011`, `repository_owner_id` `80104189`, and `job_workflow_ref` `fro-bot/agent/.github/workflows/harness-integrate.yaml@refs/heads/main`. The broker pins `job_workflow_ref` (the reusable integrate file that requests the token), not `workflow_ref` (which is the `harness-release` caller). `repository_visibility` is `public` (fro-bot/agent is a public repo). Values sourced from `fro-bot/agent#1081` and verified against the live GitHub API. If the integrate workflow file, ref, or repo identity changes, update the policy and redeploy.
 - **Cross-repo integration**: the consuming side (OIDC token request at audience `https://broker.fro.bot`, broker call, `auth.json` injection) lands in `fro-bot/agent` via `harness-integrate.yaml` — see `fro-bot/agent#1081`. The mint fails closed until this policy matches the integrate workflow's OIDC claims.
 - **Broker→cliproxy reachability**: the broker runs on its own separate DigitalOcean droplet (not co-located with cliproxy). It reaches cliproxy over the public internet via `https://cliproxy.fro.bot`. The hairpin concern (DO droplets don't NAT-loopback) does not apply here — that only affects same-host container-to-container calls.
-- **Pre-first-deploy checklist**: create the `broker` GitHub Environment (reviewer + main-only) before merging the deploy workflow; add `broker`-scoped secrets after the environment is gated; pin broker FQDN host keys in both `.github/known_hosts` and `packages/cli/src/resources/known_hosts` (byte-identical).
+- **Pre-first-deploy checklist**: create the `broker` GitHub Environment (reviewer + main-only) before merging the deploy workflow; put the deploy inputs in the store; pin broker FQDN host keys in both `.github/known_hosts` and `packages/cli/src/resources/known_hosts` (byte-identical).
 - **First deploy**: budget for a live contract cascade (host-key domain pin, SSH identity, paths-filter glob, ControlMaster). After the first deploy, author a `docs/solutions/` compound doc capturing cascade waves and any mint/revoke surprises.
-- **Secrets**: the CI deploy reads `BROKER_SSH_KEY`, `BROKER_HOST`, `BROKER_AUD` and `CLIPROXY_MANAGEMENT_KEY` from the secret store; the `broker` Environment copies are leftovers kept for a revert. `DIGITALOCEAN_ACCESS_TOKEN` is repo-level.
+- **Secrets**: the CI deploy reads `BROKER_SSH_KEY`, `BROKER_HOST`, `BROKER_AUD` and `CLIPROXY_MANAGEMENT_KEY` from the secret store only; a rotation writes the store. `DIGITALOCEAN_ACCESS_TOKEN` is repo-level.
 - **Run provisioning via the root wrapper**: `bun run provision:broker` (loads the repo-root `.env`; `bun run --cwd apps/broker provision` would miss it).

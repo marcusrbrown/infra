@@ -71,7 +71,7 @@ The script will:
 8. Wait for SSH (`waitForSsh` shared helper)
 9. Install WireGuard: `sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y wireguard`
 10. Pin the IP host key into `.github/known_hosts` (IP-only in v1; fail closed if pinning fails)
-11. **Print the allocated static IP** — operator seeds this as `VPN_HOST` into `.env` + the `vpn` GitHub Environment before the first deploy
+11. **Print the allocated static IP** — operator puts this in the store as `VPN_HOST` before the first deploy
 
 After provisioning: commit the updated `.github/known_hosts` before the first CI deploy.
 
@@ -79,9 +79,9 @@ After provisioning: commit the updated `.github/known_hosts` before the first CI
 
 The `VPN_HOST` cycle: the static IP is unknown until provisioning runs. Sequence:
 
-1. Seed `VPN_AWS_ACCESS_KEY_ID`, `VPN_AWS_SECRET_ACCESS_KEY`, `VPN_SSH_KEY` into `.env`
+1. Put `VPN_AWS_ACCESS_KEY_ID`, `VPN_AWS_SECRET_ACCESS_KEY`, `VPN_SSH_KEY` and `VPN_PUBLIC_KEY` in the store (`infra vault inputs set <NAME>`; the private key with `--stdin`)
 2. `bun run provision:vpn` — allocates the static IP and prints it
-3. Seed the printed IP as `VPN_HOST` into `.env` + the `vpn` GitHub Environment
+3. Put the printed IP in the store as `VPN_HOST` (`infra vault inputs set VPN_HOST`)
 4. Commit the updated `.github/known_hosts`
 5. First deploy: `bunx @marcusrbrown/infra vpn deploy`
 
@@ -95,7 +95,7 @@ Ed25519 key import: `ImportKeyPairCommand` is called with the Ed25519 public key
 
 ## REQUIRED INPUTS
 
-The CI deploy reads `VPN_SSH_KEY` and `VPN_HOST` from the secret store (`infra ci exec --app vpn`, GitHub OIDC role `vpn`, records `vpn/deploy` and `vpn/address`); `deploy-vpn.yaml` takes no `VPN_SSH_KEY` or `VPN_HOST` secret and has no direct trigger, only the router (`deploy.yaml`, `app` input) reaches it. The GitHub copies of those two are leftovers kept until the first store-sourced deploy passes (rotate the key with `cert-cutover rotate-deploy-key --app vpn --github-copy` while they exist); then delete them.
+The CI deploy reads `VPN_SSH_KEY` and `VPN_HOST` from the secret store (`infra ci exec --app vpn`, GitHub OIDC role `vpn`, records `vpn/deploy` and `vpn/address`); `deploy-vpn.yaml` takes no `VPN_SSH_KEY` or `VPN_HOST` secret and has no direct trigger, only the router (`deploy.yaml`, `app` input) reaches it. Both live in the store only, and a rotation writes the store (`cert-cutover rotate-deploy-key --app vpn` for the key).
 
 | Input | Required | Source |
 | --- | --- | --- |

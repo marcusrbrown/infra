@@ -41,7 +41,7 @@ After provisioning, commit the updated `.github/known_hosts` before the first CI
 
 ## Configuration
 
-GitHub Environment: **`broker`**
+GitHub Environment: **`broker`** (the approval gate; it holds no deploy input). The deploy inputs live in the secret store only (`broker/deploy`, `config/hosts`, `shared/cliproxy-management`); set or rotate one with `bunx @marcusrbrown/infra vault inputs set <NAME>`.
 
 | Name | Kind | Description |
 | --- | --- | --- |

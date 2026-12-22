@@ -8,13 +8,13 @@ The tracked policy is in `packages/shared/opencode-go/`: `settings.json` (`enabl
 
 ## Enablement order
 
-1. Create the `CLIPROXY_OPENCODE_GO_KEY` repository secret from your OpenCode Console API key. Read the value from stdin. Never pass it as an argument:
+1. Put your OpenCode Console API key in the secret store as `CLIPROXY_OPENCODE_GO_KEY`, at the hidden prompt. Never pass it as an argument:
 
    ```bash
-   pbpaste | tr -d '\n' | gh secret set CLIPROXY_OPENCODE_GO_KEY --repo marcusrbrown/infra
+   bunx @marcusrbrown/infra vault inputs set CLIPROXY_OPENCODE_GO_KEY
    ```
 
-   `CLIPROXY_API_KEY` must also exist as a repository secret. The monitor already uses it.
+   `CLIPROXY_API_KEY` must also exist, in the store for the deploy and as a repository secret for the monitor.
 
 2. Merge the change.
 3. Approve the cliproxy gate.
@@ -54,10 +54,10 @@ The merge triggers the cliproxy deploy, which waits at the approval gate. Until 
 ## Go key rotation
 
 1. Create a new key at the OpenCode Console.
-2. Update the repository secret:
+2. Update the store (there is no GitHub copy):
 
    ```bash
-   pbpaste | tr -d '\n' | gh secret set CLIPROXY_OPENCODE_GO_KEY --repo marcusrbrown/infra
+   bunx @marcusrbrown/infra vault inputs set CLIPROXY_OPENCODE_GO_KEY
    ```
 
 3. Redeploy and approve the gate:
@@ -100,7 +100,7 @@ The Go issue stays open as the record until the PR merges. After that the monito
 
 Then take the extra step that matches the cause:
 
-- **Suspected key leak:** disable, then rotate. Revoke the old key at the Console. Create a new key and update the repository secret ([Go key rotation](#go-key-rotation), steps 1 and 2). Skip the redeploy: the re-enable deploy writes the new key.
+- **Suspected key leak:** disable, then rotate. Revoke the old key at the Console. Create a new key and update the store ([Go key rotation](#go-key-rotation), steps 1 and 2). Skip the redeploy: the re-enable deploy writes the new key.
 - **Privacy or billing problem:** disable only. Do not rotate. Fix the cause first, then re-enable.
 
 ---
@@ -109,7 +109,7 @@ Then take the extra step that matches the cause:
 
 Use this after an emergency disable, or when the deploy fails with `The live "opencode-go" entry is disabled but settings.json says enabled`.
 
-1. Fix the cause. For a leak, the new key must already be in the repository secret.
+1. Fix the cause. For a leak, the new key must already be in the store.
 2. Set `"enabled": true` in `packages/shared/opencode-go/settings.json` in a PR. Merge it and leave the cliproxy gate pending.
 3. Enable the live entry:
 

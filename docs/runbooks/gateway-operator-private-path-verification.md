@@ -11,7 +11,7 @@ that all four controls are in place and the path is healthy.
 ## Prerequisites
 
 - The gateway operator listener is enabled: `GATEWAY_OPERATOR_BIND_HOST`, `GATEWAY_OPERATOR_BIND_PORT`,
-  and `GATEWAY_OPERATOR_PUBLIC_ORIGIN` are set in the `gateway` GitHub Environment.
+  and `GATEWAY_OPERATOR_PUBLIC_ORIGIN` are set in the secret store.
 - The VPC bridge is enabled: `GATEWAY_VPC_IP` and `DASHBOARD_VPC_IP` are set in the store
   (`shared/gateway-vpc` and `gateway/deploy`; both are required whenever the listener is enabled;
   `DASHBOARD_VPC_IP` is also the derived `GATEWAY_OPERATOR_TRUSTED_PROXIES` value); the dashboard

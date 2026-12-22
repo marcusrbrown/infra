@@ -231,7 +231,14 @@ Reprovisioning creates a fresh disk, which destroys the server private key at `/
 
 The WireGuard server private key was backed up on 2026-12-11, before the certificate cutover's step 5, and is kept in the operator's password manager. The server public key it matches is `5iUG73a6g0YxycgPJnNmWBU8BIZViEyM1ouq6kqfjh0=`. Check a backup before relying on it: `wg pubkey < <backup file>` must print that value, and `vpn status` shows the same server public key while the box still runs it. The key changes only with `vpn deploy --local --force-server-key`, so the backup stays good until then.
 
-After step 5 no new backup can be taken from the box. No workstation key reaches it, and no supported command runs an arbitrary command over a certificate: `vpn logs` runs a fixed `journalctl`, and `packages/cli/scripts/cert-cutover.ts` has only `install-trust`, `verify`, `rotate-deploy-key`, `keys`, `static-refused`, `expired` and `logins`. Lightsail browser SSH does not work either: it logs in with certificates from Lightsail's CA, and the box trusts only the infra CA. After a `--force-server-key` rotation, use Option B.
+After a `--force-server-key` rotation, take a new backup over an operator certificate and move it to the password manager:
+
+```bash
+(umask 077; I ssh vpn -- 'sudo cat /etc/wireguard/server.key' < /dev/null > <backup file>)
+wg pubkey < <backup file>   # must print the server public key `vpn status` shows
+```
+
+`< /dev/null` matters: with a terminal on stdin the command allocates a tty, which adds carriage returns to the output. Lightsail browser SSH does not work: it logs in with certificates from Lightsail's CA, and the box trusts only the infra CA. With no backup, use Option B.
 
 Restore the backup on the replacement in step 5 of [the certificate recovery below](#certificate-ssh-on-the-replacement-box), after the first deploy and before step 8 retires the replacement's fresh bootstrap key (`$BOOT/wg-egress`, made in that section's step 1). That is the only window in which a login with a workstation-held key reaches the new box. Run it from the repository root, so the pinned host key is the one checked:
 

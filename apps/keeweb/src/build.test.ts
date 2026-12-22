@@ -97,7 +97,7 @@ describe('verifyArchiveHash', () => {
   it('throws for a non-existent archive path', async () => {
     const tempDir = await createTempDir()
 
-    expect(verifyArchiveHash(join(tempDir, 'missing.zip'), fixtureHash)).rejects.toThrow()
+    await expect(verifyArchiveHash(join(tempDir, 'missing.zip'), fixtureHash)).rejects.toThrow()
   })
 })
 
@@ -194,7 +194,7 @@ describe('ensureCachedArchive', () => {
       throw new Error('network down')
     })
 
-    expect(ensureCachedArchive({cacheDir: tempCacheDir, zipPath: tempZipPath})).rejects.toThrow('network down')
+    await expect(ensureCachedArchive({cacheDir: tempCacheDir, zipPath: tempZipPath})).rejects.toThrow('network down')
     expect(await Bun.file(tempZipPath).exists()).toBe(false)
   })
 })

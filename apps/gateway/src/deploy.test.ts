@@ -12465,6 +12465,8 @@ describe('Phase 5d rendered-config gate — GATEWAY_OPERATOR_TRUSTED_PROXIES', (
     const result = Bun.spawnSync(['bash', '-c', script], {
       env: {PATH: `${shimDir}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin`},
     })
+    // A killed gate has no exit code and must not pass as a rejection.
+    if (result.exitCode === null) throw new Error(`gate script killed by ${result.signalCode}`)
     return {exitCode: result.exitCode, output: `${result.stdout.toString()}${result.stderr.toString()}`}
   }
 

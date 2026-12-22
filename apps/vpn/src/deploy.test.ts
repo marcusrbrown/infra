@@ -1536,6 +1536,7 @@ function runRemote(command: string, stubs: Record<string, string>): {exitCode: n
       stdout: 'pipe',
       stderr: 'pipe',
     })
+    if (proc.exitCode === null) throw new Error(`remote command killed by ${proc.signalCode}`)
     return {exitCode: proc.exitCode, stdout: proc.stdout.toString().trim()}
   } finally {
     rmSync(dir, {recursive: true, force: true})

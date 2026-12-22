@@ -242,6 +242,7 @@ export function createScratchHost(initialEnv = 'FOO=bar\nTRACES_INGEST_STATE=hel
         stdout: 'pipe',
         stderr: 'pipe',
       })
+      if (result.exitCode === null) throw new Error(`host command killed by ${result.signalCode}`)
       return {exitCode: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString()}
     },
     holdLock: async lockFile => {

@@ -113,6 +113,7 @@ function execOnHost(
     stdout: 'pipe',
     stderr: 'pipe',
   })
+  if (result.exitCode === null) throw new Error(`host command killed by ${result.signalCode}`)
   return {exitCode: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString()}
 }
 

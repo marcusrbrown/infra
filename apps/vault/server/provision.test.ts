@@ -1909,6 +1909,13 @@ describe('hardeningFiles', () => {
     expect(rotation?.content).not.toContain('/dev/null')
   })
 
+  // logrotate 3.19 rejects a numeric gid that names no group ("unknown group '1000'") and skips the whole section.
+  // With no owner in `create`, the new file copies the owner of the one it replaces.
+  it('names no owner in create, so logrotate copies the owner of the old file', () => {
+    const content = byPath('logrotate.d')?.content ?? ''
+    expect(content.match(/^\s*create\b.*$/gm)?.map(line => line.trim())).toEqual(['create 0600'])
+  })
+
   it('does not swallow a failed audit log reopen in postrotate, so logrotate reports the failure', () => {
     const content = byPath('logrotate.d')?.content ?? ''
     const postrotate = content.slice(content.indexOf('postrotate'), content.indexOf('endscript'))

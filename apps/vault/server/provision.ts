@@ -718,7 +718,8 @@ export const JOURNAL_MAX_USE = '200M'
 /**
  * Host files. Core dumps are off and swap is off because the host holds unseal material in memory. The audit trail is
  * rotated weekly and OpenBao is told to reopen it (SIGHUP) afterwards: never `copytruncate`, which can drop records
- * between the copy and the truncate.
+ * between the copy and the truncate. `create` names no owner, so the new file copies the old one's: logrotate 3.19
+ * rejects a numeric gid that names no group on the host, and skips the whole section.
  */
 export function hardeningFiles(): ManagedFile[] {
   return [
@@ -757,7 +758,7 @@ ${VAULT_DATA_DIRS.openbaoAudit.path}/audit.log {
     missingok
     notifempty
     dateext
-    create 0600 ${VAULT_DATA_DIRS.openbaoAudit.uid} ${VAULT_DATA_DIRS.openbaoAudit.gid}
+    create 0600
     postrotate
         cd ${VAULT_APP_DIR} && docker compose kill -s HUP openbao
     endscript

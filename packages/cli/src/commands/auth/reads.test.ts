@@ -210,6 +210,25 @@ describe('runReads: gaps in the rotation sequence', () => {
     expect(result.ok && result.complete).toBe(true)
   })
 
+  // The first rotation can come long after the log began, so the oldest rotated file spans several weeks. Only the
+  // dates rotated files were written are compared, never how much time one of them covers.
+  it('is complete when the first rotated file holds several weeks, alone or followed by a weekly one', async () => {
+    const first = {
+      name: 'audit.log-20261122',
+      first: '2026-11-01T00:00:05Z',
+      lines: [line(HASH, 'request', '2026-11-12T10:00:00Z', 'read', 'kv/data/gateway/discord')],
+    }
+    for (const later of [
+      [weekly('audit.log', '2026-11-22T00:00:05Z')],
+      [weekly('audit.log-20261129', '2026-11-22T00:00:05Z'), weekly('audit.log', '2026-11-29T00:00:05Z')],
+    ]) {
+      const h = harness({remote: {files: [first, ...later]}})
+      const result = await runReads({accessor: ACCESSOR, policies: []}, h.deps)
+      expect(result.ok && result.complete).toBe(true)
+      expect(result.ok && result.entries.map(entry => entry.path)).toEqual(['kv/data/gateway/discord'])
+    }
+  })
+
   it('tolerates a rotation that ran a day late', async () => {
     const h = harness({
       remote: {

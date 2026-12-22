@@ -1,5 +1,15 @@
 # @marcusrbrown/infra
 
+## 0.36.4
+
+### Patch Changes
+
+- `agent storage` no longer reports a reusable workflow as leaking the S3 keys for only declaring them: an `on.workflow_call.secrets` entry for `FRO_BOT_S3_ACCESS_KEY_ID` or `FRO_BOT_S3_SECRET_ACCESS_KEY` is accepted when it is empty or holds only `description` and `required: false`. A `required: true` declaration, any other field, AWS credential names declared there, and every other reference are still refused. The check now also catches a key secret or AWS credential name written in a different case. ([#2403](https://github.com/marcusrbrown/infra/pull/2403))
+
+- `infra cliproxy deploy --force-config` and `infra gateway deploy --force-recreate` without `--local` are now refused with a nonzero exit, and nothing is dispatched. Before, each dispatched a normal CI deploy and dropped the flag, so the server `config.yaml` was not overwritten and the containers were not force-recreated by the flag. Both work only with `--local`. ([#2399](https://github.com/marcusrbrown/infra/pull/2399))
+
+- `infra vpn deploy --force-server-key` without `--local` is now refused with a nonzero exit, and nothing is dispatched. Before, it dispatched a normal CI deploy and dropped the flag, so the server key was not rotated. To rotate it, run `infra vpn deploy --local --force-server-key`. ([#2399](https://github.com/marcusrbrown/infra/pull/2399))
+
 ## 0.36.3
 
 ### Patch Changes

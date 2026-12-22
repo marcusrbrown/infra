@@ -270,7 +270,11 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
     })
     if (!released.ok) {
       const {failure} = released
-      if (needsLogin(failure)) return {ok: false, reason: 'login-required', message: failure.message}
+      if (needsLogin(failure)) {
+        // The Keychain holds nothing usable, so the record must not go on saying `active`.
+        forgetSession(home, seen)
+        return {ok: false, reason: 'login-required', message: failure.message}
+      }
       if (isPresenceRefusal(failure)) {
         return {ok: false, reason: 'presence', message: `${failure.message} Nothing was sent.`}
       }

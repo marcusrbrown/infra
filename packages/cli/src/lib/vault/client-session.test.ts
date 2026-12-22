@@ -182,12 +182,57 @@ describe('renewal keeps the record current', () => {
       chmodSync(directory, 0o700)
     }
   })
+})
 
-  it('changes nothing when the release itself fails', async () => {
+describe('a release that fails', () => {
+  it.each(['no-session', 'not-trusted', 'session-unusable'] as const)(
+    'removes the record on %s: the Keychain holds no session this build can use',
+    async kind => {
+      record(60)
+      const h = harness()
+      h.touch.helper.release = async () => refusal(kind)
+      expect(await openSession(REQUEST, h.deps)).toMatchObject({ok: false, reason: 'login-required'})
+      expect(state()).toEqual({state: 'signed-out'})
+    },
+  )
+
+  it('removes it for an item the session store itself cannot read', async () => {
     record(60)
     const h = harness()
-    h.touch.helper.release = async () => refusal('denied')
-    expect(await openSession(REQUEST, h.deps)).toMatchObject({ok: false, reason: 'presence'})
-    expect(state()).toMatchObject({record: {expiresAt: at(60)}})
+    h.touch.helper.release = async () => ({ok: true, token: 'hvs.a-bare-token-with-no-envelope'})
+    expect(await openSession(REQUEST, h.deps)).toMatchObject({ok: false, reason: 'login-required'})
+    expect(state()).toEqual({state: 'signed-out'})
+  })
+
+  it.each([
+    ['denied', 'presence'],
+    ['cancelled', 'presence'],
+    ['no-biometry', 'presence'],
+    ['no-gui-session', 'presence'],
+    ['screen-locked', 'presence'],
+    ['keychain-error', 'helper'],
+    ['helper-error', 'helper'],
+    ['timed-out', 'helper'],
+    ['session-changed', 'helper'],
+  ] as const)('keeps the record on %s', async (kind, reason) => {
+    record(60)
+    const h = harness()
+    h.touch.helper.release = async () => refusal(kind)
+    expect(await openSession(REQUEST, h.deps)).toMatchObject({ok: false, reason})
+    expect(state()).toMatchObject({state: 'active', record: {expiresAt: at(60)}})
+  })
+
+  it.each([
+    ['over an earlier record', () => record(60)],
+    ['where there was none', () => {}],
+  ])('leaves a sign-in recorded while the prompt was pending, %s', async (_label, arrange) => {
+    arrange()
+    const h = harness()
+    h.touch.helper.release = async () => {
+      writeSessionRecord(home, {origin: ORIGIN, signedInAt: at(0), expiresAt: at(3600)})
+      return refusal('no-session')
+    }
+    await openSession(REQUEST, h.deps)
+    expect(state()).toMatchObject({record: {signedInAt: at(0), expiresAt: at(3600)}})
   })
 })

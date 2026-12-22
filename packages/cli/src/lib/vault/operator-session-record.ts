@@ -149,7 +149,7 @@ export function extendSession(home: string, seen: SessionRecord | undefined, lea
   }
 }
 
-/** The store refused to renew `seen`, so it is dead. */
+/** `seen` is dead: the store refused to renew it, or the Keychain holds no session this build can use. */
 export function forgetSession(home: string, seen: SessionRecord | undefined): void {
   if (sameSignIn(home, seen) !== undefined) removeSessionRecord(home)
 }

@@ -255,10 +255,10 @@ function printOperatorSetupMessage(dropletIp: string, gatewayHost: string): void
   console.log('\n\u001B[1;32m✓\u001B[0m Gateway droplet provisioned\n')
   console.log(`Droplet IP: ${dropletIp}`)
   console.log(
-    `\nBefore triggering a CI deploy, set the following in the \u001B[1mgateway\u001B[0m GitHub Environment:\n`,
+    `\nBefore triggering a CI deploy, set the following in the \u001B[1msecret store\u001B[0m (infra vault inputs set <NAME>):\n`,
   )
   console.log('  Required secrets:')
-  console.log('    GATEWAY_SSH_KEY          — private key for SSH access to the droplet')
+  console.log('    GATEWAY_SSH_KEY          — private key for SSH access to the droplet (--stdin < key-file)')
   console.log('    DISCORD_TOKEN            — Discord bot token')
   console.log('    AWS_ACCESS_KEY_ID        — S3-compatible storage access key')
   console.log('    AWS_SECRET_ACCESS_KEY    — S3-compatible storage secret key')
@@ -266,10 +266,15 @@ function printOperatorSetupMessage(dropletIp: string, gatewayHost: string): void
   console.log('    DISCORD_GUILD_ID         — Discord guild (server) ID')
   console.log('    S3_BUCKET                — S3 bucket name')
   console.log('    S3_REGION                — S3 region')
-  console.log('\n  Optional secrets/variables:')
+  console.log('    GH_APP_ID                — GitHub App ID for repo access')
+  console.log('    GH_APP_PRIVATE_KEY       — GitHub App private key PEM (--stdin < key-file)')
+  console.log('    GATEWAY_TRIGGER_ROLE_ID  — Discord role ID allowed to trigger the bot')
+  console.log('    WORKSPACE_OPENCODE_TOKEN — shared bearer between gateway and workspace')
+  console.log('    WORKSPACE_OPENCODE_AUTH  — OpenCode auth.json for the workspace (--stdin < file)')
+  console.log('\n  Optional inputs:')
   console.log('    S3_ENDPOINT              — S3-compatible endpoint URL (omit for AWS)')
   console.log('    OBJECT_STORE_HOSTS       — explicit allowlist for object store hosts')
-  console.log('\n  Required variables:')
+  console.log('\n  Host name (apps/vault/config/hosts.json, then bun packages/cli/src/cli.ts vault configure):')
   console.log(`    GATEWAY_HOST             — ${gatewayHost}`)
   console.log('\nCommit the updated .github/known_hosts before triggering a CI deploy.')
   console.log(caTrustHandoff('gateway'))
@@ -537,7 +542,9 @@ export async function main(): Promise<void> {
   const missing = validateRequiredEnv(process.env as Record<string, string>)
   if (missing.length > 0) {
     console.error(`\u001B[1;31mError:\u001B[0m Missing required environment variables: ${missing.join(', ')}`)
-    console.error('Set them before running this script.')
+    console.error('Run `bun run provision:gateway`, which reads them from the secret store.')
+    console.error('Set a missing secret with `infra vault inputs set <NAME>`; host names come from')
+    console.error('apps/vault/config/hosts.json, then `bun packages/cli/src/cli.ts vault configure`.')
     process.exit(1)
   }
 

@@ -525,8 +525,32 @@ function stepAt(js: Mapping, path: NodePath): Mapping | undefined {
   return isMapping(current) ? current : undefined
 }
 
+/** A `workflow_call.secrets` entry that only declares a key secret; declaring it gives no step the key. */
+function isBareKeyDeclaration(name: string, entry: unknown): boolean {
+  if (!KEY_INPUTS.some(key => key.secret === name)) return false
+  if (entry === null) return true
+  return (
+    isMapping(entry) &&
+    Object.entries(entry).every(([field, value]) =>
+      field === 'description' ? value === null || typeof value === 'string' : field === 'required' && value === false,
+    )
+  )
+}
+
+/** Copies along the path instead of deleting: YAML aliases share these objects with other places. */
+function withoutKeyDeclarations(js: Mapping): Mapping {
+  const {on} = js
+  if (!isMapping(on) || !isMapping(on.workflow_call) || !isMapping(on.workflow_call.secrets)) return js
+  const secrets = Object.entries(on.workflow_call.secrets).filter(([name, entry]) => !isBareKeyDeclaration(name, entry))
+  return {...js, on: {...on, workflow_call: {...on.workflow_call, secrets: Object.fromEntries(secrets)}}}
+}
+
 /** Credential names or key secrets anywhere except the allowed spots leak the keys to more than the agent step. */
-function credentialLeakViolations(files: readonly ParsedFile[], allowed: readonly AllowedCredential[]): string[] {
+function credentialLeakViolations(
+  workflow: ParsedFile,
+  files: readonly ParsedFile[],
+  allowed: readonly AllowedCredential[],
+): string[] {
   const violations: string[] = []
   for (const file of files) {
     const copy = structuredClone(file.js)
@@ -535,7 +559,8 @@ function credentialLeakViolations(files: readonly ParsedFile[], allowed: readonl
       const section = step?.[entry.section]
       if (isMapping(section)) delete section[entry.key]
     }
-    if (CREDENTIAL_NAMES.some(name => JSON.stringify(copy).includes(name))) {
+    const searched = JSON.stringify(file === workflow ? withoutKeyDeclarations(copy) : copy)
+    if (CREDENTIAL_NAMES.some(name => searched.includes(name))) {
       violations.push(
         `${file.path} references AWS credential names or the FRO_BOT_S3 key secrets outside the one place they belong (the env of the fro-bot/agent step; with a composite, the two key inputs on the calling step). Remove them from job or workflow level, from the outer composite step, and from every other step.`,
       )
@@ -638,7 +663,7 @@ export async function verifySingleWorkflowFiles(
   for (const location of locations) checkLocation(location, violations, allowed, carriers, options.repo)
 
   const files = [...new Set([loaded.file, ...locations.flatMap(location => location.chain.map(step => step.file))])]
-  violations.push(...credentialLeakViolations(files, allowed), ...credentialInputViolations(carriers))
+  violations.push(...credentialLeakViolations(loaded.file, files, allowed), ...credentialInputViolations(carriers))
 
   if (options.resolveAgentRelease) {
     const shas = new Set(

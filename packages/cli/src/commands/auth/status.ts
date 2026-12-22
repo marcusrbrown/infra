@@ -113,7 +113,7 @@ export function registerAuthStatus(cli: ReturnType<typeof goke>, deps: AuthStatu
       'Show whether the operator session looks active, expired or signed out, with no Touch ID, network or store request. A display aid only: it reads a local record, which can be wrong until the next command that uses the session, and which never affects whether a command runs. Exit 0 only when active: 2 expired, 3 signed out, 4 unknown. As an MCP tool every state is a normal result.',
     )
     .option('--json', z.boolean().describe('Output one JSON object with schemaVersion, generatedAt and state.'))
-    .example('# Check before a command that needs the operator session')
-    .example('infra auth status && infra vault inputs status')
+    .example('# Is the operator session still good?')
+    .example('infra auth status')
     .action((options, ctx) => authStatusAction(options, ctx, {...deps, mcp: cli.matchedCommandName === 'mcp'}))
 }

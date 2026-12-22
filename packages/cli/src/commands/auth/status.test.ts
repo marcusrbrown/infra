@@ -5,7 +5,6 @@ import {join, resolve} from 'node:path'
 
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
-import {UNDER_BUN_TEST_ENV} from '../../lib/auth/helper'
 import {resetSharedSessionStore} from '../../lib/auth/session-store'
 import {createCapturedCtx, MockProcessExit} from '../../lib/mcp-ctx-fixture'
 import {fakeTouchIdHelper, forbiddenFetch} from '../../lib/vault/__fixtures__/fakes'
@@ -179,6 +178,8 @@ describe('infra auth status', () => {
 describe('infra auth status from the shell', () => {
   const cli = resolve(import.meta.dir, '../../cli.ts')
 
+  // No test marker: Bun before 1.5 takes `userInfo().homedir` from HOME, so the marker would hide the temporary home's
+  // record. This command never reaches the Touch ID helper the marker guards.
   function shell(): {code: number; stdout: string} {
     const child = Bun.spawnSync([process.execPath, '--no-env-file', 'run', cli, 'auth', 'status', '--json'], {
       cwd: home,
@@ -186,7 +187,6 @@ describe('infra auth status from the shell', () => {
         PATH: process.env.PATH ?? '/usr/bin:/bin',
         HOME: home,
         VAULT_HOST: 'vault.example.test',
-        [UNDER_BUN_TEST_ENV]: '1',
       },
     })
     return {code: child.exitCode, stdout: child.stdout.toString()}

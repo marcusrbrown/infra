@@ -35,8 +35,8 @@ declare const process: {
 }
 
 /**
- * `undefined` under `bun test` for the real account's home, whatever `HOME` says: a test that forgot to pass a temporary
- * one then reads no record and writes none.
+ * `undefined` under `bun test` for the default home: a test that forgot to pass a temporary one then reads no record and
+ * writes none.
  */
 export function sessionRecordPath(home: string): string | undefined {
   if (process.env[UNDER_BUN_TEST_ENV] === '1' && resolve(home) === resolve(userInfo().homedir)) return undefined

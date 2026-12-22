@@ -6,6 +6,7 @@ root_cause: incomplete_setup
 resolution_type: environment_setup
 severity: high
 date: 2026-06-30
+last_updated: 2026-12-21
 tags: [broker, digitalocean, docker-compose, caddy, ssh, ssh-keyscan, ufw, dns, github-environment, bun-build]
 module: apps/broker
 related_issues:
@@ -101,7 +102,7 @@ Resolve each hit with its documented fix, in order:
 ## Prevention
 
 - **Read `docs/solutions/` first when a new-app deploy fails.** Every hit here was already documented. The cascade docs are a checklist, not just a history — the fast path is applying the known fix, not re-diagnosing. Naive retry against UFW rate-limiting is the specific anti-pattern to avoid.
-- **New droplet-app bring-up order (canonical):** (1) gate the GitHub Environment before merge; (2) generate + upload the SSH keypair, seed `.env`; (3) add DNS A record; (4) `provision:<app>`; (5) commit the pinned `known_hosts` (both copies); (6) `deploy:<app>`.
+- **New droplet-app bring-up order (canonical):** (1) gate the GitHub Environment before merge; (2) generate + upload the SSH keypair, and put the app's declared inputs in the secret store (`infra vault inputs set`; `provision:<app>` and `deploy:<app>` read nothing from `.env`); (3) add DNS A record; (4) `provision:<app>`; (5) commit the pinned `known_hosts` (both copies); (6) `deploy:<app>`.
 - **For bundle-deploy apps specifically:** never treat `provision` as sufficient to serve — it ships config only. Always follow with a real deploy that builds and uploads the bundle. Consider having provision create an empty-file placeholder (`: > dist/main.js`) or skip `compose up` until the bundle exists, so Docker never auto-creates the directory.
 - **From a workstation:** deploy under a single-key ssh-agent with `TMPDIR=/tmp`; keep `~/.ssh/known_hosts` in sync with the pinned entries.
 

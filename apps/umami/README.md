@@ -18,7 +18,7 @@ Retention removes eligible analytics rows older than 13 calendar months. Saved r
 bun run --cwd apps/umami deploy
 ```
 
-Via the root wrapper (loads the repo-root `.env`):
+Via the root wrapper (reads its inputs from the secret store):
 
 ```bash
 bun run deploy:umami
@@ -35,7 +35,7 @@ bunx @marcusrbrown/infra umami deploy --local   # direct SSH
 
 One-time: creates the `s-1vcpu-1gb` DigitalOcean droplet (image `docker-20-04`), selects the SSH key by name (`UMAMI_SSH_KEY_NAME`, default `fro-bot-umami`), waits for SSH, and pins domain and droplet-IP host keys into `.github/known_hosts`.
 
-Use the root wrapper (loads the repo-root `.env`):
+Use the root wrapper (reads its inputs from the secret store):
 
 ```bash
 bun run provision:umami
@@ -45,7 +45,7 @@ After provisioning, commit the updated `.github/known_hosts` before the first CI
 
 ## Configuration
 
-GitHub Environment: **`umami`**
+GitHub Environment: **`umami`** (the approval gate; it holds no deploy input). The deploy inputs live in the secret store only (`umami/deploy`, `config/hosts`); set or rotate one with `bunx @marcusrbrown/infra vault inputs set <NAME>`.
 
 | Secret                 | Description                                                                  |
 | ---------------------- | ---------------------------------------------------------------------------- |

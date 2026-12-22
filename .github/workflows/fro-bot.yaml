@@ -338,7 +338,7 @@ env:
          the step's message, which names the cause and never a value.
          Do not look for DEPLOY_SSH_KEY or DROPBOX_APP_SECRET in the
          keeweb environment: the deploy no longer reads them, and their
-         GitHub copies are deleted once the first store deploy passes.
+         GitHub copies are deleted.
          The keeweb environment itself must still exist (it holds the
          approval gate). Never print or paste a value from the log.
        - Check .github/known_hosts contains valid host keys for
@@ -377,8 +377,7 @@ env:
          failure above: diagnose it from the step's message, which names
          the cause and never a value. Do not look for CLIPROXY_SSH_KEY, CLIPROXY_MANAGEMENT_KEY or CLIPROXY_DOMAIN in
          the cliproxy environment: the deploy no longer reads them, and
-         their GitHub copies are deleted once the first store deploy
-         passes. CLIPROXY_API_KEY is the exception: it is also a repository
+         their GitHub copies are deleted. CLIPROXY_API_KEY is the exception: it is also a repository
          secret, because the auth monitor below reads it, and it is not an
          environment secret to check here. The cliproxy environment itself must still exist (it
          holds the approval gate). Never print or paste a value from the log.
@@ -443,7 +442,7 @@ env:
          the cause and never a value. Do not look for GATEWAY_SSH_KEY,
          GATEWAY_HOST, DISCORD_TOKEN or any other gateway input in the
          gateway environment: the deploy no longer reads them, and their
-         GitHub copies are deleted once the first store deploy passes.
+         GitHub copies are deleted.
          The gateway environment itself must still exist (it holds the
          approval gate). Never print or paste a value from the log.
        - Check .github/known_hosts contains host keys for gateway.fro.bot
@@ -479,7 +478,7 @@ env:
          failure above: diagnose it from the step's message, which names
          the cause and never a value. Do not look for UMAMI_* secrets in
          the umami environment: the deploy no longer reads them, and
-         their GitHub copies are deleted once the pilot checks pass. The
+         their GitHub copies are deleted. The
          umami environment itself must still exist (it holds the
          approval gate). Never print or paste a value from the log.
        - Check .github/known_hosts contains host keys for metrics.fro.bot
@@ -511,8 +510,7 @@ env:
          failure above: diagnose it from the step's message, which names
          the cause and never a value. Do not look for the DASHBOARD_* secrets and variables in
          the dashboard environment: the deploy no longer reads them, and
-         their GitHub copies are deleted once the first store deploy
-         passes. The workflow's own App credential (APPLICATION_ID and
+         their GitHub copies are deleted. The workflow's own App credential (APPLICATION_ID and
          APPLICATION_PRIVATE_KEY, repository-level) is not a deploy input and
          stays a secret. The dashboard environment itself must still exist (it
          holds the approval gate). Never print or paste a value from the log.
@@ -543,8 +541,7 @@ env:
          failure above: diagnose it from the step's message, which names
          the cause and never a value. Do not look for VPN_SSH_KEY or VPN_HOST in
          the vpn environment: the deploy no longer reads them, and
-         their GitHub copies are deleted once the first store deploy
-         passes. VPN_PEERS (the roster, which is not a store input) is still an environment
+         their GitHub copies are deleted. VPN_PEERS (the roster, which is not a store input) is still an environment
          secret and must be configured. AWS provisioning credentials are
          operator-local only and are not in the vpn environment. The vpn environment itself must still exist (it
          holds the approval gate). Never print or paste a value from the log.
@@ -576,8 +573,7 @@ env:
          failure above: diagnose it from the step's message, which names
          the cause and never a value. Do not look for BROKER_SSH_KEY, BROKER_HOST, CLIPROXY_MANAGEMENT_KEY or BROKER_AUD in
          the broker environment: the deploy no longer reads them, and
-         their GitHub copies are deleted once the first store deploy
-         passes. BROKER_AUD is read from the store too, so a
+         their GitHub copies are deleted. BROKER_AUD is read from the store too, so a
          missing Environment variable of that name is not a finding. The broker environment itself must still exist (it
          holds the approval gate). Never print or paste a value from the log.
        - Check .github/known_hosts contains host keys for broker.fro.bot
@@ -730,8 +726,7 @@ env:
          failure above: diagnose it from the step's message, which names
          the cause and never a value. Do not look for the TRACES_* secrets in
          the traces environment: the deploy no longer reads them, and
-         their GitHub copies are deleted once the first store deploy
-         passes. The second line names the inputs it read: the first deploy
+         their GitHub copies are deleted. The second line names the inputs it read: the first deploy
          leaves TRACES_LANGFUSE_PUBLIC_KEY and TRACES_LANGFUSE_SECRET_KEY out
          until the operator sets them (report that only as a warning), and
          TRACES_LANGFUSE_BOOTSTRAP_PUBLIC_KEY or

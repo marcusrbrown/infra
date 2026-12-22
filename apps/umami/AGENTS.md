@@ -37,7 +37,7 @@ Images are pinned to numbered tags by digest in `docker-compose.yaml` (the sourc
 14. Refreshes only an existing active/enabled timer: an active timer is restarted; an enabled but inactive timer is started; a disabled/inactive timer is left disabled/inactive. First install therefore remains unarmed. Because no prior timer stamp exists, `Persistent=true` does not guarantee a catch-up on first-ever enable; the next scheduled run may be the first timer edge.
 15. **Bounded public-HTTPS probe** — retries `https://$UMAMI_DOMAIN/api/heartbeat` for `{"ok":true}`. On first-deploy Caddy ACME issuance lag it emits a WARNING and still succeeds (containers are already healthy); `compose up` is idempotent, so re-running once the cert lands is safe.
 
-In CI the SSH key (`UMAMI_SSH_KEY`, from the store) is materialized to a temp file with a trailing newline and `chmod 600`; locally it uses the ssh-agent. The five GitHub Environment secrets that used to feed it are kept only until the first router-dispatched store deploy has passed, then deleted; until then a rotation is written to the store and to GitHub.
+In CI the SSH key (`UMAMI_SSH_KEY`, from the store) is materialized to a temp file with a trailing newline and `chmod 600`; locally it uses the ssh-agent. The deploy inputs live in the store only, and a rotation writes the store.
 
 ## Automated admin-password rotation
 
@@ -568,11 +568,11 @@ After rollback, leave the timer disabled. Run a fresh `--check`, review the sche
 
 - **`UMAMI_DB_PASSWORD` (DANGER — volume-coupled).** Postgres records the password when the volume is first initialized. Naively changing the secret breaks DB auth, so `deploy.ts` keeps a salted-hash sentinel at `/opt/umami/.db-password-fingerprint` and **refuses to deploy** when the secret no longer matches. To rotate:
   1. Deploy is still running on the old secret. SSH in and rotate the role in place: `docker compose -f /opt/umami/docker-compose.yaml exec -T db psql -U umami -c "ALTER USER umami WITH PASSWORD '<new>';"`
-  2. Update the `UMAMI_DB_PASSWORD` secret (GitHub environment + local `.env`).
+  2. Update the store: `bunx @marcusrbrown/infra vault inputs set UMAMI_DB_PASSWORD`.
   3. Remove the stale sentinel so the next deploy re-initializes it: `ssh root@metrics.fro.bot rm -f /opt/umami/.db-password-fingerprint`
   4. Redeploy — it writes the new fingerprint after a healthy `up`.
-- **`UMAMI_APP_SECRET`.** Rotating invalidates all existing sessions (users re-authenticate). Update the secret and redeploy.
-- **`UMAMI_ADMIN_PASSWORD`.** Change it in-app, or update the secret and redeploy (the rotation step is idempotent and will not re-apply once the default login no longer works — to force a reset, change it from the Umami account settings).
+- **`UMAMI_APP_SECRET`.** Rotating invalidates all existing sessions (users re-authenticate). Update the store and redeploy.
+- **`UMAMI_ADMIN_PASSWORD`.** Change it in-app, or update the store and redeploy (the rotation step is idempotent and will not re-apply once the default login no longer works — to force a reset, change it from the Umami account settings).
 
 ## Upgrade flow
 
@@ -590,7 +590,7 @@ Renovate opens standalone, changelog-linked PRs for the `umamisoftware/umami` an
 
 ## Provisioning
 
-One-time: `bun run provision:umami` (root wrapper — loads the repo-root `.env`; `--cwd apps/umami` would miss it) creates the `s-1vcpu-1gb` droplet (image `docker-20-04`), selects the SSH key by name (`UMAMI_SSH_KEY_NAME`, default `fro-bot-umami`), waits for SSH, and pins both the domain and droplet-IP host keys into `.github/known_hosts` (commit the result before the first CI deploy). Resize to `s-1vcpu-2gb` if Postgres memory pressure appears.
+One-time: `bun run provision:umami` (root wrapper — reads its inputs from the secret store; `--cwd apps/umami` does not) creates the `s-1vcpu-1gb` droplet (image `docker-20-04`), selects the SSH key by name (`UMAMI_SSH_KEY_NAME`, default `fro-bot-umami`), waits for SSH, and pins both the domain and droplet-IP host keys into `.github/known_hosts` (commit the result before the first CI deploy). Resize to `s-1vcpu-2gb` if Postgres memory pressure appears.
 
 SSH auth during provisioning: when `UMAMI_SSH_KEY` is set, the script materializes it to a `0600` temp key file and pins it with `-i` + `IdentitiesOnly=yes` (no ssh-agent needed; cleaned up after). When unset, it falls back to ssh-agent.
 

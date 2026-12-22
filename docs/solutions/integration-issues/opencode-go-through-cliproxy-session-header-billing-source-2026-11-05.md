@@ -1,7 +1,7 @@
 ---
 title: "OpenCode Go through CLIProxyAPI: the session header, double listing, the billing_source signal and key scope"
 date: 2026-11-05
-last_updated: 2026-11-08
+last_updated: 2026-12-21
 module: apps/cliproxy
 problem_type: integration_issue
 component: tooling
@@ -99,9 +99,9 @@ if (typeof billing !== 'string' || billing === '') {
 
 The monitor reads the committed `settings.json` and skips Go entirely when `enabled` is false: no probe, no line, no issue, no alert. Only `live` validation probes Go. Reconciliation is transition-based and separate from the Claude route: a dead transition opens or reopens the Go issue and sends an outage message, a healthy transition closes it and sends recovery, repeated states send nothing new, and an unknown result changes nothing.
 
-### Place the keys where the router can read them
+### Place the keys where the deploy and the monitor can read them
 
-- `CLIPROXY_OPENCODE_GO_KEY` (the upstream key) and `CLIPROXY_API_KEY` (the downstream key the deploy and monitor use) are repository secrets, not `cliproxy` Environment secrets. The router's caller job has no environment. `.github/workflows/deploy.yaml` passes both explicitly to `deploy-cliproxy.yaml`, which declares both as optional.
+- The deploy reads `CLIPROXY_OPENCODE_GO_KEY` (the upstream key) and `CLIPROXY_API_KEY` (the downstream key) from the secret store through `infra ci exec`. `deploy.yaml` passes neither. The monitor still reads `CLIPROXY_API_KEY` from the repository secret, so a rotation of that key writes both copies.
 - Personal and service-account Console keys on the Go workspace both bill `go`. The service-account result comes from a single probe request.
 - Only the deploy's own HTTP calls use these keys. `childProcessEnv` removes both from the `ssh` and `scp` environment, via `HTTP_ONLY_ENV_KEYS`.
 - Disabled mode needs neither key. `preflightOpenCodeGo` requires the Go key, the downstream key and the management key only when `enabled` is true, and fails before any SSH when one is missing.
@@ -113,13 +113,13 @@ The monitor reads the committed `settings.json` and skips Go entirely when `enab
 - The explicit header mapping is the only path by which the client's session id reaches Go, and every probe supplies its own, so the monitor classifies that failure with one specific reason instead of scattered client errors.
 - `billing_source` is the one field that distinguishes plan traffic from credits traffic. Requiring it in both the deploy and the monitor keeps a missing signal a failure, while the credits fallback stays visible as a warning and a billing line instead of an outage.
 - Checking both ids once each, owned by the right provider, makes the double listing a verified contract instead of an accident.
-- Passing the secrets explicitly from the router moves them out of the one place the caller job cannot read, and stripping them from the SSH child environment keeps them out of remote commands.
+- Stripping the keys from the SSH child environment keeps them out of remote commands.
 
 ## Prevention
 
 - Treat any new OpenAI-compatible upstream as three questions: which headers does it require, how are its models listed, and what in the response proves what was billed. Probe the real endpoint before writing the entry.
 - Keep deploy-time proof and monitor-time proof on the same signals. The smoke request and the monitor probe both require a present `billing_source` and treat a non-`go` value as the credits fallback, so a regression is caught by whichever runs first.
-- Store secrets read by the router's caller job as repository secrets, and pass them explicitly to the called workflow. Never use `secrets: inherit` with a cross-org reusable workflow.
+- The router's caller job has no environment, so it cannot read an Environment secret. Read a deploy input from the store, or keep a secret the caller itself needs at repository level and pass it explicitly. Never use `secrets: inherit` with a cross-org reusable workflow.
 - Never pass the upstream key or the downstream key through `ssh` or `scp` environment or argv.
 - Log a signal's observed value, not only the verdict. The first probe line recorded only `billing-not-go`, so the fallback value (`balance`) stayed unknown until the billing line existed.
 

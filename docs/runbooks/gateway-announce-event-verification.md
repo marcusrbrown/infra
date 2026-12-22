@@ -16,7 +16,7 @@ This is a read-only verification procedure. Enabling or triggering the event is 
 
 ## Baseline (before the go-live fires)
 
-Confirm the gateway is ready and the ingress is live. Host commands run with `bunx @marcusrbrown/infra ssh gateway -- <command>`: one Touch ID signs a short-lived operator certificate, the host comes from the store, and the pinned `.github/known_hosts` is the only host-key source. It needs an unsealed store and `infra login` first. Until the CLI release that carries `infra ssh`, run it from the checkout: `bun packages/cli/src/cli.ts ssh gateway -- <command>`. If the store is down, use the DigitalOcean Recovery Console.
+Confirm the gateway is ready and the ingress is live. Host commands run with `bunx @marcusrbrown/infra ssh gateway -- <command>`: one Touch ID signs a short-lived operator certificate, the host comes from the store, and the pinned `.github/known_hosts` is the only host-key source. It needs an unsealed store and `infra login` first. If the store is down, use the DigitalOcean Recovery Console.
 
 ```sh
 # services healthy + daemon version

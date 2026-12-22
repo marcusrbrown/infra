@@ -79,7 +79,7 @@ The allowlist has several lines, so pipe it with `--stdin`, which stores the byt
 printf '%s\n%s\n' '12345678' '87654321' | bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_ALLOWLIST --stdin
 ```
 
-While the `gateway` Environment still holds a GitHub copy of an input (kept as the rollback copy until the first store deploy has passed), write it there too: `printf '%s' '<value>' | gh secret set --env gateway <NAME>`. After the copies are deleted, the store is the only place.
+The inputs live in the store only: there is no GitHub copy to write.
 
 ### Optional tuning vars
 
@@ -174,7 +174,7 @@ Rotating this secret is also how to invalidate every stored operator session; op
 To disable operator auth/config wiring entirely:
 
 1. **Get and verify the image pair first.** A local deploy takes the images only from `--gateway-image-digest` and `--workspace-image-digest` (the store never holds them), so the rollback needs the pair the gateway runs now and the infra commit that built it. Follow steps 1, 2 and 4 of [Revert to a previous gateway and workspace pair](../../apps/gateway/AGENTS.md#revert-to-a-previous-gateway-and-workspace-pair): the digests come from the last successful `deploy-gateway` run's `build-images` outputs, check out the infra commit `<sha>` its tags name, and confirm they equal the live `RepoDigests` on the droplet. Do this before unsetting anything.
-2. Remove **both** the listener trio **and** the four auth/config secrets from the store (`bunx @marcusrbrown/infra vault inputs unset <NAME>…`, all seven in one command; a GitHub copy that still exists is deleted too):
+2. Remove **both** the listener trio **and** the four auth/config secrets from the store (`bunx @marcusrbrown/infra vault inputs unset <NAME>…`, all seven in one command):
    - Listener trio: `GATEWAY_OPERATOR_BIND_HOST`, `GATEWAY_OPERATOR_BIND_PORT`, `GATEWAY_OPERATOR_PUBLIC_ORIGIN`
    - Auth/config secrets: `GATEWAY_OPERATOR_GITHUB_CLIENT_ID`, `GATEWAY_OPERATOR_GITHUB_CLIENT_SECRET`, `GATEWAY_OPERATOR_CSRF_SECRET`, `GATEWAY_OPERATOR_ALLOWLIST`
 3. Deploy from your machine, from that checkout, with the rollback flag and both digests: `bunx @marcusrbrown/infra gateway deploy --local --disable-operator --gateway-image-digest sha256:<gateway digest> --workspace-image-digest sha256:<workspace digest>`. The workflow deploy (`gateway deploy` without `--local`) passes `--store-backed`: with the three listener inputs empty over a host that still runs the listener, it stops before changing anything, so a listener never goes dark because an input was simply never stored. `--disable-operator` is local only and is refused while any listener input is still in the store.

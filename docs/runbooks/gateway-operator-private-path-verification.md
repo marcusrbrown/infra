@@ -11,7 +11,7 @@ that all four controls are in place and the path is healthy.
 ## Prerequisites
 
 - The gateway operator listener is enabled: `GATEWAY_OPERATOR_BIND_HOST`, `GATEWAY_OPERATOR_BIND_PORT`,
-  and `GATEWAY_OPERATOR_PUBLIC_ORIGIN` are set in the `gateway` GitHub Environment.
+  and `GATEWAY_OPERATOR_PUBLIC_ORIGIN` are set in the secret store.
 - The VPC bridge is enabled: `GATEWAY_VPC_IP` and `DASHBOARD_VPC_IP` are set in the store
   (`shared/gateway-vpc` and `gateway/deploy`; both are required whenever the listener is enabled;
   `DASHBOARD_VPC_IP` is also the derived `GATEWAY_OPERATOR_TRUSTED_PROXIES` value); the dashboard
@@ -40,7 +40,7 @@ primary health signal for the private path.
 
 ### Droplet-local listener liveness
 
-Probe the daemon directly on the gateway-net address, on the droplet. Host commands run with `bunx @marcusrbrown/infra ssh gateway -- <command>`: one Touch ID signs a short-lived operator certificate, the host comes from the store, and the pinned `.github/known_hosts` is the only host-key source. It needs an unsealed store and `infra login` first. Until the CLI release that carries `infra ssh`, run it from the checkout: `bun packages/cli/src/cli.ts ssh gateway -- <command>`. If the store is down, use the DigitalOcean Recovery Console.
+Probe the daemon directly on the gateway-net address, on the droplet. Host commands run with `bunx @marcusrbrown/infra ssh gateway -- <command>`: one Touch ID signs a short-lived operator certificate, the host comes from the store, and the pinned `.github/known_hosts` is the only host-key source. It needs an unsealed store and `infra login` first. If the store is down, use the DigitalOcean Recovery Console.
 
 ```sh
 bunx @marcusrbrown/infra ssh gateway -- \

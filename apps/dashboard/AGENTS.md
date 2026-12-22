@@ -182,7 +182,7 @@ volumes:
   - /opt/dashboard/config/fro-bot-app.pem:/run/secrets/fro-bot-app.pem:ro
 ```
 
-The wiki editor writes wiki pages as the Fro Bot App. The `dashboard` Environment secrets
+The wiki editor writes wiki pages as the Fro Bot App. The store inputs
 `DASHBOARD_FRO_BOT_APP_ID` and `DASHBOARD_FRO_BOT_APP_KEY` are required; the deploy fails before any
 SSH when either is missing or malformed. The key travels in the remote-deploy payload over SSH stdin
 (field `fro_bot_app_key`) and is published as `/opt/dashboard/config/fro-bot-app.pem` (0600,
@@ -257,8 +257,8 @@ Valid services for `dashboard logs`: `dashboard`, `caddy`.
 
 ## Provisioning
 
-One-time: `bun run provision:dashboard` (root wrapper — loads the repo-root `.env`; `--cwd
-apps/dashboard` would miss it) creates the `s-1vcpu-1gb` droplet (image `docker-20-04`, region
+One-time: `bun run provision:dashboard` (root wrapper — reads its inputs from the secret store; `--cwd
+apps/dashboard` does not) creates the `s-1vcpu-1gb` droplet (image `docker-20-04`, region
 `nyc1`, name `dashboard`), selects the SSH key by name (`DASHBOARD_SSH_KEY_NAME`, default
 `fro-bot-dashboard`), waits for SSH, and pins both the domain and droplet-IP host keys into
 `.github/known_hosts` (commit the result before the first CI deploy).
@@ -325,9 +325,9 @@ handle /operator/* {
 
 | Variable | Where set | Description |
 | --- | --- | --- |
-| `GATEWAY_VPC_IP` | `dashboard` GitHub Environment + local `.env` | Gateway droplet's DigitalOcean VPC IP (e.g. `10.116.0.3`). The dashboard `caddy` service expands `{$GATEWAY_VPC_IP}` from `.env`. Caddy fails to start if the var is set but unresolved. |
+| `GATEWAY_VPC_IP` | Store (`shared/gateway-vpc`) | Gateway droplet's DigitalOcean VPC IP (e.g. `10.116.0.3`). The dashboard `caddy` service expands `{$GATEWAY_VPC_IP}` from `.env`. Caddy fails to start if the var is set but unresolved. |
 
-Seed `GATEWAY_VPC_IP` in the `dashboard` GitHub Environment before deploying the route. The
+Put `GATEWAY_VPC_IP` in the store (`bunx @marcusrbrown/infra vault inputs set GATEWAY_VPC_IP`) before deploying the route. The
 same-origin path only works after the gateway VPC bridge is live (see
 `apps/gateway/AGENTS.md` [Operator private path](#operator-private-path-dashboard-same-origin) and
 `docs/plans/2026-06-18-003-feat-dashboard-operator-private-path-plan.md`).
@@ -338,7 +338,7 @@ record.
 ## OPERATOR PUSH
 
 `DASHBOARD_OPERATOR_PUSH_ENABLED` is an independent, server-side dashboard flag, currently set to
-`true` in the `dashboard` Environment. Only the exact string `true` is rendered as
+`true` in the store. Only the exact string `true` is rendered as
 `DASHBOARD_OPERATOR_PUSH_ENABLED=true`. The deploy now refuses a value that is set but is not exactly
 `true` or `false` (`TRUE`, `yes`, `1`, a padded value): it stops before any remote action and names the
 input, never the value. Unset or empty still disables push, which is what a workflow with the repository

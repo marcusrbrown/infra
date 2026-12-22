@@ -251,7 +251,7 @@ sequenceDiagram
 
 - [ ] **Unit 3: App-by-app rollout**
 
-**Goal:** cliproxy, broker, vpn, keeweb, dashboard and traces deploy from the store, and their GitHub deploy copies are gone except the named exceptions. Done for cliproxy, broker, vpn, dashboard and traces (#2355); KeeWeb is still open.
+**Goal:** cliproxy, broker, vpn, keeweb, dashboard and traces deploy from the store, and their GitHub deploy copies are gone except the named exceptions. Done for all six (#2355; KeeWeb #2377, its copies deleted 2026-12-20).
 
 **Requirements:** N1–N4, N6, N8.
 
@@ -274,12 +274,12 @@ sequenceDiagram
 **Test scenarios:**
 - Per app: the conventions test pins that the deploy job alone holds `id-token: write`, its caller grants it, and its declared names match the app's exported list and the manifest.
 - Integration (live, per app): a router run deploys from the store before the copies are deleted.
-- Dashboard: a router dispatch with `version` and `digest` deploys that release; KeeWeb: a router dispatch with `deploy_nginx` applies the nginx config.
+- Dashboard: a router dispatch with `version` and `digest` deploys that release; KeeWeb: a router dispatch with `deploy_nginx` applies the nginx config. (No `deploy_nginx` router input: any keeweb dispatch includes the nginx config.)
 - VPN: removing a peer, then running a CI deploy, leaves the peer removed.
-- VPN: a failed roster write keeps the pending key pair and a retry publishes it without new keys.
-- VPN: a seeded roster that differs from the live peers stops the cutover.
-- VPN: a peer removed on the host while the store is sealed stays removed after unseal, `vpn client remove` and a CI deploy; the same holds after a restore from a snapshot taken before the removal.
-- VPN: a deploy that had already read the old roster is cancelled by the gate before the removal, and the next deploy reads the reconciled roster.
+- VPN: a failed roster write keeps the pending key pair and a retry publishes it without new keys. (Not built: `VPN_PEERS` stays a GitHub secret.)
+- VPN: a seeded roster that differs from the live peers stops the cutover. (Not built: `VPN_PEERS` stays a GitHub secret.)
+- VPN: a peer removed on the host while the store is sealed stays removed after unseal, `vpn client remove` and a CI deploy; the same holds after a restore from a snapshot taken before the removal. (Not built: `VPN_PEERS` stays a GitHub secret.)
+- VPN: a deploy that had already read the old roster is cancelled by the gate before the removal, and the next deploy reads the reconciled roster. (Not built: `VPN_PEERS` stays a GitHub secret.)
 - Per app: a CI role for another app is refused `kv/data/vpn/address`.
 - Per app: a role refuses a login from a run whose caller is not the router.
 

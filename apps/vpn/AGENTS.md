@@ -47,8 +47,8 @@ The server private key is generated once on the box and persisted at `/etc/wireg
 
 **Prerequisites:**
 
-- Dedicated least-privilege Lightsail IAM user created (see [IAM note](#iam-note) below); `VPN_AWS_ACCESS_KEY_ID` + `VPN_AWS_SECRET_ACCESS_KEY` in the repo-root `.env`. These are distinct from the gateway's `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (S3-scoped, lacks Lightsail permissions).
-- `wg-egress` Ed25519 keypair generated; public key available; `VPN_SSH_KEY` (private key) in `.env`
+- Dedicated least-privilege Lightsail IAM user created (see [IAM note](#iam-note) below); `VPN_AWS_ACCESS_KEY_ID` + `VPN_AWS_SECRET_ACCESS_KEY` in the secret store. These are distinct from the gateway's `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (S3-scoped, lacks Lightsail permissions).
+- `wg-egress` Ed25519 keypair generated; `VPN_SSH_KEY` (private key) and `VPN_PUBLIC_KEY` in the secret store
 - `vpn` GitHub Environment created with required reviewer + main-only branch policy (pre-create before merge — auto-create is ungated)
 
 **Run:**
@@ -57,7 +57,7 @@ The server private key is generated once on the box and persisted at `/etc/wireg
 bun run provision:vpn
 ```
 
-(Root wrapper — loads the repo-root `.env`; `--cwd apps/vpn` would miss it.)
+(Root wrapper — reads its inputs from the secret store; `--cwd apps/vpn` does not.)
 
 The script will:
 
@@ -71,7 +71,7 @@ The script will:
 8. Wait for SSH (`waitForSsh` shared helper)
 9. Install WireGuard: `sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y wireguard`
 10. Pin the IP host key into `.github/known_hosts` (IP-only in v1; fail closed if pinning fails)
-11. **Print the allocated static IP** — operator seeds this as `VPN_HOST` into `.env` + the `vpn` GitHub Environment before the first deploy
+11. **Print the allocated static IP** — operator puts this in the store as `VPN_HOST` before the first deploy
 
 After provisioning: commit the updated `.github/known_hosts` before the first CI deploy.
 
@@ -79,9 +79,9 @@ After provisioning: commit the updated `.github/known_hosts` before the first CI
 
 The `VPN_HOST` cycle: the static IP is unknown until provisioning runs. Sequence:
 
-1. Seed `VPN_AWS_ACCESS_KEY_ID`, `VPN_AWS_SECRET_ACCESS_KEY`, `VPN_SSH_KEY` into `.env`
+1. Put `VPN_AWS_ACCESS_KEY_ID`, `VPN_AWS_SECRET_ACCESS_KEY`, `VPN_SSH_KEY` and `VPN_PUBLIC_KEY` in the store (`infra vault inputs set <NAME>`; the private key with `--stdin`)
 2. `bun run provision:vpn` — allocates the static IP and prints it
-3. Seed the printed IP as `VPN_HOST` into `.env` + the `vpn` GitHub Environment
+3. Put the printed IP in the store as `VPN_HOST` (`infra vault inputs set VPN_HOST`)
 4. Commit the updated `.github/known_hosts`
 5. First deploy: `bunx @marcusrbrown/infra vpn deploy`
 
@@ -95,7 +95,7 @@ Ed25519 key import: `ImportKeyPairCommand` is called with the Ed25519 public key
 
 ## REQUIRED INPUTS
 
-The CI deploy reads `VPN_SSH_KEY` and `VPN_HOST` from the secret store (`infra ci exec --app vpn`, GitHub OIDC role `vpn`, records `vpn/deploy` and `vpn/address`); `deploy-vpn.yaml` takes no `VPN_SSH_KEY` or `VPN_HOST` secret and has no direct trigger, only the router (`deploy.yaml`, `app` input) reaches it. The GitHub copies of those two are leftovers kept until the first store-sourced deploy passes (rotate the key with `cert-cutover rotate-deploy-key --app vpn --github-copy` while they exist); then delete them.
+The CI deploy reads `VPN_SSH_KEY` and `VPN_HOST` from the secret store (`infra ci exec --app vpn`, GitHub OIDC role `vpn`, records `vpn/deploy` and `vpn/address`); `deploy-vpn.yaml` takes no `VPN_SSH_KEY` or `VPN_HOST` secret and has no direct trigger, only the router (`deploy.yaml`, `app` input) reaches it. Both live in the store only, and a rotation writes the store (`cert-cutover rotate-deploy-key --app vpn` for the key).
 
 | Input | Required | Source |
 | --- | --- | --- |
@@ -120,7 +120,7 @@ AWS provisioning credentials (`VPN_AWS_ACCESS_KEY_ID`, `VPN_AWS_SECRET_ACCESS_KE
 | Command | Purpose |
 | --- | --- |
 | `bunx @marcusrbrown/infra vpn status` | SSH to box, run `wg show wg0`, show interface state + server public key + peer count |
-| `bunx @marcusrbrown/infra vpn deploy` | Dispatch the Deploy router with `app=vpn` (remote, default; the job reads its inputs from the store). `--local` runs the deploy script directly (requires `SSH_AUTH_SOCK`). `--force-server-key` rotates the server key (invalidates all client configs). |
+| `bunx @marcusrbrown/infra vpn deploy` | Dispatch the Deploy router with `app=vpn` (remote, default; the job reads its inputs from the store). `--local` runs the deploy script directly (requires `SSH_AUTH_SOCK`). `--local --force-server-key` rotates the server key (invalidates all client configs); a remote deploy never rotates it. |
 | `bunx @marcusrbrown/infra vpn logs [--tail N]` | Stream `journalctl -u wg-quick@wg0` from the box. Logs may reveal peer IPs; operator-only via SSH boundary. |
 | `bunx @marcusrbrown/infra vpn client add <name>` | Generate a client keypair locally, assign the next tunnel IP, append the public key to `peers.json`, sync the roster to the `VPN_PEERS` secret, write the client `.conf` to `apps/vpn/clients/`. Run `vpn deploy` explicitly to apply the change. |
 | `bunx @marcusrbrown/infra vpn client list` | List peers from the local `peers.json` (name, tunnel IP, public key). |
@@ -154,7 +154,7 @@ Client `.conf` files (containing the client private key) are written only to `ap
 - **Roll back a bad deploy** — the deploy is idempotent and preserves the server key. Fix the underlying issue and retry.
 - **Add a peer** — `vpn client add <name>`. The client `.conf` is written to `apps/vpn/clients/<name>.conf`.
 - **Remove a peer** — `vpn client remove <name>`. Updates the local roster and syncs the `VPN_PEERS` secret. Run `vpn deploy` explicitly to revoke the peer on the box.
-- **Rotate the server key** — `vpn deploy --force-server-key`. All existing client configs become invalid; reissue every client config after rotation.
+- **Rotate the server key** — `vpn deploy --local --force-server-key`; a remote deploy never rotates the key. All existing client configs become invalid; follow the [runbook](../../docs/runbooks/vpn-egress-box.md#rotate-the-wireguard-server-key).
 - **Reprovision (fresh disk)** — see [Reprovision recovery](#reprovision-recovery) below.
 
 ## REPROVISION RECOVERY
@@ -163,13 +163,13 @@ Reprovisioning creates a fresh disk, which destroys the server private key at `/
 
 Two recovery paths:
 
-1. **Backup/restore for continuity** — restore the offline backup of `/etc/wireguard/server.key` (taken 2026-12-11, kept in the operator's password manager; server public key `5iUG73a6g0YxycgPJnNmWBU8BIZViEyM1ouq6kqfjh0=`) to the replacement after its first deploy (mode `0600`, `server.pub` regenerated with `wg pubkey`), then rerun the CI deploy without `--force-server-key`: the deploy renders `wg0.conf` from `server.key`, so a restart alone keeps the generated key. Check `sudo wg show wg0 public-key` prints the key above. Existing client configs continue to work. The backup is good until `vpn deploy --force-server-key`; after cutover step 5 no new backup can be taken from the box, so after a forced rotation use path 2.
+1. **Backup/restore for continuity** — restore the offline backup of `/etc/wireguard/server.key` to the replacement after its first deploy, then rerun the CI deploy without `--force-server-key`: the deploy renders `wg0.conf` from `server.key`, so a restart alone keeps the generated key. The running public key must equal the one recorded with that backup. Existing client configs continue to work. Take a new backup after every key change. The [runbook](../../docs/runbooks/vpn-egress-box.md#option-a-backuprestore-for-continuity) has the backup and restore commands.
 
-2. **Regenerate and reissue** — let the new box generate a fresh server key on first deploy. Run `vpn client add` for every peer to generate new client configs. Distribute the new configs to each peer.
+2. **Regenerate and reissue** — let the new box generate a fresh server key on first deploy. Put the new public key in the store (`vault inputs set VPN_SERVER_PUBKEY`), run `vpn client remove` and `vpn client add` for every peer, deploy, and distribute the new configs.
 
 Lightsail browser SSH does not work on this box: it logs in with certificates from Lightsail's CA, and the box trusts only the infra CA. Reprovision is the break-glass.
 
-The host's certificate flag is on, and a fresh disk trusts no CA, so the replacement also needs a fresh bootstrap key and an `install-trust --app vpn --static` before `vpn status`, `vpn logs` or `vpn deploy --local` work. The Lightsail key pair name is fixed (`wg-egress-key`) and the import is skipped when it exists, so delete the old key pair before provisioning or the box boots with the retired key. The runbook's [certificate recovery](../../docs/runbooks/vpn-egress-box.md#certificate-ssh-on-the-replacement-box) covers all of it, and `docs/runbooks/vpn-egress-box.md` covers the full reprovision sequence.
+The host's certificate flag is on, and a fresh disk trusts no CA, so the replacement also needs a fresh bootstrap key and an `install-trust --app vpn --static` before `vpn status`, `vpn logs` or `vpn deploy --local` work. The Lightsail key pair name is fixed (`wg-egress-key`) and the import is skipped when it exists, so delete the old key pair before provisioning or the box boots with the retired key. Host-key pinning is also skipped while `.github/known_hosts` holds the static IP's marker line, so remove the old box's entries first. The runbook's [certificate recovery](../../docs/runbooks/vpn-egress-box.md#certificate-ssh-on-the-replacement-box) covers all of it, and `docs/runbooks/vpn-egress-box.md` covers the full reprovision sequence.
 
 ## ANTI-PATTERNS
 

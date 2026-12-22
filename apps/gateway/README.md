@@ -18,7 +18,7 @@ bunx @marcusrbrown/infra gateway deploy --local     # direct SSH (requires SSH_A
 bunx @marcusrbrown/infra gateway deploy --dry-run   # validate without triggering
 ```
 
-Via the root wrapper (loads the repo-root `.env`):
+Via the root wrapper (reads its inputs from the secret store):
 
 ```bash
 bun run deploy:gateway
@@ -32,12 +32,12 @@ One-time: creates the DigitalOcean droplet, bootstraps Docker and firewall, and 
 
 **Prerequisites:**
 
-- `DIGITALOCEAN_ACCESS_TOKEN` and `GATEWAY_HOST` in the repo-root `.env`; `doctl auth init` run locally
+- `DIGITALOCEAN_ACCESS_TOKEN` (`shared/digitalocean`) and `GATEWAY_HOST` (`config/hosts`) in the secret store; `doctl auth init` run locally
 - Discord application created with bot scope; token, application ID, and guild ID captured
 - S3 or R2 bucket created; access key, secret key, bucket name, and region captured
-- `gateway` GitHub Environment created with required reviewer set and all required secrets seeded
+- `gateway` GitHub Environment created with required reviewer set; all required inputs in the secret store
 
-Use the root wrapper (loads the repo-root `.env`):
+Use the root wrapper (reads its inputs from the secret store):
 
 ```bash
 bun run provision:gateway
@@ -47,7 +47,7 @@ After provisioning, commit the updated `.github/known_hosts` before the first CI
 
 ## Configuration
 
-GitHub Environment: **`gateway`**
+GitHub Environment: **`gateway`** (the approval gate; it holds no deploy input). The deploy inputs live in the secret store only (`gateway/deploy`, `config/hosts`, `shared/gateway-vpc`); set or rotate one with `bunx @marcusrbrown/infra vault inputs set <NAME>`.
 
 Upstream pin: `apps/gateway/upstream.json` — update the `ref` field to upgrade the daemon.
 
@@ -78,7 +78,7 @@ Upstream pin: `apps/gateway/upstream.json` — update the `ref` field to upgrade
 | `DISCORD_PRIVILEGED_INTENTS` | — | Opt-in privileged intents (e.g. `MessageContent`) |
 | `GATEWAY_WEBHOOK_SECRET` | opt-in† | HMAC key for the announce webhook — set with `GATEWAY_PRESENCE_CHANNEL_ID` |
 | `GATEWAY_PRESENCE_CHANNEL_ID` | opt-in† | Discord channel ID for presence embeds — set with `GATEWAY_WEBHOOK_SECRET` |
-| `GATEWAY_BINDER_ALLOWLIST` | — | Discord user IDs allowed to run `/add-project` (`gateway` Environment **variable**, not a secret); one per line, commas/spaces also accepted; unset keeps `/add-project` refusing everyone |
+| `GATEWAY_BINDER_ALLOWLIST` | — | Discord user IDs allowed to run `/add-project` (not a secret); one per line, commas/spaces also accepted; unset keeps `/add-project` refusing everyone |
 | `GATEWAY_IMAGE_DIGEST` | CI-injected | `sha256:<digest>` of the gateway image from `build-images` job |
 | `WORKSPACE_IMAGE_DIGEST` | CI-injected | `sha256:<digest>` of the workspace image from `build-images` job |
 

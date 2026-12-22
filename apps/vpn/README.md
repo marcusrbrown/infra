@@ -13,10 +13,10 @@ Via the CLI (triggers GitHub Actions by default):
 ```bash
 bunx @marcusrbrown/infra vpn deploy             # remote (GitHub Actions)
 bunx @marcusrbrown/infra vpn deploy --local     # direct SSH (requires SSH_AUTH_SOCK)
-bunx @marcusrbrown/infra vpn deploy --force-server-key  # rotate server key (invalidates all client configs)
+bunx @marcusrbrown/infra vpn deploy --local --force-server-key  # rotate server key (invalidates all client configs)
 ```
 
-Via the root wrapper (loads the repo-root `.env`):
+Via the root wrapper (reads its inputs from the secret store):
 
 ```bash
 bun run deploy:vpn
@@ -28,23 +28,25 @@ One-time: creates the Lightsail instance, allocates a static IP, sets the exact 
 
 **Prerequisites:**
 
-- Dedicated least-privilege Lightsail IAM user created; `VPN_AWS_ACCESS_KEY_ID` + `VPN_AWS_SECRET_ACCESS_KEY` in the repo-root `.env` (distinct from the gateway's `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, which are S3-scoped and lack Lightsail permissions)
-- `wg-egress` Ed25519 keypair generated; `VPN_SSH_KEY` (private key) in `.env`, `VPN_PUBLIC_KEY` (public key) in `.env`
+- Dedicated least-privilege Lightsail IAM user created; `VPN_AWS_ACCESS_KEY_ID` + `VPN_AWS_SECRET_ACCESS_KEY` in the secret store (distinct from the gateway's `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, which are S3-scoped and lack Lightsail permissions)
+- `wg-egress` Ed25519 keypair generated; `VPN_SSH_KEY` (private key) and `VPN_PUBLIC_KEY` (public key) in the secret store
 - `vpn` GitHub Environment created with required reviewer + main-only branch policy
 
-Use the root wrapper (loads the repo-root `.env`):
+Use the root wrapper (reads its inputs from the secret store):
 
 ```bash
 bun run provision:vpn
 ```
 
-Provisioning prints the allocated static IP. Seed it as `VPN_HOST` into `.env` and the `vpn` GitHub Environment before the first deploy. After provisioning, commit the updated `.github/known_hosts`.
+Provisioning prints the allocated static IP. Put it in the store as `VPN_HOST` (`bunx @marcusrbrown/infra vault inputs set VPN_HOST`) before the first deploy. After provisioning, commit the updated `.github/known_hosts`.
 
 ## Configuration
 
-GitHub Environment: **`vpn`**
+GitHub Environment: **`vpn`** (the approval gate and `VPN_PEERS`, the peer roster, which is not a store input).
 
-### Required secrets
+### Required inputs
+
+`VPN_SSH_KEY` and `VPN_HOST` live in the secret store only (`vpn/deploy`, `vpn/address`); a rotation writes the store.
 
 | Secret        | Required | Description                                                                      |
 | ------------- | -------- | -------------------------------------------------------------------------------- |

@@ -14,7 +14,7 @@ Preflights the cliproxy management key, builds a self-contained bundle (`bun bui
 bun run --cwd apps/broker deploy
 ```
 
-Via the root wrapper (loads the repo-root `.env`):
+Via the root wrapper (reads its inputs from the secret store):
 
 ```bash
 bun run deploy:broker
@@ -31,7 +31,7 @@ bunx @marcusrbrown/infra broker deploy --local   # direct SSH
 
 One-time: creates the DigitalOcean droplet (`docker-20-04`, `s-1vcpu-1gb`, `nyc1`), pins the broker FQDN and IP host keys, uploads the Compose stack, and writes the initial `.env`. Refuses to re-run against an existing droplet without `--force`.
 
-Use the root wrapper (loads the repo-root `.env`):
+Use the root wrapper (reads its inputs from the secret store):
 
 ```bash
 bun run provision:broker
@@ -41,7 +41,7 @@ After provisioning, commit the updated `.github/known_hosts` before the first CI
 
 ## Configuration
 
-GitHub Environment: **`broker`**
+GitHub Environment: **`broker`** (the approval gate; it holds no deploy input). The deploy inputs live in the secret store only (`broker/deploy`, `config/hosts`, `shared/cliproxy-management`); set or rotate one with `bunx @marcusrbrown/infra vault inputs set <NAME>`.
 
 | Name | Kind | Description |
 | --- | --- | --- |

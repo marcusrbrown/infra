@@ -69,12 +69,16 @@ describe('the deploy commands refuse a local-only flag without --local', () => {
     expect(result.stdout).not.toContain('Dry run')
   })
 
-  it.each([[[]], [['--dry-run']]])('vpn: the refusal gives the command that does rotate %p', async extra => {
+  it.each([
+    [[], 'infra vpn deploy --local --force-server-key'],
+    // A suggestion that dropped --dry-run would turn a rehearsal into a real rotation.
+    [['--dry-run'], 'infra vpn deploy --local --force-server-key --dry-run'],
+  ])('vpn: the refusal of %p suggests exactly %s', async (extra, rerun) => {
     const result = await run(['vpn', 'deploy', '--force-server-key', ...extra])
     expect(result.exitCode).toBe(1)
     expect(result.stderr).toContain('only applies to a local deploy')
     expect(result.stderr).toContain('Nothing was dispatched.')
-    expect(result.stderr).toContain('infra vpn deploy --local --force-server-key')
+    expect(/ Run: (.*)$/m.exec(result.stderr)?.[1]).toBe(rerun)
     expect(result.stderr).not.toContain('gh CLI is required')
     expect(result.stdout).not.toContain('Dry run')
   })

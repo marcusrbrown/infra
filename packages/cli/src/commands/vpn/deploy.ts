@@ -110,7 +110,8 @@ export function registerVpnDeploy(cli: CliInstance): void {
       assertLocalOnlyFlags(
         options.local,
         [{flag: '--force-server-key', given: options.forceServerKey}],
-        'infra vpn deploy --local --force-server-key',
+        // A dry run stays a dry run: without the flag, the suggested command would rotate the key.
+        `infra vpn deploy --local --force-server-key${options.dryRun ? ' --dry-run' : ''}`,
       )
       if (options.local) {
         const {argv: command, cwd} = getVpnLocalDeployCommand({forceServerKey: options.forceServerKey})

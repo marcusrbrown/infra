@@ -14,12 +14,25 @@
 
 	# The snapshot freshness marker: one UTC timestamp, written by the host's snapshot timer into a directory this
 	# container mounts read-only. Public and non-secret. A missing file answers 404, which the probe reads as a missing
-	# marker. Nothing else on this site reads the file system.
+	# marker. Only this route and the next one read the file system.
 	@marker {
 		path /snapshot-marker
 		method GET HEAD
 	}
 	handle @marker {
+		root * /srv/marker
+		header Cache-Control "no-store"
+		header Content-Type "text/plain; charset=utf-8"
+		file_server
+	}
+
+	# How many systemd units have failed on the host: a time and a number, never a name, written by the same timer into
+	# the same directory. A missing file answers 404, which `vault status` reads as unknown.
+	@failedUnits {
+		path /failed-units
+		method GET HEAD
+	}
+	handle @failedUnits {
 		root * /srv/marker
 		header Cache-Control "no-store"
 		header Content-Type "text/plain; charset=utf-8"

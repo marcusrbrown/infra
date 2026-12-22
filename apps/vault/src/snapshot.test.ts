@@ -1,9 +1,19 @@
 import type {RemoteExec, RunResult} from './remote'
 
-import {chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {classifySnapshotMarker} from '@marcusrbrown/infra-shared/status/vault-snapshot-marker'
+import {classifyFailedUnits, classifySnapshotMarker} from '@marcusrbrown/infra-shared/status/vault-snapshot-marker'
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
 import {
@@ -16,7 +26,13 @@ import {
   VAULT_SNAPSHOT_UNIT,
   VAULT_VOLUME_MOUNT,
 } from './host'
-import {installSnapshotTimer, loadSnapshotFiles, raftSnapshotScript, VAULT_MARKER_FILE} from './snapshot'
+import {
+  installSnapshotTimer,
+  loadSnapshotFiles,
+  raftSnapshotScript,
+  VAULT_FAILED_UNITS_FILE,
+  VAULT_MARKER_FILE,
+} from './snapshot'
 
 const APP_ROOT = join(import.meta.dir, '..')
 const TOKEN = 's.PLACEHOLDERsnapshottoken0000'
@@ -30,7 +46,8 @@ const VAULT_FILES = [
 describe('the snapshot script: run against a stubbed curl in a temporary directory', () => {
   let dir: string
   let bin: string
-  let paths: {sentinel: string; snapshotDir: string; markerFile: string; tokenFile: string}
+  let paths: {sentinel: string; snapshotDir: string; markerFile: string; failedUnitsFile: string; tokenFile: string}
+  let units: {output: string; exitCode: number}
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'vault-snap-'))
@@ -42,6 +59,7 @@ describe('the snapshot script: run against a stubbed curl in a temporary directo
       sentinel: join(dir, 'sentinel'),
       snapshotDir: join(dir, 'snapshots'),
       markerFile: join(dir, 'marker', 'snapshot-marker'),
+      failedUnitsFile: join(dir, 'marker', 'failed-units'),
       tokenFile: join(dir, 'token'),
     }
     writeFileSync(paths.sentinel, 'vault-volume-v1\n')
@@ -65,6 +83,18 @@ esac
       {mode: 0o755},
     )
     chmodSync(join(bin, 'curl'), 0o755)
+    units = {output: '', exitCode: 0}
+    writeFileSync(
+      join(bin, 'systemctl'),
+      String.raw`#!/bin/sh
+printf '%s\n' "$*" >> "$STUB_SYSTEMCTL_LOG"
+printf '%s' "$STUB_UNITS"
+exit "$STUB_UNITS_EXIT"
+`,
+      {mode: 0o755},
+    )
+    // macOS has no `timeout`; the stub drops the duration and runs the command.
+    writeFileSync(join(bin, 'timeout'), '#!/bin/sh\nshift\nexec "$@"\n', {mode: 0o755})
   })
 
   afterEach(() => {
@@ -78,7 +108,14 @@ esac
     const script = join(dir, 'raft-snapshot')
     writeFileSync(script, raftSnapshotScript({...paths, keep}), {mode: 0o700})
     const proc = Bun.spawn(['/bin/bash', script], {
-      env: {PATH: `${bin}:/usr/bin:/bin`, STUB_MODE: mode, STUB_LOG: join(dir, 'curl.log')},
+      env: {
+        PATH: `${bin}:/usr/bin:/bin`,
+        STUB_MODE: mode,
+        STUB_LOG: join(dir, 'curl.log'),
+        STUB_SYSTEMCTL_LOG: join(dir, 'systemctl.log'),
+        STUB_UNITS: units.output,
+        STUB_UNITS_EXIT: String(units.exitCode),
+      },
       stdout: 'pipe',
       stderr: 'pipe',
     })
@@ -101,6 +138,77 @@ esac
     expect(marker).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\n$/)
     expect(classifySnapshotMarker(marker, new Date()).status).toBe('fresh')
     expect(existsSync(`${paths.markerFile}.new`)).toBe(false)
+  })
+
+  // The lines `systemctl list-units --failed --plain --no-legend --no-pager` prints on systemd 255.
+  const TWO_FAILED = 'bang.service loaded failed failed bang.service\nboom.service loaded failed failed boom.service\n'
+  const OLD_COUNT = '2026-12-01T02:40:00Z 3\n'
+  const failedUnits = (): string => readFileSync(paths.failedUnitsFile, 'utf8')
+
+  it('writes the number of failed units, 0 included, readable by all and dated now', async () => {
+    expect((await run('ok')).code).toBe(0)
+
+    expect(failedUnits()).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z 0\n$/)
+    expect(classifyFailedUnits(failedUnits(), new Date())).toMatchObject({status: 'counted', count: 0})
+    expect(statSync(paths.failedUnitsFile).mode % 0o1000).toBe(0o644)
+    expect(existsSync(`${paths.failedUnitsFile}.new`)).toBe(false)
+    expect(readFileSync(join(dir, 'systemctl.log'), 'utf8')).toBe(
+      'list-units --failed --plain --no-legend --no-pager\n',
+    )
+  })
+
+  it('counts each failed unit and never writes a unit name', async () => {
+    units = {output: TWO_FAILED, exitCode: 0}
+    const result = await run('ok')
+
+    expect(result.code).toBe(0)
+    expect(failedUnits()).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z 2\n$/)
+    expect(failedUnits()).not.toContain('service')
+  })
+
+  it('writes the count before the snapshot, so a failed snapshot or a missing token does not hide it', async () => {
+    units = {output: TWO_FAILED, exitCode: 0}
+    expect((await run('fail')).code).toBe(22)
+    expect(failedUnits()).toEndWith(' 2\n')
+
+    rmSync(paths.failedUnitsFile)
+    rmSync(paths.tokenFile)
+    expect((await run('ok')).code).toBe(1)
+    expect(failedUnits()).toEndWith(' 2\n')
+  })
+
+  it('keeps the older count when the units cannot be listed, and takes the snapshot all the same', async () => {
+    writeFileSync(paths.failedUnitsFile, OLD_COUNT)
+    // Partial output and a non-zero exit, as a timeout or a lost bus would give: not a count, and never 0.
+    for (const output of ['', 'bang.service loaded failed failed bang.service\n']) {
+      units = {output, exitCode: 124}
+      const result = await run('ok')
+
+      expect(result.code).toBe(0)
+      expect(result.stderr).toContain('failed unit count')
+      expect(failedUnits()).toBe(OLD_COUNT)
+    }
+    expect(snapshots().length).toBeGreaterThan(0)
+    expect(classifySnapshotMarker(readFileSync(paths.markerFile, 'utf8'), new Date()).status).toBe('fresh')
+  })
+
+  it('writes no count at all when the units cannot be listed and there is no older one', async () => {
+    units = {output: '', exitCode: 1}
+    expect((await run('ok')).code).toBe(0)
+
+    expect(existsSync(paths.failedUnitsFile)).toBe(false)
+  })
+
+  it('takes the snapshot all the same when the count cannot be written', async () => {
+    writeFileSync(paths.failedUnitsFile, OLD_COUNT)
+    mkdirSync(`${paths.failedUnitsFile}.new`)
+    const result = await run('ok')
+
+    expect(result.code).toBe(0)
+    expect(result.stderr).toContain('failed unit count')
+    expect(failedUnits()).toBe(OLD_COUNT)
+    expect(snapshots()).toHaveLength(1)
+    expect(existsSync(paths.markerFile)).toBe(true)
   })
 
   it('leaves the old marker in place when curl fails, and leaves no partial file', async () => {
@@ -138,6 +246,8 @@ esac
     expect((await run('ok')).code).not.toBe(0)
     expect(curlLog()).toBe('')
     expect(snapshots()).toEqual([])
+    // Without the volume the marker directory is on the root disk: nothing is written there.
+    expect(existsSync(paths.failedUnitsFile)).toBe(false)
   })
 
   it('hands the token to curl as a header file, never in argv', async () => {
@@ -182,6 +292,9 @@ describe('the snapshot script: rendered for the host', () => {
     expect(script).toContain(`token_file='${VAULT_SNAPSHOT_TOKEN_FILE}'`)
     expect(script).toContain(`keep=${VAULT_SNAPSHOT_KEEP}`)
     expect(VAULT_MARKER_FILE).toBe(`${VAULT_MARKER_DIR}/snapshot-marker`)
+    expect(script).toContain(`failed_units='${VAULT_FAILED_UNITS_FILE}'`)
+    expect(VAULT_FAILED_UNITS_FILE).toBe(`${VAULT_MARKER_DIR}/failed-units`)
+    expect(script).toContain('timeout 30 systemctl list-units --failed')
     expect(VAULT_MARKER_DIR.startsWith(`${VAULT_VOLUME_MOUNT}/`)).toBe(true)
   })
 

@@ -5088,6 +5088,23 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
       expect(section).toMatch(/a sealed store does not excuse it/)
     })
 
+    it('reads the failed-unit count live: any unit is a finding, and no answer is ever read as 0', async () => {
+      const {sections} = await loadHealthCategory()
+      const section = sections.vault ?? ''
+      const {VAULT_FAILED_UNITS_PATH} = await import('../../shared/status/vault-snapshot-marker')
+      const curl = (section.match(/`curl [^`]*`/g) ?? []).find(entry => entry.includes(VAULT_FAILED_UNITS_PATH)) ?? ''
+      expect(curl).toContain(`https://vault.fro.bot${VAULT_FAILED_UNITS_PATH}`)
+      expect(curl).toContain(String.raw`-w "\n%{http_code}"`)
+      expect(section).toMatch(/A count above 0 is a finding/)
+      expect(section).toMatch(/is Unknown, never 0/)
+      expect(section).toContain('infra ssh vault -- systemctl --failed')
+      const {parsed} = await loadFroBotWorkflow()
+      const row = (parsed.env?.SCHEDULE_PROMPT ?? '')
+        .split('\n')
+        .find(line => line.includes('| vault | Failed units |'))
+      expect(row).toContain('❔ Unknown')
+    })
+
     it('reports the backup workflow run, freshness first, the not-configured notice as a no-op, and an unreadable log as Unknown', async () => {
       const {parsed} = await loadFroBotWorkflow()
       const prompt = parsed.env?.SCHEDULE_PROMPT ?? ''

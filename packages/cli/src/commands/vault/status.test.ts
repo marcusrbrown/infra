@@ -3,7 +3,7 @@ import type {FetchFn} from './status'
 import {describe, expect, it} from 'bun:test'
 
 import {createCapturedCtx, MockProcessExit} from '../../lib/mcp-ctx-fixture'
-import {classifySealResponse, readSnapshotAge, readVaultStatus, vaultStatusAction} from './status'
+import {classifySealResponse, readFailedUnits, readSnapshotAge, readVaultStatus, vaultStatusAction} from './status'
 
 const ORIGIN = 'https://vault.example.test'
 
@@ -23,6 +23,7 @@ interface Route {
   seal?: () => Response | Promise<Response>
   mounts?: () => Response | Promise<Response>
   marker?: () => Response | Promise<Response>
+  failedUnits?: () => Response | Promise<Response>
 }
 
 function fetcher(routes: Route): {fetch: FetchFn; requests: {url: string; method: string; auth: string | null}[]} {
@@ -39,6 +40,7 @@ function fetcher(routes: Route): {fetch: FetchFn; requests: {url: string; method
     if (target.endsWith('/v1/sys/mounts'))
       return (routes.mounts ?? (() => json({errors: ['permission denied']}, 403)))()
     if (target.endsWith('/snapshot-marker')) return (routes.marker ?? (() => text(`${hoursAgo(3)}\n`)))()
+    if (target.endsWith('/failed-units')) return (routes.failedUnits ?? (() => text(`${hoursAgo(3)} 0\n`)))()
     throw new Error(`unexpected request: ${target}`)
   }
   return {fetch, requests}
@@ -210,6 +212,7 @@ describe('vaultStatusAction', () => {
       state: 'unsealed',
       audit: 'writable',
       snapshot: {state: 'fresh', at: hoursAgo(3), ageHours: 3},
+      failedUnits: {state: 'none', count: 0, at: hoursAgo(3)},
     })
     expect(good.exit).toBeNull()
 
@@ -219,6 +222,7 @@ describe('vaultStatusAction', () => {
       state: 'sealed',
       audit: 'not-checked',
       snapshot: {state: 'fresh', at: hoursAgo(3), ageHours: 3},
+      failedUnits: {state: 'none', count: 0, at: hoursAgo(3)},
     })
     expect(sealed.exit).toBe(1)
   })
@@ -252,11 +256,15 @@ describe('vaultStatusAction', () => {
       fetch: async url => {
         seen.push(String(url))
         if (String(url).endsWith('snapshot-marker')) return text(`${hoursAgo(1)}\n`)
+        if (String(url).endsWith('failed-units')) return text(`${hoursAgo(1)} 0\n`)
         return String(url).endsWith('seal-status') ? json({initialized: true, sealed: false}) : json({}, 403)
       },
     })
     expect(seen.every(url => url.startsWith('https://vault.example.test/'))).toBe(true)
-    expect(seen.filter(url => !url.includes('/v1/sys/'))).toEqual(['https://vault.example.test/snapshot-marker'])
+    expect(seen.filter(url => !url.includes('/v1/sys/'))).toEqual([
+      'https://vault.example.test/snapshot-marker',
+      'https://vault.example.test/failed-units',
+    ])
   })
 })
 
@@ -296,6 +304,102 @@ describe('readSnapshotAge', () => {
     await readSnapshotAge(ORIGIN, {fetch: routes.fetch, now: () => NOW})
 
     expect(routes.requests).toEqual([{url: `${ORIGIN}/snapshot-marker`, method: 'GET', auth: null}])
+  })
+})
+
+describe('readFailedUnits', () => {
+  const read = (failedUnits: () => Response | Promise<Response>) =>
+    readFailedUnits(ORIGIN, {fetch: fetcher({failedUnits}).fetch, now: () => NOW})
+
+  it('tells no failed unit from some, with the count and its time', async () => {
+    expect(await read(() => text(`${hoursAgo(5)} 0\n`))).toEqual({state: 'none', count: 0, at: hoursAgo(5)})
+    expect(await read(() => text(`${hoursAgo(5)} 2\n`))).toEqual({state: 'failed', count: 2, at: hoursAgo(5)})
+  })
+
+  it('gives no count for one older than 36 hours, a 404, or anything else', async () => {
+    expect(await read(() => text(`${hoursAgo(40)} 0\n`))).toEqual({state: 'stale', at: hoursAgo(40)})
+    expect(await read(() => text('not found', 404))).toEqual({state: 'missing'})
+    for (const failedUnits of [
+      () => text('', 500),
+      () => text('<html>nope</html>'),
+      () => text(`${hoursAgo(1)}\n`),
+      () => {
+        throw new Error('down')
+      },
+    ]) {
+      expect(await read(failedUnits)).toEqual({state: 'unreadable'})
+    }
+  })
+
+  it('reads over plain GET with no credential, at the shared path', async () => {
+    const routes = fetcher({})
+    await readFailedUnits(ORIGIN, {fetch: routes.fetch, now: () => NOW})
+
+    expect(routes.requests).toEqual([{url: `${ORIGIN}/failed-units`, method: 'GET', auth: null}])
+  })
+})
+
+describe('vaultStatusAction: failed units on the host', () => {
+  const line = (out: string): string => out.split('\n').find(row => row.startsWith('Failed units:')) ?? ''
+
+  it('prints 0 as fine, while the store is sealed too', async () => {
+    const {text: out, exit} = await run({})
+    expect(line(out)).toBe(`Failed units: 0 (counted ${hoursAgo(3)})`)
+    expect(out).toContain('Status: OK')
+    expect(exit).toBeNull()
+
+    const sealed = await run({seal: () => json({initialized: true, sealed: true})})
+    expect(line(sealed.text)).toBe(`Failed units: 0 (counted ${hoursAgo(3)})`)
+  })
+
+  it('warns with the count and the command that lists them, and exits 1 as a stale snapshot does', async () => {
+    const {text: out, exit} = await run({failedUnits: () => text(`${hoursAgo(9)} 2\n`)})
+
+    expect(line(out)).toBe(
+      `Failed units: WARNING, 2 (counted ${hoursAgo(9)}). List them: infra ssh vault -- systemctl --failed`,
+    )
+    expect(out).toContain('Status: DEGRADED')
+    expect(exit).toBe(1)
+  })
+
+  it('reports a stale, unreadable or missing count as unknown, never as 0, and exits 1', async () => {
+    for (const [failedUnits, expected] of [
+      [
+        () => text(`${hoursAgo(50)} 0\n`),
+        `Failed units: unknown, the last count is older than 36 h (counted ${hoursAgo(50)})`,
+      ],
+      [() => text('garbage'), 'Failed units: unknown, /failed-units did not answer as a count'],
+      [
+        () => text('not found', 404),
+        'Failed units: unknown, no count is served: the host is not updated, or the snapshot timer has not run since',
+      ],
+    ] as const) {
+      const {text: out, exit} = await run({failedUnits})
+
+      expect(line(out)).toBe(expected)
+      expect(out).toContain('Status: DEGRADED')
+      expect(exit).toBe(1)
+    }
+  })
+
+  it('puts it in the JSON object, with ok false for failures and for every unknown', async () => {
+    for (const [failedUnits, expected] of [
+      [() => text(`${hoursAgo(1)} 2\n`), {state: 'failed', count: 2, at: hoursAgo(1)}],
+      [() => text(`${hoursAgo(50)} 0\n`), {state: 'stale', at: hoursAgo(50)}],
+      [() => text('garbage'), {state: 'unreadable'}],
+      [() => text('not found', 404), {state: 'missing'}],
+    ] as const) {
+      const {text: out, exit} = await run({failedUnits}, {json: true})
+
+      expect(JSON.parse(out)).toEqual({
+        ok: false,
+        state: 'unsealed',
+        audit: 'writable',
+        snapshot: {state: 'fresh', at: hoursAgo(3), ageHours: 3},
+        failedUnits: expected,
+      })
+      expect(exit).toBe(1)
+    }
   })
 })
 

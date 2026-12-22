@@ -33,15 +33,22 @@ import {goke} from 'goke'
 import {createCapturedCtx} from '../lib/mcp-ctx-fixture'
 import {statusEnvelopeSchema} from '../status/observation'
 import {makeStatusDependencies, withStatusEnv} from './__fixtures__/status-dependencies'
+import {registerAgentCommands} from './agent'
+import {registerAuthCommands} from './auth'
 import {registerBrokerCommands} from './broker'
+import {registerCiCommands} from './ci'
 import {registerCliproxyCommands} from './cliproxy'
 import {registerDashboardCommands} from './dashboard'
 import {registerGatewayCommands} from './gateway'
 import {registerKeewebCommands} from './keeweb'
 import {MCP_ALLOWLIST, registerMcp} from './mcp'
+import {registerMcpLaunch} from './mcp-launch'
+import {registerRun} from './run'
+import {registerSsh} from './ssh'
 import {registerStatus, unifiedStatusAction} from './status'
 import {registerTracesCommands} from './traces'
 import {registerUmamiCommands} from './umami'
+import {registerVaultCommands} from './vault'
 import {registerVpnCommands} from './vpn'
 
 // ─── Tool name constants ──────────────────────────────────────────────────────
@@ -61,6 +68,7 @@ const EXPECTED_TOOLS = [
   'status',
   'traces_status',
   'umami_status',
+  'vault_status',
   'vpn_status',
 ].sort()
 
@@ -117,6 +125,16 @@ const CLI_ONLY_TOOLS = [
   'traces_reader_backend_langfuse',
   'traces_reader_backend_grafana',
   'traces_reader_backend_status',
+  // Vault: mutating / secret-bearing / sensitive — CLI-only (only `vault status` is exposed)
+  'vault_deploy',
+  'vault_unseal',
+  'vault_configure',
+  'vault_snapshot-token',
+  'vault_inputs_import',
+  'vault_inputs_recover',
+  'vault_inputs_set',
+  'vault_inputs_unset',
+  'vault_inputs_status',
   // Ssh: arbitrary commands as root over an operator certificate — CLI-only
   'ssh',
   // Snapshot writes the public history directory: CLI-only, run by the status-snapshot workflow
@@ -128,7 +146,11 @@ const CLI_ONLY_TOOLS = [
 function buildTestCli(): ReturnType<typeof goke> {
   const cli = goke('infra')
   cli.option('--verbose', 'Enable verbose output for all commands')
+  // Mirrors the registrations in ../cli.ts: a group left out here is a group whose tools this test cannot see.
   registerKeewebCommands(cli)
+  registerAgentCommands(cli)
+  registerAuthCommands(cli)
+  registerCiCommands(cli)
   registerCliproxyCommands(cli)
   registerBrokerCommands(cli)
   registerGatewayCommands(cli)
@@ -136,8 +158,12 @@ function buildTestCli(): ReturnType<typeof goke> {
   registerDashboardCommands(cli)
   registerVpnCommands(cli)
   registerTracesCommands(cli)
+  registerVaultCommands(cli)
+  registerRun(cli)
+  registerSsh(cli)
   registerStatus(cli)
   registerMcp(cli)
+  registerMcpLaunch(cli)
   return cli
 }
 

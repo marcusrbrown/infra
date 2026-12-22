@@ -7,7 +7,7 @@ import {sampleCiRole} from './__fixtures__/ci-sample'
 import {RECORDED_SEED, withCiSet} from './__fixtures__/record-openbao'
 import {applyConfiguration, loadConfiguration, revokeRootToken, ROLE_IGNORED_FIELDS} from './configure'
 
-// The apply, replayed against what a REAL OpenBao 2.7.3 answered when `record-openbao.ts` ran it on a local store
+// The apply, replayed against what a REAL OpenBao answered when `record-openbao.ts` ran it on a local store
 // (`__fixtures__/openbao/*.json`). The replay is strict and in order: a request that differs from the recorded one, in
 // method or path, fails the test, because the answer that follows would belong to a different question.
 //
@@ -67,7 +67,7 @@ async function run(name: string) {
   return {recorded, result, shown, consumed: consumed()}
 }
 
-describe('the apply, replayed against a recorded OpenBao 2.7.3', () => {
+describe('the apply, replayed against a recorded OpenBao', () => {
   it('the first root run: every request is the recorded one, with the recorded writes, one seed and a 403 at the end', async () => {
     const {recorded, result, shown, consumed} = await run('first-root-run')
     expect(consumed).toBe(recorded.exchanges.length)
@@ -106,7 +106,7 @@ describe('the apply, replayed against a recorded OpenBao 2.7.3', () => {
         entry.path.startsWith('auth/github-actions/') ||
         (entry.method === 'LIST' && entry.path === 'sys/policies/acl'),
     )
-    // Recorded on 2.7.3: no CEL role is a 404, a role that is not there yet reads its (absent) policy first, and a role
+    // Recorded: no CEL role is a 404, a role that is not there yet reads its (absent) policy first, and a role
     // that names a policy nobody has written yet is accepted (204).
     expect(paths.map(entry => `${entry.method} ${entry.path} ${entry.status}`)).toEqual([
       'LIST auth/github-actions/cel/role 404',
@@ -131,7 +131,7 @@ describe('the apply, replayed against a recorded OpenBao 2.7.3', () => {
     const {recorded, result, consumed} = await run('ci-role-removed-run')
     expect(consumed).toBe(recorded.exchanges.length)
     expect(result.writes).toEqual(['ci role umami removed', 'policy ci-umami removed'])
-    // Recorded on 2.7.3 with the operator token: both deletes are 204, the policy's after the role's.
+    // Recorded with the operator token: both deletes are 204, the policy's after the role's.
     expect(
       recorded.exchanges.filter(entry => entry.method === 'DELETE').map(entry => `${entry.path} ${entry.status}`),
     ).toEqual(['auth/github-actions/role/umami 204', 'sys/policies/acl/ci-umami 204'])

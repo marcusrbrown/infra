@@ -3,7 +3,7 @@ import type {JsonWebKey} from 'node:crypto'
 import type {BaoApi, Configuration} from './configure'
 
 import {Buffer} from 'node:buffer'
-import {existsSync, readFileSync} from 'node:fs'
+import {existsSync, readdirSync, readFileSync} from 'node:fs'
 import {join} from 'node:path'
 
 import {afterAll, describe, expect, it} from 'bun:test'
@@ -14,7 +14,7 @@ import {withCiSet} from './__fixtures__/record-openbao'
 import {disableCiRoles, GITHUB_ACTIONS_ISSUER} from './ci-auth'
 import {applyConfiguration, createBaoApi, loadConfiguration} from './configure'
 
-// Integration tests of the GitHub Actions JWT mount against a REAL, local OpenBao 2.7.3 (see
+// Integration tests of the GitHub Actions JWT mount against a REAL, local OpenBao (see
 // configure.integration.test.ts for how to bring it up: `local-store.ts fresh`, then `. .context/vault-it/env`).
 //
 // The store's issuer discovery is answered locally: `local-store.ts` makes Caddy answer to
@@ -301,7 +301,7 @@ if (reason === undefined) {
 
     // `traces` reads two records (its own and the host names), so its token has three uses: the role to count uses on.
     it('a refused request spends a use too: after one, a read and revoke-self cannot both happen', async () => {
-      // Recorded on OpenBao 2.7.3: the use count drops before the policy check. So `ci exec` must make no request the
+      // Recorded: the use count drops before the policy check. So `ci exec` must make no request the
       // policy refuses, and the minute-long TTL is the backstop when one slips.
       const api = withToken((await loginAs('traces')).token)
       expect((await api('GET', 'kv/data/umami/deploy')).status).toBe(403)
@@ -413,7 +413,7 @@ if (reason === undefined) {
     })
 
     it('reads a leeway of 0 as an unstated default and -1 as none: why a role may use neither', async () => {
-      // Recorded on 2.7.3: with all three at 0 the boundary was 60 seconds (not the 150 the API page gives for exp and
+      // Recorded: with all three at 0 the boundary was 60 seconds (not the 150 the API page gives for exp and
       // nbf); with clock_skew_leeway 10 and the other two at 0 even a token 55 seconds late was refused. So 0 is not a
       // value to rely on, in either direction, and -1 allows no slack at all.
       const now = Math.floor(Date.now() / 1000)
@@ -782,19 +782,19 @@ if (reason === undefined) {
       await apply('root', shipped)
       await seed()
       expect((await apply('operator', shipped)).writes).toEqual([])
-      expect(Object.keys(shipped.ci.roles).toSorted()).toEqual([
-        'broker',
-        'cliproxy',
-        'dashboard',
-        'gateway',
-        'traces',
-        'umami',
-        'vpn',
-      ])
-      for (const app of Object.keys(shipped.ci.roles)) {
+      // The store holds one role per role file, and no other. Which apps ship a file is pinned by configuration.test.ts.
+      const withFile = readdirSync(join(import.meta.dir, '..', 'config', 'roles'))
+        .flatMap(name => /^ci-(.+)\.json$/.exec(name)?.[1] ?? [])
+        .toSorted()
+      expect(withFile).toContain('umami')
+      const listed = (await parent('LIST', 'auth/github-actions/role')).body as {data: {keys: string[]}}
+      expect(listed.data.keys.toSorted()).toEqual(withFile)
+      for (const app of withFile) {
         expect((await parent('GET', `auth/github-actions/role/${app}`)).status, app).toBe(200)
       }
-      expect((await parent('GET', 'auth/github-actions/role/keeweb')).status).toBe(404)
+      // `vault` deploys without the store, so it has no role file, and therefore no role.
+      expect(withFile).not.toContain('vault')
+      expect((await parent('GET', 'auth/github-actions/role/vault')).status).toBe(404)
     })
 
     it('lets a router push run and a router dispatch run in, and spends exactly the three uses ci exec does', async () => {

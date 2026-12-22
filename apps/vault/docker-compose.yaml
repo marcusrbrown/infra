@@ -18,7 +18,7 @@ x-logging: &logging # Docker state is on the root disk, so bound the container l
 
 services:
   openbao:
-    image: ghcr.io/openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9
+    image: ghcr.io/openbao/openbao:2.7.4@sha256:6e7c059d654591ae0bc342e9d86d7f8e8c63ecc3353d1b7ea9087da302969908
     command: [server, -config=/openbao/config/openbao.hcl]
     restart: unless-stopped
     # The id the host data directories are owned by (apps/vault/src/host.ts: OPENBAO_UID, OPENBAO_GID).

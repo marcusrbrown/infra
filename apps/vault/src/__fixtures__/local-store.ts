@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-// A disposable OpenBao for the integration tests: OpenBao 2.7.3, Dex and Caddy from the pins in
+// A disposable OpenBao for the integration tests: OpenBao, Dex and Caddy from the pins in
 // apps/vault/docker-compose.yaml, with the real openbao.hcl and dex.yaml, on throwaway named volumes.
 //
 //   bun --env-file=/dev/null apps/vault/src/__fixtures__/local-store.ts up      # fresh store, initialised (1/1) and unsealed

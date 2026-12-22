@@ -29,7 +29,7 @@ describe('openbao.hcl', () => {
     expect(stripComments(await read('openbao.hcl'))).toMatch(/^max_lease_ttl\s*=\s*"8760h"$/m)
   })
 
-  it('declares the audit device in the server config: the API cannot create one in 2.7.3 (finding 8)', async () => {
+  it('declares the audit device in the server config: the API cannot create one (finding 8)', async () => {
     const hcl = stripComments(await read('openbao.hcl'))
     expect(hcl).toMatch(/^audit "file" "file" \{$/m)
     expect(hcl).toContain('file_path = "/openbao/logs/audit.log"')

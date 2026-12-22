@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-// Records what a REAL OpenBao 2.7.3 answers to the KV v2 calls the write API makes, into `openbao/kv-cas.json`, so the
+// Records what a REAL OpenBao answers to the KV v2 calls the write API makes, into `openbao/kv-cas.json`, so the
 // stand-in in `kv.ts` can be held to it (`kv.test.ts`). Loopback only: it refuses any other address.
 //
 //   bun --env-file=/dev/null apps/vault/src/__fixtures__/local-store.ts fresh   # needs Docker; an EMPTY store
@@ -26,6 +26,14 @@ if (!/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+$/.test(addr) || rootToken
 const transport = createTransport({origin: addr})
 const call = (token: string, method: VaultMethod, path: string, body?: unknown) =>
   transport(method, path, {token, body})
+
+// The recording names the version of the store that answered it.
+const health = await call(rootToken, 'GET', 'sys/health')
+const version = health.kind === 'reply' ? (health.body as {version?: unknown} | null)?.version : undefined
+if (typeof version !== 'string') {
+  console.error('record-kv.ts: sys/health returned no version')
+  process.exit(1)
+}
 
 const issued = await call(rootToken, 'POST', 'auth/token/create', {policies: ['operator'], ttl: '10m'})
 const operator = (issued as {body: {auth: {client_token: string}}}).body.auth.client_token
@@ -85,6 +93,6 @@ await call(rootToken, 'DELETE', 'kv/metadata/umami/provision')
 
 writeFileSync(
   join(import.meta.dir, 'openbao', 'kv-cas.json'),
-  `${JSON.stringify({openbao: '2.7.3', exchanges}, undefined, 2)}\n`,
+  `${JSON.stringify({openbao: version, exchanges}, undefined, 2)}\n`,
 )
 console.log(`recorded ${exchanges.length} exchanges`)

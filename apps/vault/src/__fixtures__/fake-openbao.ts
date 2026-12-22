@@ -4,11 +4,11 @@
 // configuration the apply writes and answers reads the way OpenBao does, so a second run can be compared with the first.
 //
 // SHAPES: the answers whose fields the apply compares are built on templates taken from `openbao/*.json`, which a
-// REAL local OpenBao 2.7.3 answered (see record-openbao.ts), and `fake-openbao.test.ts` checks the stand-in against
+// REAL local OpenBao answered (see record-openbao.ts), and `fake-openbao.test.ts` checks the stand-in against
 // those recordings. What remains modelled, from the proof of concept's calls (apps/vault/config/ and
 // docs/solutions/best-practices/openbao-dex-signin-poc-2026-12-04.md: the MFA requirement, `sys/audit`, the 400 for an
 // entity that already has a TOTP secret, the `otpauth` URL) and on the OpenBao 2.x API documentation for the rest.
-// They are NOT recordings of a live 2.7.3 store. Where it matters the read side differs from the write side the way
+// They are NOT recordings of a live store. Where it matters the read side differs from the write side the way
 // OpenBao's does: durations come back as seconds, and every read carries fields the apply never wrote. The integration
 // tests (configure.integration.test.ts) are what check these shapes against a real store.
 
@@ -281,7 +281,7 @@ export class FakeOpenBao {
         return text === undefined ? missing : ok({name, policy: text})
       }
       if (method === 'DELETE') {
-        // Recorded on 2.7.3: deleting a policy answers 204, stored or not.
+        // Recorded: deleting a policy answers 204, stored or not.
         this.policies.delete(name)
         return empty
       }
@@ -339,7 +339,7 @@ export class FakeOpenBao {
     if (path === 'identity/mfa/method/totp/admin-generate') {
       if (this.generateReply !== undefined) return this.generateReply
       if (this.totpEnrolled) {
-        // Recorded from OpenBao 2.7.3: not an error. A 200 with no data and a warning.
+        // Recorded from OpenBao: not an error. A 200 with no data and a warning.
         return {
           status: 200,
           body: {
@@ -437,7 +437,7 @@ export class FakeOpenBao {
     }
     if (path === CEL_ROLE_PATH && method === 'LIST') {
       if (this.ciCelListReply !== undefined) return this.ciCelListReply
-      // Recorded on 2.7.3: no CEL role answers 404 with an empty error list; one or more answer data.keys.
+      // Recorded: no CEL role answers 404 with an empty error list; one or more answer data.keys.
       return this.ciCelRoles.size === 0 ? missing : ok({keys: [...this.ciCelRoles.keys()]})
     }
     if (path === 'auth/github-actions/role' && method === 'LIST') {

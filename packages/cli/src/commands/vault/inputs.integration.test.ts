@@ -9,7 +9,7 @@ import {createSecret, readSecretRecord, setSecretField, updateSecret} from '../.
 import {runInputsImport, runInputsSet, runInputsStatus, type InputsDeps} from './inputs'
 
 // The write API (`createSecret`, `updateSecret`, `ensureFields`, `setSecretField`) and `vault inputs` against a REAL, local
-// OpenBao 2.7.3. The unit tests use a stand-in (`__fixtures__/kv.ts`) built from what this file observes: that a KV v2
+// OpenBao. The unit tests use a stand-in (`__fixtures__/kv.ts`) built from what this file observes: that a KV v2
 // `cas: 0` creates and refuses, that a stale version is refused with the same 400, and that the checked-in policies give
 // the operator create, read and update on each declared record but no delete, and the status token two reads and nothing
 // else. It also runs the import's lost-response path against the real store.

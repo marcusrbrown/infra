@@ -39,10 +39,10 @@
         "standby": false,
         "replication_performance_mode": "primary",
         "replication_dr_mode": "disabled",
-        "server_time_utc": 1797268763,
-        "version": "2.7.3",
-        "cluster_name": "vault-cluster-7d24285f",
-        "cluster_id": "a6266a02-a057-c8d1-712b-7f14bc04beea"
+        "server_time_utc": 1797969688,
+        "version": "2.7.4",
+        "cluster_name": "vault-cluster-706ce26a",
+        "cluster_id": "2e376026-4487-4f6a-faec-71f4c3b401d5"
       }
     },
     {
@@ -50,27 +50,27 @@
       "path": "auth/token/lookup-self",
       "status": 200,
       "body": {
-        "request_id": "4ae11d49-cb95-632d-bfed-5a4f5e7fb7c4",
+        "request_id": "53e1db68-2d61-1c5e-93a9-f3389e23e361",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
         "data": {
           "accessor": "scrubbed",
-          "creation_time": 1797268763,
+          "creation_time": 1797969688,
           "creation_ttl": 3600,
           "display_name": "token",
           "entity_id": "",
-          "expire_time": "2026-12-14T18:19:23.07130714Z",
+          "expire_time": "2026-12-22T21:01:28.806888889Z",
           "explicit_max_ttl": 0,
           "id": "scrubbed",
-          "issue_time": "2026-12-14T17:19:23.071311598Z",
+          "issue_time": "2026-12-22T20:01:28.806893722Z",
           "meta": null,
           "num_uses": 0,
           "orphan": false,
           "path": "auth/token/create",
           "policies": ["root"],
           "renewable": true,
-          "ttl": 3600,
+          "ttl": 3599,
           "type": "service"
         },
         "wrap_info": null,
@@ -93,7 +93,7 @@
           "path": "file/",
           "type": "file"
         },
-        "request_id": "c15ce0fe-887b-3238-ddb4-22492b16c41e",
+        "request_id": "0731d759-7ccf-eaa0-3b86-633c229b9f66",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
@@ -120,7 +120,7 @@
       "status": 200,
       "body": {
         "token/": {
-          "accessor": "auth_token_03b3e3e4",
+          "accessor": "auth_token_71794840",
           "config": {
             "default_lease_ttl": 0,
             "force_no_cache": false,
@@ -132,19 +132,19 @@
           "local": false,
           "options": null,
           "plugin_version": "",
-          "running_plugin_version": "v2.7.3+builtin.bao",
+          "running_plugin_version": "v2.7.4+builtin.bao",
           "running_sha256": "",
           "seal_wrap": false,
           "type": "token",
-          "uuid": "5251b55e-24dd-9463-153f-2588786517af"
+          "uuid": "37953aca-9105-f99b-ace9-7da8d75dfe74"
         },
-        "request_id": "fddeadf6-ade5-70ed-de26-af91df91e8b5",
+        "request_id": "1ce494cc-2515-4e87-85f8-fb6d082eed5c",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
         "data": {
           "token/": {
-            "accessor": "auth_token_03b3e3e4",
+            "accessor": "auth_token_71794840",
             "config": {
               "default_lease_ttl": 0,
               "force_no_cache": false,
@@ -156,11 +156,11 @@
             "local": false,
             "options": null,
             "plugin_version": "",
-            "running_plugin_version": "v2.7.3+builtin.bao",
+            "running_plugin_version": "v2.7.4+builtin.bao",
             "running_sha256": "",
             "seal_wrap": false,
             "type": "token",
-            "uuid": "5251b55e-24dd-9463-153f-2588786517af"
+            "uuid": "37953aca-9105-f99b-ace9-7da8d75dfe74"
           }
         },
         "wrap_info": null,
@@ -173,27 +173,8 @@
       "path": "sys/mounts",
       "status": 200,
       "body": {
-        "identity/": {
-          "accessor": "identity_83358812",
-          "config": {
-            "default_lease_ttl": 0,
-            "force_no_cache": false,
-            "max_lease_ttl": 0,
-            "passthrough_request_headers": ["Authorization"]
-          },
-          "description": "identity store",
-          "external_entropy_access": false,
-          "local": false,
-          "options": null,
-          "plugin_version": "",
-          "running_plugin_version": "v2.7.3+builtin.bao",
-          "running_sha256": "",
-          "seal_wrap": false,
-          "type": "identity",
-          "uuid": "b3fcedd0-97be-326a-1d42-97aeb813626c"
-        },
         "sys/": {
-          "accessor": "system_d411e99f",
+          "accessor": "system_6f746b94",
           "config": {
             "default_lease_ttl": 0,
             "force_no_cache": false,
@@ -205,14 +186,33 @@
           "local": false,
           "options": null,
           "plugin_version": "",
-          "running_plugin_version": "v2.7.3+builtin.bao",
+          "running_plugin_version": "v2.7.4+builtin.bao",
           "running_sha256": "",
           "seal_wrap": true,
           "type": "system",
-          "uuid": "e58095ce-aee4-54a2-eb7a-5f9620c8e0a6"
+          "uuid": "7cdcd625-30a5-7a02-293b-bfbc08c09661"
+        },
+        "identity/": {
+          "accessor": "identity_6cf16f38",
+          "config": {
+            "default_lease_ttl": 0,
+            "force_no_cache": false,
+            "max_lease_ttl": 0,
+            "passthrough_request_headers": ["Authorization"]
+          },
+          "description": "identity store",
+          "external_entropy_access": false,
+          "local": false,
+          "options": null,
+          "plugin_version": "",
+          "running_plugin_version": "v2.7.4+builtin.bao",
+          "running_sha256": "",
+          "seal_wrap": false,
+          "type": "identity",
+          "uuid": "8a91d0e5-ba3e-078a-4721-15cd353af94c"
         },
         "cubbyhole/": {
-          "accessor": "cubbyhole_8c815004",
+          "accessor": "cubbyhole_09e69a3b",
           "config": {
             "default_lease_ttl": 0,
             "force_no_cache": false,
@@ -223,19 +223,19 @@
           "local": true,
           "options": null,
           "plugin_version": "",
-          "running_plugin_version": "v2.7.3+builtin.bao",
+          "running_plugin_version": "v2.7.4+builtin.bao",
           "running_sha256": "",
           "seal_wrap": false,
           "type": "cubbyhole",
-          "uuid": "94c20701-bef5-53ad-7d14-1809003b229d"
+          "uuid": "93223439-7d84-39a1-9c40-ebc3c0bbf7e5"
         },
-        "request_id": "c02eb1c4-9bc3-c4fc-79a5-f2c8e25e82e0",
+        "request_id": "20e7142d-f9e3-f0c7-7afb-daa8745525b2",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
         "data": {
           "cubbyhole/": {
-            "accessor": "cubbyhole_8c815004",
+            "accessor": "cubbyhole_09e69a3b",
             "config": {
               "default_lease_ttl": 0,
               "force_no_cache": false,
@@ -246,14 +246,14 @@
             "local": true,
             "options": null,
             "plugin_version": "",
-            "running_plugin_version": "v2.7.3+builtin.bao",
+            "running_plugin_version": "v2.7.4+builtin.bao",
             "running_sha256": "",
             "seal_wrap": false,
             "type": "cubbyhole",
-            "uuid": "94c20701-bef5-53ad-7d14-1809003b229d"
+            "uuid": "93223439-7d84-39a1-9c40-ebc3c0bbf7e5"
           },
           "identity/": {
-            "accessor": "identity_83358812",
+            "accessor": "identity_6cf16f38",
             "config": {
               "default_lease_ttl": 0,
               "force_no_cache": false,
@@ -265,14 +265,14 @@
             "local": false,
             "options": null,
             "plugin_version": "",
-            "running_plugin_version": "v2.7.3+builtin.bao",
+            "running_plugin_version": "v2.7.4+builtin.bao",
             "running_sha256": "",
             "seal_wrap": false,
             "type": "identity",
-            "uuid": "b3fcedd0-97be-326a-1d42-97aeb813626c"
+            "uuid": "8a91d0e5-ba3e-078a-4721-15cd353af94c"
           },
           "sys/": {
-            "accessor": "system_d411e99f",
+            "accessor": "system_6f746b94",
             "config": {
               "default_lease_ttl": 0,
               "force_no_cache": false,
@@ -284,11 +284,11 @@
             "local": false,
             "options": null,
             "plugin_version": "",
-            "running_plugin_version": "v2.7.3+builtin.bao",
+            "running_plugin_version": "v2.7.4+builtin.bao",
             "running_sha256": "",
             "seal_wrap": true,
             "type": "system",
-            "uuid": "e58095ce-aee4-54a2-eb7a-5f9620c8e0a6"
+            "uuid": "7cdcd625-30a5-7a02-293b-bfbc08c09661"
           }
         },
         "wrap_info": null,
@@ -308,7 +308,7 @@
       "status": 200,
       "body": {
         "token/": {
-          "accessor": "auth_token_03b3e3e4",
+          "accessor": "auth_token_71794840",
           "config": {
             "default_lease_ttl": 0,
             "force_no_cache": false,
@@ -320,14 +320,14 @@
           "local": false,
           "options": null,
           "plugin_version": "",
-          "running_plugin_version": "v2.7.3+builtin.bao",
+          "running_plugin_version": "v2.7.4+builtin.bao",
           "running_sha256": "",
           "seal_wrap": false,
           "type": "token",
-          "uuid": "5251b55e-24dd-9463-153f-2588786517af"
+          "uuid": "37953aca-9105-f99b-ace9-7da8d75dfe74"
         },
         "oidc/": {
-          "accessor": "auth_oidc_7959f31f",
+          "accessor": "auth_oidc_8620209c",
           "config": {
             "default_lease_ttl": 0,
             "force_no_cache": false,
@@ -340,19 +340,19 @@
           "local": false,
           "options": {},
           "plugin_version": "",
-          "running_plugin_version": "v2.7.3+builtin.bao",
+          "running_plugin_version": "v2.7.4+builtin.bao",
           "running_sha256": "",
           "seal_wrap": false,
           "type": "oidc",
-          "uuid": "b7c46d04-9254-4d3a-2cf6-217d405293d3"
+          "uuid": "123fcce9-7485-12e9-8799-f2fcd64ee85d"
         },
-        "request_id": "1f378c8b-834c-d2c8-8f1e-a56ac69b0a6d",
+        "request_id": "8fceace8-f431-2f2c-9593-57f26f948241",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
         "data": {
           "oidc/": {
-            "accessor": "auth_oidc_7959f31f",
+            "accessor": "auth_oidc_8620209c",
             "config": {
               "default_lease_ttl": 0,
               "force_no_cache": false,
@@ -365,14 +365,14 @@
             "local": false,
             "options": {},
             "plugin_version": "",
-            "running_plugin_version": "v2.7.3+builtin.bao",
+            "running_plugin_version": "v2.7.4+builtin.bao",
             "running_sha256": "",
             "seal_wrap": false,
             "type": "oidc",
-            "uuid": "b7c46d04-9254-4d3a-2cf6-217d405293d3"
+            "uuid": "123fcce9-7485-12e9-8799-f2fcd64ee85d"
           },
           "token/": {
-            "accessor": "auth_token_03b3e3e4",
+            "accessor": "auth_token_71794840",
             "config": {
               "default_lease_ttl": 0,
               "force_no_cache": false,
@@ -384,11 +384,11 @@
             "local": false,
             "options": null,
             "plugin_version": "",
-            "running_plugin_version": "v2.7.3+builtin.bao",
+            "running_plugin_version": "v2.7.4+builtin.bao",
             "running_sha256": "",
             "seal_wrap": false,
             "type": "token",
-            "uuid": "5251b55e-24dd-9463-153f-2588786517af"
+            "uuid": "37953aca-9105-f99b-ace9-7da8d75dfe74"
           }
         },
         "wrap_info": null,
@@ -483,12 +483,12 @@
       "path": "identity/mfa/method/totp",
       "status": 200,
       "body": {
-        "request_id": "c4ef3577-a3cf-9a63-f4c4-24b4eb986f4c",
+        "request_id": "05741306-e78b-238f-135e-e0661ec55778",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
         "data": {
-          "method_id": "c81e2b0f-0692-ee8a-7cc9-3336404ee019"
+          "method_id": "b4c661b6-79a2-622d-2b2a-d0d09180f4d6"
         },
         "wrap_info": null,
         "warnings": null,
@@ -514,17 +514,17 @@
       "path": "identity/mfa/login-enforcement/oidc-operator",
       "status": 200,
       "body": {
-        "request_id": "cf25fd2a-cae3-a9e1-a596-f9382eb58550",
+        "request_id": "9e10f90f-08ef-a19d-53c6-40484748bce3",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
         "data": {
-          "auth_method_accessors": ["auth_oidc_7959f31f"],
+          "auth_method_accessors": ["auth_oidc_8620209c"],
           "auth_method_types": [],
-          "id": "2b3db108-8700-424f-9145-3ddf9f47a46e",
+          "id": "f6df37df-1ba9-dbf8-50fe-d259b8201981",
           "identity_entity_ids": [],
           "identity_group_ids": [],
-          "mfa_method_ids": ["c81e2b0f-0692-ee8a-7cc9-3336404ee019"],
+          "mfa_method_ids": ["b4c661b6-79a2-622d-2b2a-d0d09180f4d6"],
           "name": "oidc-operator",
           "namespace_id": "root",
           "namespace_path": ""
@@ -575,14 +575,14 @@
       "path": "ssh/config/ca",
       "status": 200,
       "body": {
-        "request_id": "8064a32e-4522-eb66-f18f-6209ecbd6221",
+        "request_id": "20d22df6-0784-f6f1-19e9-8f2f63eb32f0",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
         "data": {
-          "issuer_id": "e44d35cf-eb21-1a87-3d62-25389962c7f8",
+          "issuer_id": "88e578ec-6d58-01f0-00a4-817cc9ba6a24",
           "issuer_name": "",
-          "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEqVgF6YClz2IW11M2yKgy+JnJc4u+4gKqLPm5CilaaH\n"
+          "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEDeDXzlcJDaDQTjlAxP4viCq1PsoCaKsmbFZ/OJf3eM\n"
         },
         "wrap_info": null,
         "warnings": null,
@@ -694,7 +694,7 @@
       "path": "sys/policies/acl",
       "status": 200,
       "body": {
-        "request_id": "5bb514e0-ed54-d128-39b7-7f4aca216528",
+        "request_id": "a3624a66-bcb4-594d-3ddd-f1da1e4e01d9",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
@@ -719,12 +719,12 @@
       "path": "kv/data/config/hosts",
       "status": 200,
       "body": {
-        "request_id": "10a13f26-d223-4cd9-e905-c45ffb742f89",
+        "request_id": "822dfd77-5587-2af2-beda-5d036804e280",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
         "data": {
-          "created_time": "2026-12-14T17:19:23.195380098Z",
+          "created_time": "2026-12-22T20:01:28.978887431Z",
           "custom_metadata": null,
           "deletion_time": "",
           "destroyed": false,
@@ -748,13 +748,13 @@
       "path": "identity/entity",
       "status": 200,
       "body": {
-        "request_id": "304a40f7-429a-4731-4e57-69b526bc387e",
+        "request_id": "f5339cae-5ff7-c1bc-c9db-172f95db9ac1",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
         "data": {
           "aliases": null,
-          "id": "b37a34a1-2a87-bf75-4607-22c9bfc90044",
+          "id": "3b6559a4-92c5-1a1b-91db-9d0a717c654e",
           "name": "operator"
         },
         "wrap_info": null,
@@ -773,13 +773,13 @@
       "path": "identity/entity-alias",
       "status": 200,
       "body": {
-        "request_id": "d77da865-eabe-a9ab-7c4c-11bb15db01e6",
+        "request_id": "47f4e732-34f8-7eff-7a7b-22177206961e",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
         "data": {
-          "canonical_id": "b37a34a1-2a87-bf75-4607-22c9bfc90044",
-          "id": "f1efd455-5a36-7ca2-ddc7-d835fc063ffa"
+          "canonical_id": "3b6559a4-92c5-1a1b-91db-9d0a717c654e",
+          "id": "1bede3c1-4eda-c701-dad5-bd31781887cb"
         },
         "wrap_info": null,
         "warnings": null,
@@ -791,13 +791,13 @@
       "path": "identity/mfa/method/totp/admin-generate",
       "status": 200,
       "body": {
-        "request_id": "c9fa9ce0-8e09-dad7-c653-73a500f3e1ce",
+        "request_id": "09512f56-562a-94fe-f8c6-1aca2e22974a",
         "lease_id": "",
         "renewable": false,
         "lease_duration": 0,
         "data": {
           "barcode": "scrubbed",
-          "url": "otpauth://totp/infra:b37a34a1-2a87-bf75-4607-22c9bfc90044?algorithm=SHA1&digits=6&issuer=infra&period=30&secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+          "url": "otpauth://totp/infra:3b6559a4-92c5-1a1b-91db-9d0a717c654e?algorithm=SHA1&digits=6&issuer=infra&period=30&secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
         },
         "wrap_info": null,
         "warnings": null,

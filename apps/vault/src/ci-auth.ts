@@ -56,7 +56,7 @@ export const deployWorkflowRef = (app: string): string =>
   `${CI_REPOSITORY}/.github/workflows/deploy-${app}.yaml@refs/heads/main`
 /**
  * JWT leeways are explicit and short. OpenBao's API page reads 0 as a default of 60 (clock skew) or 150 (exp, nbf) seconds
- * and -1 as none; a real 2.7.3 gave 60 seconds for all three at 0 and refused a 55-second-late token when only
+ * and -1 as none; a real store gave 60 seconds for all three at 0 and refused a 55-second-late token when only
  * `clock_skew_leeway` was set. So 0 is not a value to rely on, and -1 is a different promise: both are refused.
  */
 export const CI_LEEWAY_MAX_SECONDS = 60
@@ -64,7 +64,7 @@ const ROUTER_EVENTS = ['push', 'workflow_dispatch'] as const
 /** Characters that make a bound claim a pattern in OpenBao's `glob` mode, or that no claim of ours contains. */
 const GLOB_CHARACTERS = /[*?[\]{}\\]/
 
-/** Every field a role read back carries on 2.7.3 (`__fixtures__/openbao/ci-role-run.json`): all are declared in the file. */
+/** Every field a role read back carries (`__fixtures__/openbao/ci-role-run.json`): all are declared in the file. */
 export const CI_ROLE_FIELDS = [
   'allowed_redirect_uris',
   'bound_audiences',
@@ -394,7 +394,7 @@ export function validateCiConfiguration(ci: CiConfiguration, manifest: InputMani
 
 /**
  * Fields `auth/github-actions/config` reads back that the store derives and no write sets (`status`: "valid" once the
- * issuer's discovery has been fetched). Taken from a real 2.7.3 read (`__fixtures__/openbao/*.json`). Every other field
+ * issuer's discovery has been fetched). Taken from a real read (`__fixtures__/openbao/*.json`). Every other field
  * of the read must be one the file declares, or the apply refuses: a field nothing compares is a field a config can be
  * loosened in by hand.
  */
@@ -464,7 +464,7 @@ async function storedCiPolicies(io: Pick<CiApplyIo, 'read'>): Promise<string[]> 
   return names.filter(isCiPolicy)
 }
 
-/** The CEL role inventory of the mount. Recorded on 2.7.3: `LIST` answers 404 with no role and `data.keys` with some. */
+/** The CEL role inventory of the mount. Recorded: `LIST` answers 404 with no role and `data.keys` with some. */
 export const CEL_ROLE_BASE = `auth/${GITHUB_ACTIONS_MOUNT}/cel/role`
 
 /**
@@ -516,7 +516,7 @@ async function celInventoryFromRead(io: Pick<CiApplyIo, 'read'>): Promise<string
  *      again under the same name would start from it);
  *   5. only then the generated `ci-<app>` policies.
  * A role whose policy is not written yet has fewer rights, not more (a role may name a policy that does not exist:
- * recorded on 2.7.3). A refusal in step 2 or 3 therefore leaves every stored `ci-*` policy as it was.
+ * recorded on a real store). A refusal in step 2 or 3 therefore leaves every stored `ci-*` policy as it was.
  */
 export async function applyCiAuth(ci: CiConfiguration, policies: Record<string, string>, io: CiApplyIo): Promise<void> {
   const cel = await celInventoryFromRead(io)

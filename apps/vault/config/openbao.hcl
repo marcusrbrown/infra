@@ -1,4 +1,4 @@
-# OpenBao 2.7.3 single-node server. Findings are in
+# OpenBao single-node server. Findings are in
 # docs/solutions/best-practices/openbao-dex-signin-poc-2026-12-04.md.
 
 ui = false
@@ -27,7 +27,7 @@ listener "tcp" {
   tls_disable = true
 }
 
-# Audit is declarative. OpenBao 2.7.3 refuses `sys/audit/<path>` over the API unless `unsafe_allow_api_audit_creation`
+# Audit is declarative. OpenBao refuses `sys/audit/<path>` over the API unless `unsafe_allow_api_audit_creation`
 # is set (it is not), so the store configuration (a later unit) only verifies that this device exists. If the file is
 # unwritable, OpenBao blocks requests: accepted, and `infra vault status` reports it. The host rotates the file
 # (logrotate sends SIGHUP) and the volume snapshot includes it.

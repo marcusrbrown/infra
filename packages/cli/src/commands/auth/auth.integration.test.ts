@@ -21,7 +21,7 @@ import {runLogout} from './logout'
 import {runRevokeAll} from './revoke-all'
 import {runStatusTokenIssue, runStatusTokenList, runStatusTokenRevoke} from './status-token'
 
-// Integration tests for the sign-in and token lifecycle commands against a REAL, local OpenBao 2.7.3 (with Dex), started
+// Integration tests for the sign-in and token lifecycle commands against a REAL, local OpenBao (with Dex), started
 // from the apps/vault compose pins. They never contact a real store: the address must be loopback, and without one every
 // test here is skipped.
 //

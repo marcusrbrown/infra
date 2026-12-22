@@ -9,7 +9,7 @@ import {describe, expect, it} from 'bun:test'
 import {withCiSet} from './__fixtures__/record-openbao'
 import {applyConfiguration, createBaoApi, loadConfiguration, revokeRootToken} from './configure'
 
-// Integration tests against a REAL, local OpenBao 2.7.3. They check what the replay test only reads from a recording: that
+// Integration tests against a REAL, local OpenBao. They check what the replay test only reads from a recording: that
 // a second apply makes no writes against what OpenBao really reads back, the first run's enrolment and revocation, and
 // the status, snapshot and operator token boundaries the policies promise.
 //
@@ -399,6 +399,22 @@ if (reason === undefined) {
           JSON.stringify(extra),
         ).toBe(403)
       }
+    })
+
+    // The policy does not see a null `ttl` as a `ttl`, so the request is allowed: it must not buy a longer certificate.
+    it('gives a status token nothing longer-lived for a null ttl than for no ttl', async () => {
+      const status = withToken(await issue('auth/token/create/status', {ttl: '1h', explicit_max_ttl: '1h'}))
+      const key = await publicKey()
+      const certificate = async (name: string, extra: Record<string, unknown>): Promise<string> => {
+        const reply = await status('POST', 'ssh/sign/status', {public_key: key, ...extra})
+        expect(reply.status, name).toBe(200)
+        return inspectCertificate((reply.body as {data: {signed_key: string}}).data.signed_key, name)
+      }
+      const plain = await certificate('plain', {})
+      const nulled = await certificate('null-ttl', {ttl: null})
+      expect(validitySeconds(nulled)).toBeLessThanOrEqual(validitySeconds(plain))
+      expect(nulled).toMatch(/Principals:\s+infra-status\s/)
+      expect(nulled).toMatch(/Extensions: \(none\)/)
     })
 
     it('lets a status token read config/hosts and no other KV path', async () => {

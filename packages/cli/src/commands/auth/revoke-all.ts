@@ -133,7 +133,7 @@ export async function runRevokeAll(deps: RevokeAllDeps = {}): Promise<RevokeAllR
   }
 
   // Every CI token goes before the caller does. `sync` makes the answer come after the revocation is done. A mount that
-  // was never made answers 204 (recorded on OpenBao 2.7.3), so this is safe on a store without the JWT mount.
+  // was never made answers 204 (recorded on a real store), so this is safe on a store without the JWT mount.
   const ci = plan.revoke ? await api('POST', CI_PREFIX, {sync: true}) : undefined
   if (ci !== undefined && (ci.kind !== 'reply' || (ci.status !== 204 && ci.status !== 200))) {
     return {

@@ -4,7 +4,8 @@
  * It does two things, both so a test can never reach a real operator session:
  *
  * 1. It marks the process as a test run (`INFRA_UNDER_BUN_TEST=1`). The Touch ID helper's fail-safe reads the marker, and
- *    a test that starts the CLI in a child process passes it on, so the child refuses the real helper as well.
+ *    a test that starts the CLI in a child process passes it on, so the child refuses the real helper as well. The same
+ *    marker keeps the operator session record out of the real `~/.config/infra` (`lib/vault/operator-session-record.ts`).
  * 2. It turns every `CERT_HOSTS` flag off. `CERT_HOSTS` is the shipped per-host certificate switch; a host with its flag
  *    on opens the operator session through the Touch ID helper and the store, so a test that read the default flags
  *    would depend on which hosts have been cut over, and on a Mac it would prompt the operator. A test that wants

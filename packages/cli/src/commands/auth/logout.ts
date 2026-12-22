@@ -3,8 +3,10 @@ import type {ActionCtx} from '../../lib/action-ctx'
 import type {SessionStore} from '../../lib/auth/session-store'
 import type {FetchFn} from '../../lib/vault/client'
 
+import {homedir} from 'node:os'
 import {sharedSessionStore} from '../../lib/auth/session-store'
 import {createTransport} from '../../lib/vault/client'
+import {removeSessionRecord} from '../../lib/vault/operator-session-record'
 import {checkOrigin} from '../../lib/vault/origin'
 import {resolveVaultOrigin} from '../vault/host'
 
@@ -24,6 +26,8 @@ export interface LogoutDeps {
   env?: Record<string, string | undefined> | undefined
   fetch?: FetchFn | undefined
   session?: SessionStore | undefined
+  /** Where the local session record is kept. */
+  home?: string | undefined
 }
 
 /**
@@ -102,6 +106,8 @@ export async function runLogout(deps: LogoutDeps = {}): Promise<LogoutResult> {
   }
 
   const cleared = await store.clear()
+  // The session is gone once it is revoked or out of the Keychain. Otherwise it is still usable, and the record stays.
+  if (cleared.ok || remote === 'revoked') removeSessionRecord(deps.home ?? homedir())
   if (!cleared.ok) {
     return {
       ok: false,

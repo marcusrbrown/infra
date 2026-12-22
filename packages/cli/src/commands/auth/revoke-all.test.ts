@@ -13,6 +13,7 @@ import {
   type FakeReply,
   type RecordedCall,
 } from '../../lib/vault/__fixtures__/fakes'
+import {readSessionState, writeSessionRecord} from '../../lib/vault/operator-session-record'
 import {serviceTokenPath, writeStatusToken} from '../../lib/vault/status-token-file'
 import {launchMcp} from '../mcp-launch'
 import {revokeAllAction, runRevokeAll} from './revoke-all'
@@ -547,5 +548,53 @@ describe('revokeAllAction', () => {
     const {ctx, captured} = createCapturedCtx()
     await expect(revokeAllAction({}, ctx, h.deps)).rejects.toBeInstanceOf(MockProcessExit)
     expect(captured.stderr.join('\n')).toContain('could not be revoked')
+  })
+})
+
+describe('revoke-all and the local session record', () => {
+  const origin = 'https://vault.example.test'
+  const now = new Date('2026-12-05T12:00:00.000Z')
+
+  async function run(
+    options: Parameters<typeof harness>[0],
+    expiresAt = '2026-12-05T13:00:00.000Z',
+    clearFails = false,
+  ) {
+    const home = mkdtempSync(join(tmpdir(), 'revoke-all-record-'))
+    try {
+      writeSessionRecord(home, {origin, signedInAt: '2026-12-05T10:00:00.000Z', expiresAt})
+      const h = harness(options)
+      if (clearFails) h.session.store.clear = async () => refusal('keychain-error')
+      const result = await runRevokeAll({...h.deps, home, now: () => now})
+      return {h, result, state: readSessionState(home, origin, now).state}
+    } finally {
+      rmSync(home, {recursive: true, force: true})
+    }
+  }
+
+  it.each([
+    ['the prefix revoke ended this session', {}],
+    ['the direct revoke ended it', {selfIsOidc: false}],
+  ])('removes it when %s', async (_label, options) => {
+    expect(await run(options)).toMatchObject({result: {ok: true}, state: 'signed-out'})
+  })
+
+  it('removes it when the token is confirmed dead but the item was not cleared', async () => {
+    expect(await run({}, undefined, true)).toMatchObject({result: {ok: false}, state: 'signed-out'})
+  })
+
+  it.each([
+    ['its own revocation is unconfirmed', {afterPrefix: 'unreachable' as const}],
+    ['the sweep failed', {failAccessor: 'acc-status'}],
+  ])('keeps it when %s', async (_label, options) => {
+    expect(await run(options)).toMatchObject({result: {ok: false}, state: 'active'})
+  })
+
+  it('refuses an expired session before any prompt or request', async () => {
+    const {h, result} = await run({}, '2026-12-05T11:00:00.000Z')
+    expect(result.ok).toBe(false)
+    expect(result.message).toContain('infra login')
+    expect(h.session.calls).toEqual([])
+    expect(h.store.calls).toEqual([])
   })
 })

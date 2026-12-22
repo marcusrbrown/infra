@@ -5,6 +5,7 @@ import {homedir} from 'node:os'
 import {resolveVaultOrigin} from '../../commands/vault/host'
 import {isPresenceRefusal, needsLogin} from '../auth/helper'
 import {SESSION_CHANGED, sharedSessionStore} from '../auth/session-store'
+import {extendSession, forgetSession, readSessionState, sessionRecordPath} from './operator-session-record'
 import {checkOrigin} from './origin'
 import {
   DEFAULT_CONSUMER,
@@ -34,6 +35,9 @@ import {
  * bearer secret for one vault, and sending it to another is a leak. (The Touch ID prompt for an operator session has
  * already happened by then: the origin is inside the Keychain item the prompt releases. A session kept from an earlier open in
  * the same process is compared again on every open.)
+ *
+ * The one check before that prompt is the local session record (see `operator-session-record.ts`): an operator session it
+ * says has expired is refused outright. With no record, or one that says nothing about this vault, nothing changes.
  */
 
 declare const process: {
@@ -248,6 +252,18 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
 
   if (request.tier === 'operator') {
     const store = deps.session ?? sharedSessionStore()
+    const home = deps.home ?? homedir()
+    const clock = deps.now ?? (() => new Date())
+    const recorded = readSessionState(home, origin, clock())
+    if (recorded.state === 'expired') {
+      return {
+        ok: false,
+        reason: 'login-required',
+        message: `The operator session expired at ${recorded.record.expiresAt}. Run \`infra login\`. Nothing was sent. (That is the local record; if you have signed in since, delete ${sessionRecordPath(home)}.)`,
+      }
+    }
+    // Read before the prompt, so the renewal below updates this sign-in and not one made while Touch ID was pending.
+    const seen = recorded.state === 'active' ? recorded.record : undefined
     const released = await store.release({
       command: request.command,
       ...(request.target === undefined ? {} : {target: request.target}),
@@ -270,16 +286,19 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
     const renewal: Renewal =
       request.renew === false
         ? {state: 'skipped'}
-        : await renewOnce(store, released, () =>
-            renewSession(
+        : await renewOnce(store, released, async () => {
+            const result = await renewSession(
               createTransport({
                 origin,
                 fetch: deps.fetch,
                 timeoutMs: Math.min(deps.timeoutMs ?? RENEW_TIMEOUT_MS, RENEW_TIMEOUT_MS),
               }),
               released.token,
-            ),
-          )
+            )
+            if (result.renewal.state === 'renewed') extendSession(home, seen, result.renewal.seconds, clock())
+            if (result.refused) forgetSession(home, seen)
+            return result
+          })
     const warning =
       renewal.state === 'renewed' && renewal.seconds <= NEARLY_OVER_SECONDS
         ? `The operator session ends in about ${Math.max(1, Math.round(renewal.seconds / 60))} minutes: it has reached its maximum lifetime and cannot be extended. Run \`infra login\` again.`

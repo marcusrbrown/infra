@@ -4,9 +4,11 @@ import type {SessionStore} from '../../lib/auth/session-store'
 import type {FetchFn, Transport} from '../../lib/vault/client'
 import type {CallbackListener, ListenerOptions} from './callback-listener'
 
+import {homedir} from 'node:os'
 import {parseSessionToken, sharedSessionStore} from '../../lib/auth/session-store'
 import {promptHidden} from '../../lib/prompt-hidden'
 import {createTransport, describeReply} from '../../lib/vault/client'
+import {recordSignIn} from '../../lib/vault/operator-session-record'
 import {getOpenerCommand} from '../keeweb/open'
 import {resolveVaultOrigin} from '../vault/host'
 import {startCallbackListener} from './callback-listener'
@@ -56,6 +58,9 @@ export interface LoginDeps {
   callbackTimeoutMs?: number | undefined
   /** Progress lines for the terminal. The sign-in URL is one: it carries a state and a challenge, no secret. */
   announce?: ((line: string) => void) | undefined
+  /** Where the local session record is kept. */
+  home?: string | undefined
+  now?: (() => Date) | undefined
 }
 
 export type LoginResult = {ok: true; summary: string} | {ok: false; message: string}
@@ -307,12 +312,21 @@ export async function runLogin(deps: LoginDeps = {}): Promise<LoginResult> {
       }
     }
 
+    const note = recordSignIn(deps.home ?? homedir(), origin, auth.lease_duration, (deps.now ?? (() => new Date()))())
+    const stale =
+      note.recorded || note.stale === undefined
+        ? ''
+        : ` An older record is left: delete ${note.stale} before the next command.`
+    const unrecorded = note.recorded
+      ? ''
+      : ` The local session record could not be written, so \`infra auth status\` will not show this session.${stale}`
+
     const policies = Array.isArray(auth.policies)
       ? auth.policies.filter((entry): entry is string => typeof entry === 'string' && entry !== 'default')
       : []
     return {
       ok: true,
-      summary: `Signed in${policies.length > 0 ? ` with policies: ${policies.join(', ')}` : ''}. The session lasts ${minutes(auth.lease_duration)}. It is held in the Keychain and released only after Touch ID.`,
+      summary: `Signed in${policies.length > 0 ? ` with policies: ${policies.join(', ')}` : ''}. The session lasts ${minutes(auth.lease_duration)}. It is held in the Keychain and released only after Touch ID.${unrecorded}`,
     }
   } finally {
     listener.close()

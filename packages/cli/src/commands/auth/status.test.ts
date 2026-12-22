@@ -189,7 +189,7 @@ describe('infra auth status from the shell', () => {
         VAULT_HOST: 'vault.example.test',
       },
     })
-    return {code: child.exitCode, stdout: child.stdout.toString()}
+    return {code: child.exitCode ?? -1, stdout: child.stdout.toString()}
   }
 
   it('exits 0 only when active, so `infra auth status && ...` works', () => {

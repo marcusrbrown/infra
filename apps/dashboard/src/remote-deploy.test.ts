@@ -2070,7 +2070,7 @@ describe('remote transaction process boundary', () => {
     let firstOutput = ''
     let ownerPid: number | undefined
     const signalOwner = (signal: 'TERM' | 'KILL' | '0', pid: number): number =>
-      Bun.spawnSync(['sh', '-c', `kill -${signal} "$1"`, 'dashboard-flock-test', String(pid)]).exitCode
+      Bun.spawnSync(['sh', '-c', `kill -${signal} "$1"`, 'dashboard-flock-test', String(pid)]).exitCode ?? -1
 
     try {
       while (!firstOutput.includes('stage=lock-acquired\n') || ownerPid === undefined) {

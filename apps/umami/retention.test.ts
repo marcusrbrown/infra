@@ -71,7 +71,7 @@ exit ${options.dockerExitCode ?? 0}
   const sql = (await Bun.file(sqlPath).exists()) ? await readFile(sqlPath, 'utf8') : ''
   const output = {
     args,
-    exitCode: result.exitCode,
+    exitCode: result.exitCode ?? -1,
     stderr: result.stderr.toString(),
     sql,
     stdout: result.stdout.toString(),

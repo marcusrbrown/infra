@@ -126,7 +126,7 @@ const prometheusImage = readComposePrometheusImage()
 /** The exit code of a probe command; a machine with no `docker` binary reads as a failed probe. */
 function probe(command: string[]): number {
   try {
-    return Bun.spawnSync(command).exitCode
+    return Bun.spawnSync(command).exitCode ?? -1
   } catch {
     return 127
   }
@@ -152,7 +152,7 @@ function promtool(...args: string[]): {exitCode: number; output: string} {
     prometheusImage,
     ...args,
   ])
-  return {exitCode: result.exitCode, output: `${result.stdout.toString()}${result.stderr.toString()}`}
+  return {exitCode: result.exitCode ?? -1, output: `${result.stdout.toString()}${result.stderr.toString()}`}
 }
 
 describe('promtool in the pinned Prometheus image (needs docker and the image locally)', () => {

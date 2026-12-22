@@ -863,6 +863,7 @@ describe('remote scripts', () => {
           env: {PATH: `${shim}:${process.env.PATH ?? ''}`},
           stdin: new TextEncoder().encode(stdin),
         })
+        if (result.exitCode === null) throw new Error(`token file script killed by ${result.signalCode}`)
         return {out: result.stdout.toString().trim(), code: result.exitCode}
       }
 
@@ -2765,6 +2766,7 @@ describe('the reader file script', () => {
           env: {PATH: `${shim}:${process.env.PATH ?? ''}`},
           stdin: new TextEncoder().encode(stdin),
         })
+        if (result.exitCode === null) throw new Error(`reader file script killed by ${result.signalCode}`)
         return {out: result.stdout.toString().trim(), code: result.exitCode}
       }
       const at = (kind: (typeof READER_FILE_KINDS)[number]): string => join(root, READER_FILES[kind].path)
@@ -5301,6 +5303,7 @@ function runLocally(script: string, root: string, shim?: string, stdin?: string)
     env: {PATH: `${shim ?? ''}:${process.env.PATH ?? ''}`},
     stdin: new TextEncoder().encode(stdin ?? ''),
   })
+  if (result.exitCode === null) throw new Error(`script killed by ${result.signalCode}`)
   return {out: result.stdout.toString(), code: result.exitCode}
 }
 
@@ -6607,7 +6610,7 @@ describe('the ownership check, run for real against a scratch app directory', ()
           env: {PATH: `${shim}:${process.env.PATH ?? ''}`},
           stdin: new TextEncoder().encode(`${generateVoidTokenLine()}\n`),
         })
-        return {out: result.stdout.toString(), code: result.exitCode}
+        return {out: result.stdout.toString(), code: result.exitCode ?? -1}
       }
       writeFileSync(marker(root), `${ID_B} ${stamp}\n`)
       expect(run()).toEqual({out: 'DEPLOY_OVERTAKEN\n', code: 1})

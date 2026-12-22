@@ -7758,7 +7758,7 @@ describe('opencode-go-privacy.yaml: snapshot refresh workflow contract', () => {
         const read = (name: string): string =>
           existsSync(join(dir, name)) ? readFileSync(join(dir, name), 'utf8') : ''
         return {
-          exitCode: result.exitCode,
+          exitCode: result.exitCode ?? -1,
           calls: read('calls.txt').split('\n').filter(Boolean),
           outputs: read('output.txt'),
           stderr: result.stderr.toString(),

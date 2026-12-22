@@ -111,6 +111,12 @@ describe('infra mcp launched with --no-env-file', () => {
     expect(text).not.toContain('decoy')
   })
 
+  test('auth_status answers signed out, as a normal result', async () => {
+    const result = await client.callTool({name: 'auth_status', arguments: {}})
+    expect(result.isError).not.toBe(true)
+    expect(textOf(result)).toContain('Operator session: signed out')
+  })
+
   // One call per allowlisted tool, in sequence: 2-4 s locally, past the 5 s default on a slow runner.
   test('every other allowlisted tool answers with no .env: no crash, no decoy, and nothing outside the blocked fetch', async () => {
     // These are the tools whose inputs used to come from the repo `.env`. With it gone they either report what is not

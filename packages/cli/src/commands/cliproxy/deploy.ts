@@ -5,6 +5,7 @@ import {join} from 'node:path'
 import {z} from 'zod'
 import {getScriptLocalDeployArgv} from '../../lib/local-deploy'
 import {runLocalDeploy, type LocalDeployPlan} from '../../lib/local-deploy-run'
+import {assertLocalOnlyFlags} from '../../lib/local-only-flags'
 import {findRepoRoot} from '../../lib/repo-root'
 
 const REPO = 'marcusrbrown/infra'
@@ -109,7 +110,7 @@ export function registerCliproxyDeploy(cli: CliInstance): void {
         .boolean()
         .default(false)
         .describe(
-          'Force upload config.yaml even if it exists on the server. WARNING: overwrites runtime API keys and settings.',
+          'Force upload config.yaml even if it exists on the server. Requires --local. WARNING: overwrites runtime API keys and settings.',
         ),
     )
     .option(
@@ -128,6 +129,7 @@ export function registerCliproxyDeploy(cli: CliInstance): void {
     .example('# Run local deploy over a store certificate (infra login first; one Touch ID)')
     .example('infra cliproxy deploy --local')
     .action(async options => {
+      assertLocalOnlyFlags(options.local, [{flag: '--force-config', given: options.forceConfig}])
       if (options.local) {
         const {deployScriptPath} = validateLocalPreconditions()
         const command = getLocalDeployCommand(deployScriptPath, {forceConfig: options.forceConfig})

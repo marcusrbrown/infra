@@ -89,7 +89,7 @@ Commands:
 
   cliproxy deploy                                Deploy CLIProxyAPI. Default mode dispatches the GitHub Deploy router for cliproxy only (the job reads its inputs from the store), while --local runs apps/cliproxy/src/deploy.ts directly with Bun.
     --local                                      Run local deployment with Bun using apps/cliproxy/src/deploy.ts instead of triggering GitHub Actions. (default: false)
-    --force-config                               Force upload config.yaml even if it exists on the server. WARNING: overwrites runtime API keys and settings. (default: false)
+    --force-config                               Force upload config.yaml even if it exists on the server. Requires --local. WARNING: overwrites runtime API keys and settings. (default: false)
     --dry-run                                    Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow. (default: false)
 
   cliproxy config get                            Fetch current CLIProxyAPI config as JSON.
@@ -171,7 +171,7 @@ Commands:
   gateway deploy                                 Deploy the gateway. Default mode dispatches the GitHub Deploy router for gateway only (the job reads its inputs from the store), while --local runs apps/gateway deploy directly with Bun, its inputs read from the store with your session.
     --local                                      Run local deployment with Bun using apps/gateway instead of triggering GitHub Actions. (default: false)
     --dry-run                                    Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow. (default: false)
-    --force-recreate                             Force recreate containers. Forwarded only in local mode. (default: false)
+    --force-recreate                             Force recreate containers. Requires --local. (default: false)
     --disable-push                               Confirm a deliberate rollback of operator push: the four VAPID inputs are empty, and the deploy removes the host push files instead of stopping over them. Local mode only; refused if any VAPID input is set. (default: false)
     --disable-operator                           Confirm a deliberate rollback of the operator listener: its three inputs (and the four auth inputs) are empty, and the deploy turns the listener off instead of stopping over a host that runs it. Local mode only; refused if any listener input is set. (default: false)
     --gateway-image-digest <digest>              GATEWAY_IMAGE_DIGEST for this local run (sha256:<64 hex>). A workflow builds the image, so the store does not hold it. Local mode only.

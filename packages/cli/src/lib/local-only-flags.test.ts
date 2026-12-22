@@ -54,6 +54,10 @@ describe('the deploy commands refuse a local-only flag without --local', () => {
     ['vault', ['vault', 'deploy', '--kit-file', '/nonexistent/kit.env'], '--kit-file'],
     ['vault', ['vault', 'deploy', '--kit-prompt'], '--kit-prompt'],
     ['vpn', ['vpn', 'deploy', '--force-server-key'], '--force-server-key'],
+    ['cliproxy', ['cliproxy', 'deploy', '--force-config'], '--force-config'],
+    ['cliproxy', ['cliproxy', 'deploy', '--force-config', '--dry-run'], '--force-config'],
+    ['gateway', ['gateway', 'deploy', '--force-recreate'], '--force-recreate'],
+    ['gateway', ['gateway', 'deploy', '--force-recreate', '--dry-run'], '--force-recreate'],
   ])('%s: %s', async (_app, args, flag) => {
     const result = await run(args)
     expect(result.exitCode).toBe(1)
@@ -62,6 +66,7 @@ describe('the deploy commands refuse a local-only flag without --local', () => {
     // It never got as far as asking for gh or dispatching.
     expect(result.stderr).not.toContain('gh CLI is required')
     expect(result.stdout).not.toContain('Workflow triggered')
+    expect(result.stdout).not.toContain('Dry run')
   })
 
   it.each([[[]], [['--dry-run']]])('vpn: the refusal gives the command that does rotate %p', async extra => {

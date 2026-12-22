@@ -1,5 +1,13 @@
 # @marcusrbrown/infra
 
+## 0.37.0
+
+### Minor Changes
+
+- Add `infra auth status` (also an MCP tool): whether the operator session is active, expired, signed out or unknown, with no Touch ID and no network. It reads a new non-secret record, `~/.config/infra/operator-session.json`, that `infra login` and each session renewal write. The record is only a display aid: it can be wrong until the next command that uses the session, and it never affects whether a command runs. ([#2406](https://github.com/marcusrbrown/infra/pull/2406))
+
+- `vault status` now shows how many systemd units have failed on the vault host, read from the public `/failed-units` file, and `--json` gains `failedUnits`. A count above 0, or a count that is stale, unreadable or missing, reports `DEGRADED` and exits 1. The count is missing until the vault host is deployed and its daily snapshot timer has run. ([#2409](https://github.com/marcusrbrown/infra/pull/2409))
+
 ## 0.36.4
 
 ### Patch Changes

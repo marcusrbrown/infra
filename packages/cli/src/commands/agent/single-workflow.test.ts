@@ -272,6 +272,19 @@ describe('verifySingleWorkflowFiles', () => {
     )
   })
 
+  it.each(['fro_bot_s3_secret_access_key', 'Fro_Bot_S3_Access_Key_Id'])(
+    'refuses a differently cased key secret in another step: %s',
+    async name => {
+      const text = DIRECT_AFTER.replace(
+        '      - uses: actions/checkout',
+        `      - run: echo \${{ secrets.${name} }}\n      - uses: actions/checkout`,
+      )
+      expect(text).not.toBe(DIRECT_AFTER)
+      const violations = await verifySingleWorkflowFiles(memoryFetcher({[WORKFLOW]: text}), WORKFLOW)
+      expect(violations.join('\n')).toMatch(/outside the one place/i)
+    },
+  )
+
   describe('reusable workflow key secret declarations', () => {
     const KEY_SECRETS = ['FRO_BOT_S3_ACCESS_KEY_ID', 'FRO_BOT_S3_SECRET_ACCESS_KEY']
 

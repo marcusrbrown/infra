@@ -559,7 +559,8 @@ function credentialLeakViolations(
       const section = step?.[entry.section]
       if (isMapping(section)) delete section[entry.key]
     }
-    const searched = JSON.stringify(file === workflow ? withoutKeyDeclarations(copy) : copy)
+    // GitHub secret names are case-insensitive.
+    const searched = JSON.stringify(file === workflow ? withoutKeyDeclarations(copy) : copy).toUpperCase()
     if (CREDENTIAL_NAMES.some(name => searched.includes(name))) {
       violations.push(
         `${file.path} references AWS credential names or the FRO_BOT_S3 key secrets outside the one place they belong (the env of the fro-bot/agent step; with a composite, the two key inputs on the calling step). Remove them from job or workflow level, from the outer composite step, and from every other step.`,

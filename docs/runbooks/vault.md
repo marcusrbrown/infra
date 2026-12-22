@@ -68,6 +68,32 @@ The same marker is read by the half-hourly public status snapshot (`snapshot-fre
 | `STALE` or `missing` | `vault_ssh 'systemctl status vault-raft-snapshot.timer vault-raft-snapshot.service; journalctl -u vault-raft-snapshot -n 50 --no-pager'`. A `403` or `permission denied` from the snapshot call means the host token is revoked or expired: [reissue it](#snapshot-token-reissue). A sealed store cannot snapshot: [unseal](#unseal) |
 | `unreadable` | Caddy or the marker file: `vault_ssh 'ls -l /mnt/vault/marker; cd /opt/vault && docker compose ps caddy'` |
 
+## Signing in
+
+```bash
+bunx @marcusrbrown/infra auth status   # no Touch ID, no network: is the session still good?
+bunx @marcusrbrown/infra login         # Touch ID, GitHub through Dex, then the authenticator code
+```
+
+The operator session is held in the Keychain and released only after Touch ID. It expires after 1 hour unused and 8 hours after sign-in at most; a command that uses it renews it. `login` also writes `~/.config/infra/operator-session.json` (0600): the vault origin, when you signed in and when the session expires, never the token. A renewal moves the expiry; `logout`, `auth revoke-all` and a refused renewal remove the file.
+
+| `auth status` says | Exit | Meaning |
+| --- | --- | --- |
+| `active` | 0 | Not yet expired. It shows the expiry and the minutes left |
+| `expired` | 2 | Run `infra login`. A command that needs the session refuses before the Touch ID prompt |
+| `signed out` | 3 | No record. A session from before the record existed shows this too: `infra login` creates one |
+| `unknown` | 4 | The file is unreadable or malformed, or it is for another vault than `VAULT_HOST` resolves to. Commands behave as if there were no record |
+
+`--json` prints `{schemaVersion, generatedAt, state, …}`. `auth status` is also an MCP tool, where every state is a normal result.
+
+It is a local note, not proof. It can be wrong in three ways:
+
+- A session revoked somewhere else (another workstation's `revoke-all`, a restore) shows `active` until its next use.
+- A CLI version from before the record renews the session without moving the expiry, so it can show `expired` while the session is alive: run `infra login`.
+- After the Touch ID helper is rebuilt, the new build cannot read the old Keychain item while the record still shows `active`: the next command says no session is stored.
+
+---
+
 ## Unseal
 
 A restart of OpenBao (an image bump, a host reboot) leaves the store sealed. The deploy never unseals: it does not hold the share.

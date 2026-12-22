@@ -95,6 +95,7 @@ Bun workspace monorepo for personal infrastructure — KeeWeb deploy automation,
 | Publish a Systematic routing profile | `bun packages/cli/src/cli.ts agent plugin systematic --repo OWNER/REPO --profile NAME [--plan]` | Publishes a profile from `~/.config/opencode/systematic.jsonc` as `FRO_BOT_SYSTEMATIC_CONFIG` to the named repositories; reports `systematic-config` wiring |
 | Agent Systematic runbook | `docs/runbooks/agent-plugin-systematic.md` | `--repo` and `--profile`, `--plan` first, one-line wiring, routed-run check, removing a repository |
 | Sign in to the secret store | `bunx @marcusrbrown/infra login` | Touch ID, GitHub through Dex, then the authenticator code; the session goes to the Keychain. `logout` revokes it. Never run it for a sign-in you did not start |
+| Check the operator session | `bunx @marcusrbrown/infra auth status` | Active, expired, signed out or unknown, from the non-secret local record `~/.config/infra/operator-session.json`: no Touch ID, no network. Exit 0 only when active (2 expired, 3 signed out, 4 unknown); `--json`; also the `auth status` MCP tool. A session revoked elsewhere still shows active until its next use |
 | Manage status tokens | `bunx @marcusrbrown/infra auth status-token issue\|list\|revoke` | 90-day read-only token in `~/.config/infra/status-token-<consumer>.json` (0600), never printed; `issue --replace` rotates. `--role mcp-discord` issues the Discord MCP launcher's token to `service-token-mcp-discord.json` instead (read-only on one record) |
 | Start the Discord MCP server | `bun --no-env-file run packages/cli/src/cli.ts mcp-launch discord` | What `opencode.jsonc` runs. Reads the dedicated Discord credential (`mcp/discord`) with its own service token, starts the container with only `DISCORD_TOKEN` and `DISCORD_GUILD_ID`. No `.env`, no operator session; CLI-only, never an MCP tool. Runbook: `docs/runbooks/vault.md` (The Discord MCP server, Retiring the repo `.env`) |
 | Revoke every store token | `bunx @marcusrbrown/infra auth revoke-all` | Sweeps every other accessor, then the `auth/oidc` prefix; also revokes the host snapshot token |
@@ -122,6 +123,7 @@ Bun workspace monorepo for personal infrastructure — KeeWeb deploy automation,
 
 - **Approved shell scripts**: exactly `apps/keeweb/deploy.sh` and `apps/umami/retention.sh`; the retention runner is the narrow host-native systemd/Docker exception. All other scripts are TypeScript run via `bun run`. (enforced)
 - **GitHub Actions**: `.yaml` extension (not `.yml`). SHA-pin all actions with a trailing version comment — either `# vX.Y.Z` or, for a scoped release tag, `# name@X.Y.Z` (e.g. `# renovate-changesets@0.2.48`). (enforced)
+- **Operator session**: check `infra auth status` before running commands that need the operator session.
 - **Shared configs**: `@bfra.me/eslint-config`, `@bfra.me/prettier-config/120-proof`, `@bfra.me/tsconfig`.
 - **Git hooks**: `simple-git-hooks` + `lint-staged` → `eslint --fix` on commit.
 - **CI install**: `bun install --frozen-lockfile --ignore-scripts` (skip simple-git-hooks postinstall).
@@ -220,6 +222,7 @@ bunx @marcusrbrown/infra agent storage teardown --repo OWNER/REPO --manifest FIL
 bunx @marcusrbrown/infra agent plugin systematic --repo OWNER/REPO --profile NAME --plan  # Report Systematic profile drift and wiring (drop --plan to write)
 bunx @marcusrbrown/infra login                    # Sign in to the secret store (Touch ID, GitHub, authenticator code)
 bunx @marcusrbrown/infra logout                   # Revoke the operator session and clear the Keychain item
+bunx @marcusrbrown/infra auth status              # Is the operator session still good? (no Touch ID, no network; --json)
 bunx @marcusrbrown/infra auth revoke-all          # Revoke every token in the store, this session last
 bunx @marcusrbrown/infra auth status-token issue  # Issue a 90-day read-only token to a 0600 file (also: list, revoke; --replace rotates)
 bunx @marcusrbrown/infra auth reads <accessor>    # List what a token read, from the audit log (--policy NAME when the token is gone)

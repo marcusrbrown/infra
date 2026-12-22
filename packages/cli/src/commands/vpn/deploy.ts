@@ -4,6 +4,7 @@ import {z} from 'zod'
 
 import {getAppLocalDeployCommand, type LocalDeployCommand} from '../../lib/local-deploy'
 import {runLocalDeploy, type LocalDeployPlan} from '../../lib/local-deploy-run'
+import {assertLocalOnlyFlags} from '../../lib/local-only-flags'
 
 const REPO = 'marcusrbrown/infra'
 // The router is the only way into the vpn deploy: the store's role for vpn accepts a run of `deploy-vpn.yaml` through
@@ -96,7 +97,7 @@ export function registerVpnDeploy(cli: CliInstance): void {
         .boolean()
         .default(false)
         .describe(
-          'Force regeneration of the server WireGuard keypair. WARNING: invalidates all existing client configs.',
+          'Force regeneration of the server WireGuard keypair. Requires --local. WARNING: invalidates all existing client configs.',
         ),
     )
     .example('# Dispatch the Deploy router for vpn (default mode); the store must be unsealed')
@@ -106,6 +107,11 @@ export function registerVpnDeploy(cli: CliInstance): void {
     .example('# Run local deploy over a store certificate (infra login first; one Touch ID)')
     .example('infra vpn deploy --local')
     .action(async options => {
+      assertLocalOnlyFlags(
+        options.local,
+        [{flag: '--force-server-key', given: options.forceServerKey}],
+        'infra vpn deploy --local --force-server-key',
+      )
       if (options.local) {
         const {argv: command, cwd} = getVpnLocalDeployCommand({forceServerKey: options.forceServerKey})
 

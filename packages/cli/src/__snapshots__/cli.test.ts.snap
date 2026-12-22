@@ -222,7 +222,7 @@ Commands:
   vpn deploy                                     Deploy the VPN. Default mode dispatches the GitHub Deploy router for vpn only (the job reads its inputs from the store), while --local runs apps/vpn deploy directly with Bun, its inputs read from the store with your session.
     --local                                      Run local deployment with Bun using apps/vpn instead of triggering GitHub Actions. (default: false)
     --dry-run                                    Validate deploy prerequisites and print planned actions without executing local deploy or dispatching workflow. (default: false)
-    --force-server-key                           Force regeneration of the server WireGuard keypair. WARNING: invalidates all existing client configs. (default: false)
+    --force-server-key                           Force regeneration of the server WireGuard keypair. Requires --local. WARNING: invalidates all existing client configs. (default: false)
 
   vpn logs                                       Stream WireGuard VPN logs via SSH and journalctl.
     --tail [n]                                   Number of log lines to tail. (default: 100)

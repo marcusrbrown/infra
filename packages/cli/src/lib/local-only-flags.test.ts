@@ -53,6 +53,7 @@ describe('the deploy commands refuse a local-only flag without --local', () => {
     ],
     ['vault', ['vault', 'deploy', '--kit-file', '/nonexistent/kit.env'], '--kit-file'],
     ['vault', ['vault', 'deploy', '--kit-prompt'], '--kit-prompt'],
+    ['vpn', ['vpn', 'deploy', '--force-server-key'], '--force-server-key'],
   ])('%s: %s', async (_app, args, flag) => {
     const result = await run(args)
     expect(result.exitCode).toBe(1)
@@ -61,6 +62,16 @@ describe('the deploy commands refuse a local-only flag without --local', () => {
     // It never got as far as asking for gh or dispatching.
     expect(result.stderr).not.toContain('gh CLI is required')
     expect(result.stdout).not.toContain('Workflow triggered')
+  })
+
+  it.each([[[]], [['--dry-run']]])('vpn: the refusal gives the command that does rotate %p', async extra => {
+    const result = await run(['vpn', 'deploy', '--force-server-key', ...extra])
+    expect(result.exitCode).toBe(1)
+    expect(result.stderr).toContain('only applies to a local deploy')
+    expect(result.stderr).toContain('Nothing was dispatched.')
+    expect(result.stderr).toContain('infra vpn deploy --local --force-server-key')
+    expect(result.stderr).not.toContain('gh CLI is required')
+    expect(result.stdout).not.toContain('Dry run')
   })
 
   it('a dry run is refused the same way', async () => {

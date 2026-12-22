@@ -724,6 +724,27 @@ runs:
       expect(existsSync(fixture.keyFile)).toBe(true)
     })
 
+    it('finds nothing to edit in a reusable workflow that only declares the key secrets', async () => {
+      const declared = WORKFLOW_COMPLIANT.replace(
+        'jobs:\n',
+        `  workflow_call:
+    secrets:
+      FRO_BOT_S3_ACCESS_KEY_ID:
+        description: Access key ID for the S3 session store
+        required: false
+      FRO_BOT_S3_SECRET_ACCESS_KEY:
+jobs:\n`,
+      )
+      expect(declared).not.toBe(WORKFLOW_COMPLIANT)
+      writeFileSync(join(checkout, WORKFLOW), declared)
+
+      await runStorageSetup('owner/repo', {profile: 'single-workflow', writeWorkflow: checkout}, untouchedDeps())
+
+      expect(fixture.logs.join('\n')).toContain('nothing to edit')
+      expect(readFileSync(join(checkout, WORKFLOW), 'utf8')).toBe(declared)
+      expect(fixture.writes).toEqual([])
+    })
+
     it('refuses and writes nothing when the job already has a different concurrency', async () => {
       writeFileSync(
         join(checkout, WORKFLOW),

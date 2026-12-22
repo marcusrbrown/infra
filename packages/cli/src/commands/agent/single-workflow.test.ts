@@ -272,6 +272,101 @@ describe('verifySingleWorkflowFiles', () => {
     )
   })
 
+  it.each(['fro_bot_s3_secret_access_key', 'Fro_Bot_S3_Access_Key_Id'])(
+    'refuses a differently cased key secret in another step: %s',
+    async name => {
+      const text = DIRECT_AFTER.replace(
+        '      - uses: actions/checkout',
+        `      - run: echo \${{ secrets.${name} }}\n      - uses: actions/checkout`,
+      )
+      expect(text).not.toBe(DIRECT_AFTER)
+      const violations = await verifySingleWorkflowFiles(memoryFetcher({[WORKFLOW]: text}), WORKFLOW)
+      expect(violations.join('\n')).toMatch(/outside the one place/i)
+    },
+  )
+
+  describe('reusable workflow key secret declarations', () => {
+    const KEY_SECRETS = ['FRO_BOT_S3_ACCESS_KEY_ID', 'FRO_BOT_S3_SECRET_ACCESS_KEY']
+
+    /** Adds an `on.workflow_call` block; `block` is indented for a child of `workflow_call`. */
+    const reusable = (workflow: string, block: string): string =>
+      workflow.replace('  workflow_dispatch:\n', `  workflow_dispatch:\n  workflow_call:\n${block}`)
+    const declare = (body: string, names: readonly string[] = KEY_SECRETS): string =>
+      `    secrets:\n${names.map(name => `      ${name}:${body}\n`).join('')}`
+    const verify = async (workflow: string): Promise<string> =>
+      (await verifySingleWorkflowFiles(memoryFetcher({[WORKFLOW]: workflow}), WORKFLOW)).join('\n')
+
+    it.each([
+      [
+        'description and required: false',
+        '\n        description: Key for the S3 session store\n        required: false',
+      ],
+      ['description only', '\n        description: Key for the S3 session store'],
+      ['required: false only', '\n        required: false'],
+      ['an empty mapping', ' {}'],
+      ['a null entry', ''],
+    ])('accepts a declaration with %s', async (_label, body) => {
+      expect(await verify(reusable(DIRECT_AFTER, declare(body)))).toBe('')
+    })
+
+    it('accepts declarations on a workflow that reaches the agent through a local composite', async () => {
+      const files = {
+        [WORKFLOW]: reusable(COMPOSITE_WORKFLOW_AFTER, declare('')),
+        [COMPOSITE]: compositeActionAfter(),
+      }
+      expect(await verifySingleWorkflowFiles(memoryFetcher(files), WORKFLOW)).toEqual([])
+    })
+
+    it.each([
+      ['required: true', declare('\n        required: true')],
+      ['a non-boolean required', declare("\n        required: 'false'")],
+      ['a null required', declare('\n        required:')],
+      ['another key', declare('\n        required: false\n        type: string')],
+      ['a default', declare('\n        default: ${{ secrets.FRO_BOT_S3_ACCESS_KEY_ID }}')],
+      ['a non-string description', declare('\n        description:\n          value: x')],
+      ['a scalar entry', declare(' ${{ secrets.FRO_BOT_S3_ACCESS_KEY_ID }}')],
+      ['AWS_ACCESS_KEY_ID', declare('', ['AWS_ACCESS_KEY_ID'])],
+      ['AWS_SECRET_ACCESS_KEY', declare('', ['AWS_SECRET_ACCESS_KEY'])],
+      ['AWS_SESSION_TOKEN', declare('\n        required: false', ['AWS_SESSION_TOKEN'])],
+      [
+        'an output carrying the value',
+        `${declare('')}    outputs:\n      leaked:\n        value: \${{ secrets.FRO_BOT_S3_SECRET_ACCESS_KEY }}\n`,
+      ],
+      [
+        'an input carrying the value',
+        `${declare('')}    inputs:\n      leaked:\n        type: string\n        default: \${{ secrets.FRO_BOT_S3_SECRET_ACCESS_KEY }}\n`,
+      ],
+      ['an input named for a key secret', '    inputs:\n      FRO_BOT_S3_ACCESS_KEY_ID:\n        required: false\n'],
+    ])('refuses %s under workflow_call', async (_label, block) => {
+      expect(await verify(reusable(DIRECT_AFTER, block))).toMatch(/outside the one place/i)
+    })
+
+    it('still refuses a reference elsewhere in a file that declares the secrets', async () => {
+      const text = reusable(DIRECT_AFTER, declare('')).replace(
+        '      - uses: actions/checkout',
+        '      - run: echo ${{ secrets.FRO_BOT_S3_SECRET_ACCESS_KEY }}\n      - uses: actions/checkout',
+      )
+      expect(await verify(text)).toMatch(/outside the one place/i)
+    })
+
+    it('still refuses the declarations block aliased to somewhere else', async () => {
+      const text = reusable(DIRECT_AFTER, declare('').replace('secrets:', 'secrets: &keys')).replace(
+        '    runs-on: ubuntu-latest\n',
+        '    runs-on: ubuntu-latest\n    env: *keys\n',
+      )
+      expect(await verify(text)).toMatch(/outside the one place/i)
+    })
+
+    it('refuses the same block in a composite action file', async () => {
+      const files = {
+        [WORKFLOW]: COMPOSITE_WORKFLOW_AFTER,
+        [COMPOSITE]: `${compositeActionAfter()}on:\n  workflow_call:\n${declare('')}`,
+      }
+      const violations = await verifySingleWorkflowFiles(memoryFetcher(files), WORKFLOW)
+      expect(violations.join('\n')).toMatch(/action\.yaml references AWS credential names/)
+    })
+  })
+
   it('rejects S3 values hard-coded inside the composite', async () => {
     const hardCoded = compositeActionAfter().replace('s3-backup: ${{ inputs.s3-backup }}', "s3-backup: 'true'")
     const violations = await verifySingleWorkflowFiles(

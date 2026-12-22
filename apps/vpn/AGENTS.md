@@ -120,7 +120,7 @@ AWS provisioning credentials (`VPN_AWS_ACCESS_KEY_ID`, `VPN_AWS_SECRET_ACCESS_KE
 | Command | Purpose |
 | --- | --- |
 | `bunx @marcusrbrown/infra vpn status` | SSH to box, run `wg show wg0`, show interface state + server public key + peer count |
-| `bunx @marcusrbrown/infra vpn deploy` | Dispatch the Deploy router with `app=vpn` (remote, default; the job reads its inputs from the store). `--local` runs the deploy script directly (requires `SSH_AUTH_SOCK`). `--local --force-server-key` rotates the server key (invalidates all client configs); without `--local` the flag is dropped. |
+| `bunx @marcusrbrown/infra vpn deploy` | Dispatch the Deploy router with `app=vpn` (remote, default; the job reads its inputs from the store). `--local` runs the deploy script directly (requires `SSH_AUTH_SOCK`). `--local --force-server-key` rotates the server key (invalidates all client configs); a remote deploy never rotates it. |
 | `bunx @marcusrbrown/infra vpn logs [--tail N]` | Stream `journalctl -u wg-quick@wg0` from the box. Logs may reveal peer IPs; operator-only via SSH boundary. |
 | `bunx @marcusrbrown/infra vpn client add <name>` | Generate a client keypair locally, assign the next tunnel IP, append the public key to `peers.json`, sync the roster to the `VPN_PEERS` secret, write the client `.conf` to `apps/vpn/clients/`. Run `vpn deploy` explicitly to apply the change. |
 | `bunx @marcusrbrown/infra vpn client list` | List peers from the local `peers.json` (name, tunnel IP, public key). |
@@ -154,7 +154,7 @@ Client `.conf` files (containing the client private key) are written only to `ap
 - **Roll back a bad deploy** — the deploy is idempotent and preserves the server key. Fix the underlying issue and retry.
 - **Add a peer** — `vpn client add <name>`. The client `.conf` is written to `apps/vpn/clients/<name>.conf`.
 - **Remove a peer** — `vpn client remove <name>`. Updates the local roster and syncs the `VPN_PEERS` secret. Run `vpn deploy` explicitly to revoke the peer on the box.
-- **Rotate the server key** — `vpn deploy --local --force-server-key` (without `--local` the flag is dropped and nothing rotates). All existing client configs become invalid; follow the [runbook](../../docs/runbooks/vpn-egress-box.md#rotate-the-wireguard-server-key).
+- **Rotate the server key** — `vpn deploy --local --force-server-key`; a remote deploy never rotates the key. All existing client configs become invalid; follow the [runbook](../../docs/runbooks/vpn-egress-box.md#rotate-the-wireguard-server-key).
 - **Reprovision (fresh disk)** — see [Reprovision recovery](#reprovision-recovery) below.
 
 ## REPROVISION RECOVERY
@@ -163,7 +163,7 @@ Reprovisioning creates a fresh disk, which destroys the server private key at `/
 
 Two recovery paths:
 
-1. **Backup/restore for continuity** — restore the offline backup of `/etc/wireguard/server.key` (taken 2026-12-11, kept in the operator's password manager; server public key `5iUG73a6g0YxycgPJnNmWBU8BIZViEyM1ouq6kqfjh0=`) to the replacement after its first deploy (mode `0600`, `server.pub` regenerated with `wg pubkey`), then rerun the CI deploy without `--force-server-key`: the deploy renders `wg0.conf` from `server.key`, so a restart alone keeps the generated key. Check `sudo wg show wg0 public-key` prints the key above. Existing client configs continue to work. The backup is good until `vpn deploy --local --force-server-key`; after cutover step 5 no new backup can be taken from the box, so after a forced rotation use path 2.
+1. **Backup/restore for continuity** — restore the offline backup of `/etc/wireguard/server.key` to the replacement after its first deploy, then rerun the CI deploy without `--force-server-key`: the deploy renders `wg0.conf` from `server.key`, so a restart alone keeps the generated key. The running public key must equal the one recorded with that backup. Existing client configs continue to work. Take a new backup after every key change. The [runbook](../../docs/runbooks/vpn-egress-box.md#option-a-backuprestore-for-continuity) has the backup and restore commands.
 
 2. **Regenerate and reissue** — let the new box generate a fresh server key on first deploy. Put the new public key in the store (`vault inputs set VPN_SERVER_PUBKEY`), run `vpn client remove` and `vpn client add` for every peer, deploy, and distribute the new configs.
 

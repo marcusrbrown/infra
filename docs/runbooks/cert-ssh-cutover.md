@@ -215,8 +215,8 @@ Finish with one more CI deploy (`I $A deploy`) and one `--local` deploy (`I $A d
 - No store change is needed. The store signs operator certificates for the principal `root` only; the host's principals file for `ubuntu` lists `root`, so the same certificate logs in as `ubuntu`. A test in `packages/shared/server/ssh-ca-trust.test.ts` pins it.
 - The pinned host key stays in `.github/known_hosts` and the CLI resource copy. The status snapshot's TCP probe of port 22 is unchanged.
 - Step 5 dropped the provisioning key (`wg-egress-key`, the old `.env` `VPN_SSH_KEY`); the host now holds only the CI key.
-- `vpn deploy --local` runs from the workstation: its inputs (`VPN_HOST`, `peers.json`) are local, so the step 4 local deploy applies.
-- Lightsail browser SSH is off from step 1. The WireGuard server private key was backed up on 2026-12-11, before step 5, and is in the operator's password manager; its public key is `5iUG73a6g0YxycgPJnNmWBU8BIZViEyM1ouq6kqfjh0=`. After step 5 no new backup can be taken from the box.
+- `vpn deploy --local` runs from the workstation: it reads `VPN_HOST` from the store and the roster from the local `peers.json`, so the step 4 local deploy applies.
+- Lightsail browser SSH is off from step 1. Back up and restore the WireGuard server private key as in [vpn-egress-box.md](vpn-egress-box.md#option-a-backuprestore-for-continuity); a backup is taken over an operator certificate.
 
 ### gateway
 

@@ -68,7 +68,9 @@ env:
     Use inline comments for file-specific issues. Reserve the review body
     for the structured summary below.
 
-    You MUST structure your review using exactly these headings:
+    Start the response file with the `verdict:` frontmatter that the
+    response protocol requires. Without it, no review is posted.
+    Below it, you MUST structure your review using exactly these headings:
     ## Verdict: [PASS | CONDITIONAL | REJECT]
     CONDITIONAL = can merge after addressing the listed blocking issues.
     ### Blocking issues

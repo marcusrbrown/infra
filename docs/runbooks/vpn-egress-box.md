@@ -229,9 +229,9 @@ Reprovisioning creates a fresh disk, which destroys the server private key at `/
 
 ### Option A: Backup/restore for continuity
 
-The WireGuard server private key was backed up on 2026-12-11, before the certificate cutover's step 5, and is kept in the operator's password manager. The server public key it matches is `5iUG73a6g0YxycgPJnNmWBU8BIZViEyM1ouq6kqfjh0=`. Check a backup before relying on it: `wg pubkey < <backup file>` must print that value, and `vpn status` shows the same server public key while the box still runs it. The key changes only with `vpn deploy --force-server-key`, so the backup stays good until then.
+The WireGuard server private key was backed up on 2026-12-11, before the certificate cutover's step 5, and is kept in the operator's password manager. The server public key it matches is `5iUG73a6g0YxycgPJnNmWBU8BIZViEyM1ouq6kqfjh0=`. Check a backup before relying on it: `wg pubkey < <backup file>` must print that value, and `vpn status` shows the same server public key while the box still runs it. The key changes only with `vpn deploy --local --force-server-key`, so the backup stays good until then.
 
-After step 5 no new backup can be taken from the box. No workstation key reaches it, and no supported command runs an arbitrary command over a certificate: `vpn logs` runs a fixed `journalctl`, and `packages/cli/scripts/cert-cutover.ts` has only `install-trust`, `verify`, `rotate-deploy-key`, `keys`, `static-refused`, `expired` and `logins`. Lightsail browser SSH does not work either: it logs in with certificates from Lightsail's CA, and the box trusts only the infra CA. After a `--force-server-key`, use Option B.
+After step 5 no new backup can be taken from the box. No workstation key reaches it, and no supported command runs an arbitrary command over a certificate: `vpn logs` runs a fixed `journalctl`, and `packages/cli/scripts/cert-cutover.ts` has only `install-trust`, `verify`, `rotate-deploy-key`, `keys`, `static-refused`, `expired` and `logins`. Lightsail browser SSH does not work either: it logs in with certificates from Lightsail's CA, and the box trusts only the infra CA. After a `--force-server-key` rotation, use Option B.
 
 Restore the backup on the replacement in step 5 of [the certificate recovery below](#certificate-ssh-on-the-replacement-box), after the first deploy and before step 8 retires the replacement's fresh bootstrap key (`$BOOT/wg-egress`, made in that section's step 1). That is the only window in which a login with a workstation-held key reaches the new box. Run it from the repository root, so the pinned host key is the one checked:
 
@@ -348,11 +348,17 @@ Run every command from the repository root. `C` and `I` are the shell functions 
 
 ### Rotate the WireGuard server key
 
-```bash
-bunx @marcusrbrown/infra vpn deploy --force-server-key
-```
+Run it from the repository root, with `--local`: without it the command dispatches a normal CI deploy and drops `--force-server-key`, so nothing rotates. Do not run it while a CI VPN deploy is running.
 
-This regenerates the server keypair on the box. All existing client configs become invalid. Put the new public key from `vpn status` in the store (`bunx @marcusrbrown/infra vault inputs set VPN_SERVER_PUBKEY`), then reissue every client config (see [Client Onboarding](#client-onboarding)).
+1. Check the roster. The local deploy reads `apps/vpn/config/peers.json` (gitignored, written by `vpn client add|remove` on this workstation), not `VPN_PEERS`, and drops any peer missing from it. `bunx @marcusrbrown/infra vpn client list` must show every peer that `vpn status` counts.
+2. Note the server public key in `vpn status`, then rotate:
+
+   ```bash
+   bunx @marcusrbrown/infra vpn deploy --local --force-server-key
+   ```
+
+3. Run `vpn status` again. The public key must have changed. If it has not, stop: store nothing and reissue nothing.
+4. All existing client configs are now invalid. Put the new public key in the store (`bunx @marcusrbrown/infra vault inputs set VPN_SERVER_PUBKEY`), reissue every client config (see [Client Onboarding](#client-onboarding)), then `vpn deploy`.
 
 ---
 

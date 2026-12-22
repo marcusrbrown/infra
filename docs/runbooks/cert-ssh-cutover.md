@@ -118,7 +118,7 @@ C verify --app $A
 
 Pass: every step prints `PASS`. `verify` forces certificates for itself whatever the host's flag says. One step reads the host's sshd journal for an `ED25519-CERT` login of the exact key it signed: that line is the host's own record of how the login authenticated.
 
-Then flip the flag in a PR: set the host's entry in `CERT_HOSTS` in `packages/cli/src/lib/cert-hosts.ts` to `true`. From the merge, the host's status, logs, backup and open commands, and its `--local` deploy, use certificates. A `--local` deploy signs an operator certificate and hands the deploy the directory holding the issued key and certificate (`INFRA_SSH_CERT_DIR`), with no `<APP>_SSH_KEY` and no `SSH_AUTH_SOCK`, so it needs neither. Every ssh and scp of the deploy then runs with `-F /dev/null`, `-i <key>` and `CertificateFile`, `IdentitiesOnly=yes`, `IdentityAgent=none`, the repo's pinned `known_hosts` as the only host-key source and `StrictHostKeyChecking=yes`. No ssh-agent is involved, and nothing in `~/.ssh` can carry the run. If the certificate cannot be signed, the run stops: it never falls back to a static key. A certificate lives 5 minutes: a run that has to open a new connection after that fails to authenticate. The deploys share one connection, so a normal run does not.
+Then flip the flag in a PR: set the host's entry in `CERT_HOSTS` in `packages/cli/src/lib/cert-hosts.ts` to `true`. From the merge, the host's status, logs, backup and open commands, and its `--local` deploy (not vault's), use certificates. A `--local` deploy signs an operator certificate and hands the deploy the directory holding the issued key and certificate (`INFRA_SSH_CERT_DIR`), with no `<APP>_SSH_KEY` and no `SSH_AUTH_SOCK`, so it needs neither. Every ssh and scp of the deploy then runs with `-F /dev/null`, `-i <key>` and `CertificateFile`, `IdentitiesOnly=yes`, `IdentityAgent=none`, the repo's pinned `known_hosts` as the only host-key source and `StrictHostKeyChecking=yes`. No ssh-agent is involved, and nothing in `~/.ssh` can carry the run. If the certificate cannot be signed, the run stops: it never falls back to a static key. A certificate lives 5 minutes: a run that has to open a new connection after that fails to authenticate. The deploys share one connection, so a normal run does not.
 
 ### Step 3: rotate the CI deploy key
 
@@ -146,16 +146,21 @@ A busy lock at any step means another retire or rotation is running: wait for it
 
 ### Step 4: prove both deploy paths
 
+A `--local` deploy reads its inputs from the secret store (`I vault inputs status` shows what is missing). Per app:
+
+- **gateway** also needs `--gateway-image-digest sha256:… --workspace-image-digest sha256:…`, and **traces** `--collector-image ghcr.io/marcusrbrown/infra/traces-collector@sha256:…`. The store holds none of them. Take them from the newest `deploy.yaml` run whose `deploy-gateway` or `deploy-traces` job succeeded: `gh run view <run-id> --repo marcusrbrown/infra --log | grep -E '(GATEWAY|WORKSPACE)_IMAGE_DIGEST: |TRACES_COLLECTOR_IMAGE: '`. If the app's files changed since that run, run a CI deploy first and use its values.
+- **dashboard** needs no image argument: `--local` deploys the image pinned in `apps/dashboard/docker-compose.yaml`.
+- **vpn** takes the peer roster from the local `apps/vpn/config/peers.json`, not `VPN_PEERS`; check it is complete ([how](vpn-egress-box.md#rotate-the-wireguard-server-key), step 1).
+- **vault** has no certificate `--local` deploy: `vault deploy --local` is the recovery form and logs in with a static key, so it is no part of this proof. Run `C verify --app vault` in place of the local deploy and `logins`, then the CI deploy.
+
 - Local first: `I $A deploy --local` (Touch ID). Pass: its log ends with `CA trust (<app>): UNCHANGED`, with the flag on.
 - Before it deploys anything, the command signs a certificate of its own for a preflight, reads the host's own journal position over it and removes it, then signs the deploy's certificate (no second Touch ID: one process releases the token once) and prints one line: `Operator certificate for this run: serial N, key ID ..., journal cursor X. Prove the deploy used it: ... logins --app $A --serial N --after-cursor 'X'`. Write N and X down. N is the deploy's certificate, never the preflight's, so a delayed preflight login in the journal cannot stand in for the deploy. Neither is secret. If the host's position cannot be read, the command stops before deploying, and never falls back to this machine's clock.
 - Proof it authenticated with that certificate, from the host's own journal, right after it: `C logins --app $A --serial N --after-cursor 'X'`. Pass: a `certificate` login with that serial is listed and no `STATIC KEY` login after the cursor. The cursor is the point: `rotate-deploy-key` proves the new CI key with a static login a few minutes before this deploy, which the default 10-minute window would include and fail on, and a time from this machine would be off by the clock skew between it and the host, enough to let a static login next to the start through. A static login after the cursor still fails the check, so a CI deploy before this check would fail it too: run the check before the next bullet.
 - Then CI: `I $A deploy`, then approve the Environment in GitHub. Pass: the run is green and its log ends with `CA trust (<app>): UNCHANGED`.
 
-**Connection budget.** `rotate-deploy-key`, then the local deploy's preflight and its deploy, back to back can exceed `ufw limit 22/tcp` (6 new connections per 30 s), which shows up as `Connection refused`. Wait 30 seconds after step 3 before the `--local` deploy, and save the deploy's full output so the serial and cursor line is not lost: `(set -o pipefail; I "$A" deploy --local 2>&1 | tee <file>)`, with the file outside the repo. Go on only if that exits 0: without `pipefail`, `tee` hides a deploy that printed the line, logged in and then failed. A rerun signs a new certificate and needs another Touch ID.
+**Connection budget.** `rotate-deploy-key`, then the local deploy's preflight and its deploy, back to back can exceed `ufw limit 22/tcp` (6 new connections per 30 s), which shows up as `Connection refused`. Wait 30 seconds after step 3 before the `--local` deploy, and save the deploy's full output (the command below takes the per-app arguments above) so the serial and cursor line is not lost: `(set -o pipefail; I "$A" deploy --local 2>&1 | tee <file>)`, with the file outside the repo. Go on only if that exits 0: without `pipefail`, `tee` hides a deploy that printed the line, logged in and then failed. A rerun signs a new certificate and needs another Touch ID.
 
-**Deploy inputs.** A `--local` deploy reads its inputs from the secret store, so run it for every host; `I vault inputs status` shows what is missing.
-
-Do not go on until all three pass. They are the proof that the new key and the certificate path each work before the old key goes.
+Do not go on until every check passes. They are the proof that the new key and the certificate path each work before the old key goes.
 
 ### Step 5: retire the static keys
 
@@ -194,7 +199,7 @@ C expired --app $A
 
 Pass: a certificate logs in while valid and is refused about 5 minutes later, and ssh does not fall back to a workstation key. `expired` waits about 5 minutes.
 
-Finish with one more CI deploy (`I $A deploy`) and one `--local` deploy (`I $A deploy --local`).
+Finish with one more CI deploy (`I $A deploy`) and one `--local` deploy (`I $A deploy --local`), with the same per-app arguments and exceptions as step 4 (vault: `C verify --app vault` in place of the local deploy).
 
 ## Host notes
 

@@ -13,7 +13,7 @@ Via the CLI (triggers GitHub Actions by default):
 ```bash
 bunx @marcusrbrown/infra vpn deploy             # remote (GitHub Actions)
 bunx @marcusrbrown/infra vpn deploy --local     # direct SSH (requires SSH_AUTH_SOCK)
-bunx @marcusrbrown/infra vpn deploy --force-server-key  # rotate server key (invalidates all client configs)
+bunx @marcusrbrown/infra vpn deploy --local --force-server-key  # rotate server key (invalidates all client configs)
 ```
 
 Via the root wrapper (reads its inputs from the secret store):

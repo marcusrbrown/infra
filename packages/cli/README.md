@@ -205,7 +205,7 @@ Manage the WireGuard VPN egress box.
 ```bash
 bunx @marcusrbrown/infra vpn status
 bunx @marcusrbrown/infra vpn deploy
-bunx @marcusrbrown/infra vpn deploy --force-server-key  # rotates the server key, invalidates all client configs
+bunx @marcusrbrown/infra vpn deploy --local --force-server-key  # rotates the server key, invalidates all client configs
 bunx @marcusrbrown/infra vpn logs --tail 100
 bunx @marcusrbrown/infra vpn client add laptop
 bunx @marcusrbrown/infra vpn client list

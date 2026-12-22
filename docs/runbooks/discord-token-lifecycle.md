@@ -70,8 +70,6 @@ Rotation is a linear, containment-first sequence. Do not skip steps or reorder t
 
    ```bash
    bunx @marcusrbrown/infra gateway deploy
-   # until the CLI release that carries this change:
-   # gh workflow run deploy.yaml --repo marcusrbrown/infra -f app=gateway
    ```
 
 5. **Approve the environment gate** in the GitHub Actions UI (the `gateway` environment requires a reviewer).
@@ -113,7 +111,7 @@ Rotation is a linear, containment-first sequence. Do not skip steps or reorder t
 
 1. **Reset Token in the Developer Portal** — invalidates immediately. Same URL as rotation step 1: [discord.com/developers/applications/1505811646956830781/bot](https://discord.com/developers/applications/1505811646956830781/bot).
 
-2. **Stop the gateway container in the same minute** — don't wait for the portal action to propagate through the gateway's reconnect backoff. `infra ssh` signs a short-lived operator certificate (one Touch ID; unsealed store and `infra login` first; until the CLI release that carries it, `bun packages/cli/src/cli.ts ssh gateway -- ...` from the checkout). If the store is down, use the DigitalOcean Recovery Console instead:
+2. **Stop the gateway container in the same minute** — don't wait for the portal action to propagate through the gateway's reconnect backoff. `infra ssh` signs a short-lived operator certificate (one Touch ID; unsealed store and `infra login` first). If the store is down, use the DigitalOcean Recovery Console instead:
 
    ```bash
    bunx @marcusrbrown/infra ssh gateway -- 'cd /opt/gateway && docker compose -f deploy/compose.yaml stop gateway'

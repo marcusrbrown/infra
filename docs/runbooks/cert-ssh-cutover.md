@@ -16,7 +16,7 @@ A=umami   # gateway umami dashboard cliproxy broker traces vpn vault
 
 `I <app> deploy --local` reads the deploy's inputs from the store through your operator session, so it needs no `.env`. The vault is the exception: `I vault deploy --local` is the recovery form, takes `--kit-file <0600 file>` or `--kit-prompt`, and logs in with the kit's key or your ssh-agent, not a certificate. Records below that show `L` ran `bun packages/cli/src/cli.ts` with the repo `.env` loaded.
 
-Never use `bunx @marcusrbrown/infra` for a cutover check or a `--local` deploy: the published CLI is a release behind this checkout, and its host flags, pinned host keys and certificate path are not the ones you are cutting over.
+Never use `bunx @marcusrbrown/infra` for a cutover check or a `--local` deploy: the published CLI can be a release behind this checkout, and its host flags, pinned host keys and certificate path are not the ones you are cutting over.
 
 Every command takes `--app $A`, takes `--host H` (default: the app's host variable; the store defaults to `vault.fro.bot`), and takes `--plan`, which prints each local command and the text sent to the host and runs nothing. Read the plan first.
 

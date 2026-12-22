@@ -40,7 +40,7 @@ primary health signal for the private path.
 
 ### Droplet-local listener liveness
 
-Probe the daemon directly on the gateway-net address, on the droplet. Host commands run with `bunx @marcusrbrown/infra ssh gateway -- <command>`: one Touch ID signs a short-lived operator certificate, the host comes from the store, and the pinned `.github/known_hosts` is the only host-key source. It needs an unsealed store and `infra login` first. Until the CLI release that carries `infra ssh`, run it from the checkout: `bun packages/cli/src/cli.ts ssh gateway -- <command>`. If the store is down, use the DigitalOcean Recovery Console.
+Probe the daemon directly on the gateway-net address, on the droplet. Host commands run with `bunx @marcusrbrown/infra ssh gateway -- <command>`: one Touch ID signs a short-lived operator certificate, the host comes from the store, and the pinned `.github/known_hosts` is the only host-key source. It needs an unsealed store and `infra login` first. If the store is down, use the DigitalOcean Recovery Console.
 
 ```sh
 bunx @marcusrbrown/infra ssh gateway -- \

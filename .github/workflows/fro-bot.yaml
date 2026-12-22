@@ -1300,7 +1300,7 @@ jobs:
       # The daily pass blocks egress to the allowlist below. The reactive events ran with no egress policy before the
       # merge, so they only audit: blocking them would be a behavior change nobody has tested.
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'block' || 'audit' }}
           disable-telemetry: true

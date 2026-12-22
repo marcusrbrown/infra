@@ -306,7 +306,7 @@ services:
   # no lifecycle endpoint, no admin API, no remote-write receiver. The image runs as `nobody`; `PROMETHEUS_USER_ID` in
   # src/host.ts is that one id, and deploy gives the data volume to it (a test pins both).
   prometheus:
-    image: prom/prometheus:v3.13.5@sha256:aafa9d694e6a883c02db516d9f6e5b84e14195f49a2a6456a4cca815edda72b9
+    image: prom/prometheus:v3.13.7@sha256:51c6c8c4b7866c76507995b1a16559e32ea8e96a75f77aba60d681ff40a973b9
     restart: unless-stopped
     user: '65534:65534'
     read_only: true
@@ -428,7 +428,7 @@ services:
   # no dependencies, no Docker socket, no published port, no root. It starts without waiting for the stack, so a
   # stack that is down is reported instead of leaving the reporter unstarted.
   health-reporter:
-    image: oven/bun:1.4.5-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b
+    image: oven/bun:1.5.0-alpine@sha256:7e147893b5d516a55e86dddb9e2613c9ff255533f43d88ae870f5fc86e897645
     restart: unless-stopped
     # Tempo's own user (`TEMPO_USER_ID` in src/host.ts). Tempo creates its data directories with mode 0700, so no
     # other user can list `blocks`, and the Tempo age check would stay unknown and keep ingest closed. A test pins
@@ -475,7 +475,7 @@ services:
   # cannot read what the reporter reads. It mounts `readers/` and never `tokens/`; the collector mounts the reverse. Like
   # the monitoring services, no trace passes through it, nothing depends on it, and deploy starts it after the route is set.
   reader-gate:
-    image: oven/bun:1.4.5-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b
+    image: oven/bun:1.5.0-alpine@sha256:7e147893b5d516a55e86dddb9e2613c9ff255533f43d88ae870f5fc86e897645
     restart: unless-stopped
     user: '10003:10003'
     read_only: true

@@ -164,7 +164,7 @@ jobs:
       - name: Upload gateway SARIF to code scanning
         if: ${{ github.ref == 'refs/heads/main' && steps.gateway-sarif.outputs.ready == 'true' }}
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: ${{ steps.gateway-sarif.outputs.path }}
           category: trivy-gateway
@@ -223,7 +223,7 @@ jobs:
       - name: Upload workspace SARIF to code scanning
         if: ${{ github.ref == 'refs/heads/main' && steps.workspace-sarif.outputs.ready == 'true' }}
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: ${{ steps.workspace-sarif.outputs.path }}
           category: trivy-workspace

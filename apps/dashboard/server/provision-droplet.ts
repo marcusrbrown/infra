@@ -88,12 +88,13 @@ export async function getDashboardSshFingerprint(keyName?: string): Promise<stri
 function printOperatorSetupMessage(dropletIp: string, dashboardHost: string): void {
   console.log('\n\u001B[1;32m✓\u001B[0m Dashboard droplet provisioned\n')
   console.log(`Droplet IP: ${dropletIp}`)
-  console.log(
-    `\nBefore triggering a CI deploy, set the following in the \u001B[1mdashboard\u001B[0m GitHub Environment:\n`,
-  )
+  console.log(`\nBefore triggering a CI deploy, set the following in the \u001B[1msecret store\u001B[0m:\n`)
   console.log('  Required secrets:')
   console.log('    DASHBOARD_SSH_KEY            — private key for SSH access to the droplet')
+  console.log('      infra vault inputs set DASHBOARD_SSH_KEY --stdin < key-file')
   console.log(`    DASHBOARD_DOMAIN             — ${dashboardHost}`)
+  console.log('      from apps/vault/config/hosts.json, then bun packages/cli/src/cli.ts vault configure')
+  console.log('\n  infra vault inputs status names the other required inputs the store lacks.')
   console.log('\nCommit the updated .github/known_hosts before triggering a CI deploy.')
   console.log(caTrustHandoff('dashboard'))
 }
@@ -142,7 +143,9 @@ export async function main(): Promise<void> {
   const missing = validateRequiredEnv(process.env as Record<string, string>)
   if (missing.length > 0) {
     console.error(`\u001B[1;31mError:\u001B[0m Missing required environment variables: ${missing.join(', ')}`)
-    console.error('Set them before running this script.')
+    console.error('Run `bun run provision:dashboard`, which reads them from the secret store.')
+    console.error('Set a missing secret with `infra vault inputs set <NAME>`; host names come from')
+    console.error('apps/vault/config/hosts.json, then `bun packages/cli/src/cli.ts vault configure`.')
     process.exit(1)
   }
 

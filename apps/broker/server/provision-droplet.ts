@@ -298,7 +298,7 @@ async function provision(): Promise<void> {
   console.log(`Droplet IP: ${dropletIp}`)
   console.log(`Management key written to: ${keyFilePath} (mode 0600)`)
   console.log(
-    '\n⚠️  Save this key now — it cannot be recovered. Copy it into CLIPROXY_MANAGEMENT_KEY (GitHub secret + local .env), then delete the file.',
+    '\nThis copies the CLIPROXY_MANAGEMENT_KEY the run was given; the secret store already holds it (shared/cliproxy-management). Delete the file.',
   )
   console.log('\nCommit the updated .github/known_hosts before triggering a CI deploy.')
   console.log(caTrustHandoff('broker'))

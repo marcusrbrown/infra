@@ -1411,10 +1411,12 @@ export function printOperatorSetupMessage(args: {
   log(`Volume: ${TRACES_VOLUME_NAME} (${VOLUME_SIZE}, mounted at ${TRACES_VOLUME_MOUNT})`)
   log(`Cloud firewall: ${FIREWALL_NAME} (${firewallId}), inbound 22, 80 and 443`)
   log(`\nDNS is manual. Create an A record: ${tracesHost} -> ${dropletIp}`)
-  log(`\nBefore triggering a CI deploy, set the following in the \u001B[1mtraces\u001B[0m GitHub Environment:\n`)
+  log(`\nBefore triggering a CI deploy, set the following in the \u001B[1msecret store\u001B[0m:\n`)
   log('  Required secrets:')
   log('    TRACES_SSH_KEY           — private key for SSH access to the droplet')
+  log('      infra vault inputs set TRACES_SSH_KEY --stdin < key-file')
   log(`    TRACES_HOST              — ${tracesHost}`)
+  log('      from apps/vault/config/hosts.json, then bun packages/cli/src/cli.ts vault configure')
   log('\nThe application secrets (Langfuse key pair, store passwords, Grafana admin password and the long-lived')
   log(
     'application secrets) are listed in apps/traces/AGENTS.md. No sender token is issued before the privacy page is live.',
@@ -1867,7 +1869,9 @@ export async function main(
   const missing = validateRequiredEnv(env)
   if (missing.length > 0) {
     console.error(`\u001B[1;31mError:\u001B[0m Missing required environment variables: ${missing.join(', ')}`)
-    console.error('Set them before running this script.')
+    console.error('Run `bun run provision:traces`, which reads them from the secret store.')
+    console.error('Set a missing secret with `infra vault inputs set <NAME>`; host names come from')
+    console.error('apps/vault/config/hosts.json, then `bun packages/cli/src/cli.ts vault configure`.')
     process.exit(1)
   }
 

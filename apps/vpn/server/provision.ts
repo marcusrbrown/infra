@@ -546,7 +546,9 @@ export async function performProvisioning(deps: ProvisionDeps): Promise<void> {
   // Step 12: Print static IP for operator to seed VPN_HOST
   console.log('\n\u001B[1;32m✓\u001B[0m VPN instance provisioned\n')
   resolvedPrintIp(staticIp)
-  console.log('\nSeed this IP as VPN_HOST in your .env and the vpn GitHub Environment before the first deploy.')
+  console.log(
+    '\nPut this IP in the secret store as VPN_HOST (infra vault inputs set VPN_HOST) before the first deploy.',
+  )
   console.log('Commit the updated .github/known_hosts before triggering a CI deploy.')
   console.log(caTrustHandoff('vpn'))
 }
@@ -561,9 +563,8 @@ async function main(): Promise<void> {
   const missing = validateRequiredEnv(process.env as Record<string, string>)
   if (missing.length > 0) {
     console.error(`\u001B[1;31mError:\u001B[0m Missing required environment variables: ${missing.join(', ')}`)
-    console.error(
-      'Set VPN_AWS_ACCESS_KEY_ID and VPN_AWS_SECRET_ACCESS_KEY to the credentials of a dedicated Lightsail IAM user.',
-    )
+    console.error('Store the credentials of a dedicated Lightsail IAM user with `infra vault inputs set <NAME>`,')
+    console.error('then run `bun run provision:vpn`, which reads them from the secret store.')
     console.error('See apps/vpn/AGENTS.md § IAM note for the required action set.')
     process.exit(1)
   }
@@ -571,7 +572,8 @@ async function main(): Promise<void> {
   const publicKey = process.env.VPN_PUBLIC_KEY
   if (!publicKey) {
     console.error('\u001B[1;31mError:\u001B[0m VPN_PUBLIC_KEY environment variable is required')
-    console.error('Set it to the contents of your wg-egress Ed25519 public key.')
+    console.error('Store your wg-egress Ed25519 public key, then run `bun run provision:vpn`:')
+    console.error('  infra vault inputs set VPN_PUBLIC_KEY --stdin < ~/.ssh/wg-egress.pub')
     process.exit(1)
   }
 

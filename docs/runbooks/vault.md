@@ -20,12 +20,13 @@ vault_ssh() {
 
 ## What is public
 
-`https://vault.fro.bot` answers four things, all through Caddy:
+`https://vault.fro.bot` answers five things, all through Caddy:
 
 | Route                            | Answer                                                              |
 | -------------------------------- | ------------------------------------------------------------------- |
 | `/v1/sys/init`, `/v1/sys/init/*` | 403 for every method                                                |
 | `/snapshot-marker`               | one UTC timestamp, the last successful Raft snapshot; 404 when none |
+| `/failed-units`                  | a UTC timestamp and the number of failed systemd units; no names    |
 | `/dex/*`                         | Dex, the GitHub sign-in                                             |
 | `/v1/*`                          | OpenBao                                                             |
 
@@ -59,7 +60,9 @@ The root token is not in the kit: it is revoked after the first configuration. R
 bunx @marcusrbrown/infra vault status
 ```
 
-It reads public HTTPS with no token: `Store` (unsealed, sealed, uninitialized, unreachable), `Audit` (writable or blocked), and `Snapshot` (the age of the last Raft snapshot from `/snapshot-marker`, also while the store is sealed). It exits 1 when the store is not usable or the snapshot is stale (older than 36 hours), missing or unreadable. `--json` prints `{ok, state, audit, snapshot}`.
+It reads public HTTPS with no token: `Store` (unsealed, sealed, uninitialized, unreachable), `Audit` (writable or blocked), `Snapshot` (the age of the last Raft snapshot from `/snapshot-marker`, also while the store is sealed) and `Failed units` (how many systemd units have failed on the host, from `/failed-units`). It exits 1 when the store is not usable, when the snapshot is stale (older than 36 hours), missing or unreadable, or when the failed-unit count is above 0 or unknown. `--json` prints `{ok, state, audit, snapshot, failedUnits}`.
+
+`Failed units` is counted once a day by the snapshot service, before the snapshot. Above 0: `bunx @marcusrbrown/infra ssh vault -- systemctl --failed` lists the units, and `journalctl -u <unit>` says why. The count changes only at the next run: after a fix, make sure the unit is no longer listed (run it again, or `systemctl reset-failed <unit>`), then `systemctl start vault-raft-snapshot.service`, which also takes a Raft snapshot. `unknown` is never fine: no count is served until the first run after the deploy that added it, and a count that could not be taken leaves the old one to go stale (the service's journal says `the failed unit count was not written`). The count never includes the snapshot service, which is running while it counts: its failure shows as a stale `Snapshot`. A reboot clears failed states, so 0 after one does not prove that a unit works.
 
 The same marker is read by the half-hourly public status snapshot (`snapshot-freshness`) and by the daily report, so a stopped timer alerts even when the volume snapshot succeeds.
 
@@ -106,7 +109,7 @@ The share is read at a hidden prompt (or from stdin with no terminal), sent over
 
 Two jobs, one after the other, with no shared credential.
 
-1. **The Raft snapshot timer on the host** (`vault-raft-snapshot.timer`, daily at 02:30 UTC plus up to 30 minutes of random delay, so it finishes by about 03:00). The service writes a Raft snapshot to `/mnt/vault/snapshots`, requires it to be non-empty, then writes the marker `/mnt/vault/marker/snapshot-marker`. A failed snapshot leaves the old marker. After a successful run it keeps the newest seven snapshots. The snapshot token is a root-owned 0600 file at `/opt/vault/snapshot-token`, valid only for the Raft snapshot endpoint.
+1. **The Raft snapshot timer on the host** (`vault-raft-snapshot.timer`, daily at 02:30 UTC plus up to 30 minutes of random delay, so it finishes by about 03:00). The service first writes the failed-unit count to `/mnt/vault/marker/failed-units` (best effort: it never changes the snapshot's result), then writes a Raft snapshot to `/mnt/vault/snapshots`, requires it to be non-empty, then writes the marker `/mnt/vault/marker/snapshot-marker`. A failed snapshot leaves the old marker. After a successful run it keeps the newest seven snapshots. The snapshot token is a root-owned 0600 file at `/opt/vault/snapshot-token`, valid only for the Raft snapshot endpoint.
 2. **The volume snapshot workflow** (`.github/workflows/vault-backup.yaml`, daily at 04:47 UTC, after the timer's window). It snapshots the DigitalOcean volume `vault-data` as `vault-<yyyymmdd>-<hhmm>` with the tag `vault-backup`, so the snapshot carries the newest Raft snapshot, the audit log and Caddy's certificate. Snapshots older than 8 days are deleted, oldest first, at most 10 a run, and only once the newest daily snapshot is at most 36 hours old. It holds the repository secret `VAULT_SNAPSHOT_DO_TOKEN` (scoped to exactly `droplet:read`, `block_storage:read`, `block_storage_snapshot:create`, `block_storage_snapshot:delete`, `snapshot:read`, `tag:create` and `tag:read`: it lists the droplets first to find the attached volume, so it needs `droplet:read` as well as the volume and snapshot scopes) and no OpenBao or deploy credential, and declares no Environment. While the repository variable `VAULT_DEPLOY_ENABLED` is not `true` it exits green; once it is `true`, a missing token fails the run.
 
 ### Dispatch a backup by hand

@@ -2,8 +2,11 @@ import type {goke} from 'goke'
 import type {ActionCtx} from '../../lib/action-ctx'
 
 import {
+  classifyFailedUnits,
   classifySnapshotMarker,
+  VAULT_FAILED_UNITS_PATH,
   VAULT_SNAPSHOT_MARKER_PATH,
+  VAULT_SNAPSHOT_MAX_AGE_MS,
 } from '@marcusrbrown/infra-shared/status/vault-snapshot-marker'
 import {z} from 'zod'
 
@@ -43,6 +46,16 @@ export interface VaultStatus {
  */
 export type SnapshotAge =
   {state: 'fresh' | 'stale'; at: string; ageHours: number} | {state: 'missing'} | {state: 'unreadable'}
+
+/**
+ * How many systemd units have failed on the host, from the public count beside the marker. Only `none` is fine: the
+ * others are failures or unknowns, and an unknown never carries a count.
+ */
+export type FailedUnits =
+  | {state: 'none' | 'failed'; count: number; at: string}
+  | {state: 'stale'; at: string}
+  | {state: 'missing'}
+  | {state: 'unreadable'}
 
 export interface StatusDeps {
   env?: Record<string, string | undefined>
@@ -110,22 +123,39 @@ export async function readVaultStatus(origin: string, deps: StatusDeps = {}): Pr
   return {state: 'unsealed', audit: 'unknown'}
 }
 
-/** Reads the marker with one unauthenticated GET. */
-export async function readSnapshotAge(origin: string, deps: StatusDeps = {}): Promise<SnapshotAge> {
-  const fetchFn = deps.fetch ?? ((url, init) => globalThis.fetch(url, init))
-  const response = await get(fetchFn, `${origin}${VAULT_SNAPSHOT_MARKER_PATH}`, deps.timeoutMs ?? PROBE_TIMEOUT_MS)
+/** One unauthenticated GET of a public one-line file on the store's site. */
+async function readPublicFile(
+  url: string,
+  deps: StatusDeps,
+): Promise<{body: string} | {state: 'missing' | 'unreadable'}> {
+  const fetchFn = deps.fetch ?? ((input, init) => globalThis.fetch(input, init))
+  const response = await get(fetchFn, url, deps.timeoutMs ?? PROBE_TIMEOUT_MS)
   if (response === undefined) return {state: 'unreadable'}
   if (response.status === 404) return {state: 'missing'}
   if (response.status !== 200) return {state: 'unreadable'}
 
-  let body: string
   try {
-    body = await response.text()
+    return {body: await response.text()}
   } catch {
     return {state: 'unreadable'}
   }
+}
+
+export async function readFailedUnits(origin: string, deps: StatusDeps = {}): Promise<FailedUnits> {
+  const file = await readPublicFile(`${origin}${VAULT_FAILED_UNITS_PATH}`, deps)
+  if (!('body' in file)) return file
+  const verdict = classifyFailedUnits(file.body, (deps.now ?? (() => new Date()))())
+  if (verdict.status === 'invalid') return {state: 'unreadable'}
+  if (verdict.status === 'stale') return {state: 'stale', at: verdict.at}
+  return {state: verdict.count === 0 ? 'none' : 'failed', count: verdict.count, at: verdict.at}
+}
+
+/** Reads the marker with one unauthenticated GET. */
+export async function readSnapshotAge(origin: string, deps: StatusDeps = {}): Promise<SnapshotAge> {
+  const file = await readPublicFile(`${origin}${VAULT_SNAPSHOT_MARKER_PATH}`, deps)
+  if (!('body' in file)) return file
   const now = (deps.now ?? (() => new Date()))()
-  const verdict = classifySnapshotMarker(body, now)
+  const verdict = classifySnapshotMarker(file.body, now)
   if (verdict.status === 'invalid') return {state: 'unreadable'}
   const ageHours = Math.max(0, Math.floor((now.getTime() - Date.parse(verdict.at)) / 3_600_000))
   return {state: verdict.status, at: verdict.at, ageHours}
@@ -170,6 +200,21 @@ function describeSnapshot(snapshot: SnapshotAge): string {
   }
 }
 
+function describeFailedUnits(failed: FailedUnits): string {
+  switch (failed.state) {
+    case 'none':
+      return `0 (counted ${failed.at})`
+    case 'failed':
+      return `WARNING, ${failed.count} (counted ${failed.at}). List them: infra ssh vault -- systemctl --failed`
+    case 'stale':
+      return `unknown, the last count is older than ${VAULT_SNAPSHOT_MAX_AGE_MS / 3_600_000} h (counted ${failed.at})`
+    case 'unreadable':
+      return `unknown, ${VAULT_FAILED_UNITS_PATH} did not answer as a count`
+    case 'missing':
+      return 'unknown, no count is served: the host is not updated, or the snapshot timer has not run since'
+  }
+}
+
 export async function vaultStatusAction(
   options: {json?: boolean | undefined},
   ctx: ActionCtx,
@@ -184,11 +229,16 @@ export async function vaultStatusAction(
     return
   }
 
-  const [status, snapshot] = await Promise.all([readVaultStatus(origin, deps), readSnapshotAge(origin, deps)])
-  const usable = isVaultUsable(status) && snapshot.state === 'fresh'
+  const [status, snapshot, failedUnits] = await Promise.all([
+    readVaultStatus(origin, deps),
+    readSnapshotAge(origin, deps),
+    readFailedUnits(origin, deps),
+  ])
+  // A failed or unknown count degrades the status as a stale snapshot does.
+  const usable = isVaultUsable(status) && snapshot.state === 'fresh' && failedUnits.state === 'none'
 
   if (options.json === true) {
-    ctx.console.log(JSON.stringify({ok: usable, state: status.state, audit: status.audit, snapshot}))
+    ctx.console.log(JSON.stringify({ok: usable, state: status.state, audit: status.audit, snapshot, failedUnits}))
     if (!usable) ctx.process.exit(1)
     return
   }
@@ -198,6 +248,7 @@ export async function vaultStatusAction(
   ctx.console.log(`Store: ${status.state}`)
   ctx.console.log(`Audit: ${status.audit}`)
   ctx.console.log(`Snapshot: ${describeSnapshot(snapshot)}`)
+  ctx.console.log(`Failed units: ${describeFailedUnits(failedUnits)}`)
   ctx.console.log('')
 
   if (usable) {
@@ -220,9 +271,9 @@ export function registerVaultStatus(cli: ReturnType<typeof goke>): void {
   cli
     .command(
       'vault status',
-      'Show whether the secret store is reachable, sealed or unsealed, whether its audit device writes, and how old its last Raft snapshot is (from the public freshness marker, also while sealed). Reads over public HTTPS and needs no token.',
+      'Show whether the secret store is reachable, sealed or unsealed, whether its audit device writes, how old its last Raft snapshot is (from the public freshness marker, also while sealed), and how many systemd units have failed on its host. Reads over public HTTPS and needs no token.',
     )
-    .option('--json', z.boolean().describe('Output one JSON object with ok, state, audit and snapshot.'))
+    .option('--json', z.boolean().describe('Output one JSON object with ok, state, audit, snapshot and failedUnits.'))
     .example('# Check the store')
     .example('infra vault status')
     .action((options, ctx) => vaultStatusAction(options, ctx))

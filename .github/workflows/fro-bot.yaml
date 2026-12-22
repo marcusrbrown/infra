@@ -618,6 +618,18 @@ env:
          even when the DigitalOcean volume snapshot still succeeds, which
          is the point of this check. The marker is served whether the
          store is sealed or not, so a sealed store does not excuse it.
+       - Failed units: the same timer serves the number of failed systemd
+         units on the vault host at https://vault.fro.bot/failed-units,
+         one UTC timestamp, a space and a count. Read it with `curl -s
+         --connect-timeout 10 --max-time 20 -w "\n%{http_code}"
+         https://vault.fro.bot/failed-units`, status on the last line. A
+         count above 0 is a finding (open an issue): report the number and
+         that the operator lists the units with `infra ssh vault --
+         systemctl --failed`. A non-zero curl exit, a 404, any other
+         non-2xx status, a body that is not exactly one timestamp and one
+         count, or a count older than 36 hours is Unknown, never 0, and is
+         a finding too. A 404 can also mean the host has not been updated
+         or the timer has not run since.
        - Verify the vault environment exists with VAULT_SSH_KEY,
          VAULT_HOST, VAULT_DEX_GITHUB_CLIENT_ID,
          VAULT_DEX_GITHUB_CLIENT_SECRET, and VAULT_OIDC_CLIENT_SECRET
@@ -1166,6 +1178,7 @@ env:
     | vault | Last deploy-vault run | ✅ Pass / ❌ Fail / ⏸ At gate / ⏸ At gate — not notified (<outcome>) / 🚫 Stranded (cancelled) / — Skipped / ❔ Unknown | [run link] |
     | vault | vault.fro.bot seal state | ✅ Unsealed / ❌ Sealed / ❌ Uninitialized / ❌ Inconclusive / ❌ 5xx/timeout | [HTTP status] |
     | vault | Snapshot marker | ✅ Fresh / ❌ Stale (> 36 h) / ❌ Missing | [marker time] |
+    | vault | Failed units | ✅ 0 / ❌ [n] failed / ❔ Unknown | [count time] |
     | vault | Backup scheduled run | ✅ Healthy / ⚠️ Pending / ❌ Failing / ⚠️ No-op (not configured) / ⚠️ Unknown (log unreadable) / — Missing | [run link] |
     | vault | Env secrets | ✅ Set / ⚠️ Missing | [details] |
     | vault | Host keys | ✅ Current / ⚠️ Stale | [details] |

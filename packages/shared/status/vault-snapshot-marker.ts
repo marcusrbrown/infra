@@ -42,6 +42,29 @@ export function classifySnapshotMarker(body: string, now: Date): SnapshotMarkerV
   return {status: age > VAULT_SNAPSHOT_MAX_AGE_MS ? 'stale' : 'fresh', at: parsed.data}
 }
 
+/**
+ * Where Caddy serves the count of failed systemd units on the vault host: a second public file beside the marker,
+ * holding one line, the UTC ISO time it was taken and the number. Never a unit name. The snapshot timer writes it.
+ */
+export const VAULT_FAILED_UNITS_PATH = '/failed-units'
+
+export type FailedUnitsVerdict =
+  {status: 'counted'; at: string; count: number} | {status: 'stale'; at: string} | {status: 'invalid'}
+
+const failedUnitsSchema = z.tuple([timestampSchema, z.string().regex(/^(?:0|[1-9]\d{0,5})$/)])
+
+/** Reads a count body: `<time> <count>`, optionally followed by a newline. Same age limit as the marker. */
+export function classifyFailedUnits(body: string, now: Date): FailedUnitsVerdict {
+  const parsed = failedUnitsSchema.safeParse((body.endsWith('\n') ? body.slice(0, -1) : body).split(' '))
+  if (!parsed.success) return {status: 'invalid'}
+
+  const [at, count] = parsed.data
+  const age = classifySnapshotMarker(at, now)
+  if (age.status === 'invalid') return {status: 'invalid'}
+
+  return age.status === 'stale' ? {status: 'stale', at} : {status: 'counted', at, count: Number(count)}
+}
+
 /** The vault's observation ids and their kinds, with the marker observation only when `enabled`. */
 export function vaultObservationKinds(enabled: boolean): Record<string, 'reachability' | 'deploy-state'> {
   return {

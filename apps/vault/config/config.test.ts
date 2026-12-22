@@ -1,4 +1,7 @@
-import {VAULT_SNAPSHOT_MARKER_PATH} from '@marcusrbrown/infra-shared/status/vault-snapshot-marker'
+import {
+  VAULT_FAILED_UNITS_PATH,
+  VAULT_SNAPSHOT_MARKER_PATH,
+} from '@marcusrbrown/infra-shared/status/vault-snapshot-marker'
 import {describe, expect, it} from 'bun:test'
 
 // The three service configs. Each assertion pins a finding of the sign-in proof of concept
@@ -157,9 +160,19 @@ describe('Caddyfile', () => {
     expect(block).toContain('header Cache-Control "no-store"')
     // A directory listing would expose the directory.
     expect(block).not.toContain('browse')
-    // Only the marker route reads the file system.
-    expect(caddy.match(/file_server/g)).toHaveLength(1)
+    // Only the marker and failed-units routes read the file system.
+    expect(caddy.match(/file_server/g)).toHaveLength(2)
     expect(VAULT_SNAPSHOT_MARKER_PATH).toBe('/snapshot-marker')
+  })
+
+  it('serves the failed-unit count at one exact path, handled exactly like the marker', async () => {
+    const caddy = stripComments(await read('Caddyfile'))
+    expect(VAULT_FAILED_UNITS_PATH).toBe('/failed-units')
+    expect(caddy).toMatch(/@failedUnits \{\s*path \/failed-units\s*method GET HEAD\s*\}/)
+    const marker = /handle @marker \{([^}]*)\}/.exec(caddy)?.[1]
+    expect(marker).toBeDefined()
+    expect(/handle @failedUnits \{([^}]*)\}/.exec(caddy)?.[1]).toBe(marker)
+    expect(caddy.indexOf('handle @init')).toBeLessThan(caddy.indexOf('handle @failedUnits'))
   })
 
   it('keeps the init refusal first, ahead of the marker route and every proxy', async () => {

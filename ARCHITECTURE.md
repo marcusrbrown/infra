@@ -79,7 +79,7 @@ operator (CLI) or agent (MCP)
   → result captured via ctx (MCP) or printed (terminal)
 ```
 
-**MCP bridge:** `registerMcp` exposes only the `MCP_ALLOWLIST` set — `gateway status`, `cliproxy status`, `cliproxy models`, `keeweb status`, `umami status`, `dashboard status`, `vpn status`, `broker status`, `traces status`, `vault status`, `auth status`, and unified `status`. All mutating commands (keys, config, deploy, backup, logs, client management) are source-gated out of MCP. Allowlisted actions thread `ctx` (`packages/cli/src/lib/action-ctx.ts`) so captured output reaches the agent; global `console`/`process.stdout` bypass capture and must not be used in MCP-exposed bodies.
+**MCP bridge:** `registerMcp` exposes only the `MCP_ALLOWLIST` set — `gateway status`, `cliproxy status`, `cliproxy models`, `keeweb status`, `umami status`, `dashboard status`, `vpn status`, `broker status`, `traces status`, `vault status`, `auth status` (a display aid: it reads a local record that can be wrong until the next command that uses the session, and never affects whether a command runs), and unified `status`. All mutating commands (keys, config, deploy, backup, logs, client management) are source-gated out of MCP. Allowlisted actions thread `ctx` (`packages/cli/src/lib/action-ctx.ts`) so captured output reaches the agent; global `console`/`process.stdout` bypass capture and must not be used in MCP-exposed bodies.
 
 **Deploy pipeline:** a push to `main` triggers `.github/workflows/deploy.yaml`, which runs `dorny/paths-filter` (`predicate-quantifier: every`) and routes to the matching `deploy-<app>.yaml`. Each app deploy waits at its per-app GitHub Environment approval gate before touching the droplet.
 

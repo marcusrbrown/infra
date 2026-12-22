@@ -220,7 +220,7 @@ bunx @marcusrbrown/infra auth status --json
 bunx @marcusrbrown/infra login                # Touch ID, GitHub, authenticator code
 ```
 
-`auth status` says whether the operator session is `active` (with its expiry and the minutes left), `expired`, `signed-out` or `unknown`. It exits 0 only when active (2 expired, 3 signed out, 4 unknown), so `infra auth status && ...` works. It reads a local, non-secret record (`~/.config/infra/operator-session.json`), so a session revoked elsewhere still shows as active until its next use. A session from before the record existed shows as signed out until the next `login`. A command that needs the session refuses an expired one before the Touch ID prompt.
+`auth status` says whether the operator session is `active` (with its expiry and the minutes left), `expired`, `signed-out` or `unknown`. It exits 0 only when active (2 expired, 3 signed out, 4 unknown), so `infra auth status && ...` works. It reads a local, non-secret record (`~/.config/infra/operator-session.json`). The record is only a display aid: it can be wrong until the next command that uses the session, and it never affects whether a command runs. A session from before the record existed shows as signed out until the next `login` or command that uses it.
 
 ### Unified Status
 

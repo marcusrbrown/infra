@@ -15,7 +15,7 @@ import {
   type FakeSessionOptions,
   type RouteHandler,
 } from '../../lib/vault/__fixtures__/fakes'
-import {readSessionState, writeSessionRecord} from '../../lib/vault/operator-session-record'
+import {putRecord, recordText} from '../../lib/vault/__fixtures__/session-record'
 import {logoutAction, runLogout} from './logout'
 
 function harness(options: {session?: FakeSessionOptions; routes?: Record<string, RouteHandler>} = {}) {
@@ -168,18 +168,16 @@ describe('logoutAction', () => {
 })
 
 describe('logout and the local session record', () => {
-  const origin = 'https://vault.example.test'
-  const now = new Date('2026-12-05T12:00:00.000Z')
   let home: string
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), 'logout-record-'))
-    writeSessionRecord(home, {origin, signedInAt: now.toISOString(), expiresAt: '2026-12-05T13:00:00.000Z'})
+    putRecord(home, '2026-12-05T13:00:00.000Z')
   })
   afterEach(() => {
     rmSync(home, {recursive: true, force: true})
   })
 
-  const state = () => readSessionState(home, origin, now).state
+  const kept = () => recordText(home) !== undefined
   const signOut = (options: Parameters<typeof harness>[0] = {}) => {
     const h = harness(options)
     return {...h, deps: {...h.deps, home}}
@@ -192,7 +190,7 @@ describe('logout and the local session record', () => {
     ['the token was revoked but the item was not cleared', {session: {clear: refusal('keychain-error')}}],
   ] as const)('removes it when %s', async (_label, options) => {
     await runLogout(signOut(options).deps)
-    expect(state()).toBe('signed-out')
+    expect(kept()).toBe(false)
   })
 
   it.each([
@@ -203,20 +201,20 @@ describe('logout and the local session record', () => {
     ['nothing was revoked or cleared', {session: {release: refusal('denied'), clear: refusal('keychain-error')}}],
   ] as const)('keeps it when %s', async (_label, options) => {
     await runLogout(signOut(options).deps)
-    expect(state()).toBe('active')
+    expect(kept()).toBe(true)
   })
 
   it('still releases and clears a session the record says has expired', async () => {
-    writeSessionRecord(home, {origin, signedInAt: '2026-12-05T10:00:00.000Z', expiresAt: '2026-12-05T11:00:00.000Z'})
+    putRecord(home, '2020-01-01T00:00:00.000Z')
     const h = signOut()
     await runLogout(h.deps)
     expect(h.session.calls).toEqual(['release', 'clear'])
-    expect(state()).toBe('signed-out')
+    expect(kept()).toBe(false)
   })
 
   it('does not touch it in GitHub Actions', async () => {
     const h = signOut()
     await runLogout({...h.deps, env: {GITHUB_ACTIONS: 'true'}})
-    expect(state()).toBe('active')
+    expect(kept()).toBe(true)
   })
 })

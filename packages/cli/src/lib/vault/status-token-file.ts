@@ -107,7 +107,7 @@ export interface FsIo {
   unlinkSync: (path: string) => void
 }
 
-const nodeIo: FsIo = {
+export const nodeIo: FsIo = {
   openSync,
   writeSync: (fd, bytes, offset) => writeSync(fd, bytes, offset, bytes.length - offset),
   fchmodSync,

@@ -1,7 +1,7 @@
 import type {AuthStatusDeps} from './status'
-import {chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
+import {chmodSync, mkdtempSync, rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
-import {dirname, join, resolve} from 'node:path'
+import {join, resolve} from 'node:path'
 
 import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
@@ -9,7 +9,7 @@ import {UNDER_BUN_TEST_ENV} from '../../lib/auth/helper'
 import {resetSharedSessionStore} from '../../lib/auth/session-store'
 import {createCapturedCtx, MockProcessExit} from '../../lib/mcp-ctx-fixture'
 import {fakeTouchIdHelper, forbiddenFetch} from '../../lib/vault/__fixtures__/fakes'
-import {sessionRecordPath, writeSessionRecord} from '../../lib/vault/operator-session-record'
+import {putRecord, putRecordText, recordFile} from '../../lib/vault/__fixtures__/session-record'
 import {authStatusAction} from './status'
 
 const ORIGIN = 'https://vault.example.test'
@@ -20,20 +20,14 @@ let home: string
 let path: string
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'auth-status-'))
-  path = sessionRecordPath(home) ?? ''
+  path = recordFile(home)
 })
 afterEach(() => {
   rmSync(home, {recursive: true, force: true})
 })
 
 function record(expiresIn: number): void {
-  writeSessionRecord(home, {origin: ORIGIN, signedInAt: at(-600), expiresAt: at(expiresIn)})
-}
-
-function writeRaw(text: string): void {
-  mkdirSync(dirname(path), {recursive: true})
-  writeFileSync(path, text)
-  chmodSync(path, 0o600)
+  putRecord(home, at(expiresIn))
 }
 
 function run(options: {json?: boolean} = {}, deps: AuthStatusDeps = {}) {
@@ -73,7 +67,6 @@ describe('infra auth status', () => {
         ...envelope,
         state: 'active',
         origin: ORIGIN,
-        signedInAt: at(-600),
         expiresAt: at(42 * 60),
         minutesLeft: 42,
       },
@@ -93,24 +86,24 @@ describe('infra auth status', () => {
     expect(result.stderr).toEqual([])
     expect(json()).toEqual({
       exit: 2,
-      body: {...envelope, state: 'expired', origin: ORIGIN, signedInAt: at(-600), expiresAt: at(0)},
+      body: {...envelope, state: 'expired', origin: ORIGIN, expiresAt: at(0)},
     })
   })
 
-  it('reports signed out with no record, says login creates one, and exits 3', () => {
+  it('reports signed out with no record, says what creates one, and exits 3', () => {
     const result = run()
     expect(result.exit).toBe(3)
     expect(result.text).toBe(
       [
         'Operator session: signed out',
-        'There is no local session record. `infra login` creates one (a session from before this version has none).',
+        'There is no local session record. `infra login` creates one, and so does the next command that uses the session.',
       ].join('\n'),
     )
     expect(json()).toEqual({exit: 3, body: {...envelope, state: 'signed-out'}})
   })
 
   it.each([
-    ['invalid', () => writeRaw('{"token":"hvs.must-not-be-echoed"'), 'is not a session record'],
+    ['invalid', () => putRecordText(home, '{"token":"hvs.must-not-be-echoed"'), 'is not a session record'],
     [
       'insecure-mode',
       () => {
@@ -157,7 +150,7 @@ describe('infra auth status', () => {
   })
 
   it('returns every state as a normal result when it runs as an MCP tool', () => {
-    for (const arrange of [() => {}, () => record(3600), () => record(-1), () => writeRaw('{')]) {
+    for (const arrange of [() => {}, () => record(3600), () => record(-1), () => putRecordText(home, '{')]) {
       arrange()
       expect(run({}, {mcp: true}).exit).toBe(0)
       expect(json({mcp: true}).exit).toBe(0)
@@ -203,9 +196,9 @@ describe('infra auth status from the shell', () => {
     expect(shell().code).toBe(3)
     const now = Date.now()
     const iso = (seconds: number) => new Date(now + seconds * 1000).toISOString()
-    writeSessionRecord(home, {origin: ORIGIN, signedInAt: iso(-7200), expiresAt: iso(-3600)})
+    putRecord(home, iso(-3600))
     expect(shell().code).toBe(2)
-    writeSessionRecord(home, {origin: ORIGIN, signedInAt: iso(0), expiresAt: iso(3600)})
+    putRecord(home, iso(3600))
     const active = shell()
     expect(active.code).toBe(0)
     expect(JSON.parse(active.stdout)).toMatchObject({schemaVersion: 1, state: 'active'})

@@ -13,7 +13,7 @@ import {
   type FakeReply,
   type RecordedCall,
 } from '../../lib/vault/__fixtures__/fakes'
-import {readSessionState, writeSessionRecord} from '../../lib/vault/operator-session-record'
+import {putRecord, recordText} from '../../lib/vault/__fixtures__/session-record'
 import {serviceTokenPath, writeStatusToken} from '../../lib/vault/status-token-file'
 import {launchMcp} from '../mcp-launch'
 import {revokeAllAction, runRevokeAll} from './revoke-all'
@@ -551,50 +551,47 @@ describe('revokeAllAction', () => {
   })
 })
 
-describe('revoke-all and the local session record', () => {
-  const origin = 'https://vault.example.test'
-  const now = new Date('2026-12-05T12:00:00.000Z')
-
-  async function run(
-    options: Parameters<typeof harness>[0],
-    expiresAt = '2026-12-05T13:00:00.000Z',
-    clearFails = false,
-  ) {
-    const home = mkdtempSync(join(tmpdir(), 'revoke-all-record-'))
-    try {
-      writeSessionRecord(home, {origin, signedInAt: '2026-12-05T10:00:00.000Z', expiresAt})
-      const h = harness(options)
-      if (clearFails) h.session.store.clear = async () => refusal('keychain-error')
-      const result = await runRevokeAll({...h.deps, home, now: () => now})
-      return {h, result, state: readSessionState(home, origin, now).state}
-    } finally {
-      rmSync(home, {recursive: true, force: true})
-    }
+async function revokeWithRecord(
+  options: Parameters<typeof harness>[0],
+  expiresAt: string | undefined,
+  clearFails = false,
+) {
+  const home = mkdtempSync(join(tmpdir(), 'revoke-all-record-'))
+  try {
+    if (expiresAt !== undefined) putRecord(home, expiresAt)
+    const h = harness(options)
+    if (clearFails) h.session.store.clear = async () => refusal('keychain-error')
+    const result = await runRevokeAll({...h.deps, home, now: () => new Date('2026-12-05T12:00:00.000Z')})
+    return {result, calls: h.session.calls, order: h.order, kept: recordText(home) !== undefined}
+  } finally {
+    rmSync(home, {recursive: true, force: true})
   }
+}
+
+describe('revoke-all and the local session record', () => {
+  const LATER = '2026-12-05T13:00:00.000Z'
 
   it.each([
     ['the prefix revoke ended this session', {}],
     ['the direct revoke ended it', {selfIsOidc: false}],
   ])('removes it when %s', async (_label, options) => {
-    expect(await run(options)).toMatchObject({result: {ok: true}, state: 'signed-out'})
+    expect(await revokeWithRecord(options, LATER)).toMatchObject({result: {ok: true}, kept: false})
   })
 
   it('removes it when the token is confirmed dead but the item was not cleared', async () => {
-    expect(await run({}, undefined, true)).toMatchObject({result: {ok: false}, state: 'signed-out'})
+    expect(await revokeWithRecord({}, LATER, true)).toMatchObject({result: {ok: false}, kept: false})
   })
 
   it.each([
     ['its own revocation is unconfirmed', {afterPrefix: 'unreachable' as const}],
     ['the sweep failed', {failAccessor: 'acc-status'}],
   ])('keeps it when %s', async (_label, options) => {
-    expect(await run(options)).toMatchObject({result: {ok: false}, state: 'active'})
+    expect(await revokeWithRecord(options, LATER)).toMatchObject({result: {ok: false}, kept: true})
   })
 
-  it('refuses an expired session before any prompt or request', async () => {
-    const {h, result} = await run({}, '2026-12-05T11:00:00.000Z')
-    expect(result.ok).toBe(false)
-    expect(result.message).toContain('infra login')
-    expect(h.session.calls).toEqual([])
-    expect(h.store.calls).toEqual([])
+  it('works the same with an expired record as with none', async () => {
+    const none = await revokeWithRecord({}, undefined)
+    expect(none).toMatchObject({result: {ok: true}})
+    expect(await revokeWithRecord({}, '2026-12-05T11:00:00.000Z')).toEqual(none)
   })
 })

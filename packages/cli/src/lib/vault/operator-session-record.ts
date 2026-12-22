@@ -8,18 +8,17 @@ import {isVaultOrigin} from './origin'
 import {replaceFile} from './status-token-file'
 
 /**
- * A non-secret note of the operator session, beside the status token files: which vault issued it, when the operator
- * signed in and when it expires. Never the token, its accessor or its policies. It lets `infra auth status` answer, and
- * `openSession` refuse an expired session, with no Touch ID prompt.
+ * A non-secret note of the operator session, beside the status token files: which vault issued it and when it expires.
+ * Never the token, its accessor or its policies.
  *
- * It is a local note, not proof: a session revoked elsewhere still reads as active until its next use. Keeping it is best
- * effort, so nothing here throws.
+ * It is a display aid for `infra auth status` and nothing else: no command reads it to decide anything. The auth paths
+ * only write or remove it, best effort, so nothing here throws. It can be wrong until the next command that uses the
+ * session.
  */
 
 const recordSchema = z.strictObject({
   version: z.literal(1),
   origin: z.string().refine(isVaultOrigin),
-  signedInAt: z.iso.datetime(),
   expiresAt: z.iso.datetime(),
 })
 
@@ -44,112 +43,58 @@ export function sessionRecordPath(home: string): string | undefined {
   return join(home, '.config', 'infra', 'operator-session.json')
 }
 
-const isMissing = (error: unknown): boolean => (error as {code?: string}).code === 'ENOENT'
-
-type Loaded = {record: SessionRecord} | {absent: true} | {reason: 'unreadable' | 'invalid' | 'insecure-mode'}
-
-function load(home: string): Loaded {
-  const path = sessionRecordPath(home)
-  if (path === undefined) return {absent: true}
-  let text: string
-  try {
-    if ((statSync(path).mode & 0o077) !== 0) return {reason: 'insecure-mode'}
-    text = readFileSync(path, 'utf8')
-  } catch (error) {
-    return isMissing(error) ? {absent: true} : {reason: 'unreadable'}
-  }
-  try {
-    const parsed = recordSchema.safeParse(JSON.parse(text))
-    return parsed.success ? {record: parsed.data} : {reason: 'invalid'}
-  } catch {
-    return {reason: 'invalid'}
-  }
-}
-
 /**
  * What the record says about the session for the vault at `origin` (`undefined` when `VAULT_HOST` does not resolve). The
  * expiry instant itself counts as expired.
  */
 export function readSessionState(home: string, origin: string | undefined, now: Date): SessionState {
-  const loaded = load(home)
-  if ('absent' in loaded) return {state: 'signed-out'}
-  if ('reason' in loaded) return {state: 'unknown', reason: loaded.reason}
-  const {record} = loaded
+  const path = sessionRecordPath(home)
+  if (path === undefined) return {state: 'signed-out'}
+  let text: string
+  try {
+    if ((statSync(path).mode & 0o077) !== 0) return {state: 'unknown', reason: 'insecure-mode'}
+    text = readFileSync(path, 'utf8')
+  } catch (error) {
+    return (error as {code?: string}).code === 'ENOENT'
+      ? {state: 'signed-out'}
+      : {state: 'unknown', reason: 'unreadable'}
+  }
+  let record: SessionRecord
+  try {
+    record = recordSchema.parse(JSON.parse(text))
+  } catch {
+    return {state: 'unknown', reason: 'invalid'}
+  }
   if (record.origin !== origin) return {state: 'unknown', reason: 'other-vault'}
   const left = Date.parse(record.expiresAt) - now.getTime()
   return left > 0 ? {state: 'active', record, minutesLeft: Math.ceil(left / 60_000)} : {state: 'expired', record}
 }
 
-export function writeSessionRecord(home: string, record: Omit<SessionRecord, 'version'>): boolean {
+export function removeSessionRecord(home: string): void {
   const path = sessionRecordPath(home)
-  if (path === undefined) return true
-  try {
-    const checked = recordSchema.parse({version: 1, ...record})
-    mkdirSync(dirname(path), {recursive: true, mode: 0o700})
-    replaceFile(path, `${JSON.stringify(checked, undefined, 2)}\n`)
-    return true
-  } catch {
-    return false
-  }
-}
-
-export function removeSessionRecord(home: string): boolean {
-  const path = sessionRecordPath(home)
-  if (path === undefined) return true
+  if (path === undefined) return
   try {
     unlinkSync(path)
-    return true
-  } catch (error) {
-    return isMissing(error)
+  } catch {
+    // Nothing to remove, or it cannot be: either way the command goes on.
   }
 }
 
-/** `undefined` when the store's `lease_duration` is not a usable number of seconds. */
-function expiryAfter(now: Date, seconds: unknown): string | undefined {
-  if (typeof seconds !== 'number' || !(seconds > 0)) return undefined
-  const expiry = new Date(now.getTime() + seconds * 1000)
-  return Number.isNaN(expiry.getTime()) ? undefined : expiry.toISOString()
-}
-
 /**
- * Records a sign-in whose session was just saved. When it cannot, the earlier record is removed, because it describes a
- * session the Keychain no longer holds; `stale` names it when even that failed.
+ * Records that the session for `origin` lasts `leaseSeconds` from `requestedAt`, the time taken before the request that
+ * said so, so a slow reply never makes the expiry late. If that cannot be written, an older record is removed rather
+ * than left to say something else.
  */
-export function recordSignIn(
-  home: string,
-  origin: string,
-  leaseSeconds: unknown,
-  now: Date,
-): {recorded: true} | {recorded: false; stale: string | undefined} {
-  const expiresAt = expiryAfter(now, leaseSeconds)
-  if (expiresAt !== undefined && writeSessionRecord(home, {origin, signedInAt: now.toISOString(), expiresAt})) {
-    return {recorded: true}
-  }
-  return {recorded: false, stale: removeSessionRecord(home) ? undefined : sessionRecordPath(home)}
-}
-
-/** The record on disk, only if it is still the sign-in `seen`: an `infra login` since then keeps its own. */
-function sameSignIn(home: string, seen: SessionRecord | undefined): SessionRecord | undefined {
-  const loaded = load(home)
-  if (seen === undefined || !('record' in loaded)) return undefined
-  const {record} = loaded
-  return record.signedInAt === seen.signedInAt && record.origin === seen.origin ? record : undefined
-}
-
-/**
- * A renewal moved the expiry. If that cannot be written the record is removed: a stale expiry would refuse a live
- * session.
- */
-export function extendSession(home: string, seen: SessionRecord | undefined, leaseSeconds: number, now: Date): void {
-  const current = sameSignIn(home, seen)
-  const expiresAt = expiryAfter(now, leaseSeconds)
-  if (current === undefined || expiresAt === undefined) return
-  if (!writeSessionRecord(home, {origin: current.origin, signedInAt: current.signedInAt, expiresAt})) {
+export function writeSessionRecord(home: string, origin: string, requestedAt: Date, leaseSeconds: unknown): void {
+  const path = sessionRecordPath(home)
+  if (path === undefined) return
+  try {
+    const seconds = z.number().positive().parse(leaseSeconds)
+    const expiresAt = new Date(requestedAt.getTime() + seconds * 1000).toISOString()
+    const record = recordSchema.parse({version: 1, origin, expiresAt})
+    mkdirSync(dirname(path), {recursive: true, mode: 0o700})
+    replaceFile(path, `${JSON.stringify(record, undefined, 2)}\n`)
+  } catch {
     removeSessionRecord(home)
   }
-}
-
-/** `seen` is dead: the store refused to renew it, or the Keychain holds no session this build can use. */
-export function forgetSession(home: string, seen: SessionRecord | undefined): void {
-  if (sameSignIn(home, seen) !== undefined) removeSessionRecord(home)
 }

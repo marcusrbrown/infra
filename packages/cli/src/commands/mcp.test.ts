@@ -34,7 +34,7 @@ import {afterAll, afterEach, beforeAll, beforeEach, describe, expect, test} from
 import {goke} from 'goke'
 
 import {createCapturedCtx} from '../lib/mcp-ctx-fixture'
-import {writeSessionRecord} from '../lib/vault/operator-session-record'
+import {putRecord} from '../lib/vault/__fixtures__/session-record'
 import {statusEnvelopeSchema} from '../status/observation'
 import {makeStatusDependencies, withStatusEnv} from './__fixtures__/status-dependencies'
 import {registerAgentCommands} from './agent'
@@ -469,11 +469,7 @@ describe('auth status MCP tool (Tier-1, in-process call)', () => {
 
   test('returns active as a normal result', async () => {
     const {isError, body} = await call(home => {
-      writeSessionRecord(home, {
-        origin: 'https://vault.example.test',
-        signedInAt: now.toISOString(),
-        expiresAt: '2026-12-05T13:00:00.000Z',
-      })
+      putRecord(home, '2026-12-05T13:00:00.000Z')
     })
     expect(isError).not.toBe(true)
     expect(body).toMatchObject({state: 'active', minutesLeft: 60})

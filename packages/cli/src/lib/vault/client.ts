@@ -5,7 +5,7 @@ import {homedir} from 'node:os'
 import {resolveVaultOrigin} from '../../commands/vault/host'
 import {isPresenceRefusal, needsLogin} from '../auth/helper'
 import {SESSION_CHANGED, sharedSessionStore} from '../auth/session-store'
-import {extendSession, forgetSession, readSessionState, sessionRecordPath} from './operator-session-record'
+import {removeSessionRecord, writeSessionRecord} from './operator-session-record'
 import {checkOrigin} from './origin'
 import {
   DEFAULT_CONSUMER,
@@ -36,8 +36,8 @@ import {
  * already happened by then: the origin is inside the Keychain item the prompt releases. A session kept from an earlier open in
  * the same process is compared again on every open.)
  *
- * The one check before that prompt is the local session record (see `operator-session-record.ts`): an operator session it
- * says has expired is refused outright. With no record, or one that says nothing about this vault, nothing changes.
+ * An operator session also leaves a local note of its expiry for `infra auth status` (`operator-session-record.ts`). This
+ * module only writes and removes it, best effort: it is never read here and never affects whether a command runs.
  */
 
 declare const process: {
@@ -252,18 +252,6 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
 
   if (request.tier === 'operator') {
     const store = deps.session ?? sharedSessionStore()
-    const home = deps.home ?? homedir()
-    const clock = deps.now ?? (() => new Date())
-    const recorded = readSessionState(home, origin, clock())
-    if (recorded.state === 'expired') {
-      return {
-        ok: false,
-        reason: 'login-required',
-        message: `The operator session expired at ${recorded.record.expiresAt}. Run \`infra login\`. Nothing was sent. (That is the local record; if you have signed in since, delete ${sessionRecordPath(home)}.)`,
-      }
-    }
-    // Read before the prompt, so the renewal below updates this sign-in and not one made while Touch ID was pending.
-    const seen = recorded.state === 'active' ? recorded.record : undefined
     const released = await store.release({
       command: request.command,
       ...(request.target === undefined ? {} : {target: request.target}),
@@ -272,7 +260,7 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
       const {failure} = released
       if (needsLogin(failure)) {
         // The Keychain holds nothing usable, so the record must not go on saying `active`.
-        forgetSession(home, seen)
+        removeSessionRecord(deps.home ?? homedir())
         return {ok: false, reason: 'login-required', message: failure.message}
       }
       if (isPresenceRefusal(failure)) {
@@ -291,6 +279,7 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
       request.renew === false
         ? {state: 'skipped'}
         : await renewOnce(store, released, async () => {
+            const requestedAt = (deps.now ?? (() => new Date()))()
             const result = await renewSession(
               createTransport({
                 origin,
@@ -299,8 +288,10 @@ export async function openSession(request: SessionRequest, deps: ClientDeps = {}
               }),
               released.token,
             )
-            if (result.renewal.state === 'renewed') extendSession(home, seen, result.renewal.seconds, clock())
-            if (result.refused) forgetSession(home, seen)
+            const home = deps.home ?? homedir()
+            if (result.renewal.state === 'renewed')
+              writeSessionRecord(home, origin, requestedAt, result.renewal.seconds)
+            if (result.refused) removeSessionRecord(home)
             return result
           })
     const warning =

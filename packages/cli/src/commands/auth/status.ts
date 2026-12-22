@@ -13,8 +13,8 @@ declare const process: {
 }
 
 /**
- * `infra auth status`: whether the operator session is still good, from the local session record alone. No Touch ID, no
- * network, no store request.
+ * `infra auth status`: whether the operator session looks good, from the local session record alone. No Touch ID, no
+ * network, no store request. A display aid only: no other command reads the record.
  */
 
 export const AUTH_STATUS_SCHEMA_VERSION = 1
@@ -53,7 +53,7 @@ function describeState(status: SessionState, home: string): string[] {
     case 'signed-out':
       return [
         'Operator session: signed out',
-        'There is no local session record. `infra login` creates one (a session from before this version has none).',
+        'There is no local session record. `infra login` creates one, and so does the next command that uses the session.',
       ]
     case 'unknown':
       return [
@@ -68,12 +68,12 @@ function envelope(status: SessionState, now: Date): Record<string, unknown> {
   const head = {schemaVersion: AUTH_STATUS_SCHEMA_VERSION, generatedAt: now.toISOString(), state: status.state}
   switch (status.state) {
     case 'active': {
-      const {origin, signedInAt, expiresAt} = status.record
-      return {...head, origin, signedInAt, expiresAt, minutesLeft: status.minutesLeft}
+      const {origin, expiresAt} = status.record
+      return {...head, origin, expiresAt, minutesLeft: status.minutesLeft}
     }
     case 'expired': {
-      const {origin, signedInAt, expiresAt} = status.record
-      return {...head, origin, signedInAt, expiresAt}
+      const {origin, expiresAt} = status.record
+      return {...head, origin, expiresAt}
     }
     case 'signed-out':
       return head
@@ -110,7 +110,7 @@ export function registerAuthStatus(cli: ReturnType<typeof goke>, deps: AuthStatu
   cli
     .command(
       'auth status',
-      'Show whether the operator session is active, expired or signed out, with no Touch ID, network or store request. It reads the local session record only, so a session revoked elsewhere still shows as active until its next use. Exit 0 only when active: 2 expired, 3 signed out, 4 unknown. As an MCP tool every state is a normal result.',
+      'Show whether the operator session looks active, expired or signed out, with no Touch ID, network or store request. A display aid only: it reads a local record, which can be wrong until the next command that uses the session, and which never affects whether a command runs. Exit 0 only when active: 2 expired, 3 signed out, 4 unknown. As an MCP tool every state is a normal result.',
     )
     .option('--json', z.boolean().describe('Output one JSON object with schemaVersion, generatedAt and state.'))
     .example('# Check before a command that needs the operator session')

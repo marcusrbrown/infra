@@ -75,22 +75,18 @@ bunx @marcusrbrown/infra auth status   # no Touch ID, no network: is the session
 bunx @marcusrbrown/infra login         # Touch ID, GitHub through Dex, then the authenticator code
 ```
 
-The operator session is held in the Keychain and released only after Touch ID. It expires after 1 hour unused and 8 hours after sign-in at most; a command that uses it renews it. `login` also writes `~/.config/infra/operator-session.json` (0600): the vault origin, when you signed in and when the session expires, never the token. A renewal moves the expiry; `logout`, `auth revoke-all`, a refused renewal and a command that finds no usable session in the Keychain remove the file.
+The operator session is held in the Keychain and released only after Touch ID. It expires after 1 hour unused and 8 hours after sign-in at most; a command that uses it renews it. `login` and every renewal also write `~/.config/infra/operator-session.json` (0600): the vault origin and when the session expires, never the token. `logout`, `auth revoke-all`, a refused renewal and a command that finds no usable session in the Keychain remove the file. **The file is only a display aid for `auth status`: it can be wrong until the next command that uses the session, and it never affects whether a command runs.**
 
 | `auth status` says | Exit | Meaning |
 | --- | --- | --- |
 | `active` | 0 | Not yet expired. It shows the expiry and the minutes left |
-| `expired` | 2 | Run `infra login`. A command that needs the session refuses before the Touch ID prompt |
-| `signed out` | 3 | No record. A session from before the record existed shows this too: `infra login` creates one |
-| `unknown` | 4 | The file is unreadable or malformed, or it is for another vault than `VAULT_HOST` resolves to. Commands behave as if there were no record |
+| `expired` | 2 | The recorded expiry has passed. Run `infra login` |
+| `signed out` | 3 | No record. A session from before the record existed shows this too, until the next `login` or command that uses it |
+| `unknown` | 4 | The file is unreadable or malformed, or it is for another vault than `VAULT_HOST` resolves to |
 
 `--json` prints `{schemaVersion, generatedAt, state, …}`. `auth status` is also an MCP tool, where every state is a normal result.
 
-It is a local note, not proof. It can be wrong in three ways:
-
-- A session revoked somewhere else (another workstation's `revoke-all`, a restore) shows `active` until its next use.
-- A CLI version from before the record renews the session without moving the expiry, so it can show `expired` while the session is alive: run `infra login`.
-- After the Touch ID helper is rebuilt, the new build cannot read the old Keychain item, and the record shows `active` only until the next command that needs the session tries the Keychain: that command says to run `infra login` and removes the record.
+It is a local note, not proof. For example, it shows `active` for a session revoked somewhere else (another workstation's `revoke-all`, a restore) or one a rebuilt Touch ID helper can no longer read, and `expired` for one that an older CLI renewed. The next command that uses the session corrects it.
 
 ---
 

@@ -14,7 +14,7 @@ Uploads `Caddyfile`, `docker-compose.yaml`, and `config.yaml` (skipped if it alr
 bun run --cwd apps/cliproxy deploy
 ```
 
-Via the root wrapper (loads the repo-root `.env`):
+Via the root wrapper (reads its inputs from the secret store):
 
 ```bash
 bun run deploy:cliproxy
@@ -35,13 +35,13 @@ bunx @marcusrbrown/infra cliproxy deploy --dry-run              # validate witho
 
 One-time: creates the DigitalOcean droplet, bootstraps Docker and firewall, and sets the management password. Refuses to re-run against an existing droplet without `--force`.
 
-Use the root wrapper (loads the repo-root `.env`):
+Use the root wrapper (reads its inputs from the secret store):
 
 ```bash
 bun run provision:cliproxy
 ```
 
-`DIGITALOCEAN_ACCESS_TOKEN` must be set in the repo-root `.env`. The SSH key used for provisioning is looked up by name in DigitalOcean (`CLIPROXY_SSH_KEY_NAME`, default `fro-bot-cliproxy`).
+`doctl` must be authenticated (`doctl auth init`): the wrapper passes no `DIGITALOCEAN_ACCESS_TOKEN`. The SSH key used for provisioning is looked up by name in DigitalOcean (`CLIPROXY_SSH_KEY_NAME`, default `fro-bot-cliproxy`).
 
 After provisioning, commit the updated `.github/known_hosts`.
 
@@ -55,9 +55,9 @@ GitHub Environment: **`cliproxy`** (the approval gate; it holds no deploy input)
 | `CLIPROXY_MANAGEMENT_KEY` | Management API bearer token — must match the droplet's `MANAGEMENT_PASSWORD` |
 | `CLIPROXY_DOMAIN`         | FQDN of the CLIProxyAPI instance                                             |
 
-The store also holds `CLIPROXY_OPENCODE_GO_KEY` (the OpenCode Go key for the `opencode-go` upstream) and `CLIPROXY_API_KEY`. Repository secrets: `DIGITALOCEAN_ACCESS_TOKEN` (used by the provision script) and a second copy of `CLIPROXY_API_KEY` for the auth monitor; a rotation of that key writes both. See [OpenCode Go upstream](AGENTS.md#opencode-go-upstream) and [`docs/runbooks/cliproxy-opencode-go.md`](../../docs/runbooks/cliproxy-opencode-go.md).
+The store also holds `CLIPROXY_OPENCODE_GO_KEY` (the OpenCode Go key for the `opencode-go` upstream) and `CLIPROXY_API_KEY`. Repository secrets: `DIGITALOCEAN_ACCESS_TOKEN` and a second copy of `CLIPROXY_API_KEY` for the auth monitor; a rotation of that key writes both. See [OpenCode Go upstream](AGENTS.md#opencode-go-upstream) and [`docs/runbooks/cliproxy-opencode-go.md`](../../docs/runbooks/cliproxy-opencode-go.md).
 
-Local `.env`: `CLIPROXY_MANAGEMENT_KEY` must match the `MANAGEMENT_PASSWORD` set during provisioning (printed once at provision time).
+`CLIPROXY_MANAGEMENT_KEY` in the store must match the `MANAGEMENT_PASSWORD` on the droplet. Provisioning generates it and writes `.cliproxy-management-key` (0600, never printed): run `bunx @marcusrbrown/infra vault inputs set CLIPROXY_MANAGEMENT_KEY --stdin < .cliproxy-management-key`, delete the file, and redeploy the broker, which shares the key.
 
 ## Operations
 

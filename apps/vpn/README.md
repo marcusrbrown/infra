@@ -16,7 +16,7 @@ bunx @marcusrbrown/infra vpn deploy --local     # direct SSH (requires SSH_AUTH_
 bunx @marcusrbrown/infra vpn deploy --force-server-key  # rotate server key (invalidates all client configs)
 ```
 
-Via the root wrapper (loads the repo-root `.env`):
+Via the root wrapper (reads its inputs from the secret store):
 
 ```bash
 bun run deploy:vpn

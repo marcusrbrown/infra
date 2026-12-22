@@ -20,7 +20,7 @@ See [`AGENTS.md`](AGENTS.md) for the layout, the three ingest states, the deploy
 ## Deploy
 
 ```bash
-bun run deploy:traces        # loads the root .env; the deploy-traces workflow runs the same script
+bun run deploy:traces        # inputs from the secret store; the deploy-traces workflow runs the same script
 ```
 
 The deploy brings the stack up privately, checks each gate, and opens the public ingest route only when every gate passes and `TRACES_INGEST_OPEN` is exactly `true`. A first deploy ends with ingest off and a message naming the gates that are not met. On a host that already serves traffic, a deploy that changes the collector, a backend or their configuration holds the route (503) first, and a deploy that fails a gate leaves it held. Retention (30 days in ClickHouse and in the object store) is asserted and read back on every deploy.

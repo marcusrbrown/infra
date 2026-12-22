@@ -53,9 +53,9 @@ Readiness therefore does not prove expired-key cleanup succeeded: failed cleanup
 **Prerequisites:**
 
 - `broker` GitHub Environment created with required reviewer + main-only branch policy (pre-create before merge — auto-create is ungated)
-- `fro-bot-broker` Ed25519 keypair generated; public key uploaded to DigitalOcean; `BROKER_SSH_KEY` (private key) in `.env`
-- `CLIPROXY_MANAGEMENT_KEY` (the broker→cliproxy management key) in `.env`
-- `BROKER_AUD` (the broker-minted OIDC audience value) in `.env`
+- `fro-bot-broker` Ed25519 keypair generated; public key uploaded to DigitalOcean; `BROKER_SSH_KEY` (private key) in the secret store
+- `CLIPROXY_MANAGEMENT_KEY` (the broker→cliproxy management key) in the secret store
+- `BROKER_AUD` (the broker-minted OIDC audience value) in the secret store
 
 **Run:**
 
@@ -63,7 +63,7 @@ Readiness therefore does not prove expired-key cleanup succeeded: failed cleanup
 bun run provision:broker
 ```
 
-(Root wrapper — loads the repo-root `.env`; `--cwd apps/broker` would miss it.)
+(Root wrapper — reads its inputs from the secret store; `--cwd apps/broker` does not.)
 
 The script will:
 
@@ -194,4 +194,4 @@ Do not edit the `.env` on the droplet directly — the next deploy overwrites it
 - **Pre-first-deploy checklist**: create the `broker` GitHub Environment (reviewer + main-only) before merging the deploy workflow; put the deploy inputs in the store; pin broker FQDN host keys in both `.github/known_hosts` and `packages/cli/src/resources/known_hosts` (byte-identical).
 - **First deploy**: budget for a live contract cascade (host-key domain pin, SSH identity, paths-filter glob, ControlMaster). After the first deploy, author a `docs/solutions/` compound doc capturing cascade waves and any mint/revoke surprises.
 - **Secrets**: the CI deploy reads `BROKER_SSH_KEY`, `BROKER_HOST`, `BROKER_AUD` and `CLIPROXY_MANAGEMENT_KEY` from the secret store only; a rotation writes the store. `DIGITALOCEAN_ACCESS_TOKEN` is repo-level.
-- **Run provisioning via the root wrapper**: `bun run provision:broker` (loads the repo-root `.env`; `bun run --cwd apps/broker provision` would miss it).
+- **Run provisioning via the root wrapper**: `bun run provision:broker` (reads its inputs from the secret store; `bun run --cwd apps/broker provision` does not).

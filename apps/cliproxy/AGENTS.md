@@ -189,11 +189,11 @@ A repo lists only the providers it selected. Anthropic-only repos use the single
 ## NOTES
 
 - **Secrets**: the CI deploy reads `CLIPROXY_SSH_KEY`, `CLIPROXY_MANAGEMENT_KEY`, `CLIPROXY_DOMAIN`, `CLIPROXY_OPENCODE_GO_KEY` and `CLIPROXY_API_KEY` from the secret store (GitHub OIDC role `cliproxy`); they live in the store only, and a rotation writes the store (`CLIPROXY_API_KEY` also writes the repository secret). `DIGITALOCEAN_ACCESS_TOKEN` is repo-level, as is the monitor's copy of `CLIPROXY_API_KEY`.
-- **Local `.env`**: `CLIPROXY_MANAGEMENT_KEY` must match the droplet's `MANAGEMENT_PASSWORD` (set during provisioning, printed once).
+- **Management key**: `CLIPROXY_MANAGEMENT_KEY` in the store must match the droplet's `MANAGEMENT_PASSWORD`. Provisioning generates it and writes `.cliproxy-management-key` (0600, never printed): run `bunx @marcusrbrown/infra vault inputs set CLIPROXY_MANAGEMENT_KEY --stdin < .cliproxy-management-key`, delete the file, and redeploy the broker, which shares the key.
 - **Provisioning SSH key**: `provision-droplet.ts` looks up the DigitalOcean SSH key by name. Default is `fro-bot-cliproxy`; override with `CLIPROXY_SSH_KEY_NAME` env var. Shared helper lives in `packages/shared/server/droplet-helpers.ts`.
 - **Provisioning SSH auth**: when `CLIPROXY_SSH_KEY` is set, `provision-droplet.ts` materializes it to a `0600` temp key file and pins it with `-i` + `IdentitiesOnly=yes` (no ssh-agent needed; cleaned up after); when unset, it falls back to ssh-agent.
 - **Provisioning SSH connections**: every ssh/scp step of `provision-droplet.ts` after the key pin shares one connection (`withSshControl`: ControlMaster socket in a private `/tmp` directory, closed in a `finally`), with a 35 s pause after the key scans, because the droplet's UFW rate-limits new SSH connections (6 per 30 s); never add an ssh/scp call outside that session.
-- **Run provisioning via the root wrapper**: `bun run provision:cliproxy` (loads the repo-root `.env`; `bun run --cwd apps/cliproxy provision` would miss it).
+- **Run provisioning via the root wrapper**: `bun run provision:cliproxy` (reads its inputs from the secret store; `bun run --cwd apps/cliproxy provision` does not).
 - **OAuth refresh**: Claude OAuth tokens auto-refresh in `cliproxy_auth` volume. Manual refresh: `bunx @marcusrbrown/infra cliproxy login claude`.
 - **API key recovery**: There is no recovery tooling. If keys are wiped, regenerate via `cliproxy keys add` and redistribute. `cliproxy config get --output backup.json` (with `0600` perms) is the safest backup mechanism.
 

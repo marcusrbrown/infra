@@ -203,7 +203,7 @@ AWS provisioning credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`) are 
 | `BROKER_SSH_KEY` | secret | ✓ | Ed25519 private key for the `broker.fro.bot` droplet |
 | `BROKER_HOST` | secret | ✓ | FQDN of the broker droplet |
 | `CLIPROXY_MANAGEMENT_KEY` | secret | ✓ | cliproxy management key; broker uses it to mint/revoke keys via the cliproxy management API |
-| `BROKER_AUD` | variable | ✓ | OIDC audience value for the broker. Not a secret — a cross-context replay defense. Also required in the local `.env` for provisioning. |
+| `BROKER_AUD` | variable | ✓ | OIDC audience value for the broker. Not a secret — a cross-context replay defense. |
 
 See [`apps/broker/README.md`](apps/broker/README.md) and [`apps/broker/AGENTS.md`](apps/broker/AGENTS.md).
 

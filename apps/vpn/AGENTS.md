@@ -47,8 +47,8 @@ The server private key is generated once on the box and persisted at `/etc/wireg
 
 **Prerequisites:**
 
-- Dedicated least-privilege Lightsail IAM user created (see [IAM note](#iam-note) below); `VPN_AWS_ACCESS_KEY_ID` + `VPN_AWS_SECRET_ACCESS_KEY` in the repo-root `.env`. These are distinct from the gateway's `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (S3-scoped, lacks Lightsail permissions).
-- `wg-egress` Ed25519 keypair generated; public key available; `VPN_SSH_KEY` (private key) in `.env`
+- Dedicated least-privilege Lightsail IAM user created (see [IAM note](#iam-note) below); `VPN_AWS_ACCESS_KEY_ID` + `VPN_AWS_SECRET_ACCESS_KEY` in the secret store. These are distinct from the gateway's `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (S3-scoped, lacks Lightsail permissions).
+- `wg-egress` Ed25519 keypair generated; `VPN_SSH_KEY` (private key) and `VPN_PUBLIC_KEY` in the secret store
 - `vpn` GitHub Environment created with required reviewer + main-only branch policy (pre-create before merge — auto-create is ungated)
 
 **Run:**
@@ -57,7 +57,7 @@ The server private key is generated once on the box and persisted at `/etc/wireg
 bun run provision:vpn
 ```
 
-(Root wrapper — loads the repo-root `.env`; `--cwd apps/vpn` would miss it.)
+(Root wrapper — reads its inputs from the secret store; `--cwd apps/vpn` does not.)
 
 The script will:
 
@@ -165,11 +165,11 @@ Two recovery paths:
 
 1. **Backup/restore for continuity** — restore the offline backup of `/etc/wireguard/server.key` (taken 2026-12-11, kept in the operator's password manager; server public key `5iUG73a6g0YxycgPJnNmWBU8BIZViEyM1ouq6kqfjh0=`) to the replacement after its first deploy (mode `0600`, `server.pub` regenerated with `wg pubkey`), then rerun the CI deploy without `--force-server-key`: the deploy renders `wg0.conf` from `server.key`, so a restart alone keeps the generated key. Check `sudo wg show wg0 public-key` prints the key above. Existing client configs continue to work. The backup is good until `vpn deploy --force-server-key`; after cutover step 5 no new backup can be taken from the box, so after a forced rotation use path 2.
 
-2. **Regenerate and reissue** — let the new box generate a fresh server key on first deploy. Run `vpn client add` for every peer to generate new client configs. Distribute the new configs to each peer.
+2. **Regenerate and reissue** — let the new box generate a fresh server key on first deploy. Put the new public key in the store (`vault inputs set VPN_SERVER_PUBKEY`), run `vpn client remove` and `vpn client add` for every peer, deploy, and distribute the new configs.
 
 Lightsail browser SSH does not work on this box: it logs in with certificates from Lightsail's CA, and the box trusts only the infra CA. Reprovision is the break-glass.
 
-The host's certificate flag is on, and a fresh disk trusts no CA, so the replacement also needs a fresh bootstrap key and an `install-trust --app vpn --static` before `vpn status`, `vpn logs` or `vpn deploy --local` work. The Lightsail key pair name is fixed (`wg-egress-key`) and the import is skipped when it exists, so delete the old key pair before provisioning or the box boots with the retired key. The runbook's [certificate recovery](../../docs/runbooks/vpn-egress-box.md#certificate-ssh-on-the-replacement-box) covers all of it, and `docs/runbooks/vpn-egress-box.md` covers the full reprovision sequence.
+The host's certificate flag is on, and a fresh disk trusts no CA, so the replacement also needs a fresh bootstrap key and an `install-trust --app vpn --static` before `vpn status`, `vpn logs` or `vpn deploy --local` work. The Lightsail key pair name is fixed (`wg-egress-key`) and the import is skipped when it exists, so delete the old key pair before provisioning or the box boots with the retired key. Host-key pinning is also skipped while `.github/known_hosts` holds the static IP's marker line, so remove the old box's entries first. The runbook's [certificate recovery](../../docs/runbooks/vpn-egress-box.md#certificate-ssh-on-the-replacement-box) covers all of it, and `docs/runbooks/vpn-egress-box.md` covers the full reprovision sequence.
 
 ## ANTI-PATTERNS
 

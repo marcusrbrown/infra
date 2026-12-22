@@ -18,7 +18,7 @@ bunx @marcusrbrown/infra gateway deploy --local     # direct SSH (requires SSH_A
 bunx @marcusrbrown/infra gateway deploy --dry-run   # validate without triggering
 ```
 
-Via the root wrapper (loads the repo-root `.env`):
+Via the root wrapper (reads its inputs from the secret store):
 
 ```bash
 bun run deploy:gateway
@@ -32,12 +32,12 @@ One-time: creates the DigitalOcean droplet, bootstraps Docker and firewall, and 
 
 **Prerequisites:**
 
-- `DIGITALOCEAN_ACCESS_TOKEN` and `GATEWAY_HOST` in the repo-root `.env`; `doctl auth init` run locally
+- `DIGITALOCEAN_ACCESS_TOKEN` (`shared/digitalocean`) and `GATEWAY_HOST` (`config/hosts`) in the secret store; `doctl auth init` run locally
 - Discord application created with bot scope; token, application ID, and guild ID captured
 - S3 or R2 bucket created; access key, secret key, bucket name, and region captured
 - `gateway` GitHub Environment created with required reviewer set; all required inputs in the secret store
 
-Use the root wrapper (loads the repo-root `.env`):
+Use the root wrapper (reads its inputs from the secret store):
 
 ```bash
 bun run provision:gateway

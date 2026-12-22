@@ -6,16 +6,15 @@ An expired certificate is refused, but while a static key stays authorized, ssh 
 
 ## The tool
 
-Everything operator-side is `packages/cli/scripts/cert-cutover.ts`. It is not in the published CLI, so it is never an MCP tool. Run every command from the checkout (the repository root), with the repo `.env` kept out. The one exception is a `--local` deploy, which needs it. `C`, `I` and `L` are shell functions, not variables, because zsh does not split an unquoted `$C` into words; the commands below call them as `C`, `I` and `L`, with no `$`. Define them in the shell you run the cutover from:
+Everything operator-side is `packages/cli/scripts/cert-cutover.ts`. It is not in the published CLI, so it is never an MCP tool. Run every command from the checkout (the repository root), with `--env-file=/dev/null` so no `.env` is read. `C` and `I` are shell functions, not variables, because zsh does not split an unquoted `$C` into words; the commands below call them as `C` and `I`, with no `$`. Define them in the shell you run the cutover from:
 
 ```sh
 C() { bun --env-file=/dev/null packages/cli/scripts/cert-cutover.ts "$@"; }
 I() { bun --env-file=/dev/null packages/cli/src/cli.ts "$@"; }   # the checkout's CLI, which carries the host flags and the pinned host keys
-L() { bun packages/cli/src/cli.ts "$@"; }                         # the same CLI with the repo .env loaded: for `<app> deploy --local` only
 A=umami   # gateway umami dashboard cliproxy broker traces vpn vault
 ```
 
-`I <app> deploy --local` fails: the deploy takes `VAULT_HOST`, the app's domain and the rest of its inputs from the environment, and `--env-file=/dev/null` leaves `.env` unread, so the run finds none of them. `L` is the only form that loads `.env`. The CLI hands its own child process an allowlist of names (and that child runs with `--env-file=/dev/null`), so the rest of `.env` does not reach the deploy. I chose the helper over making the CLI read `.env` itself: the repo already documents that Bun loads `.env` from the working directory and that deploys need it, the change touches no code or secret-handling path, and `I` stays a command that can never see a secret by accident. Every other command (checks, `status`, `login`, a CI deploy) keeps using `C` and `I`.
+`I <app> deploy --local` reads the deploy's inputs from the store through your operator session, so it needs no `.env`. The vault is the exception: `I vault deploy --local` is the recovery form, takes `--kit-file <0600 file>` or `--kit-prompt`, and logs in with the kit's key or your ssh-agent, not a certificate. Records below that show `L` ran `bun packages/cli/src/cli.ts` with the repo `.env` loaded.
 
 Never use `bunx @marcusrbrown/infra` for a cutover check or a `--local` deploy: the published CLI is a release behind this checkout, and its host flags, pinned host keys and certificate path are not the ones you are cutting over.
 
@@ -92,7 +91,7 @@ C install-trust --app $A
 
 Pass: `PASS the host trusts the CA, and a second run changes nothing.` The static keys still work.
 
-**When the workstation's agent holds many keys.** The static path of `install-trust` offers only the agent's keys plus ssh's default identity files. It never reads `<APP>_SSH_KEY`. With a gpg-agent that holds about 15 keys, sshd stops at `MaxAuthTries` and the tool reports "inconclusive". Give it a throwaway agent that holds only the app's key (shown for umami; run from the repo root, where `.env` lives):
+**When the workstation's agent holds many keys.** The static path of `install-trust` offers only the agent's keys plus ssh's default identity files. It never reads `<APP>_SSH_KEY` from the store. With a gpg-agent that holds about 15 keys, sshd stops at `MaxAuthTries` and the tool reports "inconclusive". Give it a throwaway agent that holds only the app's key, loaded from the private key file you generated for the host (the store does not hand a key back):
 
 ```sh
 (
@@ -103,12 +102,12 @@ Pass: `PASS the host trusts the CA, and a second run changes nothing.` The stati
   eval "$out" >/dev/null
   [ -S "${SSH_AUTH_SOCK:-}" ] && [ -n "${SSH_AGENT_PID:-}" ]
   trap 'ssh-agent -k >/dev/null 2>&1; rm -rf "$T"' EXIT
-  bun -e 'process.stdout.write((process.env.UMAMI_SSH_KEY ?? "").trim() + "\n")' | ssh-add -   # Bun loads the repo .env
+  ssh-add <private-key-file>
   C install-trust --app $A --static
 )
 ```
 
-The subshell keeps the throwaway agent out of your shell. It drops your agent's variables first, checks that the new agent started, and only then arms the trap that kills it on any exit. The key goes from `.env` to the agent through a pipe and is never written to disk. A failed `ssh-add` stops the block before `install-trust`, and the block's exit status is `install-trust`'s. `--static` matters: it reads none of your ssh config (so no `IdentityAgent` there can replace the throwaway socket), and it works whatever the host's flag says. Use your app's `<APP>_SSH_KEY` name.
+The subshell keeps the throwaway agent out of your shell. It drops your agent's variables first, checks that the new agent started, and only then arms the trap that kills it on any exit. A failed `ssh-add` stops the block before `install-trust`, and the block's exit status is `install-trust`'s. `--static` matters: it reads none of your ssh config (so no `IdentityAgent` there can replace the throwaway socket), and it works whatever the host's flag says.
 
 ### Step 2: verify, then flip the flag
 
@@ -147,14 +146,14 @@ A busy lock at any step means another retire or rotation is running: wait for it
 
 ### Step 4: prove both deploy paths
 
-- Local first: `L $A deploy --local` (Touch ID). Pass: its log ends with `CA trust (<app>): UNCHANGED`, with the flag on.
+- Local first: `I $A deploy --local` (Touch ID). Pass: its log ends with `CA trust (<app>): UNCHANGED`, with the flag on.
 - Before it deploys anything, the command signs a certificate of its own for a preflight, reads the host's own journal position over it and removes it, then signs the deploy's certificate (no second Touch ID: one process releases the token once) and prints one line: `Operator certificate for this run: serial N, key ID ..., journal cursor X. Prove the deploy used it: ... logins --app $A --serial N --after-cursor 'X'`. Write N and X down. N is the deploy's certificate, never the preflight's, so a delayed preflight login in the journal cannot stand in for the deploy. Neither is secret. If the host's position cannot be read, the command stops before deploying, and never falls back to this machine's clock.
 - Proof it authenticated with that certificate, from the host's own journal, right after it: `C logins --app $A --serial N --after-cursor 'X'`. Pass: a `certificate` login with that serial is listed and no `STATIC KEY` login after the cursor. The cursor is the point: `rotate-deploy-key` proves the new CI key with a static login a few minutes before this deploy, which the default 10-minute window would include and fail on, and a time from this machine would be off by the clock skew between it and the host, enough to let a static login next to the start through. A static login after the cursor still fails the check, so a CI deploy before this check would fail it too: run the check before the next bullet.
 - Then CI: `I $A deploy`, then approve the Environment in GitHub. Pass: the run is green and its log ends with `CA trust (<app>): UNCHANGED`.
 
-**Connection budget.** `rotate-deploy-key`, then the local deploy's preflight and its deploy, back to back can exceed `ufw limit 22/tcp` (6 new connections per 30 s), which shows up as `Connection refused`. Wait 30 seconds after step 3 before the `--local` deploy, and save the deploy's full output so the serial and cursor line is not lost: `(set -o pipefail; L "$A" deploy --local 2>&1 | tee <file>)`, with the file outside the repo. Go on only if that exits 0: without `pipefail`, `tee` hides a deploy that printed the line, logged in and then failed. A rerun signs a new certificate and needs another Touch ID.
+**Connection budget.** `rotate-deploy-key`, then the local deploy's preflight and its deploy, back to back can exceed `ufw limit 22/tcp` (6 new connections per 30 s), which shows up as `Connection refused`. Wait 30 seconds after step 3 before the `--local` deploy, and save the deploy's full output so the serial and cursor line is not lost: `(set -o pipefail; I "$A" deploy --local 2>&1 | tee <file>)`, with the file outside the repo. Go on only if that exits 0: without `pipefail`, `tee` hides a deploy that printed the line, logged in and then failed. A rerun signs a new certificate and needs another Touch ID.
 
-**Deploy inputs.** A `--local` deploy reads its inputs from the secret store. Where a record below shows the step 4 `--local` deploy as not run (traces, gateway, dashboard), the gate before step 5 was the step 2 operator-certificate login proof plus the step 4 CI deploy.
+**Deploy inputs.** A `--local` deploy reads its inputs from the secret store, so run it for every host; `I vault inputs status` shows what is missing.
 
 Do not go on until all three pass. They are the proof that the new key and the certificate path each work before the old key goes.
 
@@ -185,7 +184,7 @@ The tool fails, naming the source, rather than pass on anything it could not see
 
 **Connections.** `keys list`, `keys retire` and `static-refused` each read the key sources and the key list over one connection, and `static-refused` makes one login attempt besides. The host allows six new connections per 30 seconds (`ufw limit 22/tcp`). This step opens `keys list` (1), `keys retire` (1), `keys list` (1) and `static-refused` (2) before you delete the workstation keys: 5 in a row, one under the limit. `expired` (2, five minutes apart) comes after. If you ran `verify` or any other check just before this step, wait 30 seconds first.
 
-**Keys outside the agent.** `static-refused` compares the keys loaded in an agent and the identity files ssh would use (`~/.ssh` and any configured `IdentityFile`). A key that is neither, such as an `<APP>_SSH_KEY` line in the repo `.env`, is not compared. Before deleting anything, wait 30 seconds, then load it into a throwaway agent and run `static-refused` once more, using the subshell pattern from the step 1 note (`unset SSH_AUTH_SOCK SSH_AGENT_PID`, a start-checked agent, the trap, the key piped from `.env` into `ssh-add -`). That run opens two more connections after the five above, so the wait is what lets its login attempt reach sshd.
+**Keys outside the agent.** `static-refused` compares the keys loaded in an agent and the identity files ssh would use (`~/.ssh` and any configured `IdentityFile`). A key that is neither, such as a private key file outside `~/.ssh`, is not compared. Before deleting anything, wait 30 seconds, then load it into a throwaway agent and run `static-refused` once more, using the subshell pattern from the step 1 note (`unset SSH_AUTH_SOCK SSH_AGENT_PID`, a start-checked agent, the trap, `ssh-add <private-key-file>`). That run opens two more connections after the five above, so the wait is what lets its login attempt reach sshd.
 
 Only then delete the workstation copies of the dropped keys: the files under `~/.ssh`, and any agent or password-manager entries. Then:
 
@@ -195,7 +194,7 @@ C expired --app $A
 
 Pass: a certificate logs in while valid and is refused about 5 minutes later, and ssh does not fall back to a workstation key. `expired` waits about 5 minutes.
 
-Finish with one more CI deploy (`I $A deploy`) and one `--local` deploy (`L $A deploy --local`), or only the CI deploy for an app the step 4 deploy-secrets note covers.
+Finish with one more CI deploy (`I $A deploy`) and one `--local` deploy (`I $A deploy --local`).
 
 ## Host notes
 

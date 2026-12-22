@@ -27,7 +27,7 @@ bunx @marcusrbrown/infra dashboard deploy --local   # direct SSH
 
 One-time: creates the `s-1vcpu-1gb` DigitalOcean droplet (image `docker-20-04`), selects the SSH key by name (`DASHBOARD_SSH_KEY_NAME`, default `fro-bot-dashboard`), waits for SSH, and pins domain and droplet-IP host keys into `.github/known_hosts`.
 
-Use the root wrapper (loads the repo-root `.env`):
+Use the root wrapper (reads its inputs from the secret store):
 
 ```bash
 bun run provision:dashboard

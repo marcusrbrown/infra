@@ -137,7 +137,7 @@ No `workspace-repos` volume restore is needed while both sides stay at or after 
 bun run provision:gateway
 ```
 
-(Root wrapper — loads the repo-root `.env`; `--cwd apps/gateway` would miss it.)
+(Root wrapper — reads its inputs from the secret store; `--cwd apps/gateway` does not.)
 
 The script will:
 

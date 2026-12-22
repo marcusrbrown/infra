@@ -253,12 +253,15 @@ Once step 9 of the recovery is done, `vpn status` shows the same server public k
 
 ### Option B: Regenerate and reissue
 
-Let the new box generate a fresh server key on first deploy. Then reissue every client config:
+Let the new box generate a fresh server key on its first deploy. After step 7 of [the certificate recovery below](#certificate-ssh-on-the-replacement-box), put the new public key in the store, since `vpn client add` builds each client config from `VPN_SERVER_PUBKEY`. Then reissue every client config and deploy:
 
 ```bash
+I vpn status                          # shows the new server public key
+I vault inputs set VPN_SERVER_PUBKEY  # paste it at the hidden prompt
 # For each peer:
-bunx @marcusrbrown/infra vpn client remove <name>
-bunx @marcusrbrown/infra vpn client add <name>
+I vpn client remove <name>
+I vpn client add <name>
+I vpn deploy                          # approve the gate
 ```
 
 Distribute the new client configs to each peer device. The old configs are permanently invalid.
@@ -267,7 +270,7 @@ Distribute the new client configs to each peer device. The old configs are perma
 
 The VPN host's certificate flag is on (`vpn: true` in `packages/cli/src/lib/cert-hosts.ts`). A fresh disk trusts no CA, and a deploy's reconcile leaves a host that does not trust the CA alone, so `vpn status`, `vpn logs` and `vpn deploy --local` all fail on the replacement until trust is installed. Cutover step 5 also retired every workstation static key, so nothing on the workstation reaches the new box. Give it a fresh bootstrap key, install trust through that key, then rotate the key away. This is the Lightsail form of the replacement-droplet recovery in [cert-ssh-cutover.md](cert-ssh-cutover.md#a-host-that-does-not-trust-the-current-ca).
 
-Run every command from the repository root. `C`, `I` and `L` are the shell functions defined in [cert-ssh-cutover.md](cert-ssh-cutover.md#the-tool). `C` and `I` run with `--env-file=/dev/null`, so a `VPN_HOST` that is only in `.env` is invisible to them: in this shell run `export VPN_HOST=<the retained static IP>` before using them, and never print or commit it. Use the checkout CLI (`I`, that is `bun packages/cli/src/cli.ts`), never `bunx @marcusrbrown/infra`, until the next release: only the checkout reads the `known_hosts` that provisioning updates.
+Run every command from the repository root. `C` and `I` are the shell functions defined in [cert-ssh-cutover.md](cert-ssh-cutover.md#the-tool). The store must be unsealed (`I vault status`), and you need a session (`I login`) and a status token (`I auth status-token issue`). The commands below read the box's address from `vpn/address`; the shell steps also need it, so run `export VPN_HOST=<the retained static IP>` in this shell. Use the checkout CLI (`I`, that is `bun packages/cli/src/cli.ts`), never `bunx @marcusrbrown/infra`, until the next release: only the checkout reads the `known_hosts` that provisioning updates.
 
 1. **Make a fresh key.** Never reuse the retired `VPN_SSH_KEY`:
 
@@ -284,13 +287,20 @@ Run every command from the repository root. `C`, `I` and `L` are the shell funct
 
 3. **Delete the old Lightsail key pair first.** `provision:vpn` imports `VPN_PUBLIC_KEY` as a key pair with the fixed name `wg-egress-key`, skips the import when that name already exists (`already exists — skipping import`), and creates the instance with the pair by name. The retired key's pair still holds the name, so without this the replacement boots with the retired key and `VPN_SSH_KEY` cannot log in. The provisioning IAM user can import key pairs but not delete them: in the Lightsail console (Ireland) open Account, SSH keys, and delete `wg-egress-key`.
 
-4. **Provision.**
+4. **Drop the old host key, then provision.** The static IP is retained, and provisioning skips pinning when `.github/known_hosts` already holds its marker line. Remove the old box's entries from that file and from your own `known_hosts`, which provisioning's SSH wait reads:
+
+   ```bash
+   ssh-keygen -R "$VPN_HOST" -f .github/known_hosts && rm .github/known_hosts.old
+   ssh-keygen -R "$VPN_HOST"
+   ```
+
+   Then delete the `# wg-egress static IP (...)` marker line from `.github/known_hosts` in an editor, and provision:
 
    ```bash
    bun run provision:vpn
    ```
 
-   The static IP is re-attached, so `VPN_HOST` and `VPN_PROBE_HOST` do not change. Provisioning pins the new box's host key in `.github/known_hosts`: copy that file over `packages/cli/src/resources/known_hosts` (the two must stay byte-identical), commit both, and open a PR. Merge it before step 5: the CI deploy runs only on `main` and copies `.github/known_hosts` from the checkout (`.github/workflows/deploy-vpn.yaml`), so until the new pins are on `main` it rejects the replacement. The checkout CLI (`I`, `C`) reads the local commit, so steps 6 and 7 do not wait for the merge.
+   The static IP is re-attached, so `VPN_HOST` and `VPN_PROBE_HOST` do not change. Provisioning pins the new box's host key in `.github/known_hosts`: copy that file over `packages/cli/src/resources/known_hosts` (the two must stay byte-identical), commit both, and open a PR. Merge it before step 5: the CI deploy runs only on `main` and copies `.github/known_hosts` from the checkout (`.github/workflows/deploy-vpn.yaml`), so until the new pins are on `main` it rejects the replacement. The checkout CLI (`I`, `C`) reads the local commit, so steps 6 and 7 do not wait for the merge. If the output says `Host keys already pinned`, the marker line was still there: nothing was scanned, and the file has no key for the new box.
 
 5. **Let CI deploy**, once the pins are on `main`. The store holds the bootstrap key from step 2. Run the first deploy and approve the `vpn` gate:
 
@@ -316,11 +326,11 @@ Run every command from the repository root. `C`, `I` and `L` are the shell funct
    )
    ```
 
-   Pass: `PASS the host trusts the CA, and a second run changes nothing.` The store must be unsealed (`I vault status`) and you must be signed in (`I login`).
+   Pass: `PASS the host trusts the CA, and a second run changes nothing.`
 
 7. **Verify:** `C verify --app vpn`. Every step prints `PASS`.
 
-8. **Rotate the bootstrap key away.** Run cutover steps 3 to 5 again for `A=vpn`: `C rotate-deploy-key --app vpn`, the two deploy paths (`L vpn deploy --local`, `C logins --app vpn --serial N --after-cursor 'X'`, `I vpn deploy`), then `C keys retire --app vpn --keep SHA256:<new CI key>`, `C static-refused --app vpn` and `C expired --app vpn`. The retire removes the bootstrap key, so Option A's restore, redeploy and key check must already be done. Then run `rm -rf "$BOOT"`.
+8. **Rotate the bootstrap key away.** Run cutover steps 3 to 5 again for `A=vpn`: `C rotate-deploy-key --app vpn`, the two deploy paths (`I vpn deploy --local`, `C logins --app vpn --serial N --after-cursor 'X'`, `I vpn deploy`), then `C keys retire --app vpn --keep SHA256:<new CI key>`, `C static-refused --app vpn` and `C expired --app vpn`. The retire removes the bootstrap key, so Option A's restore, redeploy and key check must already be done. Then run `rm -rf "$BOOT"`.
 
 9. **Check:** `I vpn status` connects with a status certificate and shows the server public key (compare it with the value from before the reprovision when you restored the old key).
 
@@ -342,7 +352,7 @@ Run every command from the repository root. `C`, `I` and `L` are the shell funct
 bunx @marcusrbrown/infra vpn deploy --force-server-key
 ```
 
-This regenerates the server keypair on the box. All existing client configs become invalid — reissue every client config after rotation (see [Client Onboarding](#client-onboarding)).
+This regenerates the server keypair on the box. All existing client configs become invalid. Put the new public key from `vpn status` in the store (`bunx @marcusrbrown/infra vault inputs set VPN_SERVER_PUBKEY`), then reissue every client config (see [Client Onboarding](#client-onboarding)).
 
 ---
 

@@ -4,9 +4,11 @@ import type {SessionStore} from '../../lib/auth/session-store'
 import type {FetchFn, Transport} from '../../lib/vault/client'
 import type {CallbackListener, ListenerOptions} from './callback-listener'
 
+import {homedir} from 'node:os'
 import {parseSessionToken, sharedSessionStore} from '../../lib/auth/session-store'
 import {promptHidden} from '../../lib/prompt-hidden'
 import {createTransport, describeReply} from '../../lib/vault/client'
+import {writeSessionRecord} from '../../lib/vault/operator-session-record'
 import {getOpenerCommand} from '../keeweb/open'
 import {resolveVaultOrigin} from '../vault/host'
 import {startCallbackListener} from './callback-listener'
@@ -56,6 +58,9 @@ export interface LoginDeps {
   callbackTimeoutMs?: number | undefined
   /** Progress lines for the terminal. The sign-in URL is one: it carries a state and a challenge, no secret. */
   announce?: ((line: string) => void) | undefined
+  /** Where the local session record is kept. */
+  home?: string | undefined
+  now?: (() => Date) | undefined
 }
 
 export type LoginResult = {ok: true; summary: string} | {ok: false; message: string}
@@ -274,6 +279,8 @@ export async function runLogin(deps: LoginDeps = {}): Promise<LoginResult> {
       return {ok: false, message: 'The authenticator code is six digits. Nothing was sent. No session was created.'}
     }
 
+    // Taken before the request, so a slow reply or Keychain save never makes the recorded expiry late.
+    const requestedAt = (deps.now ?? (() => new Date()))()
     const validated = await request('POST', 'sys/mfa/validate', {
       body: {mfa_request_id: method.requestId, mfa_payload: {[method.methodId]: [answer]}},
     })
@@ -306,6 +313,8 @@ export async function runLogin(deps: LoginDeps = {}): Promise<LoginResult> {
         message: `${saved.failure.message} ${describeCleanup(revoked, (auth as {accessor?: unknown}).accessor, 'The new token was revoked.')} Your previous session is unchanged.`,
       }
     }
+
+    writeSessionRecord(deps.home ?? homedir(), origin, requestedAt, auth.lease_duration)
 
     const policies = Array.isArray(auth.policies)
       ? auth.policies.filter((entry): entry is string => typeof entry === 'string' && entry !== 'default')

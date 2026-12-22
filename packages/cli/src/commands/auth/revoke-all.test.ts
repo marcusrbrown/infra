@@ -13,6 +13,7 @@ import {
   type FakeReply,
   type RecordedCall,
 } from '../../lib/vault/__fixtures__/fakes'
+import {putRecord, recordText} from '../../lib/vault/__fixtures__/session-record'
 import {serviceTokenPath, writeStatusToken} from '../../lib/vault/status-token-file'
 import {launchMcp} from '../mcp-launch'
 import {revokeAllAction, runRevokeAll} from './revoke-all'
@@ -547,5 +548,50 @@ describe('revokeAllAction', () => {
     const {ctx, captured} = createCapturedCtx()
     await expect(revokeAllAction({}, ctx, h.deps)).rejects.toBeInstanceOf(MockProcessExit)
     expect(captured.stderr.join('\n')).toContain('could not be revoked')
+  })
+})
+
+async function revokeWithRecord(
+  options: Parameters<typeof harness>[0],
+  expiresAt: string | undefined,
+  clearFails = false,
+) {
+  const home = mkdtempSync(join(tmpdir(), 'revoke-all-record-'))
+  try {
+    if (expiresAt !== undefined) putRecord(home, expiresAt)
+    const h = harness(options)
+    if (clearFails) h.session.store.clear = async () => refusal('keychain-error')
+    const result = await runRevokeAll({...h.deps, home, now: () => new Date('2026-12-05T12:00:00.000Z')})
+    return {result, calls: h.session.calls, order: h.order, kept: recordText(home) !== undefined}
+  } finally {
+    rmSync(home, {recursive: true, force: true})
+  }
+}
+
+describe('revoke-all and the local session record', () => {
+  const LATER = '2026-12-05T13:00:00.000Z'
+
+  it.each([
+    ['the prefix revoke ended this session', {}],
+    ['the direct revoke ended it', {selfIsOidc: false}],
+  ])('removes it when %s', async (_label, options) => {
+    expect(await revokeWithRecord(options, LATER)).toMatchObject({result: {ok: true}, kept: false})
+  })
+
+  it('removes it when the token is confirmed dead but the item was not cleared', async () => {
+    expect(await revokeWithRecord({}, LATER, true)).toMatchObject({result: {ok: false}, kept: false})
+  })
+
+  it.each([
+    ['its own revocation is unconfirmed', {afterPrefix: 'unreachable' as const}],
+    ['the sweep failed', {failAccessor: 'acc-status'}],
+  ])('keeps it when %s', async (_label, options) => {
+    expect(await revokeWithRecord(options, LATER)).toMatchObject({result: {ok: false}, kept: true})
+  })
+
+  it('works the same with an expired record as with none', async () => {
+    const none = await revokeWithRecord({}, undefined)
+    expect(none).toMatchObject({result: {ok: true}})
+    expect(await revokeWithRecord({}, '2026-12-05T11:00:00.000Z')).toEqual(none)
   })
 })

@@ -122,7 +122,7 @@ const SENSITIVE_MCP_COMMANDS: readonly string[] = [
   'mcp-launch',
   'cliproxy monitor',
   'cliproxy reset-quota',
-  // Auth: secret-bearing / mutating / sensitive — CLI-only. No auth command is in MCP_ALLOWLIST.
+  // Auth: secret-bearing / mutating / sensitive — CLI-only. Only `auth status` is in MCP_ALLOWLIST.
   'login',
   'logout',
   'auth revoke-all',

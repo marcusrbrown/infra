@@ -2,7 +2,10 @@ import type {FetchFn} from '../../lib/vault/client'
 import type {CallbackListener, CallbackResult, ListenerOptions} from './callback-listener'
 import type {LoginDeps} from './login'
 
-import {describe, expect, it} from 'bun:test'
+import {mkdtempSync, rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {afterEach, beforeEach, describe, expect, it} from 'bun:test'
 
 import {createCapturedCtx, MockProcessExit} from '../../lib/mcp-ctx-fixture'
 import {
@@ -13,6 +16,13 @@ import {
   type FakeSessionOptions,
   type RouteHandler,
 } from '../../lib/vault/__fixtures__/fakes'
+import {
+  failRecordWrites,
+  lockRecord,
+  putRecord,
+  recordText,
+  unlockRecord,
+} from '../../lib/vault/__fixtures__/session-record'
 import {createBrowserOpener, loginAction, REDIRECT_URI, runLogin} from './login'
 
 const NEW_TOKEN = 'hvs.freshly-issued-operator-token-0001'
@@ -524,5 +534,92 @@ describe('createBrowserOpener: the opener runs with a minimal environment', () =
     const {open, spawned} = opener(secrets, false)
     expect(await open('https://vault.example.test/')).toBe(false)
     expect(spawned).toEqual([])
+  })
+})
+
+describe('login and the local session record', () => {
+  const start = new Date('2026-12-05T12:00:00.000Z')
+  const at = (seconds: number): string => new Date(start.getTime() + seconds * 1000).toISOString()
+  const expiry = (seconds: number) => ({version: 1, origin: 'https://vault.example.test', expiresAt: at(seconds)})
+  let home: string
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'login-record-'))
+  })
+  afterEach(() => {
+    unlockRecord(home)
+    rmSync(home, {recursive: true, force: true})
+  })
+
+  const written = (): unknown => JSON.parse(recordText(home) ?? 'null')
+  const signIn = (options: Options = {}) => {
+    const h = harness(options)
+    return {...h, deps: {...h.deps, home, now: () => start}}
+  }
+
+  it('records the expiry once the session is saved, over an expired record, with nothing secret in it', async () => {
+    putRecord(home, at(-3600))
+    expect((await runLogin(signIn().deps)).ok).toBe(true)
+    expect(written()).toEqual(expiry(3600))
+  })
+
+  it('leaves the record when the new session could not be saved', async () => {
+    putRecord(home, at(-3600))
+    expect((await runLogin(signIn({session: {save: refusal('keychain-error')}}).deps)).ok).toBe(false)
+    expect(written()).toEqual(expiry(-3600))
+  })
+
+  it('counts the expiry from before the code is checked, not from the reply or the Keychain save', async () => {
+    let elapsed = 0
+    const h = signIn({
+      routes: {
+        'POST sys/mfa/validate': () => {
+          elapsed += 30
+          return {status: 200, body: ISSUED}
+        },
+      },
+    })
+    const save = h.session.store.save
+    h.session.store.save = async (token, origin) => {
+      elapsed += 60
+      return save(token, origin)
+    }
+    const result = await runLogin({
+      ...h.deps,
+      now: () => new Date(start.getTime() + elapsed * 1000),
+      // Typing the code takes a while too: the clock starts after it.
+      promptCode: async () => {
+        elapsed += 100
+        return '123456'
+      },
+    })
+    expect(result.ok).toBe(true)
+    expect(written()).toEqual(expiry(100 + 3600))
+  })
+
+  it('answers the same whether or not the record could be written', async () => {
+    const baseline = await runLogin(signIn().deps)
+
+    putRecord(home, at(-3600))
+    const rename = failRecordWrites()
+    try {
+      expect(await runLogin(signIn().deps)).toEqual(baseline)
+    } finally {
+      rename.mockRestore()
+    }
+    expect(recordText(home)).toBeUndefined()
+
+    putRecord(home, at(-3600))
+    lockRecord(home)
+    expect(await runLogin(signIn().deps)).toEqual(baseline)
+    expect(written()).toEqual(expiry(-3600))
+  })
+
+  it('removes the earlier record when the store names no lifetime', async () => {
+    putRecord(home, at(-3600))
+    const h = signIn({
+      routes: {'POST sys/mfa/validate': {status: 200, body: {auth: {client_token: NEW_TOKEN, accessor: 'acc-1'}}}},
+    })
+    expect((await runLogin(h.deps)).ok).toBe(true)
+    expect(recordText(home)).toBeUndefined()
   })
 })

@@ -212,6 +212,16 @@ bunx @marcusrbrown/infra vpn client list
 bunx @marcusrbrown/infra vpn client remove laptop
 ```
 
+### Operator session
+
+```bash
+bunx @marcusrbrown/infra auth status          # no Touch ID, no network
+bunx @marcusrbrown/infra auth status --json
+bunx @marcusrbrown/infra login                # Touch ID, GitHub, authenticator code
+```
+
+`auth status` says whether the operator session is `active` (with its expiry and the minutes left), `expired`, `signed-out` or `unknown`. It exits 0 only when active (2 expired, 3 signed out, 4 unknown), so `infra auth status && ...` works. It reads a local, non-secret record (`~/.config/infra/operator-session.json`). The record is only a display aid: it can be wrong until the next command that uses the session, and it never affects whether a command runs. A session from before the record existed shows as signed out until the next `login` or command that uses it.
+
 ### Unified Status
 
 ```bash
@@ -225,7 +235,7 @@ The table has one row per app and the columns `App | Reachability | Container | 
 
 ### MCP Bridge
 
-Starts a stdio MCP server exposing a read-only allowlist of exactly 10 status commands as tools: `gateway status`, `cliproxy status`, `cliproxy models`, `keeweb status`, `umami status`, `dashboard status`, `vpn status`, `broker status`, `traces status`, and unified `status`. Every mutating command is deliberately excluded from the allowlist.
+Starts a stdio MCP server exposing a read-only allowlist of exactly 12 read-only commands as tools: `gateway status`, `cliproxy status`, `cliproxy models`, `keeweb status`, `umami status`, `dashboard status`, `vpn status`, `broker status`, `traces status`, `vault status`, `auth status`, and unified `status`. Every mutating command is deliberately excluded from the allowlist.
 
 ```bash
 bunx @marcusrbrown/infra mcp

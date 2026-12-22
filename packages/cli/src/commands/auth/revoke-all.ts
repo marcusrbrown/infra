@@ -2,9 +2,11 @@ import type {goke} from 'goke'
 import type {ActionCtx} from '../../lib/action-ctx'
 import type {ClientDeps, VaultApi} from '../../lib/vault/client'
 
+import {homedir} from 'node:os'
 import {sharedSessionStore} from '../../lib/auth/session-store'
 import {revokeAccessor} from '../../lib/vault/accessors'
 import {describeReply, openSession} from '../../lib/vault/client'
+import {removeSessionRecord} from '../../lib/vault/operator-session-record'
 
 /**
  * `infra auth revoke-all`: end every token the store has issued, with the operator's own last.
@@ -152,6 +154,7 @@ export async function runRevokeAll(deps: RevokeAllDeps = {}): Promise<RevokeAllR
   const outcome = await confirmOwnRevocation(api)
   // The Keychain item is the only way to retry, so it stays unless the store has confirmed this token is dead.
   const cleared = outcome.state === 'unconfirmed' ? undefined : await store.clear()
+  if (outcome.state !== 'unconfirmed') removeSessionRecord(deps.home ?? homedir())
   const total = revoked.total + late.total
   const lines = [
     `Revoked ${revoked.total} other ${revoked.total === 1 ? 'token' : 'tokens'} (every status token, the Discord launcher token, every CI deploy token and the host snapshot token included), then ${plan.revoke ? `the ${prefixName(CI_PREFIX)} prefix (CI deploy tokens the lists missed) and ` : ''}the ${prefixName(OIDC_PREFIX)} prefix.`,

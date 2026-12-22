@@ -107,7 +107,7 @@ export interface FsIo {
   unlinkSync: (path: string) => void
 }
 
-const nodeIo: FsIo = {
+export const nodeIo: FsIo = {
   openSync,
   writeSync: (fd, bytes, offset) => writeSync(fd, bytes, offset, bytes.length - offset),
   fchmodSync,
@@ -193,6 +193,11 @@ export function writeStatusToken(
     }
     return
   }
+  replaceFile(path, body, io)
+}
+
+/** Writes `body` 0600 beside `path` and renames it over, so a reader never sees a half-written file. */
+export function replaceFile(path: string, body: string, io: FsIo = nodeIo): void {
   const temporary = `${path}.${crypto.randomUUID()}.tmp`
   createExclusive(io, temporary, body)
   try {

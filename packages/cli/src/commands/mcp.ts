@@ -72,6 +72,8 @@ import {createMcpAction} from '@goke/mcp'
  * - `auth status-token list`   — sensitive: lists status token accessors, consumers and expiries; CLI-only
  * - `auth status-token revoke` — mutating: revokes a status token by accessor; CLI-only
  * - `auth reads`             — sensitive: reports which paths a token read, from the audit log; CLI-only
+ *   (`auth status` is the one `auth` command that IS exposed: it reads only the non-secret local session record, with no
+ *   Touch ID, network or store request)
  * - `agent plugin systematic` — mutating: writes FRO_BOT_SYSTEMATIC_CONFIG repository variables across repositories from operator-local config; CLI-only
  *
  * A defense-in-depth backstop also denies these in opencode.jsonc `permission`
@@ -90,6 +92,7 @@ export const MCP_ALLOWLIST: ReadonlySet<string> = new Set([
   'broker status',
   'traces status',
   'vault status',
+  'auth status',
   'status',
 ])
 

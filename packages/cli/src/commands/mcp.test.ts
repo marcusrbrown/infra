@@ -23,6 +23,9 @@
  * //   proc.kill()
  */
 
+import {mkdtempSync, rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
 import {createMcpAction} from '@goke/mcp'
 import {Client} from '@modelcontextprotocol/sdk/client'
 import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js'
@@ -31,17 +34,26 @@ import {afterAll, afterEach, beforeAll, beforeEach, describe, expect, test} from
 import {goke} from 'goke'
 
 import {createCapturedCtx} from '../lib/mcp-ctx-fixture'
+import {putRecord} from '../lib/vault/__fixtures__/session-record'
 import {statusEnvelopeSchema} from '../status/observation'
 import {makeStatusDependencies, withStatusEnv} from './__fixtures__/status-dependencies'
+import {registerAgentCommands} from './agent'
+import {registerAuthCommands} from './auth'
+import {registerAuthStatus} from './auth/status'
 import {registerBrokerCommands} from './broker'
+import {registerCiCommands} from './ci'
 import {registerCliproxyCommands} from './cliproxy'
 import {registerDashboardCommands} from './dashboard'
 import {registerGatewayCommands} from './gateway'
 import {registerKeewebCommands} from './keeweb'
 import {MCP_ALLOWLIST, registerMcp} from './mcp'
+import {registerMcpLaunch} from './mcp-launch'
+import {registerRun} from './run'
+import {registerSsh} from './ssh'
 import {registerStatus, unifiedStatusAction} from './status'
 import {registerTracesCommands} from './traces'
 import {registerUmamiCommands} from './umami'
+import {registerVaultCommands} from './vault'
 import {registerVpnCommands} from './vpn'
 
 // ─── Tool name constants ──────────────────────────────────────────────────────
@@ -52,6 +64,7 @@ import {registerVpnCommands} from './vpn'
  * per the Tier-1 test bar in packages/cli/AGENTS.md. Read-only tools only.
  */
 const EXPECTED_TOOLS = [
+  'auth_status',
   'broker_status',
   'cliproxy_models',
   'cliproxy_status',
@@ -61,6 +74,7 @@ const EXPECTED_TOOLS = [
   'status',
   'traces_status',
   'umami_status',
+  'vault_status',
   'vpn_status',
 ].sort()
 
@@ -117,6 +131,24 @@ const CLI_ONLY_TOOLS = [
   'traces_reader_backend_langfuse',
   'traces_reader_backend_grafana',
   'traces_reader_backend_status',
+  // Vault: mutating / secret-bearing / sensitive — CLI-only (only `vault status` is exposed)
+  'vault_deploy',
+  'vault_unseal',
+  'vault_configure',
+  'vault_snapshot-token',
+  'vault_inputs_import',
+  'vault_inputs_recover',
+  'vault_inputs_set',
+  'vault_inputs_unset',
+  'vault_inputs_status',
+  // Auth: sign-in, session and token lifecycle — CLI-only (only `auth status` is exposed)
+  'login',
+  'logout',
+  'auth_revoke-all',
+  'auth_status-token_issue',
+  'auth_status-token_list',
+  'auth_status-token_revoke',
+  'auth_reads',
   // Ssh: arbitrary commands as root over an operator certificate — CLI-only
   'ssh',
   // Snapshot writes the public history directory: CLI-only, run by the status-snapshot workflow
@@ -128,7 +160,11 @@ const CLI_ONLY_TOOLS = [
 function buildTestCli(): ReturnType<typeof goke> {
   const cli = goke('infra')
   cli.option('--verbose', 'Enable verbose output for all commands')
+  // Mirrors the registrations in ../cli.ts: a group left out here is a group whose tools this test cannot see.
   registerKeewebCommands(cli)
+  registerAgentCommands(cli)
+  registerAuthCommands(cli)
+  registerCiCommands(cli)
   registerCliproxyCommands(cli)
   registerBrokerCommands(cli)
   registerGatewayCommands(cli)
@@ -136,8 +172,12 @@ function buildTestCli(): ReturnType<typeof goke> {
   registerDashboardCommands(cli)
   registerVpnCommands(cli)
   registerTracesCommands(cli)
+  registerVaultCommands(cli)
+  registerRun(cli)
+  registerSsh(cli)
   registerStatus(cli)
   registerMcp(cli)
+  registerMcpLaunch(cli)
   return cli
 }
 
@@ -391,5 +431,53 @@ describe('status MCP tool (Tier-1, in-process call)', () => {
     } finally {
       await client.close()
     }
+  })
+})
+
+// ─── auth status through the MCP capture path (Tier-1, in-process call) ──────
+
+describe('auth status MCP tool (Tier-1, in-process call)', () => {
+  const now = new Date('2026-12-05T12:00:00.000Z')
+
+  async function call(arrange: (home: string) => void): Promise<{isError: unknown; body: unknown}> {
+    const home = mkdtempSync(join(tmpdir(), 'mcp-auth-status-'))
+    try {
+      arrange(home)
+      const cli = goke('infra')
+      registerAuthStatus(cli, {env: {VAULT_HOST: 'vault.example.test'}, home, now: () => now})
+      cli.matchedCommandName = 'mcp'
+      const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair()
+      await createMcpAction({
+        cli,
+        commandFilter: (name: string) => MCP_ALLOWLIST.has(name),
+        createTransport: () => serverTransport,
+      })()
+      const client = new Client({name: 'test-client-auth', version: '1.0.0'}, {capabilities: {}})
+      await client.connect(clientTransport)
+      try {
+        const result = await client.callTool({name: 'auth_status', arguments: {json: true}})
+        const blocks = textBlocks(result)
+        expect(blocks).toHaveLength(1)
+        return {isError: result.isError, body: JSON.parse(blocks[0] ?? '')}
+      } finally {
+        await client.close()
+      }
+    } finally {
+      rmSync(home, {recursive: true, force: true})
+    }
+  }
+
+  test('returns active as a normal result', async () => {
+    const {isError, body} = await call(home => {
+      putRecord(home, '2026-12-05T13:00:00.000Z')
+    })
+    expect(isError).not.toBe(true)
+    expect(body).toMatchObject({state: 'active', minutesLeft: 60})
+  })
+
+  test('returns signed-out as a normal result, not a tool error', async () => {
+    const {isError, body} = await call(() => {})
+    expect(isError).not.toBe(true)
+    expect(body).toEqual({schemaVersion: 1, generatedAt: now.toISOString(), state: 'signed-out'})
   })
 })

@@ -23,7 +23,7 @@
 //   - the server's own error text is never put in a message for a request that carries a secret (the OIDC client
 //     config, the TOTP generate and destroy, revoke-self): those messages say the method, path, status and a vetted hint
 //   - a request is refused or it is not: nothing here retries a write
-//   - OpenBao cannot create an audit device over the API (2.7.3), so the device is declared in config/openbao.hcl and
+//   - OpenBao cannot create an audit device over the API, so the device is declared in config/openbao.hcl and
 //     this only verifies it
 //
 // The read side of OpenBao differs from the write side (durations come back as seconds, nulls and empty lists stand for
@@ -350,12 +350,12 @@ function matches(desired: Rec, current: Rec | undefined, ignore: readonly string
 }
 
 /**
- * Fields a role read carries that no write should set: derived by the server. Taken from what a real OpenBao 2.7.3
- * returned (`__fixtures__/openbao/*.json`). A token role read repeats its own `name`, and carries `explicit_max_ttl` and
- * `period`, the deprecated mirrors of `token_explicit_max_ttl` and `token_period`. On a real store a write of the
- * deprecated field also sets the new one (so a hand-made change shows in the `token_*` fields, which are compared), a
- * write of the new ones alone resets the mirrors, and writing both only draws a warning. Nothing else is ignored: every
- * other field of an SSH role, a token role and the OIDC role is declared in `config/roles/*.json` and compared.
+ * Fields a role read may carry that no write should set: derived by the server. A token role read repeats its own `name`.
+ * Some OpenBao releases also return `explicit_max_ttl` and `period`, the deprecated mirrors of
+ * `token_explicit_max_ttl` and `token_period`; they stay ignored so a rollback applies cleanly. A write of a deprecated
+ * field also sets the new one, so a hand-made change shows in the `token_*` fields, which are compared.
+ * Nothing else is ignored: every other field of an SSH role, a token role and the OIDC role is declared in
+ * `config/roles/*.json` and compared.
  */
 export const ROLE_IGNORED_FIELDS = {token: ['name', 'explicit_max_ttl', 'period']} as const
 
@@ -576,7 +576,7 @@ export async function applyConfiguration(
   const file = devices['file/']
   if (typeof file !== 'object' || file === null || (file as {type?: unknown}).type !== 'file') {
     throw new Error(
-      'The audit device "file" is missing. OpenBao 2.7.3 cannot create one over the API: declare it in apps/vault/config/openbao.hcl and restart OpenBao. Nothing was changed.',
+      'The audit device "file" is missing. OpenBao cannot create one over the API: declare it in apps/vault/config/openbao.hcl and restart OpenBao. Nothing was changed.',
     )
   }
   log('  audit device "file" present')
@@ -809,7 +809,7 @@ export async function applyConfiguration(
       dataOf(generated) === undefined &&
       warnings.some(warning => typeof warning === 'string' && /already has a secret/i.test(warning))
     if (alreadyEnrolled) {
-      // OpenBao 2.7.3 answers 200 with no data and a warning, not an error (recorded from a real store).
+      // OpenBao answers 200 with no data and a warning, not an error (recorded from a real store).
       log('  already enrolled; if you never received the seed, run --reenrol')
     } else if (generated.status === 200) {
       const url = dataOf(generated)?.url

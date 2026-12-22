@@ -20,7 +20,7 @@ export interface FakeKvOptions {
   denied?: readonly string[]
 }
 
-// The text and the statuses are what a real OpenBao 2.7.3 answered (`openbao/kv-cas.json`, held to by `kv.test.ts`).
+// The text and the statuses are what a real OpenBao answered (`openbao/kv-cas.json`, held to by `kv.test.ts`).
 const CAS_MISMATCH = 'check-and-set parameter did not match the current version'
 
 export function fakeKv(options: FakeKvOptions = {}) {

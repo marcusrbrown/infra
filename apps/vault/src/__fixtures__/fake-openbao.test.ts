@@ -6,7 +6,7 @@ import {applyConfiguration, loadConfiguration, revokeRootToken} from '../configu
 import {FakeOpenBao} from './fake-openbao'
 import {withCiSet} from './record-openbao'
 
-// The stand-in must answer the apply's questions the way the real OpenBao 2.7.3 did when it was recorded
+// The stand-in must answer the apply's questions the way the real OpenBao did when it was recorded
 // (`openbao/*.json`): the same sequence of requests with the same statuses, and, for the answers whose shape the apply
 // reads, the same set of fields. Without this the stand-in drifts, and every other test passes against a store that
 // does not exist.
@@ -108,7 +108,7 @@ function expectSameAnswers(seen: Seen[], recorded: Exchange[]): void {
   })
 }
 
-describe('the stand-in answers like the recorded OpenBao 2.7.3', () => {
+describe('the stand-in answers like the recorded OpenBao', () => {
   it('on the first root run, a fresh store', async () => {
     expectSameAnswers(await applyOn(new FakeOpenBao(), 'root'), (await recording('first-root-run')).exchanges)
   })

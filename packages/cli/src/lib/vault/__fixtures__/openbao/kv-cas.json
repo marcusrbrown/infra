@@ -1,5 +1,5 @@
 {
-  "openbao": "2.7.3",
+  "openbao": "2.7.4",
   "exchanges": [
     {
       "method": "GET",

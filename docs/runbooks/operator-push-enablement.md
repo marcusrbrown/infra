@@ -30,7 +30,7 @@ It lives in the store only.
 The gateway deploy classifies the four `GATEWAY_OPERATOR_PUSH_VAPID_*` inputs before any SSH, spawn, secret materialization, or remote write:
 
 - **All four present** → enabled.
-- **All four absent** → disabled (the deploy also removes stale host secret files).
+- **All four absent** → disabled (the deploy also removes stale host secret files). A CI or `--local` deploy stops instead, changing nothing, if the host still has the push files, unless `--disable-push` is given ([Rollback](#rollback)).
 - **Anything partial** → the deploy throws `Operator push VAPID inputs must be set together (all-or-none)` and stops.
 
 The dashboard side is **not** a quartet and does **not** fail closed: `DASHBOARD_OPERATOR_PUSH_ENABLED` only enables when it is the exact lowercase string `true`. A set value that is not exactly `true` or `false` (`True`, `TRUE`, `1`, `yes`, whitespace-padded variants) is now refused: the dashboard deploy stops before any remote action and names the input. The store field is required for any dashboard deploy, local or CI: a deploy stops before any remote action if it is absent, so a missing flag never disables push by accident. Both deploys take the flag from the store, where it is required (`infra vault inputs set DASHBOARD_OPERATOR_PUSH_ENABLED`, `true` or `false`), so neither deploy leaves it unset by accident.

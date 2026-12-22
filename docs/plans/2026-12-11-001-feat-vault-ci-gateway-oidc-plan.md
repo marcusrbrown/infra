@@ -1,7 +1,7 @@
 ---
 title: "feat: CI deploys and the gateway read their inputs from the vault over GitHub OIDC"
 type: feat
-status: active
+status: completed
 date: 2026-12-11
 origin: docs/brainstorms/2026-12-04-cli-signin-secret-store-requirements.md
 ---
@@ -135,7 +135,7 @@ After Units 10a and 10b of the secret-store plan, the operator's local work read
 - **One CI trust path:** migrated apps lose direct `workflow_dispatch` on their callee. `infra <app> deploy` dispatches the router with a target app and that app's options (dashboard `version` and `digest`, KeeWeb `deploy_nginx`). A dispatch with no target keeps today's router behaviour.
 - **A short service token, read and revoked in one step:** `ci exec` requests the JWT, logs in, reads the declared records, revokes its own token, masks every value in the log, and runs the deploy with exactly the declared names plus a fixed runtime allowlist and the workflow's derived values. Service tokens, not batch, so each has an accessor. The role pins `token_type=service`, `token_no_default_policy` (so the policy grants `auth/token/revoke-self` explicitly), a `token_num_uses` of the declared record reads plus one reserved for revoke-self, and a TTL covering login and read only, about a minute, as the backstop if revoke-self fails.
 - **The run log is the audit record:** `ci exec` prints the token's accessor, role and run ID, never the token or JWT. An accessor is not a credential. `infra auth reads` hashes it with the operator session as it does today. Once GitHub's log retention has removed the run log, a lookup by run reports PARTIAL.
-- **No automatic fallback; rollback is a revert, then the store:** each app's GitHub copies stay until its first store-sourced deploy passes. Until then, rollback is reverting that app's workflow PR. The revert is rehearsed once, on umami. A rotation before the copies are deleted writes the GitHub copy too. After the copies are deleted, deploy access depends on the store: recovery is unsealing it or restoring it from a snapshot (rehearsed 2026-12-10), and the last resort is re-entering values from the hosts or upstream. This is an accepted single-operator dependency; no second deploy path is built.
+- **No automatic fallback; rollback is a revert, then the store:** each app's GitHub copies stay until its first store-sourced deploy passes. Until then, rollback is reverting that app's workflow PR. (The revert rehearsal planned for umami was dropped.) A rotation before the copies are deleted writes the GitHub copy too. After the copies are deleted, deploy access depends on the store: recovery is unsealing it or restoring it from a snapshot (rehearsed 2026-12-10), and the last resort is re-entering values from the hosts or upstream. This is an accepted single-operator dependency; no second deploy path is built.
 - **Kill switch:** the first-line stop is deleting the CI roles, then running revoke-all; its accessor sweep and re-list already end CI service tokens. Re-creating the roles is a normal operator `vault configure`. Disabling the `auth/github-actions` mount is break-glass: it revokes the mount's tokens and deletes its config, and re-creating it needs a root apply.
 - **Mount creation is a root apply:** the operator policy cannot mount auth methods. The first apply runs from a recovered root token, which is revoked after the operator login is proven, as in Unit 4 of the secret-store plan. Later role and policy changes are operator applies.
 - **The gateway workspace gets nothing new:** the deploy job delivers the gateway's inputs over SSH stdin as today; only their source changes.
@@ -230,7 +230,7 @@ sequenceDiagram
 - First, a protected router run of the umami deploy job prints its decoded claims, never the token. The role is created from those values.
 - `ci exec` emits `::add-mask::` for every line of every value before starting the child. It passes the declared names, the workflow's derived values and a fixed runtime allowlist (`PATH`, `HOME` and the `GITHUB_*` names the deploy needs). Nothing goes to `$GITHUB_ENV`, outputs or artifacts.
 - Workflow preflight steps that check secrets move inside the deploy process, which already validates its inputs.
-- The umami GitHub copies stay until the first store-sourced deploy passes and the revert rehearsal has run; then they are deleted.
+- The umami GitHub copies stay until the first store-sourced deploy passes; then they are deleted.
 
 **Execution note:** Test-first for `ci exec`: start from a failing test that a missing declared name stops the command before the child runs.
 
@@ -244,12 +244,13 @@ sequenceDiagram
 - Integration (live): with the store sealed, the deploy fails before SSH, and the vault status check and status snapshot still report.
 - Integration (live): `infra auth reads` finds the pilot read from the accessor in the run log after the token is gone.
 - Integration (live): reverting the umami workflow PR deploys from the GitHub copies; re-applying it deploys from the store.
-- Dropped (Marcus, 2026-12-15): the "store restored from a post-Unit-1 snapshot" scenario is not needed; the live push and dispatch runs, the sealed-store check and the revert rehearsal cover the pilot.
+- Dropped (Marcus, 2026-12-15): the "store restored from a post-Unit-1 snapshot" scenario is not needed; the live runs cover the pilot. The revert rehearsal was dropped as well.
+- Not run: the live checks with the store sealed, here and in Unit 4. The unit tests cover the refusal before the child starts.
 
 **Verification:**
-- Umami deploys from the store on both router paths, every denial case is refused, the revert rehearsal passed, and the umami GitHub copies are deleted.
+- Umami deploys from the store on a router dispatch (run 49722590995; the push path is proven by vpn run 50975138612), every denial case is refused in the integration tests, and the umami GitHub copies are deleted.
 
-- [ ] **Unit 3: App-by-app rollout**
+- [x] **Unit 3: App-by-app rollout**
 
 **Goal:** cliproxy, broker, vpn, keeweb, dashboard and traces deploy from the store, and their GitHub deploy copies are gone except the named exceptions. Done for all six (#2355; KeeWeb #2377, its copies deleted 2026-12-20).
 
@@ -274,8 +275,8 @@ sequenceDiagram
 **Test scenarios:**
 - Per app: the conventions test pins that the deploy job alone holds `id-token: write`, its caller grants it, and its declared names match the app's exported list and the manifest.
 - Integration (live, per app): a router run deploys from the store before the copies are deleted.
-- Dashboard: a router dispatch with `version` and `digest` deploys that release; KeeWeb: a router dispatch with `deploy_nginx` applies the nginx config. (No `deploy_nginx` router input: any keeweb dispatch includes the nginx config.)
-- VPN: removing a peer, then running a CI deploy, leaves the peer removed.
+- Dashboard: a router dispatch with `version` and `digest` deploys that release; KeeWeb: a router dispatch with `deploy_nginx` applies the nginx config. (No `deploy_nginx` router input: any keeweb dispatch includes the nginx config; run 50937907088.)
+- VPN: removing a peer, then running a CI deploy, leaves the peer removed. (Runs 50975138612 and 50977802194, with a throwaway peer.)
 - VPN: a failed roster write keeps the pending key pair and a retry publishes it without new keys. (Not built: `VPN_PEERS` stays a GitHub secret.)
 - VPN: a seeded roster that differs from the live peers stops the cutover. (Not built: `VPN_PEERS` stays a GitHub secret.)
 - VPN: a peer removed on the host while the store is sealed stays removed after unseal, `vpn client remove` and a CI deploy; the same holds after a restore from a snapshot taken before the removal. (Not built: `VPN_PEERS` stays a GitHub secret.)

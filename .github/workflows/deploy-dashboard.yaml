@@ -191,7 +191,7 @@ jobs:
 
       - name: Get app token
         id: get-app-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ secrets.APPLICATION_ID }}
           private-key: ${{ secrets.APPLICATION_PRIVATE_KEY }}
@@ -230,7 +230,7 @@ jobs:
         # The Deploy step writes shipped=true once the version is live and its pin is on disk, so a failure in what
         # follows (the CA trust reconcile) still gets its audit PR. The job still fails with that step.
         if: ${{ always() && inputs.version != '' && steps.deploy.outputs.shipped == 'true' }}
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ secrets.APPLICATION_ID }}
           private-key: ${{ secrets.APPLICATION_PRIVATE_KEY }}

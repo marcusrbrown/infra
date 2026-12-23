@@ -7,7 +7,7 @@
 # Both base images are pinned by tag and digest (Renovate moves them). The builder stage always runs
 # on the build machine's own architecture and cross-compiles, so an arm64 laptop and an amd64 runner
 # produce the same linux/amd64 binary without emulating the Go toolchain.
-FROM --platform=$BUILDPLATFORM golang:1.27.4@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS build
 
 # The builder and every component in builder-config.yaml share one version set; Renovate moves them
 # together (.github/renovate.json5, "traces collector"), and builder-config.test.ts checks they match.

@@ -1,6 +1,7 @@
 ---
 title: "A CSRF token fetched before a wait expired at the quarter-hour boundary and failed Gate 5"
 date: 2026-11-19
+last_updated: 2026-12-22
 problem_type: integration_issue
 component: authentication
 severity: medium
@@ -26,18 +27,18 @@ Gate 5 of the gateway release gates scored a failure on agent v0.146.0 that the 
 - The decision POST returned `400` and the response had no `state`.
 - The gateway logged `browser guard: CSRF token invalid` and the audit event `browser.guard.rejected` with `reason: csrf_invalid`.
 - The run stayed `waiting_for_approval` for 13 minutes. Then the gateway rejected the ask itself: `ApprovalRegistry: deadline expired on open entry — fail-closed`, followed by a forwarded `reject`. No operator decided it.
-- While it waited, the run held the repo's queue. The idle check counts a waiting run as active, so it would have blocked a restart.
+- While it waited, the run held the repo's queue. The idle check counted a waiting run as active, so it would have blocked a restart.
 - The same decider had passed Gate 5 on the previous release.
 
 ## What Didn't Work
 
-- **Reading the `400` as a product failure.** The runbook scores any decision other than `200` `claimed` as a fail, so the score was correct and said nothing about the cause.
+- **Reading the `400` as a product failure.** The runbook scored any decision other than `200` `claimed` as a fail, so the score was correct and said nothing about the cause.
 - **Asking the log which token fault it was.** Every token fault logs the same `csrf_invalid`. The log does not say "expired".
 - **Reading the forwarded `reject` as an operator's decision.** A reject from the approval deadline and a reject from a person produce the same `permission.replied forwarded` line. Only the deadline line before it, and the missing `approval.decision` audit line, tell them apart.
 
 ## Solution
 
-Fetch the token right before each decision. The decider in [Gate 5](../../runbooks/operator-surface-acceptance-automated.md#gate-5-rejected-command-does-not-run) now does this:
+Fetch the token right before each decision. The Gate 5 decider script did this:
 
 <!-- prettier-ignore -->
 ```js
@@ -63,5 +64,5 @@ The fault needs a boundary to fall inside the wait, more than 30 seconds before 
 
 ## Related
 
-- [Gate 5: rejected command does not run](../../runbooks/operator-surface-acceptance-automated.md#gate-5-rejected-command-does-not-run)
+- fro-bot/agent's CI covers the rejected command in `packages/gateway/src/execute/run-core-v2.e2e.test.ts`
 - [Gate a human-only release check on a last-pass anchor and a diff trigger](../best-practices/anchor-gated-conditional-human-pass-for-release-gates-2026-11-10.md)

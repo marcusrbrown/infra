@@ -1,7 +1,7 @@
 ---
 title: "OpenCode V2 gateway rollout: deploy checks passed while every model call failed"
 date: 2026-10-31
-last_updated: 2026-11-19
+last_updated: 2026-12-22
 module: apps/gateway
 problem_type: workflow_issue
 component: development_workflow
@@ -67,7 +67,7 @@ These help separate "credential never imported" from "cliproxy rejects the key" 
 
 ### 3. Acceptance exclusions
 
-Before fro-bot/agent#2001, Reject on V2 could quarantine a repo until its 900-second lock lease expired and a takeover confirmed the repo was quiet. From v0.133.1, Reject continues the run, and the acceptance runbooks check it. The current exclusions are in the runbooks: [operator-surface-acceptance.md](../../runbooks/operator-surface-acceptance.md) and [operator-surface-acceptance-automated.md](../../runbooks/operator-surface-acceptance-automated.md).
+Before fro-bot/agent#2001, Reject on V2 could quarantine a repo until its 900-second lock lease expired and a takeover confirmed the repo was quiet. From v0.133.1, Reject continues the run. The manual checklist checks that, and fro-bot/agent's CI covers reject in `packages/gateway/src/execute/run-core-v2.e2e.test.ts`. The current exclusions are in the runbooks: [operator-surface-acceptance.md](../../runbooks/operator-surface-acceptance.md) and [operator-surface-acceptance-automated.md](../../runbooks/operator-surface-acceptance-automated.md).
 
 ### 4. Rollback rules
 

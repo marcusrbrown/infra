@@ -55,5 +55,5 @@ On v0.138.0 to v0.146.0:
 
 - [GitHub's compare endpoint lists at most 300 changed files](../integration-issues/github-compare-api-300-file-cap-fail-closed-trigger-check-2026-11-10.md)
 - [OpenCode V2 gateway rollout: deploy checks passed while every model call failed](../workflow-issues/opencode-v2-gateway-rollout-deploy-checks-do-not-prove-provider-routing-2026-10-31.md)
-- [Gateway release gates](../../runbooks/operator-surface-acceptance-automated.md#gateway-release-gates-agent-run)
+- [Gateway release checks](../../runbooks/operator-surface-acceptance-automated.md#gateway-release-checks)
 - `apps/gateway/AGENTS.md`, for the deploy flow and rollback rules

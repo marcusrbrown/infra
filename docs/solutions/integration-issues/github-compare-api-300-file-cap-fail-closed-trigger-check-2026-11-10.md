@@ -1,7 +1,7 @@
 ---
 title: "GitHub's compare endpoint lists at most 300 changed files, so a path-change check must fail closed at 300"
 date: 2026-11-10
-last_updated: 2026-11-19
+last_updated: 2026-12-22
 problem_type: integration_issue
 component: tooling
 severity: medium
@@ -18,7 +18,7 @@ tags: [github-api, compare-endpoint, truncation, fail-closed, release-gates, dis
 
 ## Problem
 
-The Discord-pass trigger in the gateway release gates decides whether a release touched the Discord checklist by reading the changed files of `compare/<anchor>...<REF>`. The first version read the list with `--paginate` and treated 3,000 or more files as truncated. The compare endpoint caps the list at 300, so a large diff could lose a matching file and report `none`, which skips a required human pass.
+A trigger check in the gateway release gates (the Discord pass, since removed) decided whether a release touched watched paths by reading the changed files of `compare/<anchor>...<REF>`. The first version read the list with `--paginate` and treated 3,000 or more files as truncated. The compare endpoint caps the list at 300, so a large diff could lose a matching file and report `none`, which skips a required human pass.
 
 ## Symptoms
 
@@ -33,7 +33,7 @@ The Discord-pass trigger in the gateway release gates decides whether a release 
 
 ## Solution
 
-Read the file list once, with no `--paginate`, and treat an empty list or a list of 300 or more files as `trigger check failed`. That result requires the Discord pass. The runbook carries the commands under step 3 of [When the Discord pass runs](../../runbooks/operator-surface-acceptance-automated.md#when-the-discord-pass-runs). The count check:
+Read the file list once, with no `--paginate`, and treat an empty list or a list of 300 or more files as `trigger check failed`. That result required the pass. The count check:
 
 <!-- prettier-ignore -->
 ```bash
@@ -42,7 +42,7 @@ jq 'length | if . == 0 or . >= 300 then "trigger check failed: \(.) files" else 
 
 ## Why This Works
 
-A list of exactly 300 is ambiguous: the diff may have 300 files, or more files that GitHub truncated. Failing closed costs one extra human pass on a very large release. Failing open costs an unnoticed skip. An empty list also fails closed. It can be a valid compare, for example when a later commit reverts an earlier one, but it is more often a broken read, and the runbook does not tell the two apart.
+A list of exactly 300 is ambiguous: the diff may have 300 files, or more files that GitHub truncated. Failing closed costs one extra human check on a very large release. Failing open costs an unnoticed skip. An empty list also fails closed. It can be a valid compare, for example when a later commit reverts an earlier one, but it is more often a broken read, and the trigger check did not tell the two apart.
 
 ## Prevention
 
@@ -52,6 +52,5 @@ A list of exactly 300 is ambiguous: the diff may have 300 files, or more files t
 
 ## Related
 
-- [Discord pass checklist](../../runbooks/operator-surface-acceptance-automated.md#discord-pass-checklist)
 - [Gate a human-only release check on a last-pass anchor](../best-practices/anchor-gated-conditional-human-pass-for-release-gates-2026-11-10.md)
 - PR #1867, where review caught the 3,000 threshold

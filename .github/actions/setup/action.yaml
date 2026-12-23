@@ -1,0 +1,48 @@
+---
+name: Setup
+description: Install the Bun version the root package.json pins, with Node.js and the workspace dependencies as asked.
+
+inputs:
+  node:
+    description: "'true' also sets up Node.js 26, for tools that start through `#!/usr/bin/env node` (ESLint, tsc, Astro)."
+    default: 'false'
+  install:
+    description: "'false' skips `bun install`, for jobs that run a script with no package imports."
+    default: 'true'
+
+# Workflows call this as `$/.github/actions/setup`, which is the commit the workflow runs, not whatever the job checked
+# out. Keep it that way: with `./`, a job that checks out a pull request head would run that head's copy of this file.
+runs:
+  using: composite
+  steps:
+    - name: Setup Node.js
+      if: inputs.node == 'true'
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 26
+
+    - name: Setup Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        # `packageManager` in the root package.json beside this action is the only Bun pin.
+        bun-version-file: ${{ github.action_path }}/../../../package.json
+        # Download on every run, so no job executes a Bun binary restored from the Actions cache.
+        no-cache: 'true'
+
+    # setup-bun only warns when it cannot read the pin, and then installs the latest Bun.
+    - name: Check the Bun version
+      shell: bash
+      env:
+        PIN_FILE: ${{ github.action_path }}/../../../package.json
+      run: |
+        want="$(jq -r .packageManager "$PIN_FILE")"
+        got="bun@$(bun --version)"
+        if [[ "$got" != "$want" ]]; then
+          echo "::error::$got is installed, but package.json pins $want"
+          exit 1
+        fi
+
+    - name: Install dependencies
+      if: inputs.install == 'true'
+      shell: bash
+      run: bun install --frozen-lockfile --ignore-scripts

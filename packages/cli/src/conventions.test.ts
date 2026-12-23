@@ -4,7 +4,7 @@ import {dirname, join, relative, resolve} from 'node:path'
 import {inputsForCommand} from '@marcusrbrown/infra-shared/vault/input-manifest'
 import {describe, expect, it} from 'bun:test'
 import {goke} from 'goke'
-import {parse as parseYaml} from 'yaml'
+import {parse as parseYamlSource} from 'yaml'
 import {changesetFileName, runIdentityFromEnv} from '../../../apps/cliproxy/scripts/refresh-go-privacy'
 import {storeKeyTarget} from '../scripts/cert-cutover'
 import {ALERT_LABEL} from '../scripts/go-privacy-alert'
@@ -20,6 +20,67 @@ import {loadInputManifest} from './lib/vault/input-manifest'
 
 const REPO_ROOT = resolve(import.meta.dir, '../../..')
 const INTERNAL_ORGS = new Set(['marcusrbrown'])
+
+const SETUP_ACTION_DIR = '.github/actions/setup'
+const SETUP_ACTION_FILE = resolve(REPO_ROOT, SETUP_ACTION_DIR, 'action.yaml')
+/** `$/` is the commit the workflow runs; `./` is the checkout, which only Copilot's setup steps use. */
+const SETUP_ACTION_REFS = [`$/${SETUP_ACTION_DIR}`, `./${SETUP_ACTION_DIR}`]
+/** Filled in by the runner: the directory the action was loaded from. */
+const ACTION_PATH = '$' + '{{ github.action_path }}'
+
+interface SetupAction {
+  inputs: Record<string, {default?: string}>
+  runs: {steps: Record<string, unknown>[]}
+}
+
+const SETUP_ACTION = parseYamlSource(readFileSync(SETUP_ACTION_FILE, 'utf8')) as SetupAction
+
+/** Replaces a call to the setup action with the action's steps that the call's inputs select. */
+function expandSetupStep(step: unknown): unknown[] {
+  if (!isRecord(step) || !SETUP_ACTION_REFS.includes(String(step.uses))) return [step]
+  const given = isRecord(step.with) ? step.with : {}
+  return SETUP_ACTION.runs.steps.flatMap(({if: condition, ...inner}) => {
+    if (condition !== undefined) {
+      const input = /^inputs\.(\w+) == 'true'$/.exec(String(condition))?.[1]
+      if (input === undefined) throw new Error(`setup action: unreadable step condition ${String(condition)}`)
+      if ((given[input] ?? SETUP_ACTION.inputs[input]?.default) !== 'true') return []
+    }
+    const resolved = JSON.parse(JSON.stringify(inner).replaceAll(ACTION_PATH, SETUP_ACTION_DIR)) as Record<
+      string,
+      unknown
+    >
+    return [step.if === undefined ? resolved : {...resolved, if: step.if}]
+  })
+}
+
+/** A workflow's `uses:` lines, with a call to the setup action replaced by the lines of the actions it calls. */
+function pinnableUsesLines(workflowText: string): string[] {
+  const usesLines = (source: string) => source.split('\n').filter(line => /^\s*(?:-\s+)?uses:/.test(line))
+  return usesLines(workflowText).flatMap(line =>
+    SETUP_ACTION_REFS.some(ref => line.trim() === `uses: ${ref}`)
+      ? usesLines(readFileSync(SETUP_ACTION_FILE, 'utf8'))
+      : [line],
+  )
+}
+
+/**
+ * The YAML parser every test here uses: a workflow's jobs come back with their steps as the runner runs them, so a rule
+ * about an install, a setup step or its order still holds when the step lives in the setup action.
+ */
+function parseYaml(text: string, options?: {merge: boolean}): ReturnType<typeof parseYamlSource> {
+  const parsed: unknown = parseYamlSource(text, options)
+  if (isRecord(parsed) && isRecord(parsed.jobs)) {
+    for (const job of Object.values(parsed.jobs)) {
+      if (isRecord(job) && Array.isArray(job.steps)) job.steps = job.steps.flatMap(expandSetupStep)
+    }
+  }
+  return parsed
+}
+
+function listActionFiles(): string[] {
+  const glob = new Bun.Glob('.github/actions/**/action.{yaml,yml}')
+  return [...glob.scanSync({cwd: REPO_ROOT, absolute: true, dot: true})]
+}
 const ALLOWED_SHELL_SCRIPTS = new Set(['apps/keeweb/deploy.sh', 'apps/umami/retention.sh'])
 const AGENT_MUTATING_COMMANDS = [
   'agent setup',
@@ -584,7 +645,8 @@ describe('repo conventions', () => {
     // on every such bump. Pin *shape* is proven instead: a full 40-character
     // hex commit SHA with a valid trailing version comment.
     for (const action of ['actions/checkout', 'oven-sh/setup-bun'] as const) {
-      const line = [...text.matchAll(new RegExp(USES_SHA_LINE_RE.source, 'gm'))].find(match => match[1] === action)
+      const source = action === 'oven-sh/setup-bun' ? await Bun.file(SETUP_ACTION_FILE).text() : text
+      const line = [...source.matchAll(new RegExp(USES_SHA_LINE_RE.source, 'gm'))].find(match => match[1] === action)
       expect(line, `${action}: uses: line not found in cliproxy-auth-monitor.yaml`).toBeDefined()
       const sha = line?.[2] ?? ''
       expect(sha, `${action}: expected a full 40-character hex commit SHA, got ${sha}`).toMatch(/^[a-f0-9]{40}$/)
@@ -595,7 +657,9 @@ describe('repo conventions', () => {
       ).toBe(true)
     }
 
-    expect(text).toContain('bun install --frozen-lockfile --ignore-scripts')
+    const parsed = parseYaml(text) as {jobs?: {monitor?: {steps?: {run?: string}[]}}}
+    const runs = parsed.jobs?.monitor?.steps?.map(step => step.run)
+    expect(runs).toContain('bun install --frozen-lockfile --ignore-scripts')
   })
 
   it('binds only the monitor inputs and preserves safe output plus exit status', async () => {
@@ -839,7 +903,7 @@ describe('repo conventions', () => {
   })
 
   it('no `ssh-keyscan` under .github/workflows/**', async () => {
-    const files = listWorkflowFiles('.yaml')
+    const files = [...listWorkflowFiles('.yaml'), ...listActionFiles()]
     const violations: Violation[] = []
     for (const file of files) {
       const text = await Bun.file(file).text()
@@ -857,7 +921,7 @@ describe('repo conventions', () => {
   })
 
   it('every SHA-pinned `uses:` line has a trailing `# vX.Y.Z` or `# scope@X.Y.Z` comment', async () => {
-    const files = listWorkflowFiles('.yaml')
+    const files = [...listWorkflowFiles('.yaml'), ...listActionFiles()]
     const violations: Violation[] = []
     for (const file of files) {
       const text = await Bun.file(file).text()
@@ -997,6 +1061,71 @@ describe('repo conventions', () => {
   })
 })
 
+describe('(enforced) Bun setup: one pin, one composite action', () => {
+  // The action reads the pin from its own copy of the repository, three directories up.
+  const PIN_FILE = `${ACTION_PATH}/../../../package.json`
+
+  interface RawStep {
+    uses?: string
+    with?: Record<string, unknown>
+  }
+
+  async function workflowSteps(): Promise<{file: string; step: RawStep}[]> {
+    const found: {file: string; step: RawStep}[] = []
+    for (const path of [...listWorkflowFiles('.yaml'), ...listWorkflowFiles('.yml')]) {
+      const parsed = parseYamlSource(await Bun.file(path).text(), {merge: true}) as {
+        jobs?: Record<string, {steps?: RawStep[]}>
+      }
+      for (const job of Object.values(parsed.jobs ?? {})) {
+        for (const step of job.steps ?? []) found.push({file: relative(REPO_ROOT, path), step})
+      }
+    }
+    return found
+  }
+
+  it('pins an exact Bun version in the root package.json', async () => {
+    const {packageManager} = (await Bun.file(resolve(REPO_ROOT, 'package.json')).json()) as {packageManager?: string}
+    expect(packageManager).toMatch(/^bun@\d+\.\d+\.\d+$/)
+  })
+
+  it('leaves setup-bun to the composite action, and no workflow names a Bun version', async () => {
+    const offenders = (await workflowSteps())
+      .filter(
+        ({step}) =>
+          step.uses?.startsWith('oven-sh/setup-bun@') ||
+          step.with?.['bun-version'] !== undefined ||
+          step.with?.['bun-version-file'] !== undefined,
+      )
+      .map(({file, step}) => `${file}: ${step.uses ?? 'run step'}`)
+    expect(offenders).toEqual([])
+  })
+
+  it('reads the root package.json pin, downloads Bun each run, and SHA-pins the actions it calls', async () => {
+    const steps = SETUP_ACTION.runs.steps as RawStep[]
+    const bun = steps.filter(step => step.uses?.startsWith('oven-sh/setup-bun@'))
+    expect(bun.map(step => step.with)).toEqual([{'bun-version-file': PIN_FILE, 'no-cache': 'true'}])
+    const pinFile = PIN_FILE.replace(ACTION_PATH, resolve(REPO_ROOT, SETUP_ACTION_DIR))
+    expect(resolve(pinFile)).toBe(resolve(REPO_ROOT, 'package.json'))
+    for (const step of steps.filter(step => step.uses !== undefined)) expect(step.uses).toMatch(/@[0-9a-f]{40}$/)
+    expect(await Bun.file(SETUP_ACTION_FILE).text()).not.toMatch(/secrets\.|github\.token/)
+  })
+
+  // `./` would run the copy in the checkout, which in some jobs is a pull request head. actionlint cannot read a `$/`
+  // action either, so the inputs are checked here.
+  it("is called from the running commit, not the checkout (except Copilot's setup steps), with known inputs", async () => {
+    const calls = (await workflowSteps()).filter(({step}) => step.uses?.endsWith(SETUP_ACTION_DIR))
+    expect(calls.length).toBeGreaterThan(0)
+    for (const {file, step} of calls) {
+      const prefix = file === '.github/workflows/copilot-setup-steps.yaml' ? './' : '$/'
+      expect(step.uses, file).toBe(`${prefix}${SETUP_ACTION_DIR}`)
+      for (const [name, value] of Object.entries(step.with ?? {})) {
+        expect(Object.keys(SETUP_ACTION.inputs), `${file}: input ${name}`).toContain(name)
+        expect(['true', 'false'], `${file}: input ${name}`).toContain(String(value))
+      }
+    }
+  })
+})
+
 describe('frozen exact-pin assertion guard', () => {
   it('forbids test files from asserting an exact Renovate-managed SHA/digest pin as a matcher literal', () => {
     const violations = findFrozenPinViolations()
@@ -1082,13 +1211,14 @@ describe('release-alert.yaml: synthetic validation contract', () => {
       'Report failed release',
       'Checkout default branch',
       'Setup Bun',
+      'Check the Bun version',
       'Notify Discord',
     ])
     // SHA-pinned like every other workflow; Renovate owns the digests, so only the format is asserted.
     expect(steps[1]?.uses).toMatch(/^actions\/checkout@[0-9a-f]{40}$/)
     expect(steps[2]?.uses).toMatch(/^oven-sh\/setup-bun@[0-9a-f]{40}$/)
     expect(text).toContain('persist-credentials: false')
-    expect(text).not.toContain('bun install')
+    expect(JSON.stringify(steps)).not.toContain('bun install')
   })
 
   it('checks out the repository default branch, never the ref a dispatch was started from', async () => {
@@ -1207,6 +1337,7 @@ const ENFORCED_MANIFEST: Record<string, string> = {
   'Never `secrets: inherit`': 'conventions.test.ts: no secrets: inherit on cross-org jobs',
   'Reusable-workflow permissions': 'conventions.test.ts: deploy.yaml caller grants cover callee permission demands',
   bundledDependencies: 'conventions.test.ts: no bundledDependencies in any package.json',
+  'CI Bun setup': 'conventions.test.ts: one Bun pin, setup-bun only in the setup action, called as $/',
 }
 
 describe('(enforced) marker drift', () => {
@@ -3561,7 +3692,7 @@ describe('store-fed deploy workflows: the deploy reads its inputs from the store
       expect(steps[install]?.run).toBe('bun install --frozen-lockfile --ignore-scripts')
       expect(deploy).toBeGreaterThan(install)
       // No `.env` anywhere in the chain: `ci exec` runs from the app's directory with `--no-env-file`, and so does the child
-      // (`bun --no-env-file`, a real flag on the pinned Bun, 1.4.5; Bun before 1.3.3 ignored it silently).
+      // (`bun --no-env-file`, a real flag; Bun before 1.3.3 ignored it silently).
       const command = `bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app ${app} -- bun --no-env-file src/deploy.ts${
         spec.deployArgs === undefined ? '' : ` ${spec.deployArgs}`
       }`
@@ -3601,12 +3732,13 @@ describe('store-fed deploy workflows: the deploy reads its inputs from the store
       }
     })
 
-    it('never pins a Bun that ignores --no-env-file (before 1.3.3); with no pin, setup-bun installs the latest', async () => {
+    it('never pins a Bun that ignores --no-env-file (before 1.3.3)', async () => {
       const {parsed} = await load(app)
       const steps = parsed.jobs?.[job]?.steps ?? []
-      const pinned = steps.find(step => step.uses?.startsWith('oven-sh/setup-bun@'))?.with?.['bun-version']
-      if (pinned === undefined) return
-      const [major = 0, minor = 0, patch = 0] = String(pinned).split('.').map(Number)
+      const setupBun = steps.find(step => step.uses?.startsWith('oven-sh/setup-bun@'))
+      expect(setupBun?.with?.['bun-version-file']).toEndWith('/package.json')
+      const {packageManager} = (await Bun.file(resolve(REPO_ROOT, 'package.json')).json()) as {packageManager: string}
+      const [major = 0, minor = 0, patch = 0] = packageManager.replace('bun@', '').split('.').map(Number)
       expect(major > 1 || (major === 1 && (minor > 3 || (minor === 3 && patch >= 3)))).toBe(true)
     })
 
@@ -5377,7 +5509,8 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
     const afterJobKey = jobStart + jobKey.length
     const nextJobOffset = text.slice(afterJobKey).search(/\n {2}[A-Z][\w-]*:/i)
     const jobText = nextJobOffset === -1 ? text.slice(jobStart) : text.slice(jobStart, afterJobKey + nextJobOffset)
-    const usesLines = [...jobText.matchAll(new RegExp(USES_SHA_LINE_RE.source, 'gm'))]
+    const pinned = `${jobText}\n${await Bun.file(SETUP_ACTION_FILE).text()}`
+    const usesLines = [...pinned.matchAll(new RegExp(USES_SHA_LINE_RE.source, 'gm'))]
 
     for (const repo of [
       'actions/checkout',
@@ -5465,12 +5598,15 @@ describe('fro-bot.yaml: progressive autoheal U2 contract', () => {
       expect(parsed.concurrency?.queue).toBe('max')
     })
 
-    it('scopes the actionlint ignore to the one message about concurrency.queue', async () => {
+    it("scopes the actionlint ignores to concurrency.queue and the setup action's $/ reference", async () => {
       const config = parseYaml(await Bun.file(resolve(REPO_ROOT, '.github/actionlint.yaml')).text()) as {
         paths?: Record<string, {ignore?: string[]}>
       }
       const ignores = Object.values(config.paths ?? {}).flatMap(entry => entry.ignore ?? [])
-      expect(ignores).toEqual(['unexpected key "queue" for "concurrency" section'])
+      expect(ignores).toEqual([
+        'unexpected key "queue" for "concurrency" section',
+        String.raw`specifying action "\$/\.github/actions/setup" in invalid format because ref is missing`,
+      ])
     })
   })
 
@@ -5894,8 +6030,10 @@ function findDeployNotifyViolations(spec: DeployNotifyAppSpec, workflow: Record<
     if (notify.concurrency !== undefined) violations.push(`${label}: notify must not carry job-level concurrency`)
 
     const steps = stepsOf(notify)
-    const [checkout, setupBun, script] = steps
-    if (steps.length !== 3) violations.push(`${label}: notify must have exactly checkout, setup-bun, and script steps`)
+    const [checkout, setupBun, versionCheck, script] = steps
+    if (steps.length !== 4 || versionCheck?.name !== 'Check the Bun version') {
+      violations.push(`${label}: notify must have exactly checkout, setup-bun, version check, and script steps`)
+    }
     if (typeof checkout?.uses !== 'string' || !checkout.uses.startsWith('actions/checkout@')) {
       violations.push(`${label}: notify first step must be actions/checkout`)
     } else {
@@ -5922,7 +6060,7 @@ function findDeployNotifyViolations(spec: DeployNotifyAppSpec, workflow: Record<
         if (step.run.includes('${{')) violations.push(`${label}: notify run body must not interpolate expressions`)
       }
     }
-    for (const step of steps.slice(0, 2)) {
+    for (const step of steps.slice(0, -1)) {
       if (JSON.stringify(step).includes(DEPLOY_NOTIFY_WEBHOOK)) {
         violations.push(`${label}: the webhook may be bound only on the notify script step`)
       }
@@ -6208,7 +6346,7 @@ describe('deploy gate notify: error-path scenarios against mutated fixtures', ()
     if (!KEEWEB) throw new Error('keeweb spec missing')
     const workflow = await fixture('keeweb')
     const steps = stepsOf(jobOf(workflow, 'notify'))
-    steps.splice(2, 0, {name: 'Install dependencies', run: 'bun install --frozen-lockfile --ignore-scripts'})
+    steps.splice(3, 0, {name: 'Install dependencies', run: 'bun install --frozen-lockfile --ignore-scripts'})
     jobOf(workflow, 'notify').steps = steps
     expect(findDeployNotifyViolations(KEEWEB, workflow).join('\n')).toMatch(/must not install dependencies/)
   })
@@ -6432,7 +6570,7 @@ describe('status-snapshot.yaml: contract', () => {
 
   it('SHA-pins every action with a version comment (shape only, never an exact SHA)', async () => {
     const {text} = await load()
-    const usesLines = text.split('\n').filter(line => /^\s*(?:-\s+)?uses:/.test(line))
+    const usesLines = pinnableUsesLines(text)
 
     expect(usesLines.length).toBeGreaterThanOrEqual(4)
     for (const line of usesLines) {
@@ -6473,9 +6611,9 @@ describe('status-snapshot.yaml: contract', () => {
   })
 
   it('installs with frozen lockfile and without scripts, on a persist-credentials:false checkout', async () => {
-    const {text, steps} = await load()
+    const {steps} = await load()
 
-    expect(text).toContain('bun install --frozen-lockfile --ignore-scripts')
+    expect(step(steps, 'Install dependencies').run).toBe('bun install --frozen-lockfile --ignore-scripts')
     expect(step(steps, 'Checkout default branch').with?.['persist-credentials']).toBe(false)
   })
 
@@ -6651,10 +6789,11 @@ describe('status-snapshot.yaml: contract', () => {
   })
 
   it('does not run lint or tsc, so it needs no Node pin', async () => {
-    const {text} = await load()
+    const {text, steps} = await load()
 
     expect(text).not.toMatch(/bun run lint|bunx tsc/)
     expect(text).not.toContain('actions/setup-node')
+    expect(steps.filter(candidate => candidate.uses?.startsWith('actions/setup-node@'))).toEqual([])
   })
 })
 
@@ -6967,7 +7106,7 @@ describe('site.yaml: contract', () => {
 
   it('SHA-pins every action with a version comment (shape only, never an exact SHA)', async () => {
     const {text} = await load()
-    const usesLines = text.split('\n').filter(line => /^\s*(?:-\s+)?uses:/.test(line))
+    const usesLines = pinnableUsesLines(text)
 
     expect(usesLines.length).toBeGreaterThanOrEqual(7)
     for (const line of usesLines) {
@@ -6992,10 +7131,10 @@ describe('site.yaml: contract', () => {
   })
 
   it('installs with frozen lockfile and without scripts, on a full-history persist-credentials:false checkout', async () => {
-    const {text, build} = await load()
+    const {build} = await load()
     const checkout = step(build, 'Checkout')
 
-    expect(text).toContain('bun install --frozen-lockfile --ignore-scripts')
+    expect(step(build, 'Install dependencies').run).toBe('bun install --frozen-lockfile --ignore-scripts')
     expect(checkout.with?.['fetch-depth']).toBe(0)
     expect(checkout.with?.['persist-credentials']).toBe(false)
   })
@@ -7458,7 +7597,7 @@ describe('opencode-go-privacy.yaml: snapshot refresh workflow contract', () => {
 
   it('SHA-pins every action with a version comment (shape only, never an exact SHA)', async () => {
     const {text} = await load()
-    const usesLines = text.split('\n').filter(line => /^\s*(?:-\s+)?uses:/.test(line))
+    const usesLines = pinnableUsesLines(text)
 
     expect(usesLines.length).toBeGreaterThanOrEqual(3)
     for (const line of usesLines) {

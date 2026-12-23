@@ -26,18 +26,10 @@ jobs:
       # Pin Node.js because the ESLint binary spawns via `#!/usr/bin/env node`
       # and ubuntu-latest ships an older Node that lacks ES2024 APIs (e.g.
       # `Object.groupBy`) used by transitive deps like eslint-flat-config-utils.
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - name: Setup
+        uses: $/.github/actions/setup
         with:
-          node-version: 26
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.5.0
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile --ignore-scripts
+          node: 'true'
 
       - name: Run ESLint
         run: bun run lint
@@ -53,18 +45,10 @@ jobs:
       # the tsc binary via its `#!/usr/bin/env node` shebang, so it needs a
       # Node version new enough to satisfy any ES2024 APIs used by the
       # TypeScript compiler or its dependencies.
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - name: Setup
+        uses: $/.github/actions/setup
         with:
-          node-version: 26
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.5.0
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile --ignore-scripts
+          node: 'true'
 
       - name: Run TypeScript compiler
         run: bunx tsc --noEmit
@@ -76,13 +60,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.5.0
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile --ignore-scripts
+      - name: Setup
+        uses: $/.github/actions/setup
 
       # Data file only: an upstream checkout would put its tests where `bun test --recursive` runs them.
       - name: Download upstream gateway compose
@@ -109,13 +88,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.5.0
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile --ignore-scripts
+      - name: Setup
+        uses: $/.github/actions/setup
 
       - name: Build CLI
         run: bun run --cwd packages/cli build

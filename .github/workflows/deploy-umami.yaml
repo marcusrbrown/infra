@@ -27,8 +27,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Setup
+        uses: $/.github/actions/setup
+        with:
+          install: 'false'
 
       - name: Post deploy gate notification
         env:
@@ -51,11 +53,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile --ignore-scripts
+      - name: Setup
+        uses: $/.github/actions/setup
 
       - name: Configure SSH known_hosts
         run: mkdir -p ~/.ssh && cp .github/known_hosts ~/.ssh/known_hosts
@@ -63,7 +62,7 @@ jobs:
       # The deploy inputs come from the store: the job logs in with its own GitHub ID token and `ci exec` hands the
       # deploy exactly the names the manifest declares for it. No UMAMI_* secret is passed.
       # No `.env` anywhere in the chain: it runs from the app's directory, and both the CLI and the deploy it starts are told
-      # not to read one (`--no-env-file`; Bun before 1.3.3 ignores it silently, and setup-bun installs the latest).
+      # not to read one (`--no-env-file`; Bun before 1.3.3 ignores it silently).
       - name: Deploy umami
         working-directory: apps/umami
         run: bun --no-env-file ../../packages/cli/src/cli.ts ci exec --app umami -- bun --no-env-file src/deploy.ts

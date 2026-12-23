@@ -9,10 +9,10 @@
 # produce the same linux/amd64 binary without emulating the Go toolchain.
 FROM --platform=$BUILDPLATFORM golang:1.27.5@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS build
 
-# The builder and every component in builder-config.yaml share one version set; Renovate moves them
+# The builder and every component in builder-config.yaml come from one release set; Renovate moves them
 # together (.github/renovate.json5, "traces collector"), and builder-config.test.ts checks they match.
 # renovate: datasource=go depName=go.opentelemetry.io/collector/cmd/builder
-ARG OCB_VERSION=v0.166.0
+ARG OCB_VERSION=v0.167.0
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 

@@ -121,11 +121,15 @@
       // the Elastic processor's required core version is read from its go.mod when the PR is reviewed.
       // matchManagers keeps the stack's other image pins (Dockerfile FROM lines, compose files) out of
       // this group; those have their own rules.
+      // separateMajorMinor is off because one core release tags stable modules v1.x and the rest v0.x, so
+      // a module going stable looks like a major update and Renovate would put it on its own branch,
+      // where neither branch passes the version rule. It overrides groupName while it is on.
       description: ['Group the traces collector core, contrib components, Elastic ratelimit processor and builder'],
       matchManagers: ['custom.regex'],
       matchFileNames: ['apps/traces/collector/**'],
       groupName: 'traces collector',
       groupSlug: 'traces-collector',
+      separateMajorMinor: false,
       automerge: false,
       dependencyDashboardApproval: true,
     },

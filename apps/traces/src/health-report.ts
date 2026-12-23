@@ -354,9 +354,6 @@ function matching(samples: readonly Sample[], base: string, labels: Record<strin
 
 const HTTP_REQUESTS = 'http_server_request_duration_count'
 
-/** The canary receiver's path: its series is the only one that carries `http_route`, and it is not ingest. */
-const CANARY_ROUTE = new URL(ENDPOINTS.canaryReceiver).pathname
-
 /**
  * The note that travels with the counts. They are totals since the collector started, so a reader must not take
  * them for rates, and the 401 total holds requests that are not senders'.
@@ -382,11 +379,12 @@ function total(samples: readonly Sample[]): number {
 }
 
 /**
- * The collector's HTTP request counts, without the canary route's. The three authenticated receivers export no
- * `http_route` and no `server_port`, so their series cannot be told apart by group; the canary's series carries both.
+ * The collector's HTTP request counts on the authenticated receivers. Their series export no `http_route` and no
+ * `server_port`, so they cannot be told apart by group. Every series that does carry a route is not ingest: the canary
+ * receiver (`/canary/v1/traces`) and the health_check endpoint (`/`). The `IngestRefused503` alert selects the same way.
  */
 function ingestRequests(samples: readonly Sample[]): Sample[] {
-  return samples.filter(sample => sample.name === HTTP_REQUESTS && sample.labels.http_route !== CANARY_ROUTE)
+  return samples.filter(sample => sample.name === HTTP_REQUESTS && !sample.labels.http_route)
 }
 
 /**

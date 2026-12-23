@@ -23,7 +23,9 @@ A deploy recreates the containers and ends any run in progress. Run this in the 
 })()
 ```
 
-Approve only when `status` is `200`, `listed` is above `0` and `active` is empty. Otherwise wait and run it again. The list leaves out repos that the redaction policy denies.
+Approve only when `status` is `200`, `listed` is above `0` and `active` is empty. Otherwise wait and run it again.
+
+The list leaves out bound repos that the redaction policy denies. Runs in those repos can start only from Discord. If you have one, open its Discord channel and approve only when no run thread there is still waiting for its final reply. If you do not know whether one is bound, ask the operator before you approve.
 
 ### 2. After the deploy: the gateway is healthy
 
@@ -31,7 +33,7 @@ Approve only when `status` is `200`, `listed` is above `0` and `active` is empty
 bunx @marcusrbrown/infra gateway status
 ```
 
-Pass: it prints `Status: OK`, and no service is `unhealthy` or `starting`.
+Pass: it prints `Status: OK`; `gateway`, `workspace` and `mitmproxy` are each listed as `running` and `healthy`; and `caddy` is listed as `running` (it has no health check). Check for all four by name: a stopped service is missing from the table, and the status can still be `OK`.
 
 ### 3. After the deploy: the OpenCode version matches the pin
 

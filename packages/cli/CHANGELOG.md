@@ -1,5 +1,13 @@
 # @marcusrbrown/infra
 
+## 0.38.0
+
+### Minor Changes
+
+- Group update across managers: npm dependencies: `@changesets/cli`, `@modelcontextprotocol/sdk`, `@types/bun`, `eslint-config-prettier`, `lint-staged`; dependencies: `@hono/node-server`, `bfra-me/.github`, `bun`, `cross-spawn`, `golang`, `minimatch`, `oven/bun`, `prom/prometheus`; GitHub Actions workflow dependencies: `actions/create-github-app-token`, `actions/upload-pages-artifact`, `changesets/action`, `github/codeql-action`, `step-security/harden-runner` ([#2420](https://github.com/marcusrbrown/infra/pull/2420))
+  
+  **Multi-package update** for packages: `@marcusrbrown/infra`.
+
 ## 0.37.0
 
 ### Minor Changes

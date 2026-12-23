@@ -1,8 +1,8 @@
 # Operator Surface Acceptance
 
-Browser acceptance checklist for the operator surface at `https://dashboard.fro.bot`. Run it after every paired gateway + dashboard operator-contract upgrade. The pair is `apps/gateway/upstream.json` plus the `image:` line in `apps/dashboard/docker-compose.yaml`; the contract version comes from `/operator/health`. Elsewhere in this runbook, `<expected>` means the contract version of the pair under test.
+Browser acceptance checklist for the operator surface at `https://dashboard.fro.bot`. Run it after every paired gateway + dashboard operator-contract upgrade, and when something looks broken. The pair is `apps/gateway/upstream.json` plus the `image:` line in `apps/dashboard/docker-compose.yaml`; the contract version comes from `/operator/health`. Elsewhere in this runbook, `<expected>` means the contract version of the pair under test.
 
-This runbook lists the complete steps for a full acceptance pass. Routine post-deploy acceptance is run by an agent with [`operator-surface-acceptance-automated.md`](operator-surface-acceptance-automated.md). The gateway release gates (credential removal, cancel, ownership persistence, approval attribution) are in its [Gateway release gates](operator-surface-acceptance-automated.md#gateway-release-gates-agent-run) section.
+The checks for every gateway update are shorter: see [Gateway release checks](operator-surface-acceptance-automated.md#gateway-release-checks). That runbook also says how an agent runs this checklist with [agent-browser](operator-surface-acceptance-automated.md#full-checklist-with-agent-browser).
 
 Each check lists how to trigger it, what you should see, and what failure looks like. Run the checks in order; [logout](#15-logout-and-csrf) is last because it ends your session.
 
@@ -88,7 +88,7 @@ Skip if no second GitHub account is available; record it as skipped.
 
 ### 7. Cancel a running run
 
-1. Trigger: launch the question trigger prompt from [check 10](#10-agent-question). While it waits for an answer, press Cancel, then press "Confirm cancel" ("Dismiss" keeps the run going). Never cancel a run whose prompt creates or edits files: the session can keep writing to the shared checkout after the cancel, and the leftovers make every later launch on that repo fail with "Checkout refused: uncommitted changes".
+1. Trigger: launch the question trigger prompt from [check 10](#10-agent-question). While it waits for an answer, press Cancel, then press "Confirm cancel" ("Dismiss" keeps the run going). Never cancel a run whose prompt creates or edits files: the session can keep writing to the shared checkout after the cancel, and the leftovers make every later launch on that repo fail with "Checkout refused: uncommitted changes". To clean up, see the dirty checkout steps in [Day-2 operations](../../apps/gateway/AGENTS.md#day-2-operations).
 2. Expect: the run's wire status becomes `cancelled`, the card shows the label "Cancelled", and the Cancel control copy reads "Run stopped."
 3. Failure: the run keeps streaming after Cancel, the status never becomes `cancelled`, or the label/copy differs.
 
@@ -108,7 +108,7 @@ Run each of the following on a separate run:
 
 1. Send the trigger prompt. Expect: the card shows a waiting-for-approval status, "Tool action" followed by the command awaiting approval, and buttons "Once", "Always", and "Reject". Failure: the card shows no command text.
 2. **Once:** press "Once". Expect: the request clears from the card and the run proceeds. Failure: the request stays pending or the run stalls.
-3. **Reject:** on a new run, press "Reject". Expect: the request clears from the card, the run continues, the transcript notes that the command was rejected, and the run ends `succeeded`; on V1 the run instead ends within about a second. A plain run launched right afterwards starts at once. Failure: the request stays pending, the run fails, or the next launch on the repo is held. Whether the rejected `rm` was skipped is not visible here; [Gate 5](operator-surface-acceptance-automated.md#gate-5-rejected-command-does-not-run) of the automated runbook reads that effect from outside the model, for a rejected `chmod` on a marker file.
+3. **Reject:** on a new run, press "Reject". Expect: the request clears from the card, the run continues, the transcript notes that the command was rejected, and the run ends `succeeded`; on V1 the run instead ends within about a second. A plain run launched right afterwards starts at once. Failure: the request stays pending, the run fails, or the next launch on the repo is held. Whether the rejected `rm` was skipped is not visible here; fro-bot/agent's CI covers that in `packages/gateway/src/execute/run-core-v2.e2e.test.ts`.
 4. **Collapsed status.** While a request is pending, collapse the card and let the run list refresh. Expect: the card's status badge reads "Waiting for approval". Failure: the collapsed card still reads "Running".
 5. **Always:** on a new run, press "Always". Expect: a second control, "Confirm always", appears and nothing is applied until you press it. After confirming, matching requests for the rest of that run no longer prompt (a second `rm` in the same run goes through without a prompt); a new run prompts again. Failure: "Always" applies without confirmation, or applies beyond that run (fro-bot/agent#1990).
 
@@ -162,7 +162,7 @@ Operator sessions live in the gateway's object store and survive restarts. Run t
    - Expect: a `session restore finished` line, and an `auth.session.restore` audit event with `outcome: "ready"`.
    - Failure: no such line, or an outcome other than `ready`. Logins then return `503`. Fix the `operator-web/sessions/*` and `operator-web/_self-test/*` grants ([S3 State-Bucket IAM Actions](../../apps/gateway/AGENTS.md#s3-state-bucket-iam-actions)), then restart the gateway.
 
-2. Trigger: while signed in, confirm the session works, restart the gateway on the droplet (`docker compose --project-directory /opt/gateway/deploy restart gateway`), wait for it to be healthy, then repeat the request in the same tab without signing in again.
+2. Trigger: confirm that [no run is active](operator-surface-acceptance-automated.md#1-before-you-approve-the-deploy-no-run-is-active). While signed in, confirm the session works, restart the gateway (`bunx @marcusrbrown/infra ssh gateway -- 'docker compose --project-directory /opt/gateway/deploy restart gateway'`), wait for it to be healthy, then repeat the request in the same tab without signing in again.
 
    ```js
    ;(await fetch("/operator/session", {credentials: "same-origin"})).status

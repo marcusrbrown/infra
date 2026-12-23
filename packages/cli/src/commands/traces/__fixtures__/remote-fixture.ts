@@ -263,6 +263,18 @@ export const RUNNING_SERVICES = [
   {Service: 'caddy', State: 'running', Health: 'healthy'},
   {Service: 'collector', State: 'running', Health: ''},
   {Service: 'health-reporter', State: 'running', Health: 'healthy'},
+  {Service: 'langfuse-web', State: 'running', Health: ''},
+  {Service: 'langfuse-worker', State: 'running', Health: ''},
+  {Service: 'clickhouse', State: 'running', Health: ''},
+  {Service: 'minio', State: 'running', Health: ''},
+  {Service: 'redis', State: 'running', Health: ''},
+  {Service: 'postgres', State: 'running', Health: ''},
+  {Service: 'tempo', State: 'running', Health: ''},
+  {Service: 'prometheus', State: 'running', Health: ''},
+  {Service: 'grafana', State: 'running', Health: ''},
+  {Service: 'embedder', State: 'running', Health: ''},
+  {Service: 'reader-gate', State: 'running', Health: ''},
+  {Service: 'grafana-mcp', State: 'running', Health: ''},
 ]
   .map(entry => JSON.stringify(entry))
   .join('\n')

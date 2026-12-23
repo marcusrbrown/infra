@@ -1175,11 +1175,13 @@ describe('top-level status with the real gateway collector', () => {
   const composeJson = JSON.stringify([
     {Name: 'gateway', State: 'running', Health: 'healthy'},
     {Name: 'workspace', State: 'running', Health: ''},
+    {Name: 'mitmproxy', State: 'running', Health: 'healthy'},
   ])
 
   const composeJsonGatewayExited = JSON.stringify([
     {Name: 'gateway', State: 'exited', Health: ''},
     {Name: 'workspace', State: 'running', Health: ''},
+    {Name: 'mitmproxy', State: 'running', Health: 'healthy'},
   ])
 
   it('passes container health and the resource check for a healthy gateway', async () => {
@@ -1194,6 +1196,7 @@ describe('top-level status with the real gateway collector', () => {
     expect(gateway.facts.services).toEqual([
       {service: 'gateway', state: 'running', health: 'healthy'},
       {service: 'workspace', state: 'running', health: 'n-a'},
+      {service: 'mitmproxy', state: 'running', health: 'healthy'},
     ])
   })
 
@@ -1320,12 +1323,13 @@ describe('top-level status with the real default dependencies (production wiring
           ? JSON.stringify([
               {Name: 'gateway', State: 'running', Health: 'healthy'},
               {Name: 'workspace', State: 'running', Health: ''},
+              {Name: 'mitmproxy', State: 'running', Health: 'healthy'},
             ])
           : workspaceStdout()
       case 'umami.example.com':
-        return composeNdjson('umami', 'db')
+        return composeNdjson('caddy', 'umami', 'db')
       case 'dashboard.example.com':
-        return composeNdjson('dashboard')
+        return composeNdjson('caddy', 'dashboard')
       case 'vpn.example.com':
         return 'interface: wg0\n  public key: SERVERKEY==\n  listening port: 51820\n\npeer: PEER1==\n  allowed ips: 10.8.0.2/32\n'
       default:

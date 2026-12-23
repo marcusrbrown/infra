@@ -9,6 +9,7 @@ import {z} from 'zod'
 
 import {fetchStatusSections, resolveStatusHost} from '../../lib/status-ssh'
 import {servicesFact} from '../../status/collect'
+import {EXPECTED_SERVICES, missingServiceRows} from '../../status/expected-services'
 import {resolveTracesHost, validateTracesHost} from './host'
 import {DETAIL_SENTINEL, REMOTE_COMMANDS, runRemote, withRemoteSession} from './remote'
 
@@ -99,8 +100,9 @@ function composeResultFrom(result: RemoteResult): TracesComposeResult {
     return {ok: false, services: [], error: 'Failed to parse docker compose ps output'}
   }
 
-  const services = parseComposePs(entries)
-  return {ok: services.length > 0 && isAllRunning(services), services}
+  // `ps --all` lists an exited container, but not a service that has no container at all.
+  const services = [...parseComposePs(entries), ...missingServiceRows(entries, EXPECTED_SERVICES.traces)]
+  return {ok: isAllRunning(services), services}
 }
 
 // ─── The reporter's detail ────────────────────────────────────────────────────

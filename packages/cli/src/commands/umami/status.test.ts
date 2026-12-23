@@ -203,12 +203,13 @@ describe('getUmamiComposeStatus', () => {
     const ndjson = [
       JSON.stringify({Name: 'umami', State: 'running', Health: 'healthy'}),
       JSON.stringify({Name: 'db', State: 'running', Health: ''}),
+      JSON.stringify({Name: 'caddy', State: 'running', Health: ''}),
     ].join('\n')
 
     const result = await getUmamiComposeStatus('metrics.fro.bot', makeSpawn(ndjson))
 
     expect(result.ok).toBe(true)
-    expect(result.services).toHaveLength(2)
+    expect(result.services).toHaveLength(3)
     expect(result.services[0]?.service).toBe('umami')
   })
 
@@ -216,12 +217,13 @@ describe('getUmamiComposeStatus', () => {
     const jsonArray = JSON.stringify([
       {Name: 'umami', State: 'running', Health: 'healthy'},
       {Name: 'db', State: 'running', Health: ''},
+      {Name: 'caddy', State: 'running', Health: ''},
     ])
 
     const result = await getUmamiComposeStatus('metrics.fro.bot', makeSpawn(jsonArray))
 
     expect(result.ok).toBe(true)
-    expect(result.services).toHaveLength(2)
+    expect(result.services).toHaveLength(3)
   })
 
   it('returns ok=false when SSH exits non-zero', async () => {
@@ -249,7 +251,7 @@ describe('getUmamiStatusSummary', () => {
   const row = (name: string, health: string) => JSON.stringify({Name: name, State: 'running', Health: health})
 
   it('fails container health with the degraded reason when a service is unhealthy', async () => {
-    const ndjson = [row('umami', 'unhealthy'), row('db', 'healthy')].join('\n')
+    const ndjson = [row('umami', 'unhealthy'), row('db', 'healthy'), row('caddy', '')].join('\n')
 
     const collection = await getUmamiStatusSummary('metrics.fro.bot', makeSpawn(ndjson))
 
@@ -265,6 +267,7 @@ describe('getUmamiStatusSummary', () => {
     expect(collection.facts.services).toEqual([
       {service: 'umami', state: 'running', health: 'unhealthy'},
       {service: 'db', state: 'running', health: 'healthy'},
+      {service: 'caddy', state: 'running', health: 'n-a'},
     ])
   })
 
@@ -272,11 +275,15 @@ describe('getUmamiStatusSummary', () => {
     const collection = await getUmamiStatusSummary('metrics.fro.bot', makeSpawn(''))
 
     expect(collection.observations[0]).toMatchObject({result: 'fail', detail: {reason: 'no-services'}})
-    expect(collection.facts.services).toEqual([])
+    expect(collection.facts.services).toEqual([
+      {service: 'caddy', state: 'missing', health: 'n-a'},
+      {service: 'umami', state: 'missing', health: 'n-a'},
+      {service: 'db', state: 'missing', health: 'n-a'},
+    ])
   })
 
   it('passes container health when every service is healthy or has no healthcheck', async () => {
-    const ndjson = [row('umami', 'healthy'), row('db', '')].join('\n')
+    const ndjson = [row('umami', 'healthy'), row('db', ''), row('caddy', '')].join('\n')
 
     const collection = await getUmamiStatusSummary('metrics.fro.bot', makeSpawn(ndjson))
 
@@ -285,6 +292,7 @@ describe('getUmamiStatusSummary', () => {
     expect(collection.facts.services).toEqual([
       {service: 'umami', state: 'running', health: 'healthy'},
       {service: 'db', state: 'running', health: 'n-a'},
+      {service: 'caddy', state: 'running', health: 'n-a'},
     ])
   })
 
@@ -339,6 +347,7 @@ describe('status command', () => {
     const ndjson = [
       JSON.stringify({Name: 'umami', State: 'running', Health: 'healthy'}),
       JSON.stringify({Name: 'db', State: 'running', Health: ''}),
+      JSON.stringify({Name: 'caddy', State: 'running', Health: ''}),
     ].join('\n')
 
     const {ctx, captured} = createCapturedCtx()
@@ -409,6 +418,7 @@ describe('status command', () => {
     const ndjson = [
       JSON.stringify({Name: 'umami', State: 'running', Health: 'healthy'}),
       JSON.stringify({Name: 'db', State: 'running', Health: ''}),
+      JSON.stringify({Name: 'caddy', State: 'running', Health: ''}),
     ].join('\n')
 
     const {ctx, captured} = createCapturedCtx()
@@ -424,7 +434,7 @@ describe('status command', () => {
     expect(captured.exit).toBeNull()
   })
 
-  it('exits 1 with a clear message when docker compose ps returns empty output', async () => {
+  it('exits 1 and names every service as missing when docker compose ps returns empty output', async () => {
     process.env.UMAMI_DOMAIN = 'metrics.fro.bot'
 
     const {ctx, captured} = createCapturedCtx()
@@ -435,7 +445,8 @@ describe('status command', () => {
       if (!(error instanceof MockProcessExit)) throw error
     }
 
-    expect(captured.stderr.join('')).toMatch(/no services|empty/i)
+    expect(captured.stdout.join('\n')).toMatch(/^caddy\s+missing/m)
+    expect(captured.stdout.join('\n')).toContain('Status: DEGRADED')
     expect(captured.exit?.code).toBe(1)
   })
 
@@ -445,6 +456,7 @@ describe('status command', () => {
     const ndjson = [
       JSON.stringify({Name: 'umami', State: 'running', Health: 'unhealthy'}),
       JSON.stringify({Name: 'db', State: 'running', Health: 'healthy'}),
+      JSON.stringify({Name: 'caddy', State: 'running', Health: ''}),
     ].join('\n')
 
     const {ctx, captured} = createCapturedCtx()
@@ -691,7 +703,8 @@ describe('getUmamiStatusSummary abort signal', () => {
 // ─── Certificate path: the host's flag is on ─────────────────────────────────
 
 describe('umami status over a certificate (flag on)', () => {
-  const compose = '{"Name":"umami","State":"running","Health":"healthy"}\n{"Name":"db","State":"running","Health":""}'
+  const compose =
+    '{"Name":"umami","State":"running","Health":"healthy"}\n{"Name":"db","State":"running","Health":""}\n{"Name":"caddy","State":"running","Health":""}'
   let fixture: ReturnType<typeof certFixture>
   let savedKey: string | undefined
   let savedHost: string | undefined
@@ -724,6 +737,7 @@ describe('umami status over a certificate (flag on)', () => {
     expect(collection.facts.services).toEqual([
       {service: 'umami', state: 'running', health: 'healthy'},
       {service: 'db', state: 'running', health: 'n-a'},
+      {service: 'caddy', state: 'running', health: 'n-a'},
     ])
     expect(fixture.leftovers()).toEqual([])
   })

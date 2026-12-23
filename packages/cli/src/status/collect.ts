@@ -47,11 +47,11 @@ export interface ComposeResult {
 /**
  * Container health from a `docker compose ps` result.
  * - SSH or parse failure → `unknown`: the state could not be observed.
- * - No services and no error → `fail`: nothing is running.
+ * - No services, or every row `missing`, and no error → `fail`: nothing is running.
  * - Any service not running (or unhealthy, where the app checks health) → `fail`.
  */
 export function composeObservation(spec: ObservationSpec, result: ComposeResult): Observation {
-  if (result.services.length === 0) {
+  if (result.services.every(row => row.state === 'missing')) {
     return result.error === undefined
       ? observe(spec, 'fail', {detail: {reason: 'no-services'}})
       : observe(spec, 'unknown', {detail: {reason: 'compose-failed'}})

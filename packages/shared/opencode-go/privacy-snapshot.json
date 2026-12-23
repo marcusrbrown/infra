@@ -3,7 +3,7 @@
   "source": {
     "repo": "anomalyco/opencode",
     "path": "services/site/src/docs/content/console/go.mdx",
-    "commit": "b7df66701cbebc0dac5223017aa82b662e0e24e9"
+    "commit": "46a94d48d5531ac7c1daacb4d5fc26c0e69d5e7c"
   },
   "models": {
     "beam-contributor": {
@@ -69,7 +69,7 @@
     "grok-4.7": {
       "zeroRetention": false,
       "trainsOnData": false,
-      "regionGated": false,
+      "regionGated": true,
       "agreementExpiry": null
     },
     "hy4": {
@@ -97,6 +97,12 @@
       "agreementExpiry": null
     },
     "kimi-k3.1-pro": {
+      "zeroRetention": true,
+      "trainsOnData": false,
+      "regionGated": false,
+      "agreementExpiry": null
+    },
+    "kimi-k3.2-flash": {
       "zeroRetention": true,
       "trainsOnData": false,
       "regionGated": false,

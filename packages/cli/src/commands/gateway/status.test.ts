@@ -14,6 +14,12 @@ import {
 } from './status'
 import {buildWorkspaceProbeScript} from './workspace-memory'
 
+const healthyStack = JSON.stringify([
+  {Name: 'gateway', State: 'running', Health: 'healthy'},
+  {Name: 'workspace', State: 'running', Health: ''},
+  {Name: 'mitmproxy', State: 'running', Health: 'healthy'},
+])
+
 // ─── parseComposePs ──────────────────────────────────────────────────────────
 
 describe('parseComposePs', () => {
@@ -252,7 +258,7 @@ describe('getGatewayComposeStatus — host validation (SEC1)', () => {
   it('accepts a valid FQDN and invokes ssh normally', async () => {
     const {getGatewayComposeStatus} = await import('./status')
 
-    const psOutput = JSON.stringify([{Name: 'gateway', State: 'running', Health: 'healthy'}])
+    const psOutput = healthyStack
     const result = await getGatewayComposeStatus('gateway.example.com', makeSpawnOk(psOutput))
 
     expect(result.ok).toBe(true)
@@ -261,7 +267,7 @@ describe('getGatewayComposeStatus — host validation (SEC1)', () => {
   it('accepts localhost as a valid host', async () => {
     const {getGatewayComposeStatus} = await import('./status')
 
-    const psOutput = JSON.stringify([{Name: 'gateway', State: 'running', Health: 'healthy'}])
+    const psOutput = healthyStack
     const result = await getGatewayComposeStatus('localhost', makeSpawnOk(psOutput))
 
     expect(result.ok).toBe(true)
@@ -270,7 +276,7 @@ describe('getGatewayComposeStatus — host validation (SEC1)', () => {
   it('accepts an IPv4 address as a valid host', async () => {
     const {getGatewayComposeStatus} = await import('./status')
 
-    const psOutput = JSON.stringify([{Name: 'gateway', State: 'running', Health: 'healthy'}])
+    const psOutput = healthyStack
     const result = await getGatewayComposeStatus('147.182.133.210', makeSpawnOk(psOutput))
 
     expect(result.ok).toBe(true)
@@ -501,10 +507,7 @@ describe('gatewayStatusAction — ctx capture (Tier-2)', () => {
   it('routes "Status: OK" to ctx.console.log when all services are running', async () => {
     const {ctx, captured} = createCapturedCtx()
 
-    const psOutput = JSON.stringify([
-      {Name: 'gateway', State: 'running', Health: 'healthy'},
-      {Name: 'mitmproxy', State: 'running', Health: 'healthy'},
-    ])
+    const psOutput = healthyStack
 
     await gatewayStatusAction({key: undefined}, ctx, makeStatusSpawnOk(psOutput))
 
@@ -514,7 +517,7 @@ describe('gatewayStatusAction — ctx capture (Tier-2)', () => {
   it('routes "Gateway status" header to ctx.console.log', async () => {
     const {ctx, captured} = createCapturedCtx()
 
-    const psOutput = JSON.stringify([{Name: 'gateway', State: 'running', Health: 'healthy'}])
+    const psOutput = healthyStack
 
     await gatewayStatusAction({key: undefined}, ctx, makeStatusSpawnOk(psOutput))
 
@@ -948,6 +951,7 @@ describe('gatewayStatusAction — workspace memory', () => {
         'gateway          running    healthy',
         'workspace        running    n-a',
         'mitmproxy        running    healthy',
+        'caddy: not listed (optional: it runs only with announce or the operator listener, and no operator port is published)',
         '',
         'Workspace memory',
         '  Limit:       896 MiB',
@@ -1136,7 +1140,9 @@ describe('gatewayStatusAction — --json', () => {
     await gatewayStatusAction({key: undefined, json: true}, ctx, spawn)
 
     expect(captured.stdout).toHaveLength(1)
-    expect(captured.stdout[0]).toBe(JSON.stringify({ok: true, services, workspace: okWorkspace}))
+    expect(captured.stdout[0]).toBe(
+      JSON.stringify({ok: true, services, workspace: okWorkspace, optionalAbsent: ['caddy']}),
+    )
     expect(captured.exit).toBeNull()
     expect(captured.stderr).toHaveLength(0)
   })
@@ -1185,6 +1191,7 @@ describe('gatewayStatusAction — --json', () => {
       ok: true,
       services,
       workspace: {status: 'unknown', reason: 'SSH command failed (exit 255)'},
+      optionalAbsent: ['caddy'],
     })
     expect(captured.exit).toBeNull()
   })

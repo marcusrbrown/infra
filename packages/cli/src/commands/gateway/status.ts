@@ -10,6 +10,7 @@ import {buildIdentityArgs, type SshAccessDeps} from '../../lib/ssh-identity'
 import {fetchStatusSections, resolveStatusHost, type StatusFetch} from '../../lib/status-ssh'
 import {composeObservation, observe, servicesFact} from '../../status/collect'
 import {declaredObservation} from '../../status/declared'
+import {gatewayServiceExpectation, missingServiceRows} from '../../status/expected-services'
 // ─── Minimal ctx interface (subset of GokeExecutionContext used by this action) ─
 import {validateGatewayHost} from './host'
 import {
@@ -49,6 +50,8 @@ export interface GatewayStatusResult {
   ok: boolean
   services: ServiceRow[]
   error?: string
+  /** Optional services with no listed container. They do not affect `ok`. */
+  optionalAbsent?: string[]
 }
 
 export type SpawnFn = (
@@ -93,14 +96,37 @@ export function parseComposePs(entries: ComposePsEntry[]): ServiceRow[] {
   return entries.map(entry => ({
     service: entry.Name,
     state: entry.State,
-    // Workspace has no upstream healthcheck in v1; health will upgrade automatically
-    // when upstream adds one and docker compose ps starts reporting it.
+    // `n-a` means the service has no healthcheck (caddy).
     health: normalizeHealth(entry.Health),
   }))
 }
 
+/** Why a row keeps the status from OK, or nothing. The health rule is the one umami, dashboard and traces apply. */
+function problemWith(row: ServiceRow): string | undefined {
+  if (row.state === 'missing') return 'missing or stopped'
+  if (row.state !== 'running') return 'not running'
+  return row.health === 'unhealthy' || row.health === 'starting' ? row.health : undefined
+}
+
 export function isAllRunning(rows: ServiceRow[]): boolean {
-  return rows.every(row => row.state === 'running')
+  return rows.every(row => problemWith(row) === undefined)
+}
+
+/** Each problem once, with the services that have it: `missing or stopped: workspace; unhealthy: a, b`. */
+function describeProblems(rows: ServiceRow[]): string {
+  const services = new Map<string, string[]>()
+  for (const row of rows) {
+    const problem = problemWith(row)
+    if (problem !== undefined) services.set(problem, [...(services.get(problem) ?? []), row.service])
+  }
+  return [...services].map(([problem, names]) => `${problem}: ${names.join(', ')}`).join('; ')
+}
+
+/** The listed containers plus a `missing` row for each required service with none. */
+function composeResult(entries: ComposePsEntry[]): GatewayStatusResult {
+  const {required, optionalAbsent} = gatewayServiceExpectation(entries)
+  const services = [...parseComposePs(entries), ...missingServiceRows(entries, required)]
+  return {ok: isAllRunning(services), services, optionalAbsent}
 }
 
 // ─── SSH-backed status fetch ──────────────────────────────────────────────────
@@ -170,10 +196,7 @@ async function staticComposeStatus(host: string, spawn: SpawnFn, signal?: AbortS
     }
   }
 
-  const services = parseComposePs(entries)
-  const ok = isAllRunning(services)
-
-  return {ok, services}
+  return composeResult(entries)
 }
 
 /**
@@ -267,8 +290,7 @@ function composeFromSection(
       error: `Failed to parse docker compose ps output: ${redactHost(section.stdout.slice(0, 200), host)}`,
     }
   }
-  const services = parseComposePs(entries)
-  return {ok: isAllRunning(services), services}
+  return composeResult(entries)
 }
 
 async function openGatewayReads(
@@ -443,7 +465,8 @@ export async function gatewayStatusAction(
   if (json) {
     // Display-only: the workspace block never influences the exit code.
     const workspace = await reads.workspace()
-    ctx.console.log(JSON.stringify({ok: result.ok, services: result.services, workspace}))
+    const {ok, services, optionalAbsent} = result
+    ctx.console.log(JSON.stringify({ok, services, workspace, ...(optionalAbsent?.length ? {optionalAbsent} : {})}))
     if (!result.ok) ctx.process.exit(1)
     return
   }
@@ -455,6 +478,12 @@ export async function gatewayStatusAction(
     const svc = row.service.padEnd(16)
     const state = row.state.padEnd(10)
     ctx.console.log(`${svc} ${state} ${row.health}`)
+  }
+
+  for (const service of result.optionalAbsent ?? []) {
+    ctx.console.log(
+      `${service}: not listed (optional: it runs only with announce or the operator listener, and no operator port is published)`,
+    )
   }
 
   ctx.console.log('')
@@ -470,7 +499,7 @@ export async function gatewayStatusAction(
   if (result.ok) {
     ctx.console.log('Status: OK')
   } else {
-    ctx.console.log('Status: DEGRADED (one or more services not running)')
+    ctx.console.log(`Status: DEGRADED (${describeProblems(result.services)})`)
     ctx.process.exit(1)
   }
 }

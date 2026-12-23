@@ -18,20 +18,20 @@ describe('parseComposePsOutput', () => {
   it('parses NDJSON output (one JSON object per line)', () => {
     const ndjson = [
       JSON.stringify({Name: 'dashboard', State: 'running', Health: 'healthy'}),
-      JSON.stringify({Name: 'db', State: 'running', Health: ''}),
+      JSON.stringify({Name: 'caddy', State: 'running', Health: ''}),
     ].join('\n')
 
     const entries = parseComposePsOutput(ndjson)
 
     expect(entries).toHaveLength(2)
     expect(entries[0]).toEqual({Name: 'dashboard', State: 'running', Health: 'healthy'})
-    expect(entries[1]).toEqual({Name: 'db', State: 'running', Health: ''})
+    expect(entries[1]).toEqual({Name: 'caddy', State: 'running', Health: ''})
   })
 
   it('parses JSON-array output (legacy compose format)', () => {
     const jsonArray = JSON.stringify([
       {Name: 'dashboard', State: 'running', Health: 'healthy'},
-      {Name: 'db', State: 'running', Health: ''},
+      {Name: 'caddy', State: 'running', Health: ''},
     ])
 
     const entries = parseComposePsOutput(jsonArray)
@@ -55,14 +55,14 @@ describe('parseComposePs', () => {
   it('maps running services with healthy status', () => {
     const raw: ComposePsEntry[] = [
       {Name: 'dashboard', State: 'running', Health: 'healthy'},
-      {Name: 'db', State: 'running', Health: ''},
+      {Name: 'caddy', State: 'running', Health: ''},
     ]
 
     const rows = parseComposePs(raw)
 
     expect(rows).toHaveLength(2)
     expect(rows[0]).toEqual({service: 'dashboard', state: 'running', health: 'healthy'} satisfies ServiceRow)
-    expect(rows[1]).toEqual({service: 'db', state: 'running', health: 'n-a'} satisfies ServiceRow)
+    expect(rows[1]).toEqual({service: 'caddy', state: 'running', health: 'n-a'} satisfies ServiceRow)
   })
 
   it('maps exited state', () => {
@@ -236,7 +236,7 @@ describe('getDashboardComposeStatus', () => {
   it('returns service rows from NDJSON output', async () => {
     const ndjson = [
       JSON.stringify({Name: 'dashboard', State: 'running', Health: 'healthy'}),
-      JSON.stringify({Name: 'db', State: 'running', Health: ''}),
+      JSON.stringify({Name: 'caddy', State: 'running', Health: ''}),
     ].join('\n')
 
     const result = await getDashboardComposeStatus('dashboard.fro.bot', makeSpawn(ndjson))
@@ -249,7 +249,7 @@ describe('getDashboardComposeStatus', () => {
   it('returns service rows from JSON-array output', async () => {
     const jsonArray = JSON.stringify([
       {Name: 'dashboard', State: 'running', Health: 'healthy'},
-      {Name: 'db', State: 'running', Health: ''},
+      {Name: 'caddy', State: 'running', Health: ''},
     ])
 
     const result = await getDashboardComposeStatus('dashboard.fro.bot', makeSpawn(jsonArray))
@@ -283,7 +283,7 @@ describe('getDashboardStatusSummary', () => {
   const row = (name: string, health: string) => JSON.stringify({Name: name, State: 'running', Health: health})
 
   it('fails container health with the degraded reason when a service is unhealthy', async () => {
-    const ndjson = [row('dashboard', 'unhealthy'), row('db', 'healthy')].join('\n')
+    const ndjson = [row('dashboard', 'unhealthy'), row('caddy', 'healthy')].join('\n')
 
     const collection = await getDashboardStatusSummary('dashboard.fro.bot', makeSpawn(ndjson))
 
@@ -298,7 +298,7 @@ describe('getDashboardStatusSummary', () => {
     ])
     expect(collection.facts.services).toEqual([
       {service: 'dashboard', state: 'running', health: 'unhealthy'},
-      {service: 'db', state: 'running', health: 'healthy'},
+      {service: 'caddy', state: 'running', health: 'healthy'},
     ])
   })
 
@@ -306,11 +306,14 @@ describe('getDashboardStatusSummary', () => {
     const collection = await getDashboardStatusSummary('dashboard.fro.bot', makeSpawn(''))
 
     expect(collection.observations[0]).toMatchObject({result: 'fail', detail: {reason: 'no-services'}})
-    expect(collection.facts.services).toEqual([])
+    expect(collection.facts.services).toEqual([
+      {service: 'caddy', state: 'missing', health: 'n-a'},
+      {service: 'dashboard', state: 'missing', health: 'n-a'},
+    ])
   })
 
   it('passes container health when every service is healthy or has no healthcheck', async () => {
-    const ndjson = [row('dashboard', 'healthy'), row('db', '')].join('\n')
+    const ndjson = [row('dashboard', 'healthy'), row('caddy', '')].join('\n')
 
     const collection = await getDashboardStatusSummary('dashboard.fro.bot', makeSpawn(ndjson))
 
@@ -318,7 +321,7 @@ describe('getDashboardStatusSummary', () => {
     expect(collection.observations[0]?.observedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/)
     expect(collection.facts.services).toEqual([
       {service: 'dashboard', state: 'running', health: 'healthy'},
-      {service: 'db', state: 'running', health: 'n-a'},
+      {service: 'caddy', state: 'running', health: 'n-a'},
     ])
   })
 
@@ -372,7 +375,7 @@ describe('status command', () => {
 
     const ndjson = [
       JSON.stringify({Name: 'dashboard', State: 'running', Health: 'healthy'}),
-      JSON.stringify({Name: 'db', State: 'running', Health: ''}),
+      JSON.stringify({Name: 'caddy', State: 'running', Health: ''}),
     ].join('\n')
 
     const {ctx, captured} = createCapturedCtx()
@@ -388,7 +391,10 @@ describe('status command', () => {
   it('uses ctx.console NOT global console (output is captured via ctx)', async () => {
     process.env.DASHBOARD_DOMAIN = 'dashboard.fro.bot'
 
-    const ndjson = JSON.stringify([{Name: 'dashboard', State: 'running', Health: 'healthy'}])
+    const ndjson = JSON.stringify([
+      {Name: 'dashboard', State: 'running', Health: 'healthy'},
+      {Name: 'caddy', State: 'running', Health: ''},
+    ])
     const {ctx, captured} = createCapturedCtx()
 
     await dashboardStatusAction({}, ctx, makeSpawn(ndjson))
@@ -477,7 +483,7 @@ describe('status command', () => {
 
     const ndjson = [
       JSON.stringify({Name: 'dashboard', State: 'running', Health: 'healthy'}),
-      JSON.stringify({Name: 'db', State: 'running', Health: ''}),
+      JSON.stringify({Name: 'caddy', State: 'running', Health: ''}),
     ].join('\n')
 
     const {ctx, captured} = createCapturedCtx()
@@ -493,7 +499,7 @@ describe('status command', () => {
     expect(captured.exit).toBeNull()
   })
 
-  it('exits 1 with a clear message when docker compose ps returns empty output', async () => {
+  it('exits 1 and names every service as missing when docker compose ps returns empty output', async () => {
     process.env.DASHBOARD_DOMAIN = 'dashboard.fro.bot'
 
     const {ctx, captured} = createCapturedCtx()
@@ -504,7 +510,8 @@ describe('status command', () => {
       if (!(error instanceof MockProcessExit)) throw error
     }
 
-    expect(captured.stderr.join('')).toMatch(/no services|empty/i)
+    expect(captured.stdout.join('\n')).toMatch(/^caddy\s+missing/m)
+    expect(captured.stdout.join('\n')).toContain('Status: DEGRADED')
     expect(captured.exit?.code).toBe(1)
   })
 
@@ -513,7 +520,7 @@ describe('status command', () => {
 
     const ndjson = [
       JSON.stringify({Name: 'dashboard', State: 'running', Health: 'unhealthy'}),
-      JSON.stringify({Name: 'db', State: 'running', Health: 'healthy'}),
+      JSON.stringify({Name: 'caddy', State: 'running', Health: 'healthy'}),
     ].join('\n')
 
     const {ctx, captured} = createCapturedCtx()
@@ -534,8 +541,7 @@ describe('status command', () => {
 
     const ndjson = [
       JSON.stringify({Name: 'dashboard', State: 'running', Health: 'healthy'}),
-      JSON.stringify({Name: 'db', State: 'running', Health: 'healthy'}),
-      JSON.stringify({Name: 'caddy', State: 'running', Health: ''}),
+      JSON.stringify({Name: 'caddy', State: 'running', Health: 'healthy'}),
     ].join('\n')
 
     const {ctx, captured} = createCapturedCtx()
@@ -761,7 +767,7 @@ describe('getDashboardStatusSummary abort signal', () => {
 
 describe('dashboard status over a certificate (flag on)', () => {
   const compose =
-    '{"Name":"dashboard","State":"running","Health":"healthy"}\n{"Name":"db","State":"running","Health":""}'
+    '{"Name":"dashboard","State":"running","Health":"healthy"}\n{"Name":"caddy","State":"running","Health":""}'
   let fixture: ReturnType<typeof certFixture>
   let savedKey: string | undefined
   let savedHost: string | undefined
@@ -793,7 +799,7 @@ describe('dashboard status over a certificate (flag on)', () => {
     expect(collection.observations.map(entry => entry.result)).toEqual(['pass'])
     expect(collection.facts.services).toEqual([
       {service: 'dashboard', state: 'running', health: 'healthy'},
-      {service: 'db', state: 'running', health: 'n-a'},
+      {service: 'caddy', state: 'running', health: 'n-a'},
     ])
     expect(fixture.leftovers()).toEqual([])
   })

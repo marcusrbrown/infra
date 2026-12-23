@@ -8,6 +8,7 @@ import {buildIdentityArgs, type SshAccessDeps} from '../../lib/ssh-identity'
 import {fetchStatusSections, resolveStatusHost} from '../../lib/status-ssh'
 import {composeObservation, observe, servicesFact} from '../../status/collect'
 import {declaredObservation} from '../../status/declared'
+import {EXPECTED_SERVICES, missingServiceRows} from '../../status/expected-services'
 import {validateUmamiHost} from './host'
 
 declare const process: {
@@ -90,6 +91,12 @@ export function isAllRunning(rows: ServiceRow[]): boolean {
   return rows.every(row => row.state === 'running' && (row.health === 'healthy' || row.health === 'n-a'))
 }
 
+/** The listed containers plus a `missing` row for each expected service with none. */
+function composeResult(entries: ComposePsEntry[]): UmamiStatusResult {
+  const services = [...parseComposePs(entries), ...missingServiceRows(entries, EXPECTED_SERVICES.umami)]
+  return {ok: isAllRunning(services), services}
+}
+
 // ─── SSH-backed status fetch ──────────────────────────────────────────────────
 
 function defaultSpawn(
@@ -132,8 +139,7 @@ export async function getUmamiComposeStatus(
         error: `Failed to parse docker compose ps output: ${redactHost(section.stdout.slice(0, 200), host)}`,
       }
     }
-    const sectionServices = parseComposePs(sectionEntries)
-    return {ok: isAllRunning(sectionServices), services: sectionServices}
+    return composeResult(sectionEntries)
   }
 
   const knownHostsArgs = buildKnownHostsArgs()
@@ -192,10 +198,7 @@ export async function getUmamiComposeStatus(
     }
   }
 
-  const services = parseComposePs(entries)
-  const ok = isAllRunning(services)
-
-  return {ok, services}
+  return composeResult(entries)
 }
 
 // ─── Unified status aggregator export ────────────────────────────────────────

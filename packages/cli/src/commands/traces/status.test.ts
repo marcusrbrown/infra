@@ -70,8 +70,8 @@ function detailOf(overrides: Partial<ReporterDetail> = {}): ReporterDetail {
 describe('compose output', () => {
   it('parses NDJSON and a JSON array, and names a service by its Service field', () => {
     const ndjson = RUNNING_SERVICES
-    expect(parseComposePsOutput(ndjson)).toHaveLength(3)
-    expect(parseComposePsOutput(`[${ndjson.replaceAll('\n', ',')}]`)).toHaveLength(3)
+    expect(parseComposePsOutput(ndjson)).toHaveLength(15)
+    expect(parseComposePsOutput(`[${ndjson.replaceAll('\n', ',')}]`)).toHaveLength(15)
     expect(parseComposePsOutput('  \n')).toEqual([])
     const rows = parseComposePs(parseComposePsOutput(ndjson))
     expect(rows[0]).toEqual({service: 'caddy', state: 'running', health: 'healthy'})
@@ -284,11 +284,9 @@ describe('getTracesStatusSummary', () => {
   it('declares no observation and puts the services and a verdict summary in facts', async () => {
     const collection = await getTracesStatusSummary('traces.example.invalid', route().spawn)
     expect(collection.observations).toEqual([])
-    expect(collection.facts.services).toEqual([
-      {service: 'caddy', state: 'running', health: 'healthy'},
-      {service: 'collector', state: 'running', health: 'n-a'},
-      {service: 'health-reporter', state: 'running', health: 'healthy'},
-    ])
+    expect(collection.facts.services).toEqual(
+      parseComposePs(parseComposePsOutput(RUNNING_SERVICES)).map(row => ({...row})),
+    )
     expect(collection.facts.health).toEqual({ok: true, stale: false, at: '2026-11-20T11:58:00.000Z', failing: []})
   })
 
@@ -453,7 +451,7 @@ describe('tracesStatusAction', () => {
     await tracesStatusAction({json: true}, ctx, route().spawn)
     const parsed = JSON.parse(captured.stdout.join('')) as {ok: boolean; services: unknown[]; health: {ok: boolean}}
     expect(parsed.ok).toBe(true)
-    expect(parsed.services).toHaveLength(3)
+    expect(parsed.services).toHaveLength(15)
     expect(parsed.health.ok).toBe(true)
   })
 
@@ -584,11 +582,9 @@ describe('traces status over a certificate (flag on)', () => {
     expect(fixture.store.calls.map(call => call.path)).toEqual(['ssh/sign/status'])
     expect(fixture.session.calls).toEqual([])
     expect(collection.facts.health).toMatchObject({ok: true})
-    expect(collection.facts.services).toEqual([
-      {service: 'caddy', state: 'running', health: 'healthy'},
-      {service: 'collector', state: 'running', health: 'n-a'},
-      {service: 'health-reporter', state: 'running', health: 'healthy'},
-    ])
+    expect(collection.facts.services).toEqual(
+      parseComposePs(parseComposePsOutput(RUNNING_SERVICES)).map(row => ({...row})),
+    )
     expect(fixture.leftovers()).toEqual([])
   })
 

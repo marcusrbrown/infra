@@ -15,6 +15,12 @@ type Section = (typeof SECTIONS)[number]
 const CORE_PREFIX = 'go.opentelemetry.io/collector/'
 const CONTRIB_PREFIX = 'github.com/open-telemetry/opentelemetry-collector-contrib/'
 
+// One core release is tagged with two numbers: v1.(N - 94).P for the stable modules and v0.N.P for the rest (the
+// "stable" and "beta" module sets in the core repository's versions.yaml). This is the difference between the two
+// minor numbers, not a pin: it stays put while upstream releases both sets together. If it ever changes, this fails
+// on the first bump and the number moves here.
+const STABLE_MINOR_BEHIND = 94
+
 interface ManifestComponent {
   readonly section: Section
   readonly module: string
@@ -46,22 +52,42 @@ function parseManifest(text: string): ManifestComponent[] {
   return components
 }
 
+const isStable = (version: string): boolean => !version.startsWith('v0.')
+
+function versionsOf(components: readonly ManifestComponent[], prefix: string): string[] {
+  return [...new Set(components.filter(c => c.module.startsWith(prefix)).map(c => c.version))]
+}
+
+/** The stable version released together with an unstable `v0.N.P` core version. */
+function stableCounterpart(unstable: string): string {
+  const [minor, patch] = unstable.split('.').slice(1)
+  return `v1.${Number(minor) - STABLE_MINOR_BEHIND}.${patch}`
+}
+
 /**
- * Version-set problems in a manifest, empty when the set is coherent: the core components share one version, the
- * contrib components share one version, and contrib equals core (the two repositories release in lockstep).
- * Elastic's processor carries its own version line and is not compared.
+ * Version-set problems in a manifest, empty when the set is coherent: the unstable core components share one version,
+ * the stable core components share the matching v1.x of the same release, the contrib components share one version, and
+ * contrib equals unstable core (the two repositories release in lockstep). Elastic's processor carries its own version
+ * line and is not compared.
  */
 function findVersionSkew(components: readonly ManifestComponent[]): string[] {
   const problems: string[] = []
-  const versionsOf = (prefix: string): string[] => [
-    ...new Set(components.filter(c => c.module.startsWith(prefix)).map(c => c.version)),
-  ]
-  const core = versionsOf(CORE_PREFIX)
-  const contrib = versionsOf(CONTRIB_PREFIX)
-  if (core.length > 1) problems.push(`core components carry different versions: ${core.join(', ')}`)
+  const core = versionsOf(components, CORE_PREFIX)
+  const unstable = core.filter(version => !isStable(version))
+  const stable = core.filter(isStable)
+  const contrib = versionsOf(components, CONTRIB_PREFIX)
+  if (unstable.length > 1) problems.push(`core components carry different versions: ${unstable.join(', ')}`)
+  if (stable.length > 1) problems.push(`stable core components carry different versions: ${stable.join(', ')}`)
   if (contrib.length > 1) problems.push(`contrib components carry different versions: ${contrib.join(', ')}`)
-  if (core.length === 1 && contrib.length === 1 && core[0] !== contrib[0]) {
-    problems.push(`contrib ${contrib[0]} does not match core ${core[0]}`)
+  const [release] = unstable
+  if (unstable.length !== 1 || release === undefined) return problems
+  for (const version of stable) {
+    if (version !== stableCounterpart(release)) {
+      problems.push(`stable core ${version} is not from the same release as ${release}`)
+    }
+  }
+  if (contrib.length === 1 && contrib[0] !== release) {
+    problems.push(`contrib ${contrib[0]} does not match core ${release}`)
   }
   return problems
 }
@@ -131,12 +157,11 @@ describe('collector builder manifest', () => {
     expect(findVersionSkew(manifest)).toEqual([])
   })
 
-  it('pins the builder to the core version', () => {
+  it('pins the builder to the unstable core version', () => {
     const match = /^ARG OCB_VERSION=(?<version>v\d+\.\d+\.\d+)$/m.exec(dockerfileText)
     const builderVersion = match?.groups?.version
     if (builderVersion === undefined) throw new Error('Dockerfile has no OCB_VERSION ARG')
-    const coreVersions = new Set(manifest.filter(c => c.module.startsWith(CORE_PREFIX)).map(c => c.version))
-    expect([...coreVersions]).toEqual([builderVersion])
+    expect(versionsOf(manifest, CORE_PREFIX).filter(version => !isStable(version))).toEqual([builderVersion])
   })
 
   it('carries a Renovate-readable pin on every component line', () => {
@@ -166,7 +191,8 @@ describe('collector builder manifest', () => {
 
 describe('findVersionSkew', () => {
   const ok: ManifestComponent[] = [
-    {section: 'receivers', module: `${CORE_PREFIX}receiver/otlpreceiver`, version: 'v0.165.0'},
+    {section: 'receivers', module: `${CORE_PREFIX}receiver/otlpreceiver`, version: 'v1.71.0'},
+    {section: 'connectors', module: `${CORE_PREFIX}connector/forwardconnector`, version: 'v0.165.0'},
     {section: 'exporters', module: `${CORE_PREFIX}exporter/otlphttpexporter`, version: 'v0.165.0'},
     {section: 'processors', module: `${CONTRIB_PREFIX}processor/resourceprocessor`, version: 'v0.165.0'},
     {section: 'processors', module: 'github.com/elastic/x/ratelimitprocessor', version: 'v0.81.0'},
@@ -179,6 +205,24 @@ describe('findVersionSkew', () => {
   it('fails when core components carry different versions', () => {
     const skewed = ok.map(c => (c.module.endsWith('otlphttpexporter') ? {...c, version: 'v0.164.0'} : c))
     expect(findVersionSkew(skewed)).toEqual(['core components carry different versions: v0.165.0, v0.164.0'])
+  })
+
+  it('fails when a stable core component is from another release', () => {
+    const skewed = ok.map(c => (c.module.endsWith('otlpreceiver') ? {...c, version: 'v1.72.0'} : c))
+    expect(findVersionSkew(skewed)).toEqual(['stable core v1.72.0 is not from the same release as v0.165.0'])
+  })
+
+  it('fails when the unstable components move without the stable ones', () => {
+    const skewed = ok.map(c => (c.version === 'v0.165.0' ? {...c, version: 'v0.166.0'} : c))
+    expect(findVersionSkew(skewed)).toEqual(['stable core v1.71.0 is not from the same release as v0.166.0'])
+  })
+
+  it('fails when stable core components carry different versions', () => {
+    const skewed = [
+      ...ok,
+      {section: 'exporters', module: `${CORE_PREFIX}exporter/nopexporter`, version: 'v1.70.0'} as const,
+    ]
+    expect(findVersionSkew(skewed).join('\n')).toContain('stable core components carry different versions')
   })
 
   it('fails when contrib components carry different versions', () => {

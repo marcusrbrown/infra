@@ -136,6 +136,11 @@ function canaryRequests(status: string, count: number): string {
   return `http_server_request_duration_count{http_request_method="POST",http_response_status_code="${status}",http_route="/canary/v1/traces",network_protocol_name="http",network_protocol_version="1.1",server_address="10.0.0.4",server_port="4414",url_scheme="http"} ${count}`
 }
 
+/** The same family on the health_check endpoint, which collector v0.167.0 instruments: route `/` and a port. */
+function healthRequests(status: string, count: number): string {
+  return `http_server_request_duration_count{http_request_method="GET",http_response_status_code="${status}",http_route="/",network_protocol_name="http",network_protocol_version="1.1",server_address="0.0.0.0",server_port="13133",url_scheme="http"} ${count}`
+}
+
 function check(detail: string, id: string): CheckResult {
   const parsed = record(JSON.parse(detail), 'detail')
   const found = (parsed.checks as CheckResult[]).find(entry => entry.id === id)
@@ -522,6 +527,8 @@ describe('evaluateIngestCounts', () => {
     authRequests('503', 2),
     canaryRequests('200', 72),
     canaryRequests('503', 9),
+    healthRequests('200', 40),
+    healthRequests('503', 1),
   ].join('\n')
   const counts = () => evaluateIngestCounts(parsePrometheus(collectorPage(page)))
 
@@ -533,7 +540,7 @@ describe('evaluateIngestCounts', () => {
     })
   })
 
-  it('sums the request counts per status across label combinations and leaves the canary route out', () => {
+  it('sums the request counts per status across label combinations and leaves the canary and health routes out', () => {
     expect(counts()?.requests).toEqual({'200': 15, '401': 35, '415': 1, '429': 6, '503': 2})
   })
 

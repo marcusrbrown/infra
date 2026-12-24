@@ -5,9 +5,11 @@
 # components and Elastic's ratelimit processor move in ONE approval-gated branch, so the core and
 # the limiter cannot drift apart. The builder version is the `OCB_VERSION` ARG in the Dockerfile.
 #
-# Version rule: every go.opentelemetry.io/collector/* and contrib component shares one version, and
-# that version is the builder's. builder-config.test.ts enforces it. The Elastic processor has its
-# own version line; v0.81.0 requires core v0.165.0 / v1.71.0.
+# Version rule: one core release carries two version numbers. Unstable (v0.x) core modules and the
+# contrib components share the builder's version; stable (v1.x) core modules, such as the OTLP
+# receiver, carry the matching v1.x of the same release (the "stable" and "beta" sets in the core
+# repository's versions.yaml). builder-config.test.ts enforces it. The Elastic processor has its own
+# version line; its go.mod names the core it requires and Go builds with the higher of the two.
 #
 # `dist.version` is this distribution's own label, not a dependency pin. Nothing reads it.
 dist:
@@ -17,20 +19,20 @@ dist:
   version: 0.1.0
 
 receivers:
-  - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver v0.166.0
+  - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver v1.73.0
 
 exporters:
-  - gomod: go.opentelemetry.io/collector/exporter/otlphttpexporter v0.166.0
+  - gomod: go.opentelemetry.io/collector/exporter/otlphttpexporter v0.167.0
 
 connectors:
-  - gomod: go.opentelemetry.io/collector/connector/forwardconnector v0.166.0
+  - gomod: go.opentelemetry.io/collector/connector/forwardconnector v0.167.0
 
 extensions:
-  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/extension/bearertokenauthextension v0.166.0
-  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/extension/healthcheckextension v0.166.0
-  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/extension/storage/filestorage v0.166.0
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/extension/bearertokenauthextension v0.167.0
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/extension/healthcheckextension v0.167.0
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/extension/storage/filestorage v0.167.0
 
 processors:
-  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/redactionprocessor v0.166.0
-  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/resourceprocessor v0.166.0
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/redactionprocessor v0.167.0
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/resourceprocessor v0.167.0
   - gomod: github.com/elastic/opentelemetry-collector-components/processor/ratelimitprocessor v0.83.0

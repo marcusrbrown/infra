@@ -17,7 +17,11 @@ Agent runs in the operator's own repositories, in repositories of the organisati
 
 A trace records one agent run. It holds the prompts, the model output, the tool calls with their inputs and results, and the run identity (the sender group, the repository and the run ID). A trace from the operator's workstation has no run ID; its repository is the owner and name of the checkout's `origin` remote.
 
-A trace can therefore contain anything the agent read or produced during the run. That includes source code, and it includes secrets and other people's text if they appeared in a file, a command's output or an issue the agent read. Nothing removes them before storage.
+A trace can therefore contain what the agent read or produced during the run. That includes source code, and it includes secrets and other people's text if they appeared in a file, a command's output or an issue the agent read. Source code and other people's text are not removed.
+
+The sender tries to remove secrets before it sends a trace. It redacts values that follow names such as `password`, `token`, `secret` or `api_key`, and text shaped like a known credential, such as a private key, a GitHub, AWS or model provider key, or a database connection string. It also redacts the values of secret-named environment variables that the tracing code can see. If it cannot scrub a piece of content, it leaves that content out. This catches likely secrets only. It will miss some, so treat every trace as able to contain secrets.
+
+Very large content is trimmed before sending: a long message history loses its oldest messages, and long texts are cut short.
 
 The Fro Bot Action can also send a second trace for the same run that records the run's own steps rather than the agent's work: setup, installs, cache restore and save, gate decisions, execution, response delivery and cleanup. It holds no prompts, model output or tool content. It does hold the repository, the Git ref name, the run ID and attempt, the job, the trigger and the conversation key, each step's outcome, reason and duration, cache keys, and error messages from the Action's own work. The Action removes secrets it knows about from error messages and caps each message at 1,024 characters before sending, but an error message can still quote a path or a command line.
 
@@ -25,7 +29,7 @@ The Fro Bot Action can also send a second trace for the same run that records th
 
 On one self-hosted host, in two stores:
 
-- **Langfuse** holds every trace in full, content included. If Topics is in use, it also holds the summaries and topic labels described under [Topics](#topics-summaries-of-traces). If an evaluator is in use, it also holds its scores and execution traces, described under [Langfuse evaluators](#langfuse-evaluators).
+- **Langfuse** holds every trace as it arrives, content included. If Topics is in use, it also holds the summaries and topic labels described under [Topics](#topics-summaries-of-traces). If an evaluator is in use, it also holds its scores and execution traces, described under [Langfuse evaluators](#langfuse-evaluators).
 - **Tempo** holds structure only: the operation, provider and model, token counts (including cache-write tokens), finish reasons, tool names and call IDs, the outcome of each tool call, whether the tool was offered, the request kind, the number of tool definitions per request, the agent and session names, the run identity fields, the trace name and, on background sessions and the deploy check, an environment label (`automation` or `canary`), the Fro Bot Action's step outcome and reason codes, whether it saw recent repository activity by the bot account during the run, cache tier, invocation ID, the ID of the session a subagent runs in, agent role and gate decisions, error types, the sender group, the sender's version, span names, status messages and exception messages. Span names and messages are free text. A tool's error can quote a command line, a path or part of a prompt, so Tempo is not content-free. Attributes on span links are kept as sent, up to Tempo's per-attribute size limit. If a sender puts content in a link attribute, Tempo holds that content.
 
 The data volume is encrypted at rest by the hosting provider. The provider holds the keys. That protects lost or reused disks. It does not protect against someone who has control of the running host.

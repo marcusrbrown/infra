@@ -79,6 +79,8 @@ A deploy that adds or changes the workspace limit changes the override, and so t
 
 The workspace limit is 1024 MiB (sizing in [Deploy flow](#deploy-flow) step 5). The `Workspace memory` block of `gateway status` shows the limit, current usage, `max` events (times usage hit the limit), OOM kills, restarts with the container start time, `OOMKilled`, and the OpenCode supervisor state (`starting`, `ready`, `down`, `degraded`, `skipped`, or `unknown`). The OOM kill count is since the container last started: it resets whenever the container is recreated or restarted. The block is display-only; the status line and exit code follow compose state, and a failed or timed-out probe reports the whole block as `unknown`. `gateway status --json` prints one line, `{ok, services, workspace}`, with the same data; the unified `status --json` envelope carries it as `facts.workspace` on the gateway entry, with a `workspace-memory` resource observation alongside.
 
+Since `fro-bot/agent` v0.170.0, one mention can start any number of helper agents from a Code Mode script (`agent()`). No gateway setting turns this off or caps it: `experimental.codemode_agents: false` in `WORKSPACE_OPENCODE_CONFIG` has no effect. Helpers share this limit, so helpers that run builds or tests at once can get OpenCode OOM-killed.
+
 - **`opencode: skipped`** — the supervisor probe was deliberately not run, because the workspace has no limit or is within 64 MiB of it, so the probe cannot cause a kill. The display says which. `unknown` means the probe ran (or its outcome could not be established) and gave no usable answer.
 - **`degraded` workspace** — recover with `cd /opt/gateway/deploy && docker compose restart workspace`.
 - **Run interrupted by an OOM kill** — the run stays `running` and must be cancelled from its card.
@@ -275,6 +277,10 @@ The workspace runs an OpenCode Go model only through `cliproxy.fro.bot`. Three v
 - `WORKSPACE_OPENCODE_AUTH` — carries an `opencode-go` entry holding the dedicated scoped cliproxy key.
 
 The deploy guard checks the base URL of the provider named by the model prefix, so it rejects a Go model whose base URL points at OpenCode directly or whose `opencode-go` provider block is missing. The egress allowlist gains no OpenCode inference host. `apps/gateway/src/deploy.test.ts` pins this behavior.
+
+### Provider keys in the workspace
+
+Since `fro-bot/agent` v0.170.0 the workspace writes each key in `WORKSPACE_OPENCODE_AUTH` to its own file, which the OpenCode config references, and no key goes into the session database. The agent's own shell can still read that file, as it could read the database before, so use only a dedicated scoped key. For a provider in that secret, do not set a model-level `options.apiKey` in `WORKSPACE_OPENCODE_CONFIG`: it replaces the secret's key for that model, and readiness still passes. Upstream also says that `authToken` or `accessToken` there makes that provider's requests fail.
 
 ## GHCR IMAGES
 

@@ -1,6 +1,6 @@
 # Discord Token Lifecycle
 
-The Discord bot token is the primary credential for the Fro Bot gateway — a long-running daemon deployed on `gateway.fro.bot` that connects to Discord and runs workspace executions. The same token is also consumed by the `marcusrbrown/.dotfiles` admin-agent (ephemeral, Keychain-backed per OpenCode session). Because both consumers share one token, rotation and revocation affect both simultaneously. This runbook covers the gateway daemon side. For the admin-agent side, see [`marcusrbrown/.dotfiles/docs/runbooks/discord-admin-agent.md`](https://github.com/marcusrbrown/.dotfiles/blob/main/docs/runbooks/discord-admin-agent.md).
+The Discord bot token is the primary credential for the Fro Bot gateway — a long-running daemon deployed on `gateway.fro.bot` that connects to Discord and runs workspace executions. The same token is also consumed by the `marcusrbrown/.dotfiles` admin-agent (ephemeral, read from the Keychain for one command at a time). Because both consumers share one token, rotation and revocation affect both simultaneously. This runbook covers the gateway daemon side. For the admin-agent side, see [`marcusrbrown/.dotfiles/docs/runbooks/discord-admin-agent.md`](https://github.com/marcusrbrown/.dotfiles/blob/main/docs/runbooks/discord-admin-agent.md).
 
 ---
 
@@ -53,8 +53,10 @@ Rotation is a linear, containment-first sequence. Do not skip steps or reorder t
 2. **Update local Keychain BEFORE seeding the store.** Treat the old Keychain copy as revoked from this step forward:
 
    ```bash
-   security add-generic-password -s discord-bot-fro-bot-token -w '<new-token>' -U
+   security add-generic-password -a "$USER" -s discord-bot-fro-bot-token -U -w
    ```
+
+   Type nothing after `-w`: the command then asks for the token, which keeps it out of your shell history.
 
    This keeps the admin-agent's Keychain copy in sync. If you seed the store first and the deploy succeeds before you update Keychain, the admin-agent will use a stale token until you fix it manually.
 
@@ -89,13 +91,7 @@ Rotation is a linear, containment-first sequence. Do not skip steps or reorder t
    bunx @marcusrbrown/infra gateway logs gateway --tail 50
    ```
 
-   Look for all 3 services healthy in `status` output, and `discord shard ready` + `gateway ready` lines in the logs.
-
-8. **Scrub shell history.** Run `unset HISTFILE` before this step if you haven't already, or manually remove any line containing the new token from `~/.bash_history` / `~/.zsh_history`:
-
-   ```bash
-   grep -n '<new-token-snippet>' ~/.bash_history ~/.zsh_history
-   ```
+   Look for `Status: OK` in the `status` output, and `discord shard ready` + `gateway ready` lines in the logs.
 
 ---
 
@@ -177,11 +173,11 @@ Both consumers share one token. Rotation invalidates both simultaneously.
 | Consumer | Channel | Lifecycle | Owner repo |
 |---|---|---|---|
 | Gateway daemon | Secret file at `/opt/gateway/deploy/secrets/discord-token`, mounted via Docker Compose | Long-running; updated by deploy pipeline | `marcusrbrown/infra` |
-| Admin-agent | macOS Keychain (`discord-bot-fro-bot-token`), read per OpenCode session | Ephemeral; updated manually by operator | `marcusrbrown/.dotfiles` |
+| Admin-agent | macOS Keychain (`discord-bot-fro-bot-token`), read for one command by `with-discord-admin` | Ephemeral; updated manually by operator | `marcusrbrown/.dotfiles` |
 
-Rotation invalidates both simultaneously. The rotation procedure above (step 2) updates Keychain before seeding GitHub to avoid a timing window where the gateway has the new token but the admin-agent still holds the old one.
+Rotation invalidates both simultaneously. The rotation procedure above (step 2) updates Keychain before seeding the store to avoid a timing window where the gateway has the new token but the admin-agent still holds the old one.
 
-Ownership boundary: infra owns the gateway daemon side; dotfiles owns the admin-agent side; rotation owner is whoever initiates — typically the operator at the GitHub Environment approval step.
+Ownership boundary: infra owns the gateway daemon side; dotfiles owns the admin-agent side; rotation owner is whoever initiates — typically the operator who approves the gateway deploy.
 
 For the admin-agent half of the story, see [`marcusrbrown/.dotfiles/docs/runbooks/discord-admin-agent.md`](https://github.com/marcusrbrown/.dotfiles/blob/main/docs/runbooks/discord-admin-agent.md).
 

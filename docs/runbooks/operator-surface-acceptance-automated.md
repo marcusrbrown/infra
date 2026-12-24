@@ -33,7 +33,7 @@ The list leaves out bound repos that the redaction policy denies. Runs in those 
 bunx @marcusrbrown/infra gateway status
 ```
 
-Pass: it prints `Status: OK`; `gateway`, `workspace` and `mitmproxy` are each listed as `running` and `healthy`; and `caddy` is listed as `running` (it has no health check). Check for all four by name: a stopped service is missing from the table, and the status can still be `OK`.
+Pass: it prints `Status: OK`. Otherwise the status line names each service that is stopped, missing, starting or unhealthy. Right after a restart, wait for the first health check and run it again.
 
 ### 3. After the deploy: the OpenCode version matches the pin
 

@@ -61,6 +61,7 @@
     "infra_traces_deploy": "deny",
     "infra_traces_logs": "deny",
     "infra_traces_open": "deny",
+    "infra_traces_close": "deny",
     "infra_traces_ingest_hold": "deny",
     "infra_traces_ingest_open": "deny",
     "infra_traces_ingest_status": "deny",

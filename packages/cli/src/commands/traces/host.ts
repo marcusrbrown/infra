@@ -81,6 +81,11 @@ export type TracesService = (typeof TRACES_SERVICES)[number]
 /** Loopback ports on the host that the tunnel forwards. Langfuse's and Grafana's configured URLs fix both. */
 export const TUNNEL_PORTS = {langfuse: 3000, grafana: 3001} as const
 
+/** The local URLs a tunnel on these ports serves. */
+export function tunnelUrls(ports: {langfuse: number; grafana: number}): {langfuse: string; grafana: string} {
+  return {langfuse: `http://localhost:${ports.langfuse}`, grafana: `http://localhost:${ports.grafana}`}
+}
+
 export interface HostEnv {
   [key: string]: string | undefined
 }

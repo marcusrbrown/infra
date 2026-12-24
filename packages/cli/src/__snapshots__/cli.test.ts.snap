@@ -256,7 +256,10 @@ Commands:
 
   traces open                                    Open an SSH tunnel to Langfuse (localhost:3000) and Grafana (localhost:3001). Neither has a public hostname.
     --key [key]                                  Environment variable name holding the SSH host. Falls back to TRACES_HOST, then traces.fro.bot.
+    --background                                 Keep the tunnel open in the background: return to the prompt once both ports forward. Closing the terminal does not close it.
+    --bg                                         Short for --background.
 
+  traces close                                   Close the tunnel that \`traces open --background\` left running. Needs no sign-in.
   traces ingest hold                             Emergency close: hold the ingest route (every ingest path answers 503) and prove it from outside the host.
     --key [key]                                  Environment variable name holding the SSH host. Falls back to TRACES_HOST, then traces.fro.bot.
 

@@ -41,6 +41,7 @@ import {createMcpAction} from '@goke/mcp'
  * - `traces deploy`         — mutating: deploys the trace collection stack to a live droplet; CLI-only
  * - `traces logs`           — sensitive: streams service logs that can quote trace content and sender identities; CLI-only
  * - `traces open`           — sensitive: opens an SSH tunnel to Langfuse and Grafana, which hold full trace content; CLI-only
+ * - `traces close`          — mutating: ends the operator's background tunnel; CLI-only
  * - `traces ingest hold`    — mutating: closes the public ingest route on the live host; CLI-only
  * - `traces ingest open`    — mutating: reopens the public ingest route; CLI-only
  * - `traces ingest status`  — sensitive: reads the host's ingest state and health verdict over SSH; CLI-only

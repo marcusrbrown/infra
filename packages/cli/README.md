@@ -121,7 +121,9 @@ Manage the trace collection stack (host `traces.fro.bot`; ingest open). The serv
 | `traces status` | SSH health check: compose service states and the health reporter verdict (`--json` for machine output) |
 | `traces deploy` | Trigger deployment (GitHub Actions by default; `--local` for direct SSH) |
 | `traces logs [service]` | Stream a service's logs (`--tail N`); logs can contain trace content |
-| `traces open` | Open an SSH tunnel to Langfuse (`localhost:3000`) and Grafana (`localhost:3001`) |
+| `traces open` | Open an SSH tunnel to Langfuse (`localhost:3000`) and Grafana (`localhost:3001`) until Ctrl-C |
+| `traces open --background` (`--bg`) | The same tunnel in the background: returns once both ports forward, and stays open after the terminal closes |
+| `traces close` | Close the background tunnel |
 | `traces ingest hold` | Hold the public ingest route at once; every ingest path answers 503 |
 | `traces ingest open` | Open the ingest route; refuses unless the health verdict is passing |
 | `traces ingest status` | Show the configured and observed ingest state and the health verdict |

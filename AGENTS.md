@@ -69,7 +69,7 @@ Bun workspace monorepo for personal infrastructure — KeeWeb deploy automation,
 | Manage trace sender tokens | `bunx @marcusrbrown/infra traces sender add\|list\|revoke` | Tokens live on the host and at the senders only; `list` never prints a token |
 | Manage trace reader tokens | `bunx @marcusrbrown/infra traces reader add\|list\|revoke` | Agent read access at `/agent/langfuse/*` and `/agent/grafana/*`; `add` delivers the token once (`--repo OWNER/REPO` for an Actions secret, otherwise a 0600 file); `revoke --all` is the kill switch; `list` never prints a token |
 | Manage trace reader backend credentials | `bunx @marcusrbrown/infra traces reader backend langfuse\|grafana\|status` | Install or rotate the Langfuse Viewer key (pasted at a hidden prompt) and the Grafana service-account token (made on the host); run both before any reader token is issued, and after a restore |
-| Open Langfuse and Grafana | `bunx @marcusrbrown/infra traces open` | SSH tunnel to loopback-only UIs; neither has a hostname |
+| Open Langfuse and Grafana | `bunx @marcusrbrown/infra traces open [--bg]`, `traces close` | SSH tunnel to loopback-only UIs; neither has a hostname. `--background` (`--bg`) returns the prompt once both ports forward and leaves the tunnel running (no control socket, so nothing can reuse the connection); `traces close` closes it. Both CLI-only |
 | Trace privacy page | `apps/docs/src/content/docs/trace-privacy.md` | Must be published before any sender or reader token is issued |
 | Traces operator docs | `apps/traces/AGENTS.md` | Stack layout, networks, ingest states, deploy flow |
 | Traces runbook | `docs/runbooks/trace-collection.md` | Health and alerts (Grafana-managed rules over Prometheus, silencing), deploy gates, ingest hold/open, sender tokens, Topics (summary, naming and embedding connections, costs, disable), backups, restore, rebuild; the target of the `traces-unhealthy` and `traces-backup-failure` issues |
@@ -207,6 +207,8 @@ bunx @marcusrbrown/infra traces status            # SSH, compose service states,
 bunx @marcusrbrown/infra traces deploy            # Trigger trace stack deploy (GitHub Actions); --local runs apps/traces/src/deploy.ts
 bunx @marcusrbrown/infra traces logs [service]    # Stream a trace stack service's logs (--tail N); logs can contain trace content
 bunx @marcusrbrown/infra traces open              # SSH tunnel to Langfuse (localhost:3000) and Grafana (localhost:3001)
+bunx @marcusrbrown/infra traces open --bg         # The same tunnel in the background (also: --background)
+bunx @marcusrbrown/infra traces close             # Close the background tunnel (no sign-in)
 bunx @marcusrbrown/infra traces ingest hold       # Emergency close of the public ingest route (also: open, status)
 bunx @marcusrbrown/infra traces sender add <group>  # Issue a sender token for a group (also: list, revoke)
 bunx @marcusrbrown/infra traces reader add <consumer> --repo OWNER/REPO  # Issue a reader token; without --repo it writes a 0600 workstation file (also: list, revoke, revoke --all)

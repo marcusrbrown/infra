@@ -119,6 +119,7 @@ const CLI_ONLY_TOOLS = [
   'traces_deploy',
   'traces_logs',
   'traces_open',
+  'traces_close',
   'traces_ingest_hold',
   'traces_ingest_open',
   'traces_ingest_status',

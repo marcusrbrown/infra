@@ -1,5 +1,15 @@
 # @marcusrbrown/infra
 
+## 0.39.0
+
+### Minor Changes
+
+- `infra traces open --background` (or `--bg`) keeps the tunnel to Langfuse and Grafana open in the background. It returns once both ports work, and the tunnel stays open after the terminal closes. `infra traces close` closes it. ([#2446](https://github.com/marcusrbrown/infra/pull/2446))
+
+### Patch Changes
+
+- Closing the terminal while an `infra` command is connected over SSH now removes the command's temporary key and certificate, as Ctrl-C already did. ([#2446](https://github.com/marcusrbrown/infra/pull/2446))
+
 ## 0.38.1
 
 ### Patch Changes

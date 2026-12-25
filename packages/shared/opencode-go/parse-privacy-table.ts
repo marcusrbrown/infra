@@ -365,6 +365,12 @@ const INFORMATIONAL_SENTENCES: ReadonlySet<string> = new Set([
  */
 const RETAINED_NO_TRAINING_SENTENCE =
   'No data training: your prompts and completions are not used to train models, but requests are retained and may be reviewed by the provider to detect misuse.'
+/**
+ * Retention for 30 days, longer for content flagged for safety review. The row must say 30 days; the longer case needs
+ * no field, because any row with days is already not zero retention. Exact text.
+ */
+const RETAINED_SAFETY_REVIEW_SENTENCE =
+  'Data is retained for 30 days; content flagged for safety review may be kept longer.'
 /** Sentences that say the model's prompts and completions are used for training. Exact text. */
 const TRAINING_SENTENCES: ReadonlySet<string> = new Set([
   'Heavily discounted token pricing in exchange for permission to use your prompts and completions to train future Meta models.',
@@ -420,11 +426,12 @@ function applyFootnotes(lines: readonly string[], accumulators: ReadonlyMap<stri
     for (const sentence of sentences) {
       const retained = RETAINED_ABUSE_SENTENCE.exec(sentence) ?? RETAINED_REQUESTS_SENTENCE.exec(sentence)
       const expiry = EXPIRY_SENTENCE.exec(sentence)
+      const statedDays = sentence === RETAINED_SAFETY_REVIEW_SENTENCE ? 30 : retained && Number(retained[1])
       if (INFORMATIONAL_SENTENCES.has(sentence)) {
         // Informational: feature limits and renewal cadence change no field.
-      } else if (retained !== null) {
+      } else if (statedDays !== null) {
         for (const target of targets) {
-          if (target.row.retentionDays !== Number(retained[1])) {
+          if (target.row.retentionDays !== statedDays) {
             throw new PrivacyTableError(
               `${quoted(label)}: footnote retention contradicts the table for ${quoted(target.row.name)}`,
             )

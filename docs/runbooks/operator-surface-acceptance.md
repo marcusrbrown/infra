@@ -278,9 +278,7 @@ Trigger prompt (practical, not guaranteed): "Use the task tool in background mod
 
 Not covered by the checks above. Tracked at [fro-bot/.github#3512](https://github.com/fro-bot/.github/issues/3512):
 
-- Production-shaped redaction and denylist verification, with public and denylisted repos together.
 - Post-merge dashboard and infrastructure security review.
-- Privacy runtime confirmation.
 
 ---
 

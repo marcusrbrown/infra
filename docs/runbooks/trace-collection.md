@@ -40,7 +40,7 @@ bunx @marcusrbrown/infra traces open --background   # or --bg
 bunx @marcusrbrown/infra traces close               # close it
 ```
 
-`--background` signs in the same way, returns once both ports answer, and leaves one `ssh` process that survives closing the terminal. If it cannot start, it says why, exits nonzero and leaves nothing running. Run again while it is open, it says so and does nothing; if the open tunnel goes to another host (a different `TRACES_HOST` or `--key`, as during a rebuild), it refuses, so run `traces close` first. The tunnel ends on `traces close`, at a reboot, or about a minute after the connection stops answering (sleep, a network change); start it again after that. `traces close` needs no sign-in.
+`--background` signs in the same way, returns once both ports answer, and leaves one `ssh` process that survives closing the terminal. If it cannot start, it says why, exits nonzero and closes the tunnel; if it could not confirm that, it says so, and `traces close` ends it. Run again while it is open, it says so and does nothing; if the open tunnel goes to another host (a different `TRACES_HOST` or `--key`, as during a rebuild), it refuses, so run `traces close` first. The tunnel ends on `traces close`, at a reboot, or about a minute after the connection stops answering (sleep, a network change); start it again after that. `traces close` needs no sign-in.
 
 The SSH key and certificate are deleted as soon as the connection is up. The certificate's five minutes limit when a connection can be made, not how long it lasts, so an open tunnel stays open after it expires, and `infra auth revoke-all` does not close it.
 
@@ -218,6 +218,16 @@ A missing `TRACES_DISCORD_WEBHOOK_URL` never gets this far: the deploy refuses i
 4. Never run a local deploy while the workflow's run is in flight. The second deploy waits up to 15 minutes for the first one's step, then takes the host, and the first stops at its next step.
 
 ---
+
+### Roll back Langfuse 4.105.0 to 4.88.0
+
+4.88.0 as it was does not start on a database that 4.105.0 has migrated: its web service restarts in a loop with `no migration found for version 64`. No restore is needed. Data written by 4.105.0 stays readable (tested locally on the ClickHouse version pinned at the time: spans, a prompt, a score, API keys and ingest).
+
+1. Revert the upgrade commit, but keep the 800,000 character figure on the trace privacy page.
+2. Add `LANGFUSE_AUTO_CLICKHOUSE_MIGRATION_DISABLED: 'true'` to the `environment` of `langfuse-web` in `apps/traces/docker-compose.yaml`.
+3. Merge and approve the deploy. Then run the Viewer key check again ([Backend credentials](#backend-credentials)).
+
+Remove that variable again with the next Langfuse upgrade, or its ClickHouse migrations will not run.
 
 ## Ingest: hold, open, status
 
@@ -1115,7 +1125,7 @@ Settings the stack already sets: Langfuse's LLM connections may reach `embedder`
 
 ### What it costs
 
-- **Model tokens.** One summary call per sampled trace, and one naming call per new topic. The estimate in the map dialog is the guide; it can understate when a model has no price. Each request is capped at 500,000 characters by default and each transcript block at 120 to 10,000 characters, so most requests are far smaller.
+- **Model tokens.** One summary call per sampled trace, and one naming call per new topic. The estimate in the map dialog is the guide; it can understate when a model has no price. Each request is capped at 800,000 characters (`LANGFUSE_TOPICS_MAX_INPUT_CHARACTERS` in `apps/traces/docker-compose.yaml`) and each transcript block at 120 to 10,000 characters, so most requests are far smaller.
 - **The proxy.** Every call is a call to the shared proxy and counts against the Go subscription. Four jobs run at once. If the proxy starts answering 429, lower the sample rate before anything else.
 - **The host.** The embedder uses up to 1 GB of memory and 2 CPUs while it works. The model and its volume are about 0.2 GB.
 - **A backfill.** A map built over a long window summarises every sampled trace in it. Start with a short window.

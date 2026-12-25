@@ -390,8 +390,9 @@ describe('traces compose: secrets and telemetry', () => {
     const env = environment(name)
     expect(env.TELEMETRY_ENABLED).toBe('false')
     expect(env.AUTH_DISABLE_SIGNUP).toBe('true')
-    expect(env.API_AUTH_MIGRATION).toBe('enforce')
     expect(env.API_KEY_PROJECT_ROLES_ENABLE).toBe('true')
+    // Experimental features would let users write reports to PostgreSQL, which nothing expires.
+    expect(env.LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES).toBeUndefined()
     // The UI is reached through an SSH tunnel, so its URL is loopback.
     expect(env.NEXTAUTH_URL).toMatch(/^http:\/\/localhost:\d+$/)
   })
@@ -1262,7 +1263,6 @@ describe('traces compose: reader services and the ingest route', () => {
 describe('traces compose: Langfuse MCP host allow-list', () => {
   it('has Langfuse web enforce API key roles and allow the gate host by name, with no wildcard', () => {
     const env = environment('langfuse-web')
-    expect(env.API_AUTH_MIGRATION).toBe('enforce')
     expect(env.API_KEY_PROJECT_ROLES_ENABLE).toBe('true')
     const hosts = String(env.LANGFUSE_MCP_ALLOWED_HOSTS)
       .split(',')

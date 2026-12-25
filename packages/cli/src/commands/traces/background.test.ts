@@ -119,6 +119,50 @@ describe.skipIf(SSHD_PATH === null)('traces open --background, with a real sshd'
     expect(await bothClosed()).toBe(true)
   }
 
+  /** The refusal for a tunnel that goes elsewhere: it names the way out, and neither host. */
+  function expectAnotherHost(built: Built, asked: string): void {
+    const said = built.err.join('\n')
+    expect(said).toContain('another host')
+    expect(said).toContain('infra traces close')
+    expect(said).not.toContain(asked)
+    expect(said).not.toContain('127.0.0.1')
+    expect(built.out).toEqual([])
+  }
+
+  it('refuses a tunnel to another host that another run opened while this one signed in', async () => {
+    const winner = setup()
+    const loser = setup()
+    const {release} = loser.fixture.session.store
+    loser.fixture.session.store.release = async request => {
+      expect(await open(winner)).toEqual({exitCode: 0})
+      return release(request)
+    }
+
+    expect(await openTracesTunnelInBackground('localhost', loser.deps)).toEqual({exitCode: 1})
+
+    expectAnotherHost(loser, 'localhost')
+    expect(tagged()).toHaveLength(1)
+    expect(await get(world.ports.grafana)).toBe('grafana')
+  })
+
+  it('says the tunnel may still be running when closing it after a failed check is not confirmed', async () => {
+    // A port that never answers, and an ssh that is stopped while it is probed, so it cannot act on SIGTERM.
+    const silent = createServer(() => {
+      for (const pid of tagged()) process.kill(pid, 'SIGSTOP')
+    })
+    const port = await freePort()
+    await new Promise<void>(resolve => silent.listen(port, '127.0.0.1', resolve))
+    disposers.push(() => silent.close())
+    const built = setup({services: {...world.services, grafana: port}, readyTimeoutMs: 1500})
+
+    expect(await open(built)).toEqual({exitCode: 1})
+
+    expect(tagged()).toHaveLength(1)
+    expect(built.err.join('\n')).toContain('may still be running')
+    expect(built.err.join('\n')).toContain('infra traces close')
+    expect(built.err.join('\n')).not.toContain('was closed')
+  })
+
   it('starts once both ports forward, is found again without signing in, and closes', async () => {
     const first = setup()
     expect(await open(first)).toEqual({exitCode: 0})
@@ -135,6 +179,14 @@ describe.skipIf(SSHD_PATH === null)('traces open --background, with a real sshd'
     expect(again.out.join('\n')).toContain('already open')
     expect(again.fixture.session.reasons).toEqual([])
     expect(tagged()).toEqual([pid as number])
+
+    // The same ports, asked for another host: that stack is not the one the operator would sign in to.
+    const elsewhere = setup()
+    expect(await openTracesTunnelInBackground('other.example.invalid', elsewhere.deps)).toEqual({exitCode: 1})
+    expectAnotherHost(elsewhere, 'other.example.invalid')
+    expect(elsewhere.fixture.session.reasons).toEqual([])
+    expect(tagged()).toEqual([pid as number])
+    expect(await get(world.ports.langfuse)).toBe('langfuse')
 
     const close = setup()
     expect(await closeTracesTunnel(close.deps)).toEqual({exitCode: 0})

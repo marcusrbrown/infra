@@ -12,7 +12,7 @@ import {connect} from 'node:net'
 
 import {redactHost} from '../../lib/redact'
 import {TUNNEL_PORTS, tunnelUrls, validateTracesHost} from './host'
-import {childEnv, defaultSpawn, isBackgroundTunnelCommand, prepareTunnelArgv} from './remote'
+import {childEnv, defaultSpawn, isBackgroundTunnelCommand, prepareTunnelArgv, tunnelDestination} from './remote'
 
 declare const process: {
   pid: number
@@ -65,6 +65,8 @@ export const NO_TOOLS = `\`ps\` and \`lsof\` are needed to find the background t
 export interface Tagged {
   /** The tunnel: the tagged ssh that listens on both ports. */
   pid?: number | undefined
+  /** Where the tunnel goes, as its command line says. */
+  destination?: string | undefined
   /** Tagged ssh processes that do not. They are never signalled. */
   others: number[]
 }
@@ -81,11 +83,11 @@ export function findTunnel(tools: Tools, ports: TunnelPorts): Tagged {
   if (listing.exitCode !== 0) throw new Error(`Could not list processes: ${listing.stderr}`)
   const tagged = listing.stdout.split('\n').flatMap(line => {
     const [pid, ...words] = line.trim().split(/\s+/)
-    return isBackgroundTunnelCommand(words, ports) ? [Number(pid)] : []
+    return isBackgroundTunnelCommand(words, ports) ? [{pid: Number(pid), destination: words.at(-1)}] : []
   })
 
   const found: Tagged = {others: []}
-  for (const pid of tagged) {
+  for (const {pid, destination} of tagged) {
     const listeners = inspect([tools.lsof, '-w', '-nP', '-a', '-p', String(pid), '-iTCP', '-sTCP:LISTEN', '-Fn'])
     // lsof exits 1 and says nothing when the process listens on nothing, or has gone. Anything else, a timeout
     // included, is no answer, and must not read as "holds no ports".
@@ -94,8 +96,9 @@ export function findTunnel(tools: Tools, ports: TunnelPorts): Tagged {
       throw new Error(`Could not read the ports of pid ${pid}: ${why}`)
     }
     const names = new Set(listeners.stdout.split('\n'))
-    if ([ports.langfuse, ports.grafana].every(port => names.has(`n127.0.0.1:${port}`))) found.pid = pid
-    else found.others.push(pid)
+    if ([ports.langfuse, ports.grafana].every(port => names.has(`n127.0.0.1:${port}`))) {
+      Object.assign(found, {pid, destination})
+    } else found.others.push(pid)
   }
   return found
 }
@@ -191,7 +194,13 @@ export async function openTracesTunnelInBackground(host: string, deps: Backgroun
     print(`Langfuse: ${urls.langfuse}`)
     print(`Grafana:  ${urls.grafana}`)
   }
-  const alreadyOpen = (): BackgroundResult => {
+  const alreadyOpen = ({destination}: Tagged): BackgroundResult => {
+    // A tunnel to another host is not this one: its URLs would sign the operator in to the wrong stack.
+    if (destination !== tunnelDestination(host)) {
+      return fail(
+        'A background tunnel to another host is open, so nothing was changed. Run `infra traces close` first.',
+      )
+    }
     print('The background tunnel is already open.')
     printUrls()
     print(CLOSE_HINT)
@@ -201,7 +210,8 @@ export async function openTracesTunnelInBackground(host: string, deps: Backgroun
   // Everything that can be refused without signing in is refused first.
   const tools = deps.tools ?? findTools()
   if (tools === undefined) return fail(NO_TOOLS)
-  if (findTunnel(tools, ports).pid !== undefined) return alreadyOpen()
+  const running = findTunnel(tools, ports)
+  if (running.pid !== undefined) return alreadyOpen(running)
   for (const port of [ports.langfuse, ports.grafana]) {
     if (await portInUse(port)) {
       return fail(
@@ -259,7 +269,7 @@ export async function openTracesTunnelInBackground(host: string, deps: Backgroun
     }
     if (started.exitCode !== 0) {
       // Another run may have opened it while this one was signing in; its ports are why this one failed.
-      if (tunnel.pid !== undefined) return alreadyOpen()
+      if (tunnel.pid !== undefined) return alreadyOpen(tunnel)
       const reason = redactHost(started.stderr, host) || 'ssh gave no reason'
       return fail(`The tunnel did not start (ssh exit ${started.exitCode}): ${reason}`)
     }
@@ -274,12 +284,13 @@ export async function openTracesTunnelInBackground(host: string, deps: Backgroun
       [ports.langfuse, ports.grafana].map(port => forwards(port, deadline, interrupt.signal)),
     )
     if (answered.includes(false)) {
-      await endTunnel(ours)
+      const closed = await endTunnel(ours)
       if (interrupt.signal.aborted) return {exitCode: 1}
       const [port, name] = answered[0] === false ? [ports.langfuse, 'Langfuse'] : [ports.grafana, 'Grafana']
-      return fail(
-        `ssh connected, but nothing answered through port ${port} (${name}), so the tunnel was closed. Check \`infra traces status\`. \`infra traces open\` without --background opens it without this check.`,
-      )
+      const outcome = closed
+        ? 'so the tunnel was closed. Check `infra traces status`. `infra traces open` without --background opens it without this check.'
+        : 'but closing the tunnel was not confirmed: it may still be running. Run `infra traces close`, then check `infra traces status`.'
+      return fail(`ssh connected, but nothing answered through port ${port} (${name}), ${outcome}`)
     }
 
     printUrls()

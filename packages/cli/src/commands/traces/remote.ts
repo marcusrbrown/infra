@@ -174,6 +174,11 @@ export function isBackgroundTunnelCommand(words: readonly string[], ports: Tunne
   return basename(command) === 'ssh' && args.some((arg, at) => arg === tag && args[at - 1] === '-o')
 }
 
+/** The last word of a tunnel's command line: where it goes. */
+export function tunnelDestination(host: string): string {
+  return `${REMOTE_USER}@${host}`
+}
+
 /**
  * `ssh -N -L ...` forwarding exactly the two given loopback ports to the same loopback ports on the host.
  * No command runs on the host. Nothing is forwarded unless it is listed here.

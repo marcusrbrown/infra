@@ -40,7 +40,7 @@ bunx @marcusrbrown/infra traces open --background   # or --bg
 bunx @marcusrbrown/infra traces close               # close it
 ```
 
-`--background` signs in the same way, returns once both ports answer, and leaves one `ssh` process that survives closing the terminal. If it cannot start, it says why, exits nonzero and leaves nothing running. Run again while it is open, it says so and does nothing. The tunnel ends on `traces close`, at a reboot, or about a minute after the connection stops answering (sleep, a network change); start it again after that. `traces close` needs no sign-in.
+`--background` signs in the same way, returns once both ports answer, and leaves one `ssh` process that survives closing the terminal. If it cannot start, it says why, exits nonzero and leaves nothing running. Run again while it is open, it says so and does nothing; if the open tunnel goes to another host (a different `TRACES_HOST` or `--key`, as during a rebuild), it refuses, so run `traces close` first. The tunnel ends on `traces close`, at a reboot, or about a minute after the connection stops answering (sleep, a network change); start it again after that. `traces close` needs no sign-in.
 
 The SSH key and certificate are deleted as soon as the connection is up. The certificate's five minutes limit when a connection can be made, not how long it lasts, so an open tunnel stays open after it expires, and `infra auth revoke-all` does not close it.
 

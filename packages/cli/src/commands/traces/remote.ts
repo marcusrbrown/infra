@@ -11,18 +11,18 @@
 //   - one command, one connection. The host rate-limits new ssh connections (`ufw limit 22/tcp`: a source that
 //     opens six within 30 seconds is refused for about 30 seconds), so a command that makes several calls runs
 //     them all over one multiplexed connection (`withRemoteSession`). A command that is itself one long-lived
-//     connection, `traces open` and `traces logs`, stays on a plain one.
+//     connection, `traces open` (in either form) and `traces logs`, stays on a plain one.
 
 import type {SshAccess, SshAccessDeps} from '../../lib/ssh-identity'
 import type {Tier} from '../../lib/vault/client'
 
 import {mkdtempSync, rmSync} from 'node:fs'
-import {dirname, join} from 'node:path'
+import {basename, dirname, join} from 'node:path'
 
 import {CERT_HOSTS, certHostEnabled} from '../../lib/cert-hosts'
 import {buildKnownHostsArgs} from '../../lib/known-hosts'
 import {redactHost} from '../../lib/redact'
-import {buildIdentityArgs, openSshAccess} from '../../lib/ssh-identity'
+import {buildIdentityArgs, NO_MULTIPLEX_ARGS, openSshAccess} from '../../lib/ssh-identity'
 import {TRACES_APP_DIR, validateTracesHost} from './host'
 
 declare const process: {
@@ -53,7 +53,7 @@ export function defaultSpawn(cmd: string[], opts: SpawnOptions): SpawnedChild {
   return Bun.spawn(cmd, {...rest, ...(stdin === undefined ? {} : {stdin})}) as SpawnedChild
 }
 
-function childEnv(): Record<string, string> {
+export function childEnv(): Record<string, string> {
   return {
     PATH: process.env.PATH ?? '/usr/bin:/bin',
     HOME: process.env.HOME ?? '/tmp',
@@ -162,11 +162,31 @@ export interface TunnelPorts {
   grafana: number
 }
 
+/** The mark `traces open --background` puts on its ssh, which is how `traces close` recognises it. */
+export function backgroundTunnelTag(ports: TunnelPorts): string {
+  return `infra-traces-tunnel-${ports.langfuse}-${ports.grafana}`
+}
+
+/** Whether a process's command line, as the words `ps` prints, is an ssh that carries the mark for these ports. */
+export function isBackgroundTunnelCommand(words: readonly string[], ports: TunnelPorts): boolean {
+  const [command = '', ...args] = words
+  const tag = `Tag=${backgroundTunnelTag(ports)}`
+  return basename(command) === 'ssh' && args.some((arg, at) => arg === tag && args[at - 1] === '-o')
+}
+
+/** The last word of a tunnel's command line: where it goes. */
+export function tunnelDestination(host: string): string {
+  return `${REMOTE_USER}@${host}`
+}
+
 /**
  * `ssh -N -L ...` forwarding exactly the two given loopback ports to the same loopback ports on the host.
  * No command runs on the host. Nothing is forwarded unless it is listed here.
+ *
+ * `background` adds `-f`, so ssh returns once it has authenticated and bound both ports and then runs in its own
+ * session, and the tag. There is no control socket: once it runs, ssh takes no instructions from other processes.
  */
-export function buildTunnelArgv(host: string, ports: TunnelPorts, access?: SshAccess): SshArgv {
+export function buildTunnelArgv(host: string, ports: TunnelPorts, access?: SshAccess, background = false): SshArgv {
   validateTracesHost(host)
   const identity =
     access === undefined ? buildIdentityArgs(process.env.TRACES_SSH_KEY) : {args: access.args, cleanup: () => undefined}
@@ -174,12 +194,18 @@ export function buildTunnelArgv(host: string, ports: TunnelPorts, access?: SshAc
   return {
     argv: [
       'ssh',
+      ...(background ? ['-f', '-o', `Tag=${backgroundTunnelTag(ports)}`] : []),
+      // A certificate connection's arguments already refuse a shared connection; a static one says so here, because
+      // the operator's ssh config may ask for one.
+      ...(background && access === undefined ? NO_MULTIPLEX_ARGS : []),
       '-N',
       ...baseSshArgs(),
       '-o',
       'ExitOnForwardFailure=yes',
+      // Nobody watches a background tunnel: a connection that stops answering (sleep, a network change) must end.
       '-o',
-      'ServerAliveInterval=30',
+      `ServerAliveInterval=${background ? SERVER_ALIVE_INTERVAL : 30}`,
+      ...(background ? ['-o', `ServerAliveCountMax=${SERVER_ALIVE_COUNT_MAX}`] : []),
       '-L',
       forward(ports.langfuse),
       '-L',
@@ -254,12 +280,12 @@ export async function prepareRemoteArgv(
 export async function prepareTunnelArgv(
   host: string,
   ports: TunnelPorts,
-  options: RemoteAccessOptions = {},
+  options: RemoteAccessOptions & {background?: boolean} = {},
 ): Promise<{ok: true; argv: SshArgv} | {ok: false; message: string}> {
   validateTracesHost(host)
   const resolved = await resolveAccess(options)
   if (!resolved.ok) return resolved
-  const built = buildTunnelArgv(host, ports, resolved.access)
+  const built = buildTunnelArgv(host, ports, resolved.access, options.background)
   return {ok: true, argv: withAccessCleanup(built, resolved.access)}
 }
 

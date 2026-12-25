@@ -1,10 +1,12 @@
 import type {goke} from 'goke'
 import type {SshAccessDeps} from '../../lib/ssh-identity'
+import type {BackgroundDeps} from './background'
 import type {SpawnFn} from './remote'
 
 import {z} from 'zod'
 
-import {resolveTracesHost, TUNNEL_PORTS} from './host'
+import {openTracesTunnelInBackground} from './background'
+import {resolveTracesHost, TUNNEL_PORTS, tunnelUrls} from './host'
 import {prepareTunnelArgv, runAttached} from './remote'
 
 declare const process: {
@@ -17,10 +19,7 @@ declare const process: {
  * `http://localhost:3000` and Grafana's root URL is `http://localhost:3001`, so a different local port breaks
  * sign-in redirects.
  */
-export const TUNNEL_URLS = {
-  langfuse: `http://localhost:${TUNNEL_PORTS.langfuse}`,
-  grafana: `http://localhost:${TUNNEL_PORTS.grafana}`,
-} as const
+export const TUNNEL_URLS = tunnelUrls(TUNNEL_PORTS)
 
 export interface OpenResult {
   exitCode: number
@@ -54,7 +53,7 @@ export async function openTracesTunnel(
   return {exitCode}
 }
 
-export function registerTracesOpen(cli: ReturnType<typeof goke>): void {
+export function registerTracesOpen(cli: ReturnType<typeof goke>, deps: BackgroundDeps = {}): void {
   cli
     .command(
       'traces open',
@@ -67,11 +66,25 @@ export function registerTracesOpen(cli: ReturnType<typeof goke>): void {
         .optional()
         .describe('Environment variable name holding the SSH host. Falls back to TRACES_HOST, then traces.fro.bot.'),
     )
+    .option(
+      '--background',
+      'Keep the tunnel open in the background: return to the prompt once both ports forward. Closing the terminal does not close it.',
+    )
+    // A second option, not an alias: goke types an option with two long names as neither.
+    .option('--bg', 'Short for --background.')
     .example('# Forward Langfuse and Grafana to localhost until Ctrl-C')
     .example('infra traces open')
+    .example('# The same tunnel in the background, then close it')
+    .example('infra traces open --bg')
+    .example('infra traces close')
     .action(async options => {
       try {
+        const background = options.background === true || options.bg === true
         const host = resolveTracesHost(process.env, options.key)
+        if (background) {
+          process.exitCode = (await openTracesTunnelInBackground(host, deps)).exitCode
+          return
+        }
         const result = await openTracesTunnel(host)
         if (result.exitCode !== 0) {
           console.error(

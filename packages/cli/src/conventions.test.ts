@@ -111,6 +111,7 @@ const AGENT_MUTATING_COMMANDS = [
 //   traces deploy        — mutating: deploys the trace stack to a live droplet
 //   traces logs          — sensitive: service logs can quote trace content
 //   traces open          — sensitive: tunnel to the UIs that hold full trace content
+//   traces close         — mutating: ends the operator's background tunnel
 //   traces ingest *      — mutating / host-reading: holds or opens the public ingest route
 //   traces sender *      — secret-bearing: mints, lists and revokes live sender tokens
 //   traces reader *      — secret-bearing: mints, lists and revokes reader tokens; installs the gate's backend credentials
@@ -151,6 +152,7 @@ const SENSITIVE_MCP_COMMANDS: readonly string[] = [
   'traces deploy',
   'traces logs',
   'traces open',
+  'traces close',
   'traces ingest hold',
   'traces ingest open',
   'traces ingest status',

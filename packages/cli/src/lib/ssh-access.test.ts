@@ -433,7 +433,7 @@ describe('openSshAccess: the temporary directory', () => {
 
 describe('openSshAccess: termination signals', () => {
   const FIXTURE = join(import.meta.dir, '__fixtures__', 'signal-access.ts')
-  const listeners = (): number[] => [process.listenerCount('SIGINT'), process.listenerCount('SIGTERM')]
+  const listeners = (): number[] => (['SIGHUP', 'SIGINT', 'SIGTERM'] as const).map(s => process.listenerCount(s))
   const open = async (overrides: Record<string, unknown> = {}) => {
     const outcome = await openSshAccess(
       {app: 'gateway', tier: 'status', command: 'gateway status'},
@@ -443,7 +443,7 @@ describe('openSshAccess: termination signals', () => {
     return outcome.access
   }
 
-  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  for (const signal of ['SIGHUP', 'SIGINT', 'SIGTERM'] as const) {
     it(`removes the key directory when the process gets ${signal}, and still ends by that signal`, async () => {
       const child = Bun.spawn([process.execPath, FIXTURE, signal], {
         cwd: base,
@@ -463,17 +463,44 @@ describe('openSshAccess: termination signals', () => {
     })
   }
 
+  it('removes the key directory when the terminal that runs the command is closed', async () => {
+    let output = ''
+    const child = Bun.spawn([process.execPath, FIXTURE, 'wait'], {
+      cwd: base,
+      env: {PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: base},
+      terminal: {
+        data: (_terminal, data) => {
+          output += new TextDecoder().decode(data)
+        },
+      },
+    })
+    await waitFor(() => output.includes('\n'))
+    const directory = output.trim()
+    try {
+      expect(existsSync(join(directory, 'id'))).toBe(true)
+
+      child.terminal?.close()
+      await child.exited
+
+      expect(child.signalCode).toBe('SIGHUP')
+      expect(existsSync(directory)).toBe(false)
+    } finally {
+      if (directory !== '') rmSync(dirname(directory), {recursive: true, force: true})
+    }
+  })
+
   it('holds a handler only while a key directory is live', async () => {
     writeToken()
-    const [sigint, sigterm] = listeners()
+    const before = listeners()
+    const live = before.map(count => count + 1)
     const first = await open()
     const second = await open()
-    expect(listeners()).toEqual([(sigint ?? 0) + 1, (sigterm ?? 0) + 1])
+    expect(listeners()).toEqual(live)
     first.cleanup()
-    expect(listeners()).toEqual([(sigint ?? 0) + 1, (sigterm ?? 0) + 1])
+    expect(listeners()).toEqual(live)
     second.cleanup()
     second.cleanup()
-    expect(listeners()).toEqual([sigint ?? 0, sigterm ?? 0])
+    expect(listeners()).toEqual(before)
   })
 
   it('holds none for static access, or for an open that failed', async () => {

@@ -1,5 +1,6 @@
 import type {goke} from 'goke'
 
+import {registerTracesClose} from './close'
 import {registerTracesDeploy} from './deploy'
 import {registerTracesIngest} from './ingest'
 import {registerTracesLogs} from './logs'
@@ -16,6 +17,7 @@ export function registerTracesCommands(cli: ReturnType<typeof goke>): void {
   registerTracesDeploy(cli)
   registerTracesLogs(cli)
   registerTracesOpen(cli)
+  registerTracesClose(cli)
   registerTracesIngest(cli)
   registerTracesSender(cli)
   registerTracesReader(cli)

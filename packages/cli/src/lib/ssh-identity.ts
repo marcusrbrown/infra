@@ -170,31 +170,30 @@ const DEFAULT_ROOT = '/tmp'
 const KEY_FILE = 'id'
 const CERT_FILE = 'id-cert.pub'
 
-// Cleanups of the certificate identities that are live now. A SIGINT or SIGTERM would end the process before the caller's
+// Cleanups of the certificate identities that are live now. A terminating signal would end the process before the caller's
 // `finally` ran, so while any identity is live a handler removes them synchronously and then ends the process the way the
-// signal would have. An attached ssh child gets the terminal's SIGINT itself, so nothing is forwarded.
+// signal would have. SIGHUP is one of them: closing the terminal sends it. An attached ssh child gets the terminal's
+// signals itself, so nothing is forwarded.
 const liveCleanups = new Set<() => void>()
+const TERMINATION_SIGNALS = ['SIGHUP', 'SIGINT', 'SIGTERM'] as const
 
-function onTerminationSignal(signal: 'SIGINT' | 'SIGTERM'): void {
+function onTerminationSignal(signal: (typeof TERMINATION_SIGNALS)[number]): void {
   for (const cleanup of [...liveCleanups]) cleanup()
   // The last cleanup removed this handler. Another listener, if there is one, owns the exit.
   if (process.listenerCount(signal) === 0) process.kill(process.pid, signal)
 }
-const onSigint = (): void => onTerminationSignal('SIGINT')
-const onSigterm = (): void => onTerminationSignal('SIGTERM')
+const signalHandlers = TERMINATION_SIGNALS.map(signal => ({signal, handle: () => onTerminationSignal(signal)}))
 
 function trackLiveCleanup(cleanup: () => void): void {
   liveCleanups.add(cleanup)
   if (liveCleanups.size === 1) {
-    process.on('SIGINT', onSigint)
-    process.on('SIGTERM', onSigterm)
+    for (const {signal, handle} of signalHandlers) process.on(signal, handle)
   }
 }
 
 function untrackLiveCleanup(cleanup: () => void): void {
   if (!liveCleanups.delete(cleanup) || liveCleanups.size > 0) return
-  process.off('SIGINT', onSigint)
-  process.off('SIGTERM', onSigterm)
+  for (const {signal, handle} of signalHandlers) process.off(signal, handle)
 }
 
 async function defaultKeygen(keyPath: string, comment: string, signal?: AbortSignal): Promise<{ok: boolean}> {

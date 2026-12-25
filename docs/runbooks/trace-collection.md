@@ -33,6 +33,19 @@ bunx @marcusrbrown/infra traces open
 
 The command prints `http://localhost:3000` (Langfuse) and `http://localhost:3001` (Grafana) and holds the tunnel until Ctrl-C. Both local ports must stay as printed, because the two applications' configured URLs are loopback URLs on those ports. If the tunnel closes at once, a local port is in use or a host key does not match.
 
+To get the prompt back and keep the tunnel open:
+
+```bash
+bunx @marcusrbrown/infra traces open --background   # or --bg
+bunx @marcusrbrown/infra traces close               # close it
+```
+
+`--background` signs in the same way, returns once both ports answer, and leaves one `ssh` process that survives closing the terminal. If it cannot start, it says why, exits nonzero and leaves nothing running. Run again while it is open, it says so and does nothing; if the open tunnel goes to another host (a different `TRACES_HOST` or `--key`, as during a rebuild), it refuses, so run `traces close` first. The tunnel ends on `traces close`, at a reboot, or about a minute after the connection stops answering (sleep, a network change); start it again after that. `traces close` needs no sign-in.
+
+The SSH key and certificate are deleted as soon as the connection is up. The certificate's five minutes limit when a connection can be made, not how long it lasts, so an open tunnel stays open after it expires, and `infra auth revoke-all` does not close it.
+
+The background tunnel has no control socket, so no other program can run a command on the host or add a forward through it. Programs on your Mac can reach the two forwarded ports, as with any open tunnel. `traces close` finds the tunnel by its tag (`infra-traces-tunnel-3000-3001`) among your own `ssh` processes and closes only the one that listens on both ports. To look for yourself: `pgrep -fl infra-traces-tunnel`.
+
 The host rate-limits new SSH connections: six within 30 seconds from one source and the next is refused for about 30 seconds. Multi-step CLI commands share one connection. Do not run several `infra traces` commands in parallel.
 
 ---

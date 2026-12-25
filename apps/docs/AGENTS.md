@@ -6,7 +6,7 @@ Starlight site published to `https://mrbro.dev/infra/` by `.github/workflows/sit
 
 | Path | Role |
 | --- | --- |
-| `scripts/` | Build steps and their tests: `generate-content.ts`, `render-diagrams.ts`, `redaction-gate.ts`, `ip-classify.ts`, `verify-status-output.ts` |
+| `scripts/` | Build steps and their tests: `generate-content.ts`, `render-diagrams.ts`, `fetch-upstream-compose.ts`, `diagram-drift.ts`, `redaction-gate.ts`, `ip-classify.ts`, `verify-status-output.ts` |
 | `diagrams/` | Archify specs, named `<name>.<type>.json`; nested folders flatten to `-` |
 | `redaction/` | Gate data: vendored secret rules and notice, TLD list, `hostname-allowlist.json` |
 | `fixtures/history/` | Committed history used by PR builds and local runs |

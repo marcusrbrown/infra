@@ -608,6 +608,52 @@ describe('parsePrivacyDocs on the SubQ Savant 1.4 Free footnote', () => {
   })
 })
 
+describe('parsePrivacyDocs on the SubQ Savant 1.5 and 1.4 footnote', () => {
+  const LABEL = 'SubQ Savant 1.5 / SubQ Savant 1.4'
+  const HY4_FLASH_ROW = '| Hy4 flash Free             | 0 days         |'
+  const NO_TRAINING = 'No data training: your prompts and completions are not used to train models.'
+  const RETENTION = 'Data is retained for 30 days; content flagged for safety review may be kept longer.'
+  const row = (name: string, cell: string): string => `| ${name.padEnd(26)} | ${cell.padEnd(14)} |`
+  const subq = (footnote: string, cell15 = '30 days', cell14 = '30 days'): string =>
+    mutate(
+      HY4_FLASH_ROW,
+      `${HY4_FLASH_ROW}\n${row('SubQ Savant 1.5', cell15)}\n${row('SubQ Savant 1.4', cell14)}`,
+    ).replace('- **DeepSeek:**', () => `- **${LABEL}:** ${footnote}\n- **DeepSeek:**`)
+
+  test('the real footnote parses and leaves both rows at 30 days without training or limits', () => {
+    const rows = rowsByName(subq(`${NO_TRAINING} ${RETENTION}`))
+    for (const name of ['SubQ Savant 1.5', 'SubQ Savant 1.4']) {
+      expect(rows.get(name)).toEqual({name, retentionDays: 30, ...plain})
+    }
+  })
+
+  test.each([
+    ['1.5 says 0 days', '0 days', '30 days', 'SubQ Savant 1.5'],
+    ['1.4 says 0 days', '30 days', '0 days', 'SubQ Savant 1.4'],
+    ['1.5 says 45 days', '45 days', '30 days', 'SubQ Savant 1.5'],
+    ['1.4 says Not ZDR', '30 days', 'Not ZDR', 'SubQ Savant 1.4'],
+  ])('a row that contradicts the footnote (%s) throws', (_label, cell15, cell14, name) => {
+    expect(() => parsePrivacyDocs(subq(`${NO_TRAINING} ${RETENTION}`, cell15, cell14))).toThrow(
+      `footnote retention contradicts the table for "${name}"`,
+    )
+  })
+
+  test.each([
+    ['another number of days', RETENTION.replace('30 days', '45 days')],
+    ['another reason than safety review', RETENTION.replace('safety review', 'abuse monitoring')],
+    ['the clause without the retention sentence', 'Content flagged for safety review may be kept longer.'],
+    ['extra words', `${RETENTION.slice(0, -1)} and used for training.`],
+    ['no bound on the flagged content', RETENTION.replace('may be kept longer', 'may be kept indefinitely')],
+  ])('a near miss (%s) still throws', (_label, sentence) => {
+    expect(() => parsePrivacyDocs(subq(`${NO_TRAINING} ${sentence}`))).toThrow(/unmapped footnote sentence/)
+  })
+
+  test('a near miss stays unmapped when the rows carry its number of days', () => {
+    const source = subq(RETENTION.replace('30 days', '45 days'), '45 days', '45 days')
+    expect(() => parsePrivacyDocs(source)).toThrow(/unmapped footnote sentence/)
+  })
+})
+
 describe('parsePrivacyDocs on the Muse Ember 1.1 Free footnote', () => {
   const ROW = '| Muse Ember 1.1 Free        | 30 days        |'
   const HY4_FLASH_ROW = '| Hy4 flash Free             | 0 days         |'

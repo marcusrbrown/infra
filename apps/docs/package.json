@@ -13,7 +13,7 @@
     "verify:status": "bun run scripts/verify-status-output.ts dist"
   },
   "dependencies": {
-    "@astrojs/starlight": "0.43.3",
+    "@astrojs/starlight": "0.43.4",
     "@marcusrbrown/infra-shared": "workspace:*",
     "astro": "7.5.3"
   },

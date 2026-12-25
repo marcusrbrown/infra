@@ -3,7 +3,7 @@
   "source": {
     "repo": "anomalyco/opencode",
     "path": "services/site/src/docs/content/console/go.mdx",
-    "commit": "46a94d48d5531ac7c1daacb4d5fc26c0e69d5e7c"
+    "commit": "16cf4bee32b7d609fbd7e6116464d10e2fff60dc"
   },
   "models": {
     "beam-contributor": {
@@ -180,7 +180,13 @@
       "regionGated": false,
       "agreementExpiry": null
     },
-    "subq-savant-1.4-free": {
+    "subq-savant-1.4": {
+      "zeroRetention": false,
+      "trainsOnData": false,
+      "regionGated": true,
+      "agreementExpiry": null
+    },
+    "subq-savant-1.5": {
       "zeroRetention": false,
       "trainsOnData": false,
       "regionGated": true,

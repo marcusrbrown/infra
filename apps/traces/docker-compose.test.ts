@@ -1060,7 +1060,7 @@ describe('traces compose: Grafana MCP server', () => {
   })
 
   // The caller token. mcp-grafana reads it from the flag or from `MCP_GRAFANA_SERVER_TOKEN` and has no file variant
-  // (`cmd/mcp-grafana/main.go` `resolveToken`, v2.4.0), so the entrypoint reads the host file into the environment of
+  // (`cmd/mcp-grafana/main.go` `resolveTokens`), so the entrypoint reads the host file into the environment of
   // the server process only: not into argv, not into the compose file, and not into the container's declared config.
   describe('requires a caller token it reads from a host file', () => {
     const entrypoint = (): string[] => strings(mcp().entrypoint, 'grafana-mcp.entrypoint')

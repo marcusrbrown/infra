@@ -12,7 +12,7 @@ It does not deploy an application or publish a package. The provisioner never wr
 | Task | Location | Notes |
 | --- | --- | --- |
 | Provision / teardown entrypoint | `server/provision.ts` | IAM + S3 convergence, readback verification, handoff manifest, teardown flags |
-| Action key layout | `src/key-layout.ts` | S3 session and coordination-lock paths the Action uses (Action lock `locks/action.json`, shared-checkout lock `locks/repo.json`), labeled `fro-bot-agent-s3-layout/1`; independent of the Action version |
+| Action key layout | `src/key-layout.ts` re-exports `packages/shared/agent/key-layout.ts` | S3 session and coordination-lock paths the Action uses (Action lock `locks/action.json`, shared-checkout lock `locks/repo.json`), labeled `fro-bot-agent-s3-layout/1`; independent of the Action version |
 | Provisioner tests | `server/provision.test.ts`, `server/provision-single-workflow.test.ts` | Mocked IAM/S3 boundary tests, drift handling, teardown safety; the second file covers the IAM-user profile and key-file handling |
 | Key-layout tests | `src/key-layout.test.ts` | Canonical prefix and fail-closed layout contract |
 | CLI wiring | `../../packages/cli/src/commands/agent/` | `storage.ts` (variables, secrets, preflight, teardown), `single-workflow.ts` (workflow verify and in-place edit), `workflow-verify.ts` (OIDC profile workflow checks) |

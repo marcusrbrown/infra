@@ -1,11 +1,16 @@
 # Shared Ops Helpers
 
-Shared TypeScript utilities for DigitalOcean droplet provisioning, CLIProxyAPI management-API requests, OpenCode Go exposure policy, documentation validation, and public status history. Used by `apps/cliproxy`, `apps/gateway`, `apps/broker`, `apps/vpn`, `apps/umami`, `apps/dashboard`, `apps/traces`, `apps/docs`, and `packages/cli`.
+Shared TypeScript utilities for DigitalOcean droplet provisioning, CLIProxyAPI management-API requests, OpenCode Go exposure policy, documentation validation, and public status history. Used by `apps/cliproxy`, `apps/gateway`, `apps/broker`, `apps/vpn`, `apps/umami`, `apps/dashboard`, `apps/traces`, `apps/docs`, `apps/vault`, `apps/agent`, and `packages/cli`.
 
 ## CONTENTS
 
 | File | Description |
 | --- | --- |
+| `agent/key-layout.ts`, `agent/storage-policy.ts`, `agent/workflow-name.ts` | S3 key layout, access policy and workflow naming shared by the provisioner and CLI |
+| `vault/input-manifest.ts` | Parses and validates the input manifest shared by vault configuration and the CLI |
+| `status/vault-snapshot-marker.ts` | Snapshot marker path and freshness threshold |
+| `server/ssh-ca-trust.ts`, `server/ssh-ca-reconcile.ts`, `server/ssh-cert-policy.ts`, `server/ssh-control.ts` | SSH CA trust, certificate policy and connection control |
+| `server/status-script.ts`, `server/gateway-workspace-probe.ts` | Remote status checks and gateway workspace observations |
 | `server/droplet-helpers.ts` | Shared helpers: `ssh`, `scp`, `run`, `runCapture`, `sleep`, `validateDoctl`, `dropletExists`, `getSshFingerprint`, `getDropletIpWithWait`, `waitForSsh`, `pinHostKeys` |
 | `cliproxy/management.ts` | Management HTTP/auth helpers, OAuth model-alias parsing/apply/readback/equality, and OpenAI-compatibility types, normalization, readback, guarded PUT, disable PATCH, and equality helpers (`OpenAICompatEntry`, `ManagementHttpError`, `normalizeOpenAICompatEntry`, `readBackOpenAICompat`, `applyOpenAICompat`, `patchOpenAICompatDisabled`, `setEqualOpenAICompatEntry`, `setEqualOpenAICompat`) |
 | `opencode-go/eligibility.ts` | Fail-closed OpenCode Go exposure policy shared by the deploy, monitor, and privacy refresh script; validates the reviewed snapshot and settings |

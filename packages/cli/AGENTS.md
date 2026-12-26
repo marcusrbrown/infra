@@ -75,6 +75,9 @@ src/commands/
 │   ├── status.ts     → registerAuthStatus(cli)  (auth status; the one auth command exposed over MCP)
 │   ├── status-token.ts → registerStatusToken(cli)
 │   └── reads.ts      → registerReads(cli)
+├── ci/
+│   ├── index.ts      → registerCiCommands(cli)
+│   └── exec.ts       → registerCiExec(cli)  (Actions only)
 ├── broker/
 │   ├── index.ts      → registerBrokerCommands(cli)
 │   ├── status.ts     → registerBrokerStatus(cli)
@@ -86,6 +89,10 @@ src/commands/
 │   ├── deploy.ts     → registerTracesDeploy(cli)
 │   ├── logs.ts       → registerTracesLogs(cli)
 │   ├── open.ts       → registerTracesOpen(cli)
+│   ├── close.ts      → registerTracesClose(cli)
+│   ├── background.ts → background tunnel lifecycle
+│   ├── host.ts       → host validation and remote paths
+│   ├── remote.ts     → remote command helpers
 │   ├── ingest.ts     → registerTracesIngest(cli)  (traces ingest hold|open|status)
 │   ├── sender.ts     → registerTracesSender(cli)  (traces sender add|list|revoke)
 │   ├── token-common.ts → token, void-line, scrub/guarded, proof-loop and `gh secret set` helpers shared by sender and reader
@@ -114,6 +121,10 @@ src/commands/
 │   ├── deploy.ts     → registerVaultDeploy(cli)
 │   ├── unseal.ts     → registerVaultUnseal(cli)
 │   ├── configure.ts  → registerVaultConfigure(cli)
+│   ├── inputs.ts     → registerVaultInputs(cli)
+│   ├── recover.ts    → registerVaultInputsRecover(cli)
+│   ├── recover-sources.ts → input recovery sources
+│   ├── host.ts       → vault host helpers
 │   └── snapshot-token.ts → registerVaultSnapshotToken(cli)
 ├── vpn/
 │   ├── index.ts      → registerVpnCommands(cli)
@@ -121,6 +132,9 @@ src/commands/
 │   ├── deploy.ts     → registerVpnDeploy(cli)
 │   ├── logs.ts       → registerVpnLogs(cli)
 │   └── client.ts     → registerVpnClient(cli)  (add|list|remove)
+├── run.ts            → registerRun(cli)
+├── ssh.ts            → registerSsh(cli)
+├── mcp-launch.ts     → registerMcpLaunch(cli)
 ├── status.ts         → registerStatus(cli)  (top-level unified dashboard)
 ├── status-snapshot.ts → registerStatusSnapshot(cli) (called by registerStatus)
 ├── status-history-locate.ts → registerStatusHistoryLocate(cli) (called by registerStatus)
@@ -141,7 +155,7 @@ Space-separated subcommands: `cli.command('keeweb status', '...')`. Zod schemas 
 - Exception: the traces token fingerprint code (`src/commands/traces/token-common.ts`, `apps/traces/reader-gate/tokens.ts`) uses `node:crypto` `createHash`; the digest is identical
 - Resolve paths with `import.meta.dir` + `path.resolve()` — validate existence before use
 - **Management API**: Commands import shared helpers from `@marcusrbrown/infra-shared/cliproxy/management` (`managementHeaders`, `requestJson`, `HTTP_TIMEOUT_MS`, `parseManagementKeyList`, plus the `oauth-model-alias` helpers) for authenticated JSON requests against `/v0/management/*`. Auth header is `x-management-key` (not `Authorization: Bearer`). These primitives live in `packages/shared` so both the CLI commands and `apps/cliproxy` deploy share one source of truth (the published CLI inlines `infra-shared` at build time). Other per-file local helpers (e.g., `extractErrorMessage` 1-liners) stay local until they hit the same shared-use threshold.
-- **`@clack/prompts`**: Scoped to the generalized `agent setup` flow and its `cliproxy setup` compatibility wrapper, plus one exception: `traces reader backend langfuse` asks for the Langfuse Viewer key pair with a hidden `password` prompt so the key never sits in argv or the environment, and without a terminal reads one `<public>:<secret>` line from stdin instead. `login` reads the authenticator code at the same hidden prompt (`src/lib/prompt-hidden.ts`, which wraps `password`), and refuses without a terminal. All other commands remain non-interactive for CI/script compatibility. Import `intro`, `outro`, `text`, `select`, `confirm`, `spinner`, `note`, `isCancel`, `cancel` from `@clack/prompts`. Every prompt result MUST be checked with `isCancel()` — `cancel()` + `process.exit(0)` on cancellation. `multiselect` from `@clack/prompts` is also used in setup for the provider selection step — this is the only command that imports `multiselect`. Other commands needing operator-facing notices (e.g., `cliproxy login codex`'s anti-phishing reminder) emit plain `console.log` blocks — keeps the CI/script-safe surface uniform.
+- **`@clack/prompts`**: The interactive wizard belongs to `agent setup` and its `cliproxy setup` compatibility wrapper. `agent storage` uses only `log`. Operator commands that need hidden input use `src/lib/prompt-hidden.ts` (wraps `password`), including `vault unseal`, `vault configure` and `vault inputs set`. `traces reader backend langfuse` asks for the Langfuse Viewer key pair at a hidden prompt so the key never sits in argv or the environment, and without a terminal reads one `<public>:<secret>` line from stdin instead. `login` reads the authenticator code at the hidden prompt and refuses without a terminal. Keep unattended commands non-interactive for CI/script compatibility. Import `intro`, `outro`, `text`, `select`, `confirm`, `spinner`, `note`, `isCancel`, `cancel` from `@clack/prompts`. Every prompt result MUST be checked with `isCancel()` — `cancel()` + `process.exit(0)` on cancellation. `multiselect` from `@clack/prompts` is also used in setup for the provider selection step — this is the only command that imports `multiselect`. Other commands needing operator-facing notices (e.g., `cliproxy login codex`'s anti-phishing reminder) emit plain `console.log` blocks — keeps the CI/script-safe surface uniform.
 - **`cliproxy login codex`**: Supported providers are `claude` and `codex`, derived from a single `PROVIDER_FLAGS` constant. Codex uses the device-code flow (`--codex-device-login`); the browser-OAuth callback can't traverse SSH without port forwarding. Before establishing SSH for the codex provider, the action prints an anti-phishing notice instructing the operator to verify the device-code URL points to `openai.com`. Provider validation uses `Object.prototype.hasOwnProperty.call()` to reject prototype-chain keys (`__proto__`, `constructor`, `hasOwnProperty`). Login remains excluded from the MCP allowlist (interactive OAuth + TTY requirement).
 - **Packaging**: Published CLI entrypoint is the built `dist/cli.js` bundle with `#!/usr/bin/env bun` shebang; `dist/` includes the pinned known_hosts asset. The only shipped TypeScript source is `src/commands/vpn/peers.ts`, exported as `./vpn/peers`. The Touch ID helper's Swift source, `native/touchid-helper/main.swift`, also ships as a file (listed in `package.json` `files`, checked by `scripts/build.ts` and `scripts/build.test.ts`); it is not bundled, and the CLI compiles it on the operator's Mac on first use. Requires `engines.bun >= 1.3.6`: `agent plugin systematic` parses the operator's JSONC config with `Bun.JSONC`, which first shipped in 1.3.6 (https://bun.com/blog/release-notes/bun-v1.3.6). The bundle also fails to start on 1.0.30 and earlier (`styleText` is missing from `util`), and `--env-file` (see local-deploy below) needs 1.0.12.
 - **Local TypeScript deploy commands** (`<app> deploy --local`): build the command with `getAppLocalDeployCommand` or `getScriptLocalDeployArgv` from `src/lib/local-deploy.ts`, never an inline `['bun', ...]`. They run the entry script on `process.execPath` (the Bun that runs the CLI, never `bun` from PATH, which can be an older Bun that exits 0 without running anything) with `--env-file=/dev/null`, so a `.env` beside it cannot reach the child past the allowlisted env. Do not switch to `--no-env-file`: Bun before 1.3.3 ignores it silently and still loads `.env`. `--env-file=/dev/null` is hermetic from Bun 1.0.12 (checked up to 1.4.5, macOS and Linux). Each TypeScript deploy's test runs the real argv against a stub script with a sentinel `.env` (`src/lib/local-deploy-fixture.ts`). KeeWeb instead runs its Bash `deploy.sh` with an allowlisted environment.

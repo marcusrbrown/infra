@@ -410,7 +410,8 @@ export async function writeRemoteEnvFile(
  */
 export async function buildBundle(appRoot: string, deps: DeployDeps = {}): Promise<void> {
   const spawnFn = deps.spawn ?? Bun.spawn
-  const proc = spawnFn(['bun', 'build', 'src/main.ts', '--target', 'bun', '--outfile', 'dist/main.js'], {
+  // `process.execPath`, not `bun` from PATH: PATH can hold a different Bun from the one running this deploy.
+  const proc = spawnFn([process.execPath, 'build', 'src/main.ts', '--target', 'bun', '--outfile', 'dist/main.js'], {
     cwd: appRoot,
     env: childProcessEnv(),
     stdout: 'pipe',

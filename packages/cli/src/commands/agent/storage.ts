@@ -9,6 +9,7 @@ import {buildAgentStoragePolicy, storagePolicyMatches} from '@marcusrbrown/infra
 import {workflowNameProblem} from '@marcusrbrown/infra-shared/agent/workflow-name'
 import {z} from 'zod'
 
+import {getBunExecutable} from '../../lib/local-deploy'
 import {loadInputManifest} from '../../lib/vault/input-manifest'
 import {resolveOperatorInputs, type OperatorInputsDeps} from '../../lib/vault/operator-inputs'
 import {isKnownKeyLayoutVersion, KEY_LAYOUT_VERSION} from './key-layout'
@@ -637,7 +638,7 @@ export function buildProvisionerSpawnArgs(options: {
   plan?: boolean
   workflowName?: string
 }): string[] {
-  const args = ['bun', '--env-file=/dev/null', 'run', PROVISIONER_ENTRY, '--teardown', '--manifest', '-']
+  const args = [getBunExecutable(), '--env-file=/dev/null', 'run', PROVISIONER_ENTRY, '--teardown', '--manifest', '-']
   if (options.workflowName !== undefined) args.push('--workflow-name', options.workflowName)
   if (options.purgeState) args.push('--purge-state')
   if (options.identityOnly) args.push('--identity-only')

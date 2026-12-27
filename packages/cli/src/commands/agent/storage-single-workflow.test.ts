@@ -1143,7 +1143,7 @@ describe('hermetic provisioner spawn', () => {
 
   it('runs the provisioner entry with .env loading disabled', () => {
     expect(buildProvisionerSpawnArgs({purgeState: true, plan: true})).toEqual([
-      'bun',
+      process.execPath,
       '--env-file=/dev/null',
       'run',
       'apps/agent/server/provision.ts',

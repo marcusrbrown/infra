@@ -95,7 +95,7 @@ function makeRecordingSpawn(pruneExitCode = 0) {
   const sshCommands: string[] = []
   const mockSpawn = (cmd: string[], _opts: unknown) => {
     const isPrune = cmd.join(' ').includes('docker image prune')
-    if (cmd[0] !== 'bun') sshCommands.push(cmd.join(' '))
+    if (cmd[0] !== process.execPath) sshCommands.push(cmd.join(' '))
     return {
       stdin: {write: () => {}, end: () => {}},
       stdout: emptyStream(),
@@ -202,7 +202,7 @@ describe('deploy (broker): a CI run with the key from the store', () => {
       expect(Object.keys(effective(call))).not.toContain('BROKER_SSH_KEY')
     }
     // The two spawns that used to pass no env: the bundle build and the write of the remote .env.
-    const build = calls.find(call => call.argv[0] === 'bun')
+    const build = calls.find(call => call.argv[0] === process.execPath)
     const envWrite = calls.find(call => call.argv.at(-1)?.startsWith('cat > '))
     expect(build?.env).toBeDefined()
     expect(envWrite?.env).toBeDefined()
@@ -248,7 +248,7 @@ describe('deploy (broker): a CI run with the key from the store', () => {
         stdin: {write: () => {}, end: () => {}},
         stdout: emptyStream(),
         stderr: emptyStream(),
-        exited: Promise.resolve(cmd[0] === 'bun' ? 1 : 0),
+        exited: Promise.resolve(cmd[0] === process.execPath ? 1 : 0),
       }
     }) as unknown as typeof Bun.spawn
     await expect(deploy({spawn: failing, fetch: async () => new Response('[]')})).rejects.toThrow('bun build failed')
@@ -628,7 +628,7 @@ describe('deploy (broker)', () => {
       const cmd = capturedCmds[0]
       expect(cmd).toBeDefined()
       if (!cmd) return
-      expect(cmd[0]).toBe('bun')
+      expect(cmd[0]).toBe(process.execPath)
       expect(cmd.join(' ')).toContain('build')
       expect(cmd.join(' ')).toContain('src/main.ts')
       expect(cmd.join(' ')).toContain('--target')
@@ -719,7 +719,7 @@ describe('deploy (broker)', () => {
       let buildCallCount = 0
 
       const mockSpawn = (cmd: string[], _opts: unknown) => {
-        const isBuildCmd = cmd[0] === 'bun' && cmd.includes('build')
+        const isBuildCmd = cmd[0] === process.execPath && cmd.includes('build')
         if (isBuildCmd) {
           buildCallCount++
           // Build fails — streams must close so Response.text() resolves
@@ -772,7 +772,7 @@ describe('deploy (broker)', () => {
       const sshCommands: string[][] = []
 
       const mockSpawn = (cmd: string[], _opts: unknown) => {
-        if (cmd[0] === 'bun' && cmd.includes('build')) {
+        if (cmd[0] === process.execPath && cmd.includes('build')) {
           // Bundle build succeeds.
           return {
             stdin: {write: () => {}, end: () => {}},

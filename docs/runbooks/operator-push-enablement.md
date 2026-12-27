@@ -39,27 +39,27 @@ The dashboard side is **not** a quartet and does **not** fail closed: `DASHBOARD
 
 ## Generating a VAPID Keypair
 
+Write the pair to a file only you can read, so the private key never appears on screen, in a command or in shell history:
+
 ```bash
-npx web-push generate-vapid-keys
+(umask 077; bunx web-push generate-vapid-keys --json > ~/vapid-keys.json)
 ```
 
-If `fro-bot/agent` is checked out locally, the same tool is already a dependency there (`web-push`) and can be run from that checkout instead of `npx`. Either path produces output that satisfies every format gate below with no reformatting.
-
-**Verify locally before seeding anything** — catching a bad value here is free; catching it in a deploy means a thrown error after you've already started the rollout:
+**Check it before setting anything.** This prints the public key, which isn't secret, and the size checks:
 
 ```bash
 node -e '
-const pub = "<public-key-from-generate-vapid-keys>";
-const priv = "<private-key-from-generate-vapid-keys>";
-const pubBytes = Buffer.from(pub.replaceAll("-", "+").replaceAll("_", "/"), "base64");
-const privBytes = Buffer.from(priv.replaceAll("-", "+").replaceAll("_", "/"), "base64");
-console.log("public bytes:", pubBytes.length, "expected 65");
-console.log("public first byte:", pubBytes[0].toString(16), "expected 4");
-console.log("private bytes:", privBytes.length, "expected 32");
+const keys = JSON.parse(require("node:fs").readFileSync(process.env.HOME + "/vapid-keys.json", "utf8"));
+const pub = Buffer.from(keys.publicKey, "base64url");
+const priv = Buffer.from(keys.privateKey, "base64url");
+console.log("public key:", keys.publicKey);
+console.log("public bytes:", pub.length, "expected 65");
+console.log("public first byte:", pub[0].toString(16), "expected 4");
+console.log("private bytes:", priv.length, "expected 32");
 '
 ```
 
-Never paste real key material into a shell history, a log, a commit, or this runbook. Replace the placeholders above before running.
+Never put the private key in a command, a log, a commit or this runbook.
 
 ### Format gates (enforced by `validatePushVapidConfig` in `apps/gateway/src/deploy.ts`)
 
@@ -78,18 +78,16 @@ The validator round-trips the decoded bytes and compares — a padded value, a t
 
 ### Step 1: Seed the gateway values
 
-After `infra login`, each value goes in at a hidden prompt, so none reaches argv or shell history:
+After `infra login`, enter the first three values at the hidden prompts and pipe the private key from the file. `jq -j` leaves out the trailing newline, which `--stdin` would store and the deploy would reject:
 
 ```bash
 bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_PUSH_VAPID_PUBLIC_KEY
 bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_PUSH_VAPID_SUBJECT      # e.g. mailto:ops@example.invalid
 bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION  # 1 for a first enablement
-bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY
+jq -j .privateKey ~/vapid-keys.json | bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY --stdin
 ```
 
-If the private key sits in a file instead, pipe it: `bunx @marcusrbrown/infra vault inputs set GATEWAY_OPERATOR_PUSH_VAPID_PRIVATE_KEY --stdin < vapid-private-key` (`umask 077` first, and remove the file afterwards: `rm -P` on macOS, `shred -u` on Linux).
-
-`umask 077` makes the file `600` at creation rather than after the fact. `rm -P` overwrites before unlinking on macOS; use `shred -u` on Linux. If your shell records commands with a leading space excluded (`HISTCONTROL=ignorespace`), that is a convenience, not a substitute for keeping the value out of the command line entirely.
+Then remove the file: `rm -P ~/vapid-keys.json` on macOS, `shred -u ~/vapid-keys.json` on Linux.
 
 ### Step 2: Deploy the gateway
 
@@ -203,18 +201,20 @@ A subscription made under an old key version is skipped without a warning: nothi
 
 ### Changing the key
 
-1. On each device, turn push off in the dashboard's Notifications view. `GET /operator/push/subscriptions` (signed in) should show no active entries.
-2. Generate a new pair and check it ([Generating a VAPID Keypair](#generating-a-vapid-keypair)).
-3. Set the four values as in [Step 1](#step-1-seed-the-gateway-values), with `GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION` one higher than before. Nothing stops you from reusing the old number, and reusing it breaks delivery to any old subscription.
-4. Deploy the gateway, approve the gate and run [Step 3](#step-3-verify-the-gateway-side-mandatory--see-critical-operational-caveats).
-5. On each device, turn push on again. Each entry should be active with the new key version.
-6. Trigger one notification and confirm that it arrives.
+1. Note the current `keyVersion` from `GET /operator/push/vapid-key` (signed in).
+2. On each device, turn push off in the dashboard's Notifications view. `GET /operator/push/subscriptions` should show no active entries.
+3. Generate a new pair and check it ([Generating a VAPID Keypair](#generating-a-vapid-keypair)).
+4. Set the four values as in [Step 1](#step-1-seed-the-gateway-values), with `GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION` one higher than the version you noted. Nothing stops you from reusing the old number, and reusing it breaks delivery to any old subscription.
+5. Deploy the gateway, approve the gate and run [Step 3](#step-3-verify-the-gateway-side-mandatory--see-critical-operational-caveats).
+6. Check that `GET /operator/push/vapid-key` now returns the new public key and version. Step 3's 401 check also passes while the old key is still in use.
+7. On each device, turn push on again. Each entry should be active with the new key version.
+8. Trigger one notification and confirm that it arrives.
 
 ### If the private key leaks
 
 Follow the same steps right away. Turning push off on a device is what ends its old subscription. Changing the key on the gateway doesn't.
 
-If you can't reach a device, also log out once from any browser after step 1 and check the list again. That stops the gateway sending to every device, so do it before you turn push back on. The lost device's old subscription lasts until its browser or push service drops it.
+If you can't reach a device, also log out once from any browser after step 2 and check the list again. That stops the gateway sending to every device, so do it before you turn push back on. The lost device's old subscription lasts until its browser or push service drops it.
 
 ---
 

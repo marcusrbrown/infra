@@ -229,6 +229,13 @@ A missing `TRACES_DISCORD_WEBHOOK_URL` never gets this far: the deploy refuses i
 
 Remove that variable again with the next Langfuse upgrade, or its ClickHouse migrations will not run.
 
+### Roll back ClickHouse from 26.3.85 to 26.3.73
+
+No restore is needed. Tested locally with a small data set, by swapping only the ClickHouse container on the same volumes, as a deploy does: the older server started on the data the newer one had written, every table had the same row count and checksum (including rows changed by lightweight updates and deletes that were not merged yet), and writes, merges, mutations, TTL deletion and the deploy's retention step worked.
+
+1. Revert the commit that changed the ClickHouse pin in `apps/traces/docker-compose.yaml`.
+2. Merge and approve the deploy. It holds ingest while the container is replaced.
+
 ## Ingest: hold, open, status
 
 **Hold (emergency).** Closes the route at once. It does not wait for a deploy and does not read the health verdict.

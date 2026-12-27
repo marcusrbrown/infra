@@ -101,6 +101,27 @@ describe('traces compose: images', () => {
     expect(tag('langfuse-web')).toBeDefined()
     expect(tag('langfuse-web')).toBe(tag('langfuse-worker'))
   })
+
+  // From 26.3.78 ClickHouse refuses to switch on the block number columns of an existing table. Langfuse's migration 0048
+  // does that before 4.98.0, so on an empty database an older Langfuse never starts, which breaks a rebuild from nothing.
+  it('never pairs a ClickHouse that refuses migration 0048 with a Langfuse that still runs it', () => {
+    const release = (name: string): number[] => {
+      const tag = /:(\d+(?:\.\d+)+)@/.exec(String(service(name).image))?.[1]
+      expect(tag).toBeDefined()
+      return String(tag).split('.').map(Number)
+    }
+    const atLeast = (version: number[], floor: number[]): boolean => {
+      for (const [index, part] of floor.entries()) {
+        const have = version[index] ?? 0
+        if (have !== part) return have > part
+      }
+      return true
+    }
+    const refuses = atLeast(release('clickhouse'), [26, 3, 78])
+    for (const name of ['langfuse-web', 'langfuse-worker']) {
+      expect(refuses && !atLeast(release(name), [4, 98, 0])).toBe(false)
+    }
+  })
 })
 
 describe('traces compose: exposure', () => {

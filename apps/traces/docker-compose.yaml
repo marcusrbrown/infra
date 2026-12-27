@@ -201,7 +201,7 @@ services:
     logging: *logging
 
   clickhouse:
-    image: clickhouse/clickhouse-server:26.3.73.9@sha256:8af86c531947da69d304b0e372313538401e20d384578404986e4ff993f7e671
+    image: clickhouse/clickhouse-server:26.3.85.2@sha256:60aadc8d1d0a0ca166512d0d89e1f80d253101c423586405d99118bb5576e5c4
     restart: unless-stopped
     user: '101:101'
     environment:

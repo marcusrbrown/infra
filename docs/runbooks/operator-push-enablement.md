@@ -1,6 +1,6 @@
 # Operator Push Enablement
 
-Web Push notifications for the Fro Bot operator dashboard at `https://dashboard.fro.bot`. Enabled on both the gateway and dashboard sides. This runbook covers enabling it, verifying it actually took effect, rotation limits, and rollback — it stays current because the same steps apply to a re-enable, a key rotation, or a rebuild. Enabling push is **config-only** — no code change, no image rebuild.
+Web Push notifications for the Fro Bot operator dashboard at `https://dashboard.fro.bot`. Enabled on both the gateway and dashboard sides. This runbook covers enabling it, verifying it actually took effect, changing the key, and rollback — it stays current because the same steps apply to a re-enable, a key rotation, or a rebuild. Enabling push is **config-only** — no code change, no image rebuild.
 
 ---
 
@@ -197,7 +197,24 @@ Requirements: HTTPS (satisfied), a registered service worker (already shipped �
 
 **Logout is global.** Logging out of one session deactivates every push subscription for that GitHub operator, across every browser and device they've enabled push on. This is intentional but easy to be surprised by.
 
-**Rotation is half-built.** Current + previous key dispatch works today: an optional previous-key quartet exists (all-four-or-none, and the previous key version must differ from the current one), so a single rotation step is supported. The full active/grace/revoked subscription lifecycle, bulk revocation, and dedupe-window tuning are **not** implemented. Setting `GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION=1` for a first enablement is fine. Do not treat this section as a rotation procedure — none beyond the single current+previous swap is substantiated; write one when the lifecycle work lands.
+**The previous-key setting is not a rotation path.** The gateway accepts an optional previous key, but this deploy never sets one, and every push is signed with the current key only. Changing the key therefore means turning push off and on again on each device.
+
+A subscription made under an old key version is skipped without a warning: nothing is sent, `push.status` doesn't change, and the dashboard still shows push as on. Turn push off first so none are left behind.
+
+### Changing the key
+
+1. On each device, turn push off in the dashboard's Notifications view. `GET /operator/push/subscriptions` (signed in) should show no active entries.
+2. Generate a new pair and check it ([Generating a VAPID Keypair](#generating-a-vapid-keypair)).
+3. Set the four values as in [Step 1](#step-1-seed-the-gateway-values), with `GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION` one higher than before. Nothing stops you from reusing the old number, and reusing it breaks delivery to any old subscription.
+4. Deploy the gateway, approve the gate and run [Step 3](#step-3-verify-the-gateway-side-mandatory--see-critical-operational-caveats).
+5. On each device, turn push on again. Each entry should be active with the new key version.
+6. Trigger one notification and confirm that it arrives.
+
+### If the private key leaks
+
+Follow the same steps right away. Turning push off on a device is what ends its old subscription. Changing the key on the gateway doesn't.
+
+If you can't reach a device, also log out once from any browser after step 1 and check the list again. That stops the gateway sending to every device, so do it before you turn push back on. The lost device's old subscription lasts until its browser or push service drops it.
 
 ---
 

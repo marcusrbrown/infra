@@ -18,10 +18,11 @@
 //                                 nothing publishes it.
 //
 // Two sets of checks, one answer each. The ingest checks (the collector, Tempo, Langfuse, the disks and the age of the
-// data) decide whether traces are received and stored; the monitoring checks (Grafana, Prometheus, the Topics embedder
-// and the agent reader gate) decide whether the stack can tell anyone when it is not, and whether its optional features
-// work. `ok` is the ingest verdict, which the deploy gate and `traces ingest open` read, so a dead Grafana, Prometheus,
-// embedder or reader gate can never hold or refuse healthy ingest. `/healthz` answers for both (`healthy`), so the external monitor still reports them.
+// data) decide whether traces are received and stored; the monitoring checks (Grafana, Prometheus, the Topics embedder,
+// the agent reader gate and the events_core comparison) decide whether the stack can tell anyone when it is not, whether
+// its optional features work, and whether stored spans reached the table the Langfuse UI reads. `ok` is the ingest
+// verdict, which the deploy gate and `traces ingest open` read, so none of the monitoring checks can ever hold or refuse
+// healthy ingest. `/healthz` answers for both (`healthy`), so the external monitor still reports them.
 //
 // Rules every check follows:
 //   - Fail closed. An unreachable dependency, a non-2xx, an unparsable body or a missing metric is
@@ -65,6 +66,18 @@ export const THRESHOLDS = {
   rootFailPercent: 85,
   /** Oldest data in any store, in days. Retention is 30; older than this fails the verdict. */
   maxDataAgeDays: 31,
+  /**
+   * The events_core comparison reads spans whose events_full row was written this many minutes ago. The newer bound
+   * is far above what one insert takes with its retries (Langfuse: a 30 s request timeout, three tries, three times
+   * over), so an insert in flight is never counted. A loss stays visible until it is older than the older bound.
+   */
+  eventsCoreSettleMinutes: 15,
+  eventsCoreWindowMinutes: 60,
+  /**
+   * Span start bound of the same comparison, so ClickHouse prunes by partition and primary key. It is wide enough for
+   * long spans, which are sent when they end, and for a collector queue replayed after an outage.
+   */
+  eventsCoreStartHours: 24,
   /** How long the canary may take to appear in both backends. */
   canaryDeadlineMs: 60_000,
   canaryPollMs: 3000,
@@ -181,10 +194,17 @@ export const REQUIRED_CHECKS = [
 ] as const
 
 /**
- * The checks of the alerting path, of the optional Topics embedder and of the agent read gate. They fail `/healthz` and
- * nothing else: no ingest decision reads them. A verdict missing one cannot be monitoring-ok.
+ * The checks of the alerting path, of the optional Topics embedder, of the agent read gate and of what the Langfuse UI
+ * can show (`events-core`). They fail `/healthz` and nothing else: no ingest decision reads them. A verdict missing one
+ * cannot be monitoring-ok.
  */
-export const MONITORING_CHECKS = ['grafana-health', 'prometheus-health', 'embedder-health', 'reader-health'] as const
+export const MONITORING_CHECKS = [
+  'grafana-health',
+  'prometheus-health',
+  'embedder-health',
+  'reader-health',
+  'events-core',
+] as const
 
 /** The scope of a check. An id nobody has classified is an ingest check, so a new check fails closed. */
 export function checkScope(id: string): CheckScope {
@@ -210,6 +230,7 @@ export const PROBE_TARGETS = {
   grafana: 'grafana-health',
   embedder: 'embedder-health',
   'reader-gate': 'reader-health',
+  'events-core': 'events-core',
 } as const
 
 export type ProbeTarget = keyof typeof PROBE_TARGETS
@@ -1096,6 +1117,65 @@ export async function oldestClickHouseSpan(deps: ReporterDeps): Promise<Probe<nu
   return {ok: true, value: oldest}
 }
 
+/** What makes a span one span in both event tables: their sort key, with the trace id itself rather than its hash. */
+const SPAN_KEY = 'project_id, trace_id, span_id, start_time'
+
+/**
+ * Spans of `events_full` that `events_core` does not hold. Distinct spans, not rows: both tables are
+ * ReplacingMergeTree, and a retried insert leaves the same span twice until a merge. The view that fills
+ * `events_core` filters nothing out, so every settled span must be there. The `events_core` side has no insert-time
+ * bound, and its start bound is an hour wider: the two `now()` calls need not agree to the second.
+ */
+const EVENTS_CORE_SQL = `SELECT
+  uniqExact(${SPAN_KEY}) AS spans,
+  uniqExactIf(${SPAN_KEY}, (${SPAN_KEY}) NOT IN (
+    SELECT ${SPAN_KEY} FROM ${CLICKHOUSE_DATABASE}.events_core
+    WHERE start_time >= now() - INTERVAL ${THRESHOLDS.eventsCoreStartHours + 1} HOUR)) AS missing
+FROM ${CLICKHOUSE_DATABASE}.events_full
+WHERE start_time >= now() - INTERVAL ${THRESHOLDS.eventsCoreStartHours} HOUR
+  AND created_at >= now() - INTERVAL ${THRESHOLDS.eventsCoreWindowMinutes} MINUTE
+  AND created_at < now() - INTERVAL ${THRESHOLDS.eventsCoreSettleMinutes} MINUTE
+FORMAT JSONEachRow`
+
+/** A `UInt64` as JSONEachRow prints it, quoted or not; anything else is not a count. */
+function readCount(value: unknown): number | undefined {
+  const count = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value
+  return typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? count : undefined
+}
+
+async function countSpansMissingFromEventsCore(deps: ReporterDeps): Promise<Probe<{spans: number; missing: number}>> {
+  const password = await readSecret(deps, PATHS.clickhousePasswordFile)
+  if (!password.ok) return password
+  const answer = await queryClickHouse(deps, password.value, EVENTS_CORE_SQL)
+  if (!answer.ok) return answer
+  const rows = parseRows(answer.value)
+  if (rows === undefined || rows.length === 0) return {ok: false, reason: 'unparsable'}
+  const spans = readCount(rows[0]?.spans)
+  const missing = readCount(rows[0]?.missing)
+  if (spans === undefined || missing === undefined || missing > spans) return {ok: false, reason: 'unexpected shape'}
+  return {ok: true, value: {spans, missing}}
+}
+
+/**
+ * The Langfuse UI and most of its API read `events_core`, so a span that only `events_full` holds is invisible and
+ * nothing else here notices. A monitoring check: nothing about it is a reason to hold or refuse ingest.
+ */
+export async function checkEventsCore(deps: ReporterDeps): Promise<CheckResult> {
+  const counted = await countSpansMissingFromEventsCore(deps)
+  if (!counted.ok) return result('events-core', 'unknown', `events_core comparison unreadable (${counted.reason})`)
+  const {spans, missing} = counted.value
+  const written = `written ${THRESHOLDS.eventsCoreSettleMinutes} to ${THRESHOLDS.eventsCoreWindowMinutes} minutes ago`
+  if (missing > 0) {
+    return result(
+      'events-core',
+      'fail',
+      `${missing} of ${spans} spans ${written} are in events_full and not in events_core`,
+    )
+  }
+  if (spans === 0) return result('events-core', 'pass', `no spans were ${written}`)
+  return result('events-core', 'pass', `events_core holds all ${spans} spans ${written}`)
+}
+
 /** The canary trace's rows in `events_full`, as `JSONEachRow` text, or undefined when there are none yet. */
 async function readLangfuseRows(deps: ReporterDeps, canary: Canary): Promise<Probe<string | undefined>> {
   const password = await readSecret(deps, PATHS.clickhousePasswordFile)
@@ -1355,13 +1435,13 @@ export async function runChecks(deps: ReporterDeps): Promise<RunOutcome> {
     guarded(['tempo-ready'], async () => [await checkTempoReady(deps)]),
     guarded(['langfuse-web', 'langfuse-worker'], () => checkLangfuse(deps)),
     guarded(MONITORING_CHECKS, async () => {
-      const [grafana, prometheus, embedder, reader] = await Promise.all([
+      return Promise.all([
         checkGrafana(deps),
         checkPrometheus(deps),
         checkEmbedder(deps),
         checkReaderGate(deps),
+        checkEventsCore(deps),
       ])
-      return [grafana, prometheus, embedder, reader]
     }),
     guarded(['volume-space', 'root-space'], async () => {
       const [sentinel, volume, root] = await Promise.all([

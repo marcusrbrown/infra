@@ -2319,6 +2319,15 @@ describe('Prometheus and Grafana start after the route is decided', () => {
     expect(host.setStates()).toEqual(['open'])
   })
 
+  // Spans missing from `events_core` are a monitoring finding: they never hold or refuse ingest.
+  it.each(['fail', 'unknown'] as const)('opens ingest while the events_core comparison is %s', async status => {
+    const host = new FakeHost({checkStatus: {'events-core': status}})
+    const {result} = await run(host)
+    expect(result.ingest).toBe('open')
+    expect(result.gates.find(gate => gate.id === 'reporter-verdict')).toMatchObject({status: 'pass'})
+    expect(host.setStates()).toEqual(['open'])
+  })
+
   describe('a changed monitoring file is applied in the monitoring stage', () => {
     const changeOnly = (changed: string) => ({
       readFile: async (relative: string) => `# ${relative}${relative === changed ? ' changed' : ''}\n`,
@@ -2345,6 +2354,18 @@ describe('Prometheus and Grafana start after the route is decided', () => {
         expect(host.steps.lastIndexOf('up-grafana')).toBeGreaterThan(host.steps.lastIndexOf('raw:set-state:open'))
       },
     )
+
+    it('a changed reporter source and alert rules are applied without holding the route', async () => {
+      const changed = new Set(['src/health-report.ts', 'config/grafana/alerting/rules.yaml'])
+      const host = await openStack()
+      const t = testDeps(host, {
+        readFile: async (relative: string) => `# ${relative}${changed.has(relative) ? ' changed' : ''}\n`,
+      })
+      const result = await deploy({env: baseEnv(), deps: t.deps})
+      expect([...result.changed].sort()).toEqual(['grafana', 'health-reporter'])
+      expect(result.heldForUpdate).toBe(false)
+      expect(host.setStates()).toEqual(['open'])
+    })
 
     it('config/prometheus/prometheus.yml: Prometheus is recreated after the route', async () => {
       const host = await openStack()

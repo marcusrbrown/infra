@@ -1,5 +1,13 @@
 # @marcusrbrown/infra
 
+## 0.39.1
+
+### Patch Changes
+
+- Refresh the bundled OpenCode Go privacy snapshot to upstream commit `16cf4be` of `anomalyco/opencode`. ([#2456](https://github.com/marcusrbrown/infra/pull/2456))
+
+- `infra agent storage teardown` runs the provisioner with the Bun that runs the CLI, not the first `bun` on `PATH`, which can be a different version. ([#2475](https://github.com/marcusrbrown/infra/pull/2475))
+
 ## 0.39.0
 
 ### Minor Changes

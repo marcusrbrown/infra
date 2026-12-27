@@ -1807,7 +1807,7 @@ export const ALERT_CONTACT_POINT_UID = 'traces-discord'
 
 /** The rule groups the rules file provisions and how many rules each holds; pinned to `rules.yaml` by a test. */
 export const ALERT_RULE_GROUPS: readonly {name: string; rules: number}[] = [
-  {name: 'stack', rules: 6},
+  {name: 'stack', rules: 7},
   {name: 'collector', rules: 3},
   {name: 'tempo', rules: 2},
   {name: 'storage', rules: 4},

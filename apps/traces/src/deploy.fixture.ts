@@ -710,12 +710,13 @@ export class FakeHost {
     ]
     const passes = (check: {status: string}): boolean => check.status === 'pass' || check.status === 'warn'
     const checks = this.checksFor(required).map(check => ({...check, scope: 'ingest'}))
-    const monitoring = this.checksFor(['grafana-health', 'prometheus-health', 'embedder-health', 'reader-health']).map(
-      check => ({
-        ...check,
-        scope: 'monitoring',
-      }),
-    )
+    const monitoring = this.checksFor([
+      'grafana-health',
+      'prometheus-health',
+      'embedder-health',
+      'reader-health',
+      'events-core',
+    ]).map(check => ({...check, scope: 'monitoring'}))
     const allPass = checks.every(passes)
     return {
       schemaVersion: 1,

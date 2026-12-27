@@ -75,7 +75,7 @@ The host rate-limits new SSH connections: six within 30 seconds from one source 
    curl -fsS https://traces.fro.bot/healthz
    ```
 
-   Success: HTTP 200 and `{"ok": true, "at": "<timestamp>"}`. The answer covers ingest and monitoring (Grafana and Prometheus); `traces status` shows the two verdicts apart. The reporter recomputes every five minutes, so `at` is recent. It sends no trace: the verdict rests on the containers and ready endpoints (Grafana's included), the collector's queue fill, disk space and data age. It judges the stack as it is now; loss over time (failed exports, 503s on ingest, Tempo discards and truncation) is the Grafana alerts' job. Delivery to both backends is proven by the deploy's canary, not by `/healthz`.
+   Success: HTTP 200 and `{"ok": true, "at": "<timestamp>"}`. The answer covers ingest and monitoring (Grafana, Prometheus and [spans missing from the Langfuse UI](#spans-missing-from-the-langfuse-ui)); `traces status` shows the two verdicts apart. The reporter recomputes every five minutes, so `at` is recent. It sends no trace: the verdict rests on the containers and ready endpoints (Grafana's included), the collector's queue fill, disk space, data age and whether recent spans reached the table the UI reads. It judges the stack as it is now; loss over time (failed exports, 503s on ingest, Tempo discards and truncation) is the Grafana alerts' job. Delivery to both backends is proven by the deploy's canary, not by `/healthz`.
 
 3. Compare the route's configured state with what the outside world sees:
 
@@ -124,6 +124,17 @@ The alert text carries nothing the endpoint said. The exact reason is in the pro
 | `ingest-unexpected-status` | the route's state does not match `TRACES_INGEST_OPEN` | `traces ingest status`, then either open it ([Ingest](#ingest-hold-open-status)) or set the variable to match |
 | `ingest-open-unexpected` | the route is open and the variable is not `true` (alerts at once) | `traces ingest hold` |
 | `invalid-domain` | `TRACES_DOMAIN` is not a lowercase DNS name | fix the repository variable |
+
+### Spans missing from the Langfuse UI
+
+Langfuse writes each span to the ClickHouse table `events_full`, and a view copies it into `events_core`, which the UI and most of the API read. When that copy fails, the span is stored and does not show. The reporter's monitoring check `events-core` counts the distinct spans written to `events_full` 15 to 60 minutes ago that `events_core` does not hold. The alert `EventsCoreMissing` fires when the check has not passed for 10 minutes. It never holds or refuses ingest.
+
+| `events-core` in `traces status` | Meaning | Do |
+| --- | --- | --- |
+| `<n> of <m> spans … are in events_full and not in events_core` | `<n>` spans do not show in the UI | Note the number and the time. Read `traces logs langfuse-worker --tail 5000` and look for `Max attempts reached` (the worker gave up on a batch; it names `events_full` even when the rows are there) and the ClickHouse error before it; then `traces logs clickhouse`. **The lost spans cannot be recovered from here.** Fix the cause so that it does not recur |
+| `events_core comparison unreadable (<reason>)` | the two tables could not be compared, so nothing is known either way | `timeout` or `unreachable`: ClickHouse is down or overloaded. `http-<status>`: it refused the query (`traces logs clickhouse`). `secret-unreadable`: the reporter's ClickHouse password file. `unparsable` or `unexpected shape`: the answer changed, check the last upgrade |
+
+The check passes again by itself: a lost span leaves the compared window an hour after it was written, and the alert resolves then although nothing was recovered. A span that is sent again and reaches `events_core` also clears it. Not seen: a span that started more than 24 hours before it was written, a span that never reached `events_full`, and one written while the reporter was not running for more than 45 minutes.
 
 ---
 
@@ -1205,6 +1216,7 @@ There are two alert paths, and they do not depend on each other.
 | `EmbedderDown` | warning | the Topics embedder unhealthy for 5 m. Topics cannot embed summaries; ingest is not affected. The health path fails too | `traces logs embedder`; deploy again to recreate it |
 | `ReaderGateDown` | warning | the agent reader gate, or an upstream it reads from, unhealthy for 5 m. Agent reads fail; ingest is not affected. The health path fails too | `traces logs reader-gate`, `traces logs grafana-mcp`; see [Troubleshooting](#agent-read-access-troubleshooting) |
 | `ReporterStale` | warning | the reporter's last run finished over 15 m ago, or none is on record | `traces logs health-reporter`; the verdict and every reporter gauge are stale |
+| `EventsCoreMissing` | critical | recent spans are stored and missing from the table the Langfuse UI reads, or the comparison cannot be read, for 10 m. Ingest is not affected. The health path fails too | `traces status`, then [Spans missing from the Langfuse UI](#spans-missing-from-the-langfuse-ui) |
 | `CollectorQueueFilling` | warning | an exporter queue is at 0.8 or more of its capacity for 5 m; at full, ingest answers 503 | `traces logs collector`; check the backend the exporter feeds |
 | `CollectorExportFailures` | critical | the collector failed to send or queue spans in the last 30 m. Those spans are lost | the same, then the backend named by the `exporter` label |
 | `IngestRefused503` | critical | ingest answered 503 in the last 30 m (the canary route excluded): a queue was full | read `CollectorQueueFilling` and the exporter's backend |
@@ -1220,7 +1232,7 @@ Where they go: one Discord channel, through the webhook held in the store as `TR
 
 **A Prometheus outage is caught three ways.** The reporter's `prometheus-health` check (`/-/ready`) fails, which fails `/healthz` and so the external monitor (`healthz-503`); `TracesTargetDown` fires on a failing query (`execErrState: Alerting`) once Grafana can still post; and `TracesTargetDown` also fires when Prometheus is up and a target is not. Every other rule keeps its last state on a query error, so an outage neither resolves a firing alert nor starts new ones. If Prometheus is down, Grafana cannot post the rules' alerts at all: the `/healthz` path and the monitor's issue are what tell you. During a restore or a rebuild expect `TracesTargetDown` and `ReporterStale`.
 
-**Monitoring never holds ingest.** `traces status` and `/detail` show two verdicts: the ingest verdict (the collector, Tempo, Langfuse, disk and data age) and the monitoring verdict (`grafana-health`, `prometheus-health`, `embedder-health` and `reader-health`). `/healthz` fails when any does. `traces ingest open` and the deploy's `reporter-verdict` gate read the ingest verdict only, so a dead Grafana or Prometheus does not stop an open, and does not make a deploy hold an open route. Prometheus and Grafana are pulled and started after the route is decided, never in the route-critical pull or start: a failed pull or start fails the run with `prometheus-ready` or `grafana-ready`, and the route is untouched. To bring monitoring back, fix the service (`traces logs prometheus`, `traces logs grafana`) and deploy again.
+**Monitoring never holds ingest.** `traces status` and `/detail` show two verdicts: the ingest verdict (the collector, Tempo, Langfuse, disk and data age) and the monitoring verdict (`grafana-health`, `prometheus-health`, `embedder-health`, `reader-health` and `events-core`). `/healthz` fails when any does. `traces ingest open` and the deploy's `reporter-verdict` gate read the ingest verdict only, so a dead Grafana or Prometheus does not stop an open, and does not make a deploy hold an open route. Prometheus and Grafana are pulled and started after the route is decided, never in the route-critical pull or start: a failed pull or start fails the run with `prometheus-ready` or `grafana-ready`, and the route is untouched. To bring monitoring back, fix the service (`traces logs prometheus`, `traces logs grafana`) and deploy again.
 
 **Set up the webhook once.** In the Discord channel: Edit Channel, Integrations, Webhooks, New Webhook, Copy Webhook URL. Put it in the store: `bunx @marcusrbrown/infra vault inputs set TRACES_DISCORD_WEBHOOK_URL`, pasting at the hidden prompt (never as an argument). Both the CI deploy and a local one read it from there; there is no GitHub Environment copy to set. Then deploy. The deploy checks that Grafana loaded the contact point; it sends no message. To see one arrive, open Grafana through the tunnel (`traces open`, then `http://localhost:3001`), go to Alerting, Contact points, `Traces Discord`, Test. That is the one place a test message is sent, and only by you.
 

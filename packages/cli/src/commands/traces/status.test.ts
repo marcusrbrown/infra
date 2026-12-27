@@ -365,6 +365,24 @@ describe('tracesStatusAction', () => {
     expect(captured.exit).toEqual({code: 1})
   })
 
+  it('prints the number of spans missing from events_core, exits 1 and keeps the ingest verdict passing', async () => {
+    const missing = '3 of 160 spans written 15 to 60 minutes ago are in events_full and not in events_core'
+    const detail = detailOutput(
+      detailBody({
+        ok: true,
+        monitoringOk: false,
+        checks: [{id: 'events-core', status: 'fail', detail: missing, scope: 'monitoring'}],
+      }),
+    )
+    const {ctx, captured} = createCapturedCtx()
+    await expect(tracesStatusAction({}, ctx, route({detail}).spawn)).rejects.toBeInstanceOf(MockProcessExit)
+    const out = captured.stdout.join('\n')
+    expect(out).toContain(`${'events-core'.padEnd(22)} ${'fail'.padEnd(8)} ${missing}`)
+    expect(out).toContain('Ingest verdict: PASSING')
+    expect(captured.stderr.join('\n')).toContain(`events-core: ${missing}`)
+    expect(captured.exit).toEqual({code: 1})
+  })
+
   it('keeps the scope and the monitoring flag in --json', async () => {
     const detail = detailOutput(
       detailBody({

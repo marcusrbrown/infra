@@ -20,7 +20,7 @@
 #   - Every other rule reads a gauge the reporter leaves out when it could not take the reading (that makes the
 #     verdict `unknown`, which fails the health path, which the external monitor reports). noDataState OK.
 #   - A query that fails keeps the rule's last state (KeepLast), so a Prometheus outage neither resolves a firing
-#     alert nor starts fourteen new ones. TracesTargetDown alone fires on a failing query: it is the rule that says
+#     alert nor starts fifteen new ones. TracesTargetDown alone fires on a failing query: it is the rule that says
 #     the monitoring cannot see.
 #
 # Messages are fixed text, the rule's own labels and numbers. The `$` in the templates is not expanded: Grafana
@@ -276,6 +276,56 @@ groups:
           description: 'The health reporter has found {{ $labels.target }} unhealthy for 5 minutes: the gate, or an upstream it reads from, does not answer. Agent reads of traces and metrics fail; ingest is not affected. The health path also fails, which the external monitor reports.'
         labels:
           severity: warning
+        isPaused: false
+      - uid: traces-events-core-missing
+        title: EventsCoreMissing
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              expr: 'traces_probe_up{target="events-core"}'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              datasource:
+                type: __expr__
+                uid: __expr__
+              type: reduce
+              expression: A
+              reducer: last
+              settings:
+                mode: dropNN
+              refId: B
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource:
+                type: __expr__
+                uid: __expr__
+              type: math
+              expression: $B < 1
+              refId: C
+        noDataState: OK
+        execErrState: KeepLast
+        # The reporter runs every 5 minutes: 10 minutes needs more than one failing run.
+        for: 10m
+        annotations:
+          summary: 'Stored spans are missing from the Langfuse UI, or that cannot be checked'
+          description: 'The health reporter check {{ $labels.target }} has not passed for 10 minutes: recent spans are in the events_full table and not in events_core, which the Langfuse UI reads, or the two could not be compared. `traces status` says which, with the number. Ingest is not affected. The health path also fails, which the external monitor reports.'
+        labels:
+          severity: critical
         isPaused: false
       - uid: traces-reporter-stale
         title: ReporterStale

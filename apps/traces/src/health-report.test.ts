@@ -173,6 +173,8 @@ interface Behaviour {
   tempoTrace: 'json' | 'garbage' | 500
   clickhouseOldestMs: number | undefined
   clickhouseStatus: number
+  /** What the events_full to events_core comparison answers: its counts, an HTTP status, or a body as given. */
+  eventsCore: {spans: number; missing: number} | {body: string} | 500
   objectKeys: string[]
   tempoBlocks: string[]
   volumeUsed: number
@@ -201,6 +203,7 @@ function defaults(): Behaviour {
     tempoTrace: 'json',
     clickhouseOldestMs: NOW - 2 * DAY,
     clickhouseStatus: 200,
+    eventsCore: {spans: 7, missing: 0},
     objectKeys: ['events/otel/project-a/2026/11/18/09/30/batch.json'],
     tempoBlocks: [JSON.stringify({endTime: new Date(NOW - 3 * DAY).toISOString()})],
     volumeUsed: 40,
@@ -301,6 +304,13 @@ function harness(overrides: Partial<Behaviour> = {}) {
           oldest === undefined ? '{"n":"0","oldest":0}' : `{"n":"7","oldest":${Math.floor(oldest / 1000)}}`,
           {status: 200},
         )
+      }
+      if (body.includes('AS missing')) {
+        const answer = behaviour.eventsCore
+        if (answer === 500) return new Response('boom', {status: 500})
+        if ('body' in answer) return new Response(answer.body, {status: 200})
+        // ClickHouse quotes 64-bit integers in JSON.
+        return new Response(`{"spans":"${answer.spans}","missing":"${answer.missing}"}\n`, {status: 200})
       }
       if (body.includes('trace_id = {tid')) {
         if (state.posted === undefined || behaviour.rowMissing === 'all') return new Response('', {status: 200})
@@ -1530,6 +1540,11 @@ describe('every probe has a deadline', () => {
       (url, body) => url.startsWith(ENDPOINTS.clickhouse) && body.includes('count() AS n'),
       ['data-age-clickhouse'],
     ],
+    [
+      'the events_core comparison query',
+      (url, body) => url.startsWith(ENDPOINTS.clickhouse) && body.includes('AS missing'),
+      ['events-core'],
+    ],
   ]
 
   it.each(hangs)('%s that never settles fails its check within the bound', async (_label, matches, ids) => {
@@ -1788,10 +1803,17 @@ describe('the monitoring checks', () => {
     ['reader gate: neither upstream reachable (503)', {reader: 'both-down'}, 'reader-health'],
     ['reader gate answers 200 with ok false', {reader: 'ok-false-on-200'}, 'reader-health'],
     ['reader gate answers 500', {reader: 500}, 'reader-health'],
+    ['spans missing from events_core', {eventsCore: {spans: 10, missing: 4}}, 'events-core'],
   ]
 
-  it('are Grafana, Prometheus, the Topics embedder and the reader gate, each probed at the endpoint it serves, and are not ingest checks', async () => {
-    expect([...MONITORING_CHECKS]).toEqual(['grafana-health', 'prometheus-health', 'embedder-health', 'reader-health'])
+  it('are Grafana, Prometheus, the Topics embedder, the reader gate and the events_core comparison, and are not ingest checks', async () => {
+    expect([...MONITORING_CHECKS]).toEqual([
+      'grafana-health',
+      'prometheus-health',
+      'embedder-health',
+      'reader-health',
+      'events-core',
+    ])
     for (const id of MONITORING_CHECKS) expect((REQUIRED_CHECKS as readonly string[]).includes(id)).toBe(false)
     expect(ENDPOINTS.grafanaHealth).toBe('http://grafana:3000/api/health')
     expect(ENDPOINTS.prometheusReady).toBe('http://prometheus:9090/-/ready')
@@ -1962,6 +1984,120 @@ describe('the monitoring checks', () => {
   })
 })
 
+// ─── Spans in events_full that never reached events_core ──────────────────────
+
+async function comparisonQuery(): Promise<Request> {
+  const out = await runOnce()
+  const sent = out.requests.filter(entry => entry.body.includes('AS missing'))
+  expect(sent).toHaveLength(1)
+  return sent[0] as Request
+}
+
+const oneLine = (sql: string): string => sql.replaceAll(/\s+/g, ' ').replaceAll('( ', '(')
+
+// The worker writes events_full, and a materialized view copies each insert into events_core, which the Langfuse UI
+// reads. An insert that fails in a view can leave the spans in events_full alone.
+describe('the events_core comparison', () => {
+  const verdicts = (detail: string): unknown[] => {
+    const parsed = record(JSON.parse(detail), 'detail')
+    return [parsed.ok, parsed.monitoringOk, parsed.healthy]
+  }
+
+  it('passes when events_core holds every span, and says how many it compared', async () => {
+    const out = await runOnce({eventsCore: {spans: 160, missing: 0}})
+    expect(check(out.detail, 'events-core')).toMatchObject({
+      status: 'pass',
+      detail: 'events_core holds all 160 spans written 15 to 60 minutes ago',
+    })
+  })
+
+  it('fails and names the number when spans are missing, in the monitoring verdict only', async () => {
+    const out = await runOnce({eventsCore: {spans: 200, missing: 160}})
+    expect(check(out.detail, 'events-core')).toMatchObject({
+      status: 'fail',
+      detail: '160 of 200 spans written 15 to 60 minutes ago are in events_full and not in events_core',
+      scope: 'monitoring',
+    })
+    // `ok` is what the deploy gate and `traces ingest open` read: a loss here never holds or refuses ingest.
+    expect(verdicts(out.detail)).toEqual([true, false, false])
+    expect(checkScope('events-core')).toBe('monitoring')
+    expect(out.reporter.health().status).toBe(503)
+    expect(exposition(out.reporter.metrics())[`${METRIC_NAMES.probeUp}{target="events-core"}`]).toBe(0)
+  })
+
+  it('passes a window with no spans in it', async () => {
+    const out = await runOnce({eventsCore: {spans: 0, missing: 0}})
+    expect(check(out.detail, 'events-core')).toMatchObject({
+      status: 'pass',
+      detail: 'no spans were written 15 to 60 minutes ago',
+    })
+  })
+
+  it('passes again once the lost spans have left the window', async () => {
+    const world = harness({eventsCore: {spans: 5, missing: 5}})
+    const reporter = createReporter(world.deps)
+    await reporter.runOnce()
+    expect(check(reporter.detail(), 'events-core').status).toBe('fail')
+    world.behaviour.eventsCore = {spans: 0, missing: 0}
+    world.state.now += THRESHOLDS.intervalMs
+    await reporter.runOnce()
+    expect(check(reporter.detail(), 'events-core').status).toBe('pass')
+    expect(reporter.health().status).toBe(200)
+  })
+
+  const unreadable: [string, Partial<Behaviour>, string][] = [
+    ['the query is refused', {eventsCore: 500}, 'http-500'],
+    ['the answer is empty', {eventsCore: {body: ''}}, 'unparsable'],
+    ['the answer is not JSON', {eventsCore: {body: '<html>secret-body</html>'}}, 'unparsable'],
+    ['a count is absent', {eventsCore: {body: '{"spans":"3"}'}}, 'unexpected shape'],
+    ['a count is null', {eventsCore: {body: '{"spans":"3","missing":null}'}}, 'unexpected shape'],
+    ['a count is not a whole number', {eventsCore: {body: '{"spans":3,"missing":1.5}'}}, 'unexpected shape'],
+    ['more spans are missing than there are', {eventsCore: {spans: 1, missing: 2}}, 'unexpected shape'],
+    ['the password file is unreadable', {secretsMissing: true}, 'secret-unreadable'],
+  ]
+
+  it.each(unreadable)('is unknown, never a pass, when %s', async (_label, overrides, reason) => {
+    const out = await runOnce(overrides)
+    expect(check(out.detail, 'events-core')).toMatchObject({
+      status: 'unknown',
+      detail: `events_core comparison unreadable (${reason})`,
+    })
+    expect(record(JSON.parse(out.detail), 'detail').monitoringOk).toBe(false)
+    expect(exposition(out.reporter.metrics())[`${METRIC_NAMES.probeUp}{target="events-core"}`]).toBe(0)
+  })
+
+  it('is one query by the read-only user', async () => {
+    const query = await comparisonQuery()
+    expect(query.url.startsWith(ENDPOINTS.clickhouse)).toBe(true)
+    expect(query.headers['x-clickhouse-user']).toBe(CLICKHOUSE_READER_USER)
+    expect(query.headers['x-clickhouse-key']).toBe(CLICKHOUSE_PASSWORD)
+  })
+
+  // The direction matters: only events_full spans that events_core lacks are counted, so rows that only events_core
+  // holds can neither fail the check nor offset a loss, as two compared totals would.
+  it('counts distinct spans of events_full that events_core lacks, not rows and not two totals', async () => {
+    const sql = oneLine((await comparisonQuery()).body)
+    const span = 'project_id, trace_id, span_id, start_time'
+    expect(sql).toContain(`uniqExact(${span}) AS spans`)
+    expect(sql).toContain(`uniqExactIf(${span}, (${span}) NOT IN (SELECT ${span} FROM default.events_core`)
+    expect(sql).toContain('AS missing FROM default.events_full')
+  })
+
+  // A span is compared only once its events_full row has settled: an insert or a retry in flight is never counted.
+  // The span start bounds let ClickHouse prune by partition and primary key.
+  it('compares a settled insert-time window, bounded by span start time on both tables', async () => {
+    const sql = oneLine((await comparisonQuery()).body)
+    const [core, full] = sql.split('AS missing FROM default.events_full') as [string, string]
+    expect(full).toContain('start_time >= now() - INTERVAL 24 HOUR')
+    expect(full).toContain('created_at >= now() - INTERVAL 60 MINUTE')
+    expect(full).toContain('created_at < now() - INTERVAL 15 MINUTE')
+    // Wider than the events_full bound, so a span at its edge is always found; and no insert-time filter, so a
+    // span that reached events_core by any insert counts as present.
+    expect(core).toContain('FROM default.events_core WHERE start_time >= now() - INTERVAL 25 HOUR)')
+    expect(core).not.toContain('created_at')
+  })
+})
+
 // ─── The metrics listener ─────────────────────────────────────────────────────
 
 /** The samples of an exposition, keyed `name{labels}` for the tests to read. */
@@ -2001,6 +2137,7 @@ describe('the metrics listener', () => {
       [`${METRIC_NAMES.probeUp}{target="grafana"}`]: 1,
       [`${METRIC_NAMES.probeUp}{target="embedder"}`]: 1,
       [`${METRIC_NAMES.probeUp}{target="reader-gate"}`]: 1,
+      [`${METRIC_NAMES.probeUp}{target="events-core"}`]: 1,
       [`${METRIC_NAMES.diskUsedRatio}{mount="volume"}`]: 0.4,
       [`${METRIC_NAMES.diskUsedRatio}{mount="root"}`]: 0.3,
       [`${METRIC_NAMES.oldestDataAge}{store="clickhouse"}`]: 2 * 86_400,
@@ -2010,17 +2147,18 @@ describe('the metrics listener', () => {
     })
   })
 
-  it('reports a probe that fails as 0, whichever of the five it is', async () => {
+  it('reports a probe that fails as 0, whichever of the six it is', async () => {
     const cases: [Partial<Behaviour>, string][] = [
       [{langfuseWeb: 503}, 'langfuse-web'],
       [{langfuseWorker: 'throw'}, 'langfuse-worker'],
       [{grafana: 500}, 'grafana'],
       [{embedder: 503}, 'embedder'],
       [{reader: 'both-down'}, 'reader-gate'],
+      [{eventsCore: {spans: 2, missing: 1}}, 'events-core'],
     ]
     for (const [overrides, target] of cases) {
       const samples = exposition((await runOnce(overrides)).reporter.metrics())
-      for (const name of ['langfuse-web', 'langfuse-worker', 'grafana', 'embedder', 'reader-gate']) {
+      for (const name of ['langfuse-web', 'langfuse-worker', 'grafana', 'embedder', 'reader-gate', 'events-core']) {
         expect(samples[`${METRIC_NAMES.probeUp}{target="${name}"}`]).toBe(name === target ? 0 : 1)
       }
     }

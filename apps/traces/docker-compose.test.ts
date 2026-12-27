@@ -1327,6 +1327,7 @@ const RULE_TITLES = [
   'GrafanaDown',
   'EmbedderDown',
   'ReaderGateDown',
+  'EventsCoreMissing',
   'VolumeSpaceWarning',
   'VolumeSpaceCritical',
   'RootSpace',
@@ -1476,6 +1477,8 @@ describe('Grafana alerting provisioning', async () => {
     expect(rule('EmbedderDown').labels.severity).toBe('warning')
     // The reader gate serves agent reads only: its outage costs reads, never ingest.
     expect(rule('ReaderGateDown').labels.severity).toBe('warning')
+    // Spans the UI never shows are lost data, like the other loss rules.
+    expect(rule('EventsCoreMissing').labels.severity).toBe('critical')
     expect(rule('VolumeSpaceWarning').labels.severity).toBe('warning')
     expect(rule('VolumeSpaceCritical').labels.severity).toBe('critical')
   })
@@ -1563,7 +1566,14 @@ describe('Grafana alerting provisioning', async () => {
       operator: '>',
       value: ((THRESHOLDS.staleAfterIntervals + 1) * THRESHOLDS.intervalMs) / 1000,
     })
-    for (const title of ['TracesTargetDown', 'LangfuseDown', 'GrafanaDown', 'EmbedderDown', 'ReaderGateDown']) {
+    for (const title of [
+      'TracesTargetDown',
+      'LangfuseDown',
+      'GrafanaDown',
+      'EmbedderDown',
+      'ReaderGateDown',
+      'EventsCoreMissing',
+    ]) {
       expect(rule(title).comparison).toEqual({operator: '<', value: 1})
     }
   })
@@ -1575,6 +1585,8 @@ describe('Grafana alerting provisioning', async () => {
     expect(rule('EmbedderDown').expr).toBe(`${METRIC_NAMES.probeUp}{target="embedder"}`)
     expect(rule('ReaderGateDown').expr).toBe(`${METRIC_NAMES.probeUp}{target="reader-gate"}`)
     expect(rule('ReaderGateDown').group).toBe('stack')
+    expect(rule('EventsCoreMissing').expr).toBe(`${METRIC_NAMES.probeUp}{target="events-core"}`)
+    expect(rule('EventsCoreMissing').group).toBe('stack')
     expect(rule('LangfuseDown').expr).toContain(`${METRIC_NAMES.probeUp}{target=~"langfuse-web|langfuse-worker"}`)
     expect(rule('DataOlderThan31d').expr).toBe(METRIC_NAMES.oldestDataAge)
     expect(rule('ReporterStale').expr).toBe(`time() - ${METRIC_NAMES.lastRun}`)
@@ -1637,6 +1649,12 @@ describe('Grafana alerting provisioning', async () => {
     expect(rule('GrafanaDown').for).toBe('5m')
     expect(rule('EmbedderDown').for).toBe('5m')
     expect(rule('ReaderGateDown').for).toBe('5m')
+    // Longer than two reporter runs, so one failing run does not page; a real loss stays for the whole window.
+    expect(rule('EventsCoreMissing').for).toBe('10m')
+    expect(10 * 60_000).toBeGreaterThan(THRESHOLDS.intervalMs)
+    expect((THRESHOLDS.eventsCoreWindowMinutes - THRESHOLDS.eventsCoreSettleMinutes) * 60_000).toBeGreaterThan(
+      10 * 60_000 + THRESHOLDS.intervalMs,
+    )
   })
 
   // The message is fixed text, the rule's own labels and numbers. No template reads a span, a log line or a body.

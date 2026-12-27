@@ -223,9 +223,10 @@ A missing `TRACES_DISCORD_WEBHOOK_URL` never gets this far: the deploy refuses i
 
 4.88.0 as it was does not start on a database that 4.105.0 has migrated: its web service restarts in a loop with `no migration found for version 64`. No restore is needed. Data written by 4.105.0 stays readable (tested locally on the ClickHouse version pinned at the time: spans, a prompt, a score, API keys and ingest).
 
-1. Revert the upgrade commit, but keep the 800,000 character figure on the trace privacy page.
-2. Add `LANGFUSE_AUTO_CLICKHOUSE_MIGRATION_DISABLED: 'true'` to the `environment` of `langfuse-web` in `apps/traces/docker-compose.yaml`.
-3. Merge and approve the deploy. Then check the installed Viewer key ([Backend credentials](#backend-credentials)); do not install a new one.
+1. Roll ClickHouse back first, in its own deploy ([below](#roll-back-clickhouse-from-26385-to-26373)): a test refuses Langfuse 4.88.0 with ClickHouse 26.3.78 or later.
+2. Revert the upgrade commit, but keep the 800,000 character figure on the trace privacy page.
+3. Add `LANGFUSE_AUTO_CLICKHOUSE_MIGRATION_DISABLED: 'true'` to the `environment` of `langfuse-web` in `apps/traces/docker-compose.yaml`.
+4. Merge and approve the deploy. Then check the installed Viewer key ([Backend credentials](#backend-credentials)); do not install a new one.
 
 Remove that variable again with the next Langfuse upgrade, or its ClickHouse migrations will not run.
 

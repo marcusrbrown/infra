@@ -232,7 +232,7 @@ services:
   minio:
     # Chainguard publishes only the `latest` tag of this image without a subscription; the digest is
     # the real pin.
-    image: cgr.dev/chainguard/minio:latest@sha256:bfa661bc333439608b9b8c84e97db9c9129345c03f200de971f75ab80f97f01b
+    image: cgr.dev/chainguard/minio:latest@sha256:c993248207127cc1e7d551822093bfc1c23b11b23fa27dea9b97544de95571b7
     restart: unless-stopped
     entrypoint: sh
     # Create the 'langfuse' bucket before starting the service. The console is not served.

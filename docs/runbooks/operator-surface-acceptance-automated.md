@@ -53,6 +53,12 @@ From the dashboard, launch one run against `fro-bot/agent` with the prompt `Repl
 
 Pass: the run reads `Succeeded` and its output holds the model's reply. This is the only check of the live provider path. If it fails, read `bunx @marcusrbrown/infra gateway logs gateway` and `bunx @marcusrbrown/infra gateway logs workspace`.
 
+### 5. After the deploy: a second mention finds the first conversation
+
+In a bound Discord channel, mention the bot with a short request and wait for its reply. Then mention it again in the same channel, not inside the thread (mentions in a thread are ignored), and ask what the first conversation was about.
+
+Pass: the second reply finds the first conversation. If the first thread says `This turn’s session wasn’t saved.`, the check fails: read `bunx @marcusrbrown/infra gateway logs gateway` for `session-store` lines.
+
 ---
 
 ## Browser session

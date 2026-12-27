@@ -15,7 +15,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Main only: the images are built from the commit being deployed. Elsewhere this job and every job that needs it skip.
   build-images:
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

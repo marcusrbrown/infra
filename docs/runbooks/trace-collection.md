@@ -225,7 +225,7 @@ A missing `TRACES_DISCORD_WEBHOOK_URL` never gets this far: the deploy refuses i
 
 1. Revert the upgrade commit, but keep the 800,000 character figure on the trace privacy page.
 2. Add `LANGFUSE_AUTO_CLICKHOUSE_MIGRATION_DISABLED: 'true'` to the `environment` of `langfuse-web` in `apps/traces/docker-compose.yaml`.
-3. Merge and approve the deploy. Then run the Viewer key check again ([Backend credentials](#backend-credentials)).
+3. Merge and approve the deploy. Then check the installed Viewer key ([Backend credentials](#backend-credentials)); do not install a new one.
 
 Remove that variable again with the next Langfuse upgrade, or its ClickHouse migrations will not run.
 
@@ -554,6 +554,15 @@ No credential reaches this terminal, an argument list, a log, a GitHub secret or
 
 If the check fails, the staged pair is removed and the live pair is unchanged. `rest-write-not-denied` and `mcp-write-not-denied` mean the probe did not establish a role denial. The check reports them for any answer that is not the exact `scores:save` denial (an upstream `5xx`, a changed denial text and an unknown tool included), so they do not by themselves show that the key can write. Read the status in the reason and the key's role in the UI before replacing the key; see [Agent read access troubleshooting](#agent-read-access-troubleshooting). `credential-refused` means Langfuse answered 401: the key was mistyped or deleted. `read-failed`, `mcp-read-failed` and `network-error` mean Langfuse did not answer the reads: `traces status`. A reason can end in `:<status>`, the HTTP status Langfuse answered (`read-failed:404`, `read-failed:500`); the check prints no body, so the status is all it reports. `read-failed:200` means Langfuse answered 200 without the `{data: [...]}` body of `GET /api/public/projects`. `read-failed:404` means the REST read route is not served: Langfuse runs in events-only mode, where the v1 trace routes answer 404, and the check reads `/api/public/projects` for that reason, so a 404 on it points at a Langfuse upgrade that moved the route.
 
+**Langfuse: check the installed key.** After a Langfuse upgrade or rollback, run the gate's check on the live pair; it creates and replaces nothing:
+
+```bash
+printf '{"kind":"langfuse","credentialFile":"/run/secrets/reader-gate/langfuse-basic"}' |
+  bunx @marcusrbrown/infra ssh traces -- 'docker compose --project-directory /mnt/traces/app exec -T reader-gate bun /app/check.ts'
+```
+
+Success is exactly `READER_CHECK_OK langfuse`. The command exits 0 whatever the verdict, so read the line, not the exit code. A `READER_CHECK_FAIL` line ends in a reason from the paragraph above; for a `*-write-not-denied` reason, follow [the upgrade review](../solutions/best-practices/langfuse-upgrade-review-new-tables-outside-retention-2026-11-25.md) before you do anything else.
+
 **An interrupted Langfuse switch.** The switch is three steps in this order: hard-link the live pair to `langfuse-basic.previous.tmp`, rename the staged file over the live file (the one commit; a rename is atomic, so the gate sees the old pair or the new, never neither), then rename the `.previous.tmp` file to `.previous`. A stop between any two steps leaves either the old state or one the next command settles by comparing hashes. A `.previous` or `.previous.tmp` file that holds the **live** pair is not an old key: it is removed, `status` calls the credential `installed` with a note, and nothing says to revoke. A `.previous.tmp` that holds another pair, with the live file already replaced, is the old pair: the next `backend langfuse` or `--confirm-old-revoked` renames it to `.previous`, and from then on it is pending revocation as usual. A switch that finds the copy of an earlier stop prints `switch did not complete; staged pair kept`; run the command again.
 
 **Grafana: install or rotate.** One command and no manual step:
@@ -804,9 +813,9 @@ A client that sends HTTP Basic auth (the Langfuse CLI does) works too. Set its b
 gh workflow run "Traces Backup" --repo marcusrbrown/infra
 ```
 
-Success: the run's summary reads `snapshot created, <n> pruned, newest daily snapshot 0 h old`. Confirm with `doctl compute snapshot list --resource volume`. The workflow runs on `main` only.
+Success: the run's summary reads `snapshot created, <n> pruned, newest daily snapshot 0 h old`. Confirm with `doctl compute snapshot list --resource volume`. The workflow runs on `main` only. DigitalOcean allows one snapshot of a volume every 10 minutes and answers `429` (`do-api:create-snapshot:http-429`), so a manual run shortly before the daily one (04:23 UTC) makes the daily run fail, and one shortly after it fails itself; either failure opens the backup alert issue, and the next successful run closes it.
 
-Before dispatching one as a pre-upgrade rollback point, list the snapshots with their source volume (`doctl compute snapshot list --resource volume --format Name,ResourceId,CreatedAt`) and the volumes (`doctl compute volume list --format ID,Name,DropletIDs`). If the daily snapshot was taken after the last change and its `ResourceId` is the volume attached to `traces`, use it. After a restore, the list can still hold a recent snapshot of the detached volume. A manual run minutes after the daily one can be refused by DigitalOcean with `do-api:create-snapshot:http-429`, and that opens the backup alert even though no backup is missing.
+Before dispatching one as a pre-upgrade rollback point, list the snapshots with their source volume (`doctl compute snapshot list --resource volume --format Name,ResourceId,CreatedAt`) and the volumes (`doctl compute volume list --format ID,Name,DropletIDs`). If the daily snapshot was taken after the last change and its `ResourceId` is the volume attached to `traces`, use it. After a restore, the list can still hold a recent snapshot of the detached volume.
 
 ### When the backup alert opens
 

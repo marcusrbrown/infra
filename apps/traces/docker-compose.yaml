@@ -511,21 +511,22 @@ services:
 
   # Agent read access, part two: a Grafana MCP server that queries Tempo and Prometheus through Grafana with a Viewer
   # service-account token it reads from a file (re-read on every request). Backend network only; the gate is the one way
-  # in. Read tools only: write tools are off, only four tool categories are on, the per-request Grafana address and
-  # credential overrides stay off, and usage reporting is off (it would otherwise reach the vendor). The Host header the
+  # in. Read tools only: write tools are off, only four tool categories are on, the per-request Grafana address override
+  # stays off (the default), and usage reporting is off (it would otherwise reach the vendor). The server does accept a
+  # per-request Grafana credential header; the gate's request-header allowlist does not forward it. The Host header the
   # gate sends carries the port and the match is exact, so `--allowed-hosts` names it with the port. The image is Debian
   # slim with no curl or wget, so it has no healthcheck: the gate's /healthz reports whether it answers (that endpoint
   # stays open; the MCP endpoint does not). Its user is `mcp-grafana`, uid 1000 and primary group 999; naming 1000:1000
   # makes the group match the secret directory's (`GRAFANA_MCP_USER_ID` in src/host.ts, pinned by a test).
   #
   # Caller token: MCP calls without `--server-auth-header` are refused, so only the gate can call it. The server takes the
-  # token from argv or `MCP_GRAFANA_SERVER_TOKEN` only (no file variant in v2.4.0), so the entrypoint reads the file into
+  # token from argv or `MCP_GRAFANA_SERVER_TOKEN` only (it has no file variant), so the entrypoint reads the file into
   # the server's environment and execs it. It accepts only what the gate accepts (`CALLER_TOKEN_ALPHABET` and
   # `CALLER_TOKEN_LENGTH` in reader-gate/constants.ts, at most one trailing newline), so a bad file stops the container with a
   # fixed message and no token text, and never starts open or on a token the gate would refuse to send. It joins the gate's
   # group to read that one file.
   grafana-mcp:
-    image: grafana/mcp-grafana:2.4.0@sha256:63d4501d3166c2b9242d8a2b5b7df8892c59c6c477be3a2a61bcf8a252671f31
+    image: grafana/mcp-grafana:2.10.0@sha256:9386f8f1779b6bdbe25e50b54754348bbea39f1e37894f4e1601c18e2cef983d
     restart: unless-stopped
     user: '1000:1000'
     group_add: ['10003']

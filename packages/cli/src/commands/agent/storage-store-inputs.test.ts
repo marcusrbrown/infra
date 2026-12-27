@@ -151,7 +151,7 @@ describe('agent storage teardown: the provisioner child gets its inputs from the
     )
     expect(rec.spawned).toHaveLength(1)
     const [child] = rec.spawned
-    expect(child?.argv.slice(0, 3)).toEqual(['bun', '--env-file=/dev/null', 'run'])
+    expect(child?.argv.slice(0, 3)).toEqual([process.execPath, '--env-file=/dev/null', 'run'])
     expect(child?.env.AGENT_AWS_ACCESS_KEY_ID).toBe(STORE.AGENT_AWS_ACCESS_KEY_ID)
     expect(child?.env.AGENT_AWS_SECRET_ACCESS_KEY).toBe(STORE.AGENT_AWS_SECRET_ACCESS_KEY)
     expect(child?.env.AGENT_S3_BUCKET).toBe(STORE.AGENT_S3_BUCKET)

@@ -3,7 +3,7 @@
   "source": {
     "repo": "anomalyco/opencode",
     "path": "services/site/src/docs/content/console/go.mdx",
-    "commit": "16cf4bee32b7d609fbd7e6116464d10e2fff60dc"
+    "commit": "084e678e60daeffcf91acdefb1e0ee7a4f83986e"
   },
   "models": {
     "beam-contributor": {
@@ -63,7 +63,7 @@
     "gpt-6-luna": {
       "zeroRetention": false,
       "trainsOnData": false,
-      "regionGated": false,
+      "regionGated": true,
       "agreementExpiry": null
     },
     "grok-4.7": {

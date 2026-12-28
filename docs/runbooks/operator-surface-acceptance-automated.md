@@ -55,9 +55,15 @@ Pass: the run reads `Succeeded` and its output holds the model's reply. This is 
 
 ### 5. After the deploy: a second mention finds the first conversation
 
-In a bound Discord channel, mention the bot with a short request and wait for its reply. Then mention it again in the same channel, not inside the thread (mentions in a thread are ignored), and ask what the first conversation was about.
+In a bound Discord channel, mention the bot with a short request and wait for its reply. Then mention it again in the same channel, not inside the thread, and ask what the first conversation was about.
 
 Pass: the second reply finds the first conversation. If the first thread says `This turn’s session wasn’t saved.`, the check fails: read `bunx @marcusrbrown/infra gateway logs gateway` for `session-store` lines.
+
+### 6. After the deploy: a mention inside the thread continues that conversation
+
+After the reply in step 5's first conversation, mention the bot inside that thread and ask about what was said there. Type the mention: a reply ping, `@everyone` or a role ping does not count in a thread.
+
+Pass: it answers from that conversation, in the same thread.
 
 ---
 

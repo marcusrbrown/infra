@@ -46,7 +46,7 @@
     "@hono/node-server": "2.2.0",
     "cross-spawn": "7.1.2",
     "katex": "0.18.11",
-    "minimatch": "11.0.22"
+    "minimatch": "11.0.23"
   },
   "dependencies": {
     "goke": "^6.19.0"

@@ -1459,7 +1459,8 @@ jobs:
           s3-prefix: ${{ vars.FRO_BOT_S3_PREFIX }}
           s3-expected-bucket-owner: ${{ vars.FRO_BOT_S3_EXPECTED_BUCKET_OWNER }}
           s3-sse-encryption: AES256
-          # Mirror upstream's `packages/*/src` convention; deploy-critical files under `apps/` remain intentionally excluded.
+          # Each app's `src/`, including its `src/deploy.ts`, and its AGENTS.md. Its compose file, `config/` and `server/` stay out.
+          # A push updates the PR branch only: review and the deploy approval still apply.
           # Root AGENTS.md joins the per-app ones — upstream's default covers README/ARCHITECTURE/STRUCTURE only.
           brokered-push-extra-paths: >-
             AGENTS.md,

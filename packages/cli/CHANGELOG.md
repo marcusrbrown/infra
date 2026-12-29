@@ -1,5 +1,11 @@
 # @marcusrbrown/infra
 
+## 0.39.2
+
+### Patch Changes
+
+- Refresh the bundled OpenCode Go privacy snapshot to upstream commit `084e678` of `anomalyco/opencode`. ([#2485](https://github.com/marcusrbrown/infra/pull/2485))
+
 ## 0.39.1
 
 ### Patch Changes

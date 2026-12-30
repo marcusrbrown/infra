@@ -262,4 +262,4 @@ bunx @marcusrbrown/infra status snapshot --history <dir>  # Append one status sa
 - `APPLICATION_ID`, `APPLICATION_PRIVATE_KEY`, `DIGITALOCEAN_ACCESS_TOKEN`, `NPM_TOKEN` are repo-level secrets. npm publishing uses tokenless OIDC trusted publishing (no `NODE_AUTH_TOKEN`, no `.npmrc`); `NPM_TOKEN` is retained only as a rollback path and is not referenced by any workflow.
 - Deploy target: `box.heatvision.co` (Mail-In-A-Box server). Site path: `/home/user-data/www/kw.igg.ms/`.
 - Activation script on server (`/usr/local/bin/kw-deploy-activate`) sets permissions to 775 with setgid to preserve group-write for deploy user.
-- `dorny/paths-filter` used for change detection because native `paths:` breaks `workflow_dispatch`. Deploy condition: `workflow_dispatch || keeweb-changed`.
+- The deploy router selects KeeWeb on a push when `dorny/paths-filter` sets `needs.detect-changes.outputs.keeweb` to `true`. A manual dispatch selects KeeWeb only when `app` is empty or `keeweb`.

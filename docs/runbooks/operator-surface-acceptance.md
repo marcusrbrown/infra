@@ -274,14 +274,6 @@ Trigger prompt (practical, not guaranteed): "Use the task tool in background mod
 
 ---
 
-## Outstanding acceptance
-
-Not covered by the checks above. Tracked at [fro-bot/.github#3512](https://github.com/fro-bot/.github/issues/3512):
-
-- Post-merge dashboard and infrastructure security review.
-
----
-
 ## Rollback
 
 Rollback is paired: revert gateway and dashboard together to the previous contract pair. Never revert only one side, and never revert only `apps/gateway/upstream.json`. See [Rollback is not pin reversal](../../apps/gateway/AGENTS.md#rollback-is-not-pin-reversal) and [`dashboard-released-image-rollback.md`](dashboard-released-image-rollback.md).
@@ -290,7 +282,7 @@ Rollback is paired: revert gateway and dashboard together to the previous contra
 
 ## Record results
 
-Comment on [fro-bot/.github#3512](https://github.com/fro-bot/.github/issues/3512) with:
+After an update, comment on the pull request that changed the version. For a suspected fault, comment on the issue about it. Include:
 
 - The health JSON from check 1.
 - The `contractVersion` from the `ready` frame in check 4.

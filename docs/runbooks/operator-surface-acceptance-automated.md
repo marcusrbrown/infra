@@ -8,6 +8,8 @@ The checks for a Fro Bot gateway update, and how an agent drives the dashboard w
 
 Run these on every gateway update: a new upstream version, or a change to what we deploy. A plain redeploy of the same version needs only steps 1 and 2. You need a signed-in [dashboard session](#browser-session). The `gateway status` and `ssh` commands also need an operator session (`bunx @marcusrbrown/infra login`).
 
+When you finish, comment on the pull request that made the change with a pass or fail for each check.
+
 ### 1. Before you approve the deploy: no run is active
 
 A deploy recreates the containers and ends any run in progress. Run this in the dashboard page (agent-browser `eval --stdin`, or the DevTools Console):

@@ -137,17 +137,26 @@ function goReasonText(reason: string): string {
     : reason
 }
 
+/** `privacy-noncompliant` is not an outage: the check stops before the probe, so its text says nothing about the route. */
+const GO_PRIVACY_TEXT = `The proxy is serving at least one OpenCode Go model that our privacy rules no longer allow: its terms changed or its agreement date passed. A cliproxy deploy removes it: run \`infra cliproxy deploy\`, then approve the \`cliproxy\` gate. See ${GO_RUNBOOK}.`
+
 /** The OpenCode Go route. Live only: the synthetic modes exercise the Claude route's isolated test issue. */
 const GO_ROUTE: RouteConfig = {
   label: 'cliproxy-go-monitor',
   identityMarker: '<!-- cliproxy-go-monitor:v1 -->',
   markerPrefix: 'cliproxy-go-monitor',
-  issueTitle: 'CLIProxy OpenCode Go route outage',
+  // Only set on create, and the reason can change while an issue stays open, so the title fits every reason.
+  issueTitle: 'CLIProxy OpenCode Go route alert',
   labelDescription: 'CLIProxy Go monitor state',
   issueDescription: 'CLIProxyAPI OpenCode Go route monitor.',
-  remediation: reason => `\nReason: ${goReasonText(reason)}.\nRemediation: see ${GO_RUNBOOK}.`,
+  remediation: reason =>
+    reason === 'privacy-noncompliant'
+      ? `\nReason: ${reason}.\n${GO_PRIVACY_TEXT}`
+      : `\nReason: ${goReasonText(reason)}.\nRemediation: see ${GO_RUNBOOK}.`,
   discordDead: (timestamp, synthetic, reason) =>
-    `${syntheticPrefix(synthetic)}CLIProxy OpenCode Go route is unavailable as of ${timestamp} (reason: ${goReasonText(reason)}). See ${GO_RUNBOOK}.`,
+    reason === 'privacy-noncompliant'
+      ? `${syntheticPrefix(synthetic)}CLIProxy OpenCode Go privacy alert as of ${timestamp} (reason: ${reason}). ${GO_PRIVACY_TEXT}`
+      : `${syntheticPrefix(synthetic)}CLIProxy OpenCode Go route is unavailable as of ${timestamp} (reason: ${goReasonText(reason)}). See ${GO_RUNBOOK}.`,
   discordHealthy: (timestamp, synthetic) =>
     `${syntheticPrefix(synthetic)}CLIProxy OpenCode Go route recovered as of ${timestamp}.`,
   summaryPrefix: GO_SUMMARY_PREFIX,

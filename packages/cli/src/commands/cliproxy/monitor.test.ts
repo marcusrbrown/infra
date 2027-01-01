@@ -1929,13 +1929,14 @@ describe('cliproxy monitor: two routes (Claude and OpenCode Go)', () => {
         ])
         expect(claudeLines(captured.stdout)[0]).toContain('probe=healthy reason=ok')
         const goIssue = world.issueFor(GO_LABEL)
-        expect(goIssue).toMatchObject({title: 'CLIProxy OpenCode Go route outage', state: 'open'})
+        expect(goIssue).toMatchObject({title: 'CLIProxy OpenCode Go route alert', state: 'open'})
         expect(goIssue?.body).toContain(GO_MARKER)
         expect(goIssue?.body).toContain(`Reason: ${reason}.`)
         expect(goIssue?.body).toContain('<!-- cliproxy-go-monitor:notified=dead -->')
         expect(world.issueFor(CLAUDE_LABEL)).toBeUndefined()
         expect(world.discord).toHaveLength(1)
-        expect(world.discord[0]).toContain('OpenCode Go route is unavailable')
+        const headline = reason === 'privacy-noncompliant' ? 'privacy alert' : 'route is unavailable'
+        expect(world.discord[0]).toContain(`OpenCode Go ${headline}`)
         expect(world.discord[0]).toContain(`reason: ${reason}`)
         expect(world.discord[0]).not.toContain('Anthropic')
         expect(goSummaries(captured.stdout)[0]).toContain('transition=outage issue=created discord=outage-sent')
@@ -1943,6 +1944,59 @@ describe('cliproxy monitor: two routes (Claude and OpenCode Go)', () => {
       })
     },
   )
+
+  const goProbeTime = (stdout: string[]) => / at (\S+)$/.exec(goLines(stdout)[0] ?? '')?.[1]
+
+  it('says what a privacy alert means and what to do, without claiming the route is down', async () => {
+    const world = installWorld({models: () => goModels(['glm-5.3', 'brand-new-model'])})
+    const {ctx, captured} = createCapturedCtx()
+
+    await runMonitor({validation: 'live'}, ctx)
+
+    const at = goProbeTime(captured.stdout)
+    const meaning =
+      'The proxy is serving at least one OpenCode Go model that our privacy rules no longer allow: its terms changed or its agreement date passed. A cliproxy deploy removes it: run `infra cliproxy deploy`, then approve the `cliproxy` gate. See docs/runbooks/cliproxy-opencode-go.md.'
+    expect(world.discord).toEqual([
+      `CLIProxy OpenCode Go privacy alert as of ${at} (reason: privacy-noncompliant). ${meaning}`,
+    ])
+    expect(world.issueFor(GO_LABEL)?.body).toBe(
+      `${GO_MARKER}\nCLIProxyAPI OpenCode Go route monitor.\nReason: privacy-noncompliant.\n${meaning}\nLast check: ${at}.\n<!-- cliproxy-go-monitor:last-check=${at} -->\n<!-- cliproxy-go-monitor:notified=dead -->`,
+    )
+    expect(world.issueFor(GO_LABEL)?.title).toBe('CLIProxy OpenCode Go route alert')
+  })
+
+  it('keeps the exact alert and issue text for a reason other than privacy', async () => {
+    const world = installWorld({go: () => new Response('limit', {status: 429})})
+    const {ctx, captured} = createCapturedCtx()
+
+    await runMonitor({validation: 'live'}, ctx)
+
+    const at = goProbeTime(captured.stdout)
+    expect(world.discord).toEqual([
+      `CLIProxy OpenCode Go route is unavailable as of ${at} (reason: quota-or-billing). See docs/runbooks/cliproxy-opencode-go.md.`,
+    ])
+    expect(world.issueFor(GO_LABEL)?.body).toBe(
+      `${GO_MARKER}\nCLIProxyAPI OpenCode Go route monitor.\nReason: quota-or-billing.\nRemediation: see docs/runbooks/cliproxy-opencode-go.md.\nLast check: ${at}.\n<!-- cliproxy-go-monitor:last-check=${at} -->\n<!-- cliproxy-go-monitor:notified=dead -->`,
+    )
+  })
+
+  it('finds, updates and closes an issue opened under the old outage title', async () => {
+    const goIssue = {
+      ...openIssue(GO_LABEL, GO_MARKER, '\n<!-- cliproxy-go-monitor:notified=dead -->'),
+      title: 'CLIProxy OpenCode Go route outage',
+    }
+    const dead = installWorld({issues: [goIssue], models: () => goModels(['glm-5.3', 'brand-new-model'])})
+    await runMonitor({validation: 'live'}, createCapturedCtx().ctx)
+
+    expect(dead.issues).toHaveLength(1)
+    expect(goIssue.body).toContain('Reason: privacy-noncompliant.')
+
+    installWorld({issues: [goIssue]})
+    await runMonitor({validation: 'live'}, createCapturedCtx().ctx)
+
+    expect(goIssue.state).toBe('closed')
+    expect(goIssue.title).toBe('CLIProxy OpenCode Go route outage')
+  })
 
   it('leaves the Claude issue exactly as it was while the Go route is dead', async () => {
     const claudeIssue = openIssue(CLAUDE_LABEL, CLAUDE_MARKER, '\n<!-- cliproxy-auth-monitor:notified=dead -->')

@@ -47,7 +47,7 @@
     "cross-spawn": "7.1.2",
     "css-select": "7.0.0",
     "katex": "0.18.11",
-    "minimatch": "11.0.30"
+    "minimatch": "11.0.31"
   },
   "dependencies": {
     "goke": "^6.19.0"

@@ -215,7 +215,7 @@ The same job probes a second route with the same `CLIPROXY_API_KEY`. Each route 
 
 - **Probe line:** `CLIProxy Go monitor probe: probe=<state> reason=<reason> at <timestamp>`, printed before any reconciliation.
 - **Billing line:** `CLIProxy Go monitor billing: billing_source=<token>`, printed right after the probe line when a 2xx named a `billing_source`. The token is the value if it matches `[A-Za-z0-9._-]{1,32}`, else `other`. The status reader ignores it.
-- **Issue:** label `cliproxy-go-monitor`, title "CLIProxy OpenCode Go route outage". Its text points at `docs/runbooks/cliproxy-opencode-go.md`.
+- **Issue:** label `cliproxy-go-monitor`, title "CLIProxy OpenCode Go route alert". Its text points at `docs/runbooks/cliproxy-opencode-go.md`.
 - **Skips** when `enabled` is false in `settings.json`: no probe, no line, no issue and no alert. Only `live` validation probes Go.
 - **Each probe** lists `/v1/models`, compares the `opencode-go` models it exposes with today's eligibility, picks a probe model (`defaultProbeModel` when exposed, else the first exposed id), and sends one request at `max_tokens: 1` with a fresh `x-opencode-session`.
 

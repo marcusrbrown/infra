@@ -1664,6 +1664,7 @@ describe('cliproxy monitor: two routes (Claude and OpenCode Go)', () => {
   const CLAUDE_MARKER = '<!-- cliproxy-auth-monitor:v1 -->'
   const GO_MARKER = '<!-- cliproxy-go-monitor:v1 -->'
   const SECRET_KEY = 'provider-secret-key-never-print'
+  const RUNBOOK_URL = 'https://github.com/marcusrbrown/infra/blob/main/docs/runbooks/cliproxy-opencode-go.md'
 
   interface WorldIssue {
     number: number
@@ -1954,10 +1955,9 @@ describe('cliproxy monitor: two routes (Claude and OpenCode Go)', () => {
     await runMonitor({validation: 'live'}, ctx)
 
     const at = goProbeTime(captured.stdout)
-    const meaning =
-      'The proxy is serving at least one OpenCode Go model that our privacy rules no longer allow: its terms changed or its agreement date passed. A cliproxy deploy removes it: run `infra cliproxy deploy`, then approve the `cliproxy` gate. See docs/runbooks/cliproxy-opencode-go.md.'
+    const meaning = `The proxy is serving at least one OpenCode Go model that the current privacy snapshot does not allow, for example because its terms changed, its agreement date passed or the snapshot does not list it. A cliproxy deploy removes it: run \`infra cliproxy deploy\`, then approve the \`cliproxy\` gate. If the deploy stops with \`no eligible OpenCode Go models\`, follow <${RUNBOOK_URL}#emergency-disable-without-a-deploy>.`
     expect(world.discord).toEqual([
-      `CLIProxy OpenCode Go privacy alert as of ${at} (reason: privacy-noncompliant). ${meaning}`,
+      `CLIProxy OpenCode Go privacy alert as of ${at} (reason: privacy-noncompliant). ${meaning} Issue: <https://github.com/owner/repo/issues/101>`,
     ])
     expect(world.issueFor(GO_LABEL)?.body).toBe(
       `${GO_MARKER}\nCLIProxyAPI OpenCode Go route monitor.\nReason: privacy-noncompliant.\n${meaning}\nLast check: ${at}.\n<!-- cliproxy-go-monitor:last-check=${at} -->\n<!-- cliproxy-go-monitor:notified=dead -->`,
@@ -1973,11 +1973,21 @@ describe('cliproxy monitor: two routes (Claude and OpenCode Go)', () => {
 
     const at = goProbeTime(captured.stdout)
     expect(world.discord).toEqual([
-      `CLIProxy OpenCode Go route is unavailable as of ${at} (reason: quota-or-billing). See docs/runbooks/cliproxy-opencode-go.md.`,
+      `CLIProxy OpenCode Go route is unavailable as of ${at} (reason: quota-or-billing). See <${RUNBOOK_URL}>. Issue: <https://github.com/owner/repo/issues/101>`,
     ])
     expect(world.issueFor(GO_LABEL)?.body).toBe(
-      `${GO_MARKER}\nCLIProxyAPI OpenCode Go route monitor.\nReason: quota-or-billing.\nRemediation: see docs/runbooks/cliproxy-opencode-go.md.\nLast check: ${at}.\n<!-- cliproxy-go-monitor:last-check=${at} -->\n<!-- cliproxy-go-monitor:notified=dead -->`,
+      `${GO_MARKER}\nCLIProxyAPI OpenCode Go route monitor.\nReason: quota-or-billing.\nRemediation: see ${RUNBOOK_URL}.\nLast check: ${at}.\n<!-- cliproxy-go-monitor:last-check=${at} -->\n<!-- cliproxy-go-monitor:notified=dead -->`,
     )
+  })
+
+  it('links the issue it found when it alerts for an existing one', async () => {
+    const goIssue = openIssue(GO_LABEL, GO_MARKER)
+    const world = installWorld({issues: [goIssue], go: () => new Response('limit', {status: 429})})
+
+    await runMonitor({validation: 'live'}, createCapturedCtx().ctx)
+
+    expect(world.discord).toHaveLength(1)
+    expect(world.discord[0]).toEndWith(' Issue: <https://github.com/owner/repo/issues/7>')
   })
 
   it('finds, updates and closes an issue opened under the old outage title', async () => {

@@ -19,7 +19,7 @@ import {
 declare const process: {env: Record<string, string | undefined>}
 
 const DEFAULT_CLIPROXY_URL = 'https://cliproxy.fro.bot'
-const GO_RUNBOOK = 'docs/runbooks/cliproxy-opencode-go.md'
+const GO_RUNBOOK = 'https://github.com/marcusrbrown/infra/blob/main/docs/runbooks/cliproxy-opencode-go.md'
 const MAX_DISCORD_ATTEMPTS = 3
 const MAX_GITHUB_ATTEMPTS = 3
 const GITHUB_TIMEOUT_MS = 10_000
@@ -95,7 +95,7 @@ interface RouteConfig {
   labelDescription: string
   issueDescription: string
   remediation: (reason: string) => string
-  discordDead: (timestamp: string, synthetic: boolean, reason: string) => string
+  discordDead: (timestamp: string, synthetic: boolean, reason: string, issueUrl: string) => string
   discordHealthy: (timestamp: string, synthetic: boolean) => string
   summaryPrefix: string
 }
@@ -138,7 +138,7 @@ function goReasonText(reason: string): string {
 }
 
 /** `privacy-noncompliant` is not an outage: the check stops before the probe, so its text says nothing about the route. */
-const GO_PRIVACY_TEXT = `The proxy is serving at least one OpenCode Go model that our privacy rules no longer allow: its terms changed or its agreement date passed. A cliproxy deploy removes it: run \`infra cliproxy deploy\`, then approve the \`cliproxy\` gate. See ${GO_RUNBOOK}.`
+const GO_PRIVACY_TEXT = `The proxy is serving at least one OpenCode Go model that the current privacy snapshot does not allow, for example because its terms changed, its agreement date passed or the snapshot does not list it. A cliproxy deploy removes it: run \`infra cliproxy deploy\`, then approve the \`cliproxy\` gate. If the deploy stops with \`no eligible OpenCode Go models\`, follow <${GO_RUNBOOK}#emergency-disable-without-a-deploy>.`
 
 /** The OpenCode Go route. Live only: the synthetic modes exercise the Claude route's isolated test issue. */
 const GO_ROUTE: RouteConfig = {
@@ -153,10 +153,13 @@ const GO_ROUTE: RouteConfig = {
     reason === 'privacy-noncompliant'
       ? `\nReason: ${reason}.\n${GO_PRIVACY_TEXT}`
       : `\nReason: ${goReasonText(reason)}.\nRemediation: see ${GO_RUNBOOK}.`,
-  discordDead: (timestamp, synthetic, reason) =>
-    reason === 'privacy-noncompliant'
-      ? `${syntheticPrefix(synthetic)}CLIProxy OpenCode Go privacy alert as of ${timestamp} (reason: ${reason}). ${GO_PRIVACY_TEXT}`
-      : `${syntheticPrefix(synthetic)}CLIProxy OpenCode Go route is unavailable as of ${timestamp} (reason: ${goReasonText(reason)}). See ${GO_RUNBOOK}.`,
+  // URLs sit in angle brackets so Discord shows no preview.
+  discordDead: (timestamp, synthetic, reason, issueUrl) =>
+    `${syntheticPrefix(synthetic)}${
+      reason === 'privacy-noncompliant'
+        ? `CLIProxy OpenCode Go privacy alert as of ${timestamp} (reason: ${reason}). ${GO_PRIVACY_TEXT}`
+        : `CLIProxy OpenCode Go route is unavailable as of ${timestamp} (reason: ${goReasonText(reason)}). See <${GO_RUNBOOK}>.`
+    } Issue: <${issueUrl}>`,
   discordHealthy: (timestamp, synthetic) =>
     `${syntheticPrefix(synthetic)}CLIProxy OpenCode Go route recovered as of ${timestamp}.`,
   summaryPrefix: GO_SUMMARY_PREFIX,
@@ -507,10 +510,13 @@ async function sendDiscord(
   timestamp: string,
   synthetic: boolean,
   reason: string,
+  issueUrl: string,
   runtime: MonitorRuntime,
 ): Promise<void> {
   const content =
-    state === 'dead' ? route.discordDead(timestamp, synthetic, reason) : route.discordHealthy(timestamp, synthetic)
+    state === 'dead'
+      ? route.discordDead(timestamp, synthetic, reason, issueUrl)
+      : route.discordHealthy(timestamp, synthetic)
   for (let attempt = 1; attempt <= MAX_DISCORD_ATTEMPTS; attempt++) {
     try {
       const controller = new AbortController()
@@ -591,6 +597,7 @@ async function reconcileRoute(input: Reconciliation): Promise<MonitorRunSummary>
     ctx.console.log(formatMonitorRunSummary(summary, route.summaryPrefix))
     return summary
   }
+  const issueUrl = (number: number): string => `https://github.com/${inputs.repository}/issues/${number}`
   const issue = await resolveIssue(client, route)
 
   if (classification.state === 'unknown') return finish('none')
@@ -602,7 +609,16 @@ async function reconcileRoute(input: Reconciliation): Promise<MonitorRunSummary>
 
   if (!issue) {
     const created = await createIssue(client, route, issueBody(route, 'dead', timestamp, false, reason), runtime.sleep)
-    await sendDiscord(inputs.discordWebhook, route, 'dead', timestamp, synthetic, reason, runtime)
+    await sendDiscord(
+      inputs.discordWebhook,
+      route,
+      'dead',
+      timestamp,
+      synthetic,
+      reason,
+      issueUrl(created.number),
+      runtime,
+    )
     await persistNotifiedMarker(client, created, route, 'dead', timestamp, reason)
     return finish('outage', ['created'], 'outage-sent')
   }
@@ -615,7 +631,16 @@ async function reconcileRoute(input: Reconciliation): Promise<MonitorRunSummary>
     issue.state = 'open'
     issueActions.push(wasOpen ? 'updated' : 'reopened')
     if (currentMarker === 'dead' && wasOpen) return finish('none', issueActions)
-    await sendDiscord(inputs.discordWebhook, route, 'dead', timestamp, synthetic, reason, runtime)
+    await sendDiscord(
+      inputs.discordWebhook,
+      route,
+      'dead',
+      timestamp,
+      synthetic,
+      reason,
+      issueUrl(issue.number),
+      runtime,
+    )
     await persistNotifiedMarker(client, issue, route, 'dead', timestamp, reason)
     return finish(wasOpen ? 'notification-retry' : 'outage', issueActions, 'outage-sent')
   }
@@ -636,7 +661,16 @@ async function reconcileRoute(input: Reconciliation): Promise<MonitorRunSummary>
   }
 
   if (currentMarker === 'dead') {
-    await sendDiscord(inputs.discordWebhook, route, 'healthy', timestamp, synthetic, reason, runtime)
+    await sendDiscord(
+      inputs.discordWebhook,
+      route,
+      'healthy',
+      timestamp,
+      synthetic,
+      reason,
+      issueUrl(issue.number),
+      runtime,
+    )
     await persistNotifiedMarker(client, issue, route, 'healthy', timestamp, reason)
     return finish(wasOpen ? 'recovery' : 'notification-retry', issueActions, 'recovery-sent')
   }

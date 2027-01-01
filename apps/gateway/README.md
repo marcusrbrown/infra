@@ -75,7 +75,7 @@ Upstream pin: `apps/gateway/upstream.json` — update the `ref` field to upgrade
 | `WORKSPACE_OPENCODE_URL` | — | Override workspace OpenCode proxy URL |
 | `OBJECT_STORE_HOSTS` | — | Comma-separated hostnames allowed through mitmproxy egress |
 | `WORKSPACE_OPENCODE_READY_TIMEOUT_MS` | — | Workspace OpenCode supervisor ready timeout in ms (default: 60000) |
-| `DISCORD_PRIVILEGED_INTENTS` | — | Opt-in privileged intents (e.g. `MessageContent`) |
+| `DISCORD_PRIVILEGED_INTENTS` | — | Opt-in privileged intents (e.g. `MessageContent`, which lets the bot read other people's earlier messages in an existing thread). Enable the intent in the Discord developer portal before you set the value and deploy. |
 | `GATEWAY_WEBHOOK_SECRET` | opt-in† | HMAC key for the announce webhook — set with `GATEWAY_PRESENCE_CHANNEL_ID` |
 | `GATEWAY_PRESENCE_CHANNEL_ID` | opt-in† | Discord channel ID for presence embeds — set with `GATEWAY_WEBHOOK_SECRET` |
 | `GATEWAY_BINDER_ALLOWLIST` | — | Discord user IDs allowed to run `/add-project` (not a secret); one per line, commas/spaces also accepted; unset keeps `/add-project` refusing everyone |

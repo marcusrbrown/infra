@@ -45,6 +45,7 @@
   "overrides": {
     "@hono/node-server": "2.2.0",
     "cross-spawn": "7.1.2",
+    "css-select": "7.0.0",
     "katex": "0.18.11",
     "minimatch": "11.0.30"
   },

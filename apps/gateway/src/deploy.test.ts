@@ -6900,6 +6900,76 @@ describe('buildComposeOverride — deterministic network/IPAM for static operato
   })
 })
 
+// After a reboot Docker starts containers in any order. A Caddy with a dynamic address can take the gateway's static
+// one, and the gateway then fails to start ("Address already in use") with no retry.
+describe('buildComposeOverride — Caddy keeps off the gateway address', () => {
+  interface Service {
+    networks?: string[] | Record<string, {ipv4_address?: string}>
+  }
+
+  async function render(opts: {announce: boolean; operator: boolean; bindHost?: string}) {
+    const {buildComposeOverride} = await import('./deploy')
+    const yaml = buildComposeOverride({
+      gatewayDigest: GATEWAY_DIGEST,
+      workspaceDigest: WORKSPACE_DIGEST,
+      announceEnabled: opts.announce,
+      operatorEnabled: opts.operator,
+      ...(opts.operator
+        ? {
+            operatorTrustedProxies: '10.116.0.5',
+            operatorBindHost: opts.bindHost ?? '172.21.0.2',
+            operatorBindPort: '9300',
+            operatorPublicOrigin: 'https://operator.example.com',
+          }
+        : {}),
+    })
+    const {services} = Bun.YAML.parse(yaml) as {services: {gateway: Service; caddy?: Service}}
+    return {yaml, gateway: services.gateway.networks, caddy: services.caddy?.networks}
+  }
+
+  test.each([
+    ['operator only', false],
+    ['operator and announce', true],
+  ])('%s: both services have a fixed address on gateway-net', async (_label, announce) => {
+    const {gateway, caddy} = await render({announce, operator: true})
+    expect(gateway).toEqual({'gateway-net': {ipv4_address: '172.21.0.2'}})
+    expect(caddy).toEqual({'gateway-net': {ipv4_address: '172.21.255.254'}})
+  })
+
+  test('announce only: no fixed address, so no address is reserved for the gateway to lose', async () => {
+    const {yaml, gateway, caddy} = await render({announce: true, operator: false})
+    expect(gateway).toBeUndefined()
+    expect(caddy).toEqual(['gateway-net'])
+    expect(yaml).not.toContain('ipv4_address')
+  })
+
+  test('neither: no Caddy and no fixed address', async () => {
+    const {yaml, caddy} = await render({announce: false, operator: false})
+    expect(caddy).toBeUndefined()
+    expect(yaml).not.toContain('ipv4_address')
+  })
+
+  test.each([
+    '172.21.0.2',
+    '172.21.255.254',
+    // YAML drops the trailing space, so this is the same address as the line above.
+    '172.21.255.254 ',
+    '172.21.255.253',
+  ])('Caddy never gets the configured bind address (%j)', async bindHost => {
+    const {validateOperatorConfig} = await import('./deploy')
+    expect(() =>
+      validateOperatorConfig({bindHost, bindPort: '9300', publicOrigin: 'https://operator.example.com'}),
+    ).not.toThrow()
+
+    const {gateway, caddy} = await render({announce: false, operator: true, bindHost})
+    const address = (networks: Service['networks']) =>
+      (networks as Record<string, {ipv4_address: string}>)['gateway-net']?.ipv4_address
+    expect(address(gateway)).toBe(bindHost.trim())
+    expect(address(caddy)).toMatch(/^172\.21\.255\.25[34]$/)
+    expect(address(caddy)).not.toBe(address(gateway))
+  })
+})
+
 // Blocker: deploy flow writes Caddyfile when operator enabled even if announce disabled
 describe('main() — Caddyfile written when operator enabled (announce disabled) (blocker 2)', () => {
   const main = mainWithUpstreamPin('v0.44.0')

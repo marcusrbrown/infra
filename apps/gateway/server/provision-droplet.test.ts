@@ -310,6 +310,12 @@ describe('ensureRunStateLifecycleRule', () => {
 // ---------------------------------------------------------------------------
 
 describe('provision-droplet', () => {
+  // The workspace memory limit the deploy applies (`WORKSPACE_MEMORY_LIMIT_MIB`) needs this much host memory.
+  it('creates a replacement droplet with 4 GB, which the workspace memory limit needs', async () => {
+    const {DROPLET_SIZE} = await import('./provision-droplet')
+    expect(DROPLET_SIZE).toBe('s-2vcpu-4gb')
+  })
+
   beforeEach(() => {
     saveEnv()
   })

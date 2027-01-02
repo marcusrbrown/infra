@@ -4136,7 +4136,7 @@ describe('buildComposeOverride — workspace memory limit', () => {
   test('workspace limit constants derive from one MiB value', async () => {
     const {WORKSPACE_MEMORY_LIMIT_MIB, WORKSPACE_MEMORY_LIMIT_COMPOSE, WORKSPACE_MEMORY_LIMIT_BYTES} =
       await import('./deploy')
-    expect(WORKSPACE_MEMORY_LIMIT_MIB).toBe(1024)
+    expect(WORKSPACE_MEMORY_LIMIT_MIB).toBe(2304)
     expect(WORKSPACE_MEMORY_LIMIT_COMPOSE).toBe(`${WORKSPACE_MEMORY_LIMIT_MIB}m`)
     expect(WORKSPACE_MEMORY_LIMIT_BYTES).toBe(WORKSPACE_MEMORY_LIMIT_MIB * 1024 * 1024)
   })

@@ -1422,7 +1422,7 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
 
       - name: Run Fro Bot
-        uses: fro-bot/agent@fb353148f0813225814f198804cf295cda4a1d3f # v0.174.0
+        uses: fro-bot/agent@bcbbad1c4b1aa99d8654e106b641544d61025b1c # v0.175.0
         env:
           # Session-store keys: this step only. isolate-agent keeps them from the agent process.
           AWS_ACCESS_KEY_ID: ${{ secrets.FRO_BOT_S3_ACCESS_KEY_ID }}

@@ -20,6 +20,7 @@ const envKeys = [
   'DISCORD_APPLICATION_ID',
   'DISCORD_GUILD_ID',
   'DISCORD_TOKEN',
+  'FRO_BOT_PAT',
   'GATEWAY_BINDER_ALLOWLIST',
   'GATEWAY_HOST',
   'GATEWAY_OPERATOR_PUSH_VAPID_KEY_VERSION',
@@ -293,19 +294,22 @@ describe('gateway deploy', () => {
 
     it('forwards FRO_BOT_PAT when set, and as an empty string when unset', () => {
       setManagedEnv({
+        FRO_BOT_PAT: 'decoy-fro-bot-pat',
         GATEWAY_HOST: 'gateway.example.com',
         HOME: '/tmp/test-home',
         PATH: '/usr/bin:/bin',
         SSH_AUTH_SOCK: '/tmp/test-sock',
       })
-      try {
-        process.env.FRO_BOT_PAT = 'decoy-fro-bot-pat'
-        expect(getGatewayDeployEnv(process.env).FRO_BOT_PAT).toBe('decoy-fro-bot-pat')
-        delete process.env.FRO_BOT_PAT
-        expect(getGatewayDeployEnv(process.env).FRO_BOT_PAT).toBe('')
-      } finally {
-        delete process.env.FRO_BOT_PAT
-      }
+      expect(getGatewayDeployEnv(process.env).FRO_BOT_PAT).toBe('decoy-fro-bot-pat')
+
+      setManagedEnv({
+        FRO_BOT_PAT: undefined,
+        GATEWAY_HOST: 'gateway.example.com',
+        HOME: '/tmp/test-home',
+        PATH: '/usr/bin:/bin',
+        SSH_AUTH_SOCK: '/tmp/test-sock',
+      })
+      expect(getGatewayDeployEnv(process.env).FRO_BOT_PAT).toBe('')
     })
 
     // ── workspace mention-loop var parity ─────────────────────────────────────

@@ -26,6 +26,7 @@ This runbook does not repeat setup or rotation procedures:
 ## Safety
 
 - Use the test repo and non-destructive prompts only.
+- Every launched run opens a public Discord thread in the repository's channel, with the prompt in it. Put nothing private in a prompt.
 - Never deploy one side of the contract pair alone. Gateway and dashboard move together; see [Rollback](#rollback).
 - Do not paste cookies, tokens, or CSRF values anywhere — not into chat, issues, or this runbook. DevTools snippets below keep them in the page.
 
@@ -88,21 +89,21 @@ Skip if no second GitHub account is available; record it as skipped.
 
 ### 7. Cancel a running run
 
-1. Trigger: launch the question trigger prompt from [check 10](#10-agent-question). While it waits for an answer, press Cancel, then press "Confirm cancel" ("Dismiss" keeps the run going). Never cancel a run whose prompt creates or edits files: the session can keep writing to the shared checkout after the cancel, and the leftovers make every later launch on that repo fail with "Checkout refused: uncommitted changes". To clean up, see the dirty checkout steps in [Day-2 operations](../../apps/gateway/AGENTS.md#day-2-operations).
+1. Trigger: launch the question trigger prompt from [check 10](#10-agent-question). While it waits for an answer, press "Cancel run", then press "Confirm cancel" ("Dismiss" keeps the run going). Never cancel a run whose prompt creates or edits files: the session can keep writing to the shared checkout after the cancel, and the leftovers make every later launch on that repo fail with "Checkout refused: uncommitted changes". To clean up, see the dirty checkout steps in [Day-2 operations](../../apps/gateway/AGENTS.md#day-2-operations).
 2. Expect: the run's wire status becomes `cancelled`, the card shows the label "Cancelled", and the Cancel control copy reads "Run stopped."
 3. Failure: the run keeps streaming after Cancel, the status never becomes `cancelled`, or the label/copy differs.
 
 ### 8. Checkout details
 
 1. Trigger: expand the card of a live run.
-2. Expect: a region labelled "Checkout details" populated from the run's status frames (`checkoutProvenance` / `checkoutPreparation`).
-3. Failure: the region is absent on a live run. That is a gateway projection failure, not a UI quirk; capture the run ID.
+2. Expect: a group labelled "Checkout details" populated from the run's status frames (`checkoutProvenance` / `checkoutPreparation`).
+3. Failure: the group is absent on a live run. That is a gateway projection failure, not a UI quirk; capture the run ID.
 
 ### 9. Tool approval
 
 Trigger prompt: "Create the file /tmp/approval-test.txt, then delete it with `rm /tmp/approval-test.txt`." The deploy sets the workspace bash permission policy (`WORKSPACE_PERMISSION_POLICY` in `apps/gateway/src/deploy.ts`) to `ask` for `rm *` and a few other destructive commands, so the `rm` pauses for approval.
 
-Steps 1–4 and the confirmation part of step 5 have been observed live. The gateway log records one `approval.decision` per request (`once`, `reject`, or `always`) but not the command pattern, so neither the card nor the log shows whether the command ran.
+Steps 1–5 have been observed live. The gateway log records one `approval.decision` per request (`once`, `reject`, or `always`) but not the command pattern. The card's transcript lists each command and marks a rejected one `⨯`.
 
 Run each of the following on a separate run:
 
@@ -112,14 +113,14 @@ Run each of the following on a separate run:
 4. **Collapsed status.** While a request is pending, collapse the card and let the run list refresh. Expect: the card's status badge reads "Waiting for approval". Failure: the collapsed card still reads "Running".
 5. **Always:** on a new run, press "Always". Expect: a second control, "Confirm always", appears and nothing is applied until you press it. After confirming, matching requests for the rest of that run no longer prompt (a second `rm` in the same run goes through without a prompt); a new run prompts again. Failure: "Always" applies without confirmation, or applies beyond that run (fro-bot/agent#1990).
 
-**Long commands.** The dashboard card shows the full command in a wrapping block with all three choices, with no truncation. The Discord card shows Deny only, the line "Too long to show here, so it can only be rejected.", and the command cut off with an ellipsis. After a reject, the transcript line shows only the tool name (`⨯ bash`), not the command. Discord runs don't ask before `echo` or `touch`, so test this there with a long command that does ask, such as one `rm -f` naming 120 paths under `/tmp/`.
+**Long commands.** The dashboard card shows the full command in a wrapping block with all three choices, with no truncation. The Discord card shows Deny only, the line "Too long to show here, so it can only be rejected here. It can be approved on the dashboard (<https://dashboard.fro.bot>).", and the command cut off with an ellipsis. Above 4,096 characters the dashboard can only reject it too. Discord runs don't ask before `echo` or `touch`, so test this there with a long command that does ask, such as one `rm -f` naming 120 paths under `/tmp/`.
 
 ### 10. Agent question
 
 Trigger prompt (practical, not guaranteed): "Before doing anything, use the question tool to ask me whether to choose A or B."
 
 1. **Render.** Expect: the card shows the question and a waiting-for-question status. Options render as radio buttons for single-choice questions and checkboxes for multiple-choice. Where free text is allowed, an input labelled "Your answer" appears. Buttons: "Submit answers" and "Skip". Failure: no question appears on the card while the run is stalled.
-2. **Submit.** Choose an option and press "Submit answers". Expect: the question clears and the run continues.
+2. **Submit.** Choose an option and press "Submit answers". Expect: the question's form clears and the run continues. A "This question is no longer open." note can stay until you collapse and expand the card.
 3. **Skip.** On a separate run, press "Skip". Expect: the question clears and the run continues.
 4. **Discord settlement.** On a separate run, answer the same question in Discord. Expect: the question clears from the web card without any action there. Failure: the card keeps showing an answered question.
 5. **Run ends with question open.** Launch a run that raises a question, then cancel it or let it end without answering. Expect: the question clears from the card. Failure: a stale question remains on a finished run.
@@ -271,6 +272,15 @@ Trigger prompt (practical, not guaranteed): "Use the task tool in background mod
 4. **Reconnect.** With the line showing, set DevTools → Network to Offline for about 5 seconds, then back to No throttling. Expect: the line goes blank while the card reconnects, then shows the current reason again. Failure: the line stays blank after the card reconnects while a reason is current. If the line stays visible throughout, the stream did not drop (Offline mode does not always close an open event stream; the [automated runbook](operator-surface-acceptance-automated.md#not-automatable) records the same), so nothing reconnected and the step did not run. In Network, a dropped stream shows as a finished `/operator/runs/<runId>/stream` request followed by a new one; if the original request stays open, record the step as skipped (`stream did not drop`, with the run ID), not as a pass.
 5. **Finished.** Expect: the line clears when the run reaches a terminal status, and stays clear after a run-list reload. Failure: a reason line on a finished run.
 6. **Rare reasons.** "Finishing its reply" (`awaiting-reply`) and "Agent still working" (`agent-working`) appear only in short windows and have no safe trigger. Record them only when they occur.
+
+### 18. Sessions
+
+A session is a Discord thread in the repository's channel. The Sessions page lists them at `#/sessions/<owner>/<repo>`.
+
+1. **List and read.** Open Sessions, choose the test repo and open a thread. Expect: its messages appear, oldest first. Failure: an empty page for a thread that has messages.
+2. **Start.** Press "New session", send "Reply with only the word OK." and wait. Expect: the address changes to the new thread, the answer appears, and Discord shows the same prompt and answer in a new thread. Failure: the answer is on one side only.
+3. **Continue.** Send a second message in that session, then mention the bot in its Discord thread. Expect: both turns continue the same conversation and show on both sides.
+4. **Reload.** Reload the session's address. Expect: the same conversation, scrolled to the end.
 
 ---
 

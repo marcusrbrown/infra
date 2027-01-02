@@ -1406,6 +1406,8 @@ export function buildSecretFileList(env: Record<string, string>): SecretFile[] {
     // gateway-binder-allowlist: upstream compose bind-mounts this file with create_host_path: false,
     // so it must exist on every deploy. Empty means /add-project refuses everyone.
     {name: 'gateway-binder-allowlist', envKey: 'GATEWAY_BINDER_ALLOWLIST', transform: normalizeBinderAllowlist},
+    // fro-bot-pat: the fro-bot account's GitHub token for runs. Same create_host_path: false mount; empty means no GitHub access.
+    {name: 'fro-bot-pat', envKey: 'FRO_BOT_PAT'},
   ]
 
   const secrets: SecretFile[] = []

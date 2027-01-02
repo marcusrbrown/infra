@@ -99,6 +99,7 @@ const GATEWAY_SECRET_FILES = {
   DISCORD_GUILD_ID: 'discord-guild-id',
   DISCORD_PRIVILEGED_INTENTS: 'discord-privileged-intents',
   DISCORD_TOKEN: 'discord-token',
+  FRO_BOT_PAT: 'fro-bot-pat',
   GATEWAY_OPERATOR_ALLOWLIST: 'gateway-operator-allowlist',
   GATEWAY_OPERATOR_CSRF_SECRET: 'gateway-operator-csrf-secret',
   GATEWAY_OPERATOR_GITHUB_CLIENT_ID: 'gateway-operator-github-client-id',

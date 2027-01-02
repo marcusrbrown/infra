@@ -1,5 +1,15 @@
 # @marcusrbrown/infra
 
+## 0.39.3
+
+### Patch Changes
+
+- Gateway: add the optional `FRO_BOT_PAT` input. `gateway deploy` writes it to the host, and `vault inputs` can set and recover it; unset or empty leaves runs without GitHub access. ([#2523](https://github.com/marcusrbrown/infra/pull/2523))
+
+- `cliproxy monitor` no longer calls the OpenCode Go route unavailable for `privacy-noncompliant`. The Discord alert and the issue say that the proxy is serving a model the privacy snapshot does not allow, that a cliproxy deploy removes it, and what to do if that deploy stops because no Go model is eligible. Every Go outage alert links the runbook and its GitHub issue. New Go monitor issues are titled "CLIProxy OpenCode Go route alert". ([#2507](https://github.com/marcusrbrown/infra/pull/2507))
+
+- Refresh the bundled OpenCode Go privacy snapshot to upstream commit `98184b2` of `anomalyco/opencode`. ([#2522](https://github.com/marcusrbrown/infra/pull/2522))
+
 ## 0.39.2
 
 ### Patch Changes

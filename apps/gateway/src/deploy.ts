@@ -386,10 +386,10 @@ export function resolveUpstreamPin(jsonPath?: string): UpstreamPin {
 
 /**
  * Allow-list regex for WORKSPACE_OPENCODE_MODEL.
- * Accepts: letters, digits, dots, hyphens, underscores, and exactly one slash.
- * Rejects: whitespace, #, =, and any other character outside the safe set.
+ * Accepts: `provider/model`, optionally followed by `#variant`; each part is letters, digits, dots, hyphens, underscores.
+ * Rejects: whitespace, =, an empty part, and any other character outside the safe set.
  */
-const MODEL_ALLOWLIST_RE = /^[\w.-]+\/[\w.-]+$/
+const MODEL_ALLOWLIST_RE = /^[\w.-]+\/[\w.-]+(?:#[\w.-]+)?$/
 
 /**
  * Authoritative OpenCode permission policy for the gateway workspace.
@@ -1084,8 +1084,8 @@ export function validateReadyTimeout(value: string | undefined): number | undefi
  *   structural check + no embedded newlines + size cap.
  *
  *   WORKSPACE_OPENCODE_MODEL is validated via MODEL_ALLOWLIST_RE — a positive
- *   allow-list that accepts only letters, digits, dots, hyphens, underscores,
- *   and exactly one slash (e.g. anthropic/claude-sonnet-4-6).
+ *   allow-list that accepts `provider/model` or `provider/model#variant`, each part
+ *   made of letters, digits, dots, hyphens, underscores (e.g. anthropic/claude-sonnet-4-6).
  *
  * WORKSPACE_OPENCODE_READY_TIMEOUT_MS (v0.53.1+):
  *   Optional. When set, emitted as-is so the workspace supervisor uses the
@@ -1101,15 +1101,14 @@ export function buildGatewayEnvFileContents(opts: {
 }): string {
   const {objectStoreHosts, model, config, readyTimeoutMs} = opts
 
-  // Validate model: positive allow-list — exactly one /, non-empty provider + model segments,
+  // Validate model: positive allow-list — provider/model with an optional #variant, no empty part,
   // characters limited to letters, digits, dots, hyphens, underscores.
-  // Rejects whitespace, #, =, and any char outside the safe set.
   if (!MODEL_ALLOWLIST_RE.test(model)) {
     throw new Error(
       `WORKSPACE_OPENCODE_MODEL "${model}" is not a valid provider/model identifier. ` +
-        'Use the format "provider/model" with characters limited to letters, digits, dots, hyphens, and underscores ' +
-        '(e.g. "anthropic/claude-sonnet-4-6" or "openai/gpt-5.5"). ' +
-        'Whitespace, #, =, and other special characters are not allowed.',
+        'Use the format "provider/model" or "provider/model#variant", with each part limited to letters, digits, dots, hyphens, and underscores ' +
+        '(e.g. "anthropic/claude-sonnet-4-6" or "anthropic/claude-opus-5-6#high"). ' +
+        'Whitespace, =, and other special characters are not allowed.',
     )
   }
 

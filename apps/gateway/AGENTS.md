@@ -241,7 +241,7 @@ In CI the deploy reads these from the secret store: `deploy-gateway.yaml` runs `
 | `GH_APP_PRIVATE_KEY` | ✓ | GitHub App private key PEM (materializes to `github-app-private-key`) |
 | `WORKSPACE_OPENCODE_TOKEN` | ✓ | Internal shared bearer between the gateway and the workspace `:9200` OpenCode proxy (random value; fail-closed if empty) |
 | `WORKSPACE_OPENCODE_AUTH` | ✓ | OpenCode provider `auth.json` for the workspace — a **dedicated scoped cliproxy key**, not the repo's `OPENCODE_AUTH_JSON` (separate revocation + blast radius) |
-| `WORKSPACE_OPENCODE_MODEL` | ✓ | OpenCode model id for the mention loop (e.g. `openai/gpt-5.5`). MUST be a real cliproxy `/v1/models` catalog id — an unlisted id (e.g. `gpt-5.5-fast`) 502s and OpenCode retries silently, yielding an empty run. Written to `.env` |
+| `WORKSPACE_OPENCODE_MODEL` | ✓ | OpenCode model for Discord and dashboard runs, as `provider/model` or `provider/model#variant` (e.g. `anthropic/claude-opus-5-6#high`). The model MUST be a real cliproxy `/v1/models` catalog id — an unlisted id (e.g. `gpt-5.5-fast`) 502s and OpenCode retries silently, yielding an empty run. The variant must be one the model has, or runs fail. Attached images and PDFs are read only if the model accepts them. Written to `.env` |
 | `WORKSPACE_OPENCODE_CONFIG` | ✓ | OpenCode provider/baseURL config JSON routing through `cliproxy.fro.bot/v1`; JSON-validated, `$`-escaped, written to `.env` |
 | `GATEWAY_TRIGGER_ROLE_ID` | ✓ | Discord role ID allowed to trigger the `@fro-bot` mention loop — required (fail-closed); empty would open LLM execution to every guild member |
 | `S3_ENDPOINT` | — | Custom endpoint URL (R2, MinIO, etc.) |
@@ -273,7 +273,7 @@ In CI the deploy reads these from the secret store: `deploy-gateway.yaml` runs `
 
 The workspace runs an OpenCode Go model only through `cliproxy.fro.bot`. Three values select it:
 
-- `WORKSPACE_OPENCODE_MODEL=opencode-go/<id>` — `<id>` is a bare id listed by cliproxy `/v1/models` with `owned_by: opencode-go`.
+- `WORKSPACE_OPENCODE_MODEL=opencode-go/<id>` — `<id>` is a bare id listed by cliproxy `/v1/models` with `owned_by: opencode-go`, optionally followed by `#<variant>`.
 - `WORKSPACE_OPENCODE_CONFIG` — carries `provider["opencode-go"].options.baseURL` set to `https://cliproxy.fro.bot/v1`.
 - `WORKSPACE_OPENCODE_AUTH` — carries an `opencode-go` entry holding the dedicated scoped cliproxy key.
 

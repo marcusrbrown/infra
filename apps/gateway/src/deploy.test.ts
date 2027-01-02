@@ -2927,12 +2927,28 @@ describe('buildGatewayEnvFileContents — MODEL allow-list validation', () => {
     ).toThrow(/WORKSPACE_OPENCODE_MODEL/)
   })
 
-  test('MODEL with # → rejected', async () => {
+  test('MODEL with a #variant → written unchanged', async () => {
+    const {buildGatewayEnvFileContents} = await import('./deploy')
+    const contents = buildGatewayEnvFileContents({
+      objectStoreHosts: 'host.example.com',
+      model: 'anthropic/claude-opus-5-6#high',
+      config: '{"provider":{"anthropic":{"options":{"baseURL":"https://cliproxy.fro.bot/v1"}}}}',
+    })
+    expect(contents.split('\n')).toContain('WORKSPACE_OPENCODE_MODEL=anthropic/claude-opus-5-6#high')
+  })
+
+  test.each([
+    'anthropic/claude#',
+    'anthropic/#high',
+    'anthropic/claude#high#max',
+    'anthropic/claude #high',
+    'anthropic#high',
+  ])('MODEL with a malformed variant (%s) → rejected', async model => {
     const {buildGatewayEnvFileContents} = await import('./deploy')
     expect(() =>
       buildGatewayEnvFileContents({
         objectStoreHosts: 'host.example.com',
-        model: 'anthropic/claude#sonnet',
+        model,
         config: '{"provider":{"anthropic":{"options":{"baseURL":"https://cliproxy.fro.bot/v1"}}}}',
       }),
     ).toThrow(/WORKSPACE_OPENCODE_MODEL/)
@@ -3403,12 +3419,12 @@ describe('main() — validation aborts before any SSH mutation', () => {
     expect(calls).toHaveLength(0)
   })
 
-  test('MODEL with #: spawn never called, promise rejects', async () => {
+  test('MODEL with an empty variant: spawn never called, promise rejects', async () => {
     const {spawnFn, calls} = makeSpawnMock()
 
     await expect(
       main({
-        env: makeEnv({WORKSPACE_OPENCODE_MODEL: 'anthropic/claude#sonnet'}),
+        env: makeEnv({WORKSPACE_OPENCODE_MODEL: 'anthropic/claude#'}),
         args: [],
         spawn: spawnFn,
       }),

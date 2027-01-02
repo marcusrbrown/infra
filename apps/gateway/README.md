@@ -68,7 +68,7 @@ Upstream pin: `apps/gateway/upstream.json` — update the `ref` field to upgrade
 | `GH_APP_PRIVATE_KEY` | ✓ | GitHub App private key PEM |
 | `WORKSPACE_OPENCODE_TOKEN` | ✓ | Internal bearer token between gateway and workspace OpenCode proxy |
 | `WORKSPACE_OPENCODE_AUTH` | ✓ | OpenCode provider `auth.json` for the workspace (dedicated scoped cliproxy key) |
-| `WORKSPACE_OPENCODE_MODEL` | ✓ | OpenCode model ID for the mention loop |
+| `WORKSPACE_OPENCODE_MODEL` | ✓ | OpenCode model for Discord and dashboard runs: `provider/model` or `provider/model#variant` |
 | `WORKSPACE_OPENCODE_CONFIG` | ✓ | OpenCode provider/baseURL config JSON (JSON-validated, `$`-escaped) |
 | `GATEWAY_TRIGGER_ROLE_ID` | ✓ | Discord role ID allowed to trigger the `@fro-bot` mention loop (fail-closed; required) |
 | `S3_ENDPOINT` | — | Custom endpoint URL (R2, MinIO, etc.) |

@@ -3,7 +3,7 @@ import type {MainOpts, SpawnFn, SpawnResult} from './deploy'
 import {Buffer} from 'node:buffer'
 import {existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {join, resolve} from 'node:path'
 
 import {DeleteObjectCommand, PutObjectCommand} from '@aws-sdk/client-s3'
 import {afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test} from 'bun:test'
@@ -14,6 +14,7 @@ import {
   isSshChild,
   makeCertDir,
 } from '../../../packages/shared/server/__fixtures__/cert-policy'
+import {readPinnedRef, upstreamComposeCachePath} from '../../docs/scripts/fetch-upstream-compose'
 import {WORKSPACE_MEMORY_LIMIT_BYTES} from './deploy'
 
 // ─── Test digest fixtures ─────────────────────────────────────────────────────
@@ -452,10 +453,10 @@ describe('computeObjectStoreHosts', () => {
 // ─── buildSecretFileList ──────────────────────────────────────────────────────
 
 describe('buildSecretFileList', () => {
-  test('returns exactly 17 secret entries', async () => {
+  test('returns exactly 18 secret entries', async () => {
     const {buildSecretFileList} = await import('./deploy')
     const secrets = buildSecretFileList(makeEnv())
-    expect(secrets).toHaveLength(17)
+    expect(secrets).toHaveLength(18)
   })
 
   test('uses kebab-case file names matching upstream compose contract', async () => {
@@ -479,6 +480,7 @@ describe('buildSecretFileList', () => {
     expect(names).toContain('workspace-opencode-url')
     expect(names).toContain('gateway-trigger-role-id')
     expect(names).toContain('gateway-binder-allowlist')
+    expect(names).toContain('fro-bot-pat')
   })
 
   test('does not use snake_case file names', async () => {
@@ -3559,21 +3561,21 @@ describe('buildSecretFileList — announce secret files', () => {
     expect(names).not.toContain(ANNOUNCE_PRESENCE_CHANNEL_FILE)
   })
 
-  test('neither announce input set → output length equals baseline (17)', async () => {
+  test('neither announce input set → output length equals baseline (18)', async () => {
     const {buildSecretFileList} = await import('./deploy')
     const env = makeEnv()
     delete (env as Record<string, string>).GATEWAY_WEBHOOK_SECRET
     delete (env as Record<string, string>).GATEWAY_PRESENCE_CHANNEL_ID
     const secrets = buildSecretFileList(env)
-    expect(secrets).toHaveLength(17)
+    expect(secrets).toHaveLength(18)
   })
 
-  test('both announce inputs set → output has 19 entries (17 baseline + 2 announce)', async () => {
+  test('both announce inputs set → output has 20 entries (18 baseline + 2 announce)', async () => {
     const {buildSecretFileList} = await import('./deploy')
     const secrets = buildSecretFileList(
       makeEnv({GATEWAY_WEBHOOK_SECRET: 'hmac-secret-value', GATEWAY_PRESENCE_CHANNEL_ID: '111222333444555666'}),
     )
-    expect(secrets).toHaveLength(19)
+    expect(secrets).toHaveLength(20)
   })
 
   test('both announce inputs set → checksum differs from no-announce baseline', async () => {
@@ -3803,6 +3805,84 @@ describe('main() — GATEWAY_BINDER_ALLOWLIST validation before any SSH', () => 
     expect(stdinCaptures['/opt/gateway/deploy/secrets/gateway-binder-allowlist']).toBe(
       `${BINDER_ID_A}\n${BINDER_ID_B}\n`,
     )
+  })
+})
+
+// ─── FRO_BOT_PAT ──────────────────────────────────────────────────────────────
+
+describe('fro-bot-pat secret', () => {
+  const main = mainWithUpstreamPin('v0.44.0')
+  const REMOTE_PATH = '/opt/gateway/deploy/secrets/fro-bot-pat'
+
+  test('FRO_BOT_PAT is written exactly as given, and is optional', async () => {
+    const {buildSecretFileList} = await import('./deploy')
+    const file = buildSecretFileList(makeEnv({FRO_BOT_PAT: 'decoy-fro-bot-pat'})).find(s => s.name === 'fro-bot-pat')
+    expect(file).toEqual({name: 'fro-bot-pat', content: 'decoy-fro-bot-pat', required: false})
+  })
+
+  test('FRO_BOT_PAT unset → an empty file, not a missing one', async () => {
+    const {buildSecretFileList} = await import('./deploy')
+    const env = makeEnv()
+    delete (env as Record<string, string>).FRO_BOT_PAT
+    const file = buildSecretFileList(env).find(s => s.name === 'fro-bot-pat')
+    expect(file).toEqual({name: 'fro-bot-pat', content: '', required: false})
+  })
+
+  test.each([
+    ['set', 'decoy-fro-bot-pat'],
+    ['unset', ''],
+  ])('real deploy writes the file owner-only over stdin when the input is %s', async (_state, value) => {
+    let written: string | undefined
+    const {spawnFn, calls} = makeSpawnMock(cmd => {
+      if (!cmd.join(' ').includes(`cat > '${REMOTE_PATH}'`)) return undefined
+      written = ''
+      const result = makeSpawnResult()
+      result.stdin = {
+        write(data: Uint8Array) {
+          written += new TextDecoder().decode(data)
+        },
+        end() {},
+      }
+      return result
+    })
+    const childEnvs: string[] = []
+    const recordingSpawn: SpawnFn = (cmd, opts) => {
+      childEnvs.push(JSON.stringify(opts?.env ?? {}))
+      return spawnFn(cmd, opts)
+    }
+
+    await main({
+      env: makeEnv({FRO_BOT_PAT: value}),
+      args: [],
+      spawn: recordingSpawn,
+      fetch: makeDiscordFetch([{name: 'ping'}]),
+    })
+
+    expect(written).toBe(value)
+    expect(calls.some(cmd => cmd.join(' ').includes(`umask 077; cat > '${REMOTE_PATH}'`))).toBe(true)
+    // Neither the argv nor the environment of any spawned process carries the token.
+    if (value !== '') {
+      expect(JSON.stringify(calls)).not.toContain(value)
+      expect(childEnvs.join('\n')).not.toContain(value)
+    }
+  })
+})
+
+// ─── upstream compose secret mounts ───────────────────────────────────────────
+
+describe('upstream compose secret mounts', () => {
+  // The mounts set `create_host_path: false`, so `docker compose up` stops on a file the deploy did not write.
+  // Reads the download for the pinned ref: `bun run fetch:upstream-compose`.
+  test('the deploy writes every ./secrets file the pinned upstream compose mounts', async () => {
+    const {buildSecretFileList} = await import('./deploy')
+    const repoRoot = resolve(import.meta.dir, '../../..')
+    const compose = await Bun.file(resolve(repoRoot, upstreamComposeCachePath(readPinnedRef(repoRoot)))).text()
+    // Anchored to the start of the line: the opt-in mounts upstream leaves commented out are not mounted.
+    const mounted = [...compose.matchAll(/^\s*source: \.\/secrets\/(\S+)/gm)].map(match => match[1] ?? '')
+    expect(mounted.length).toBeGreaterThan(0)
+
+    const written = new Set(buildSecretFileList(makeEnv()).map(s => s.name))
+    expect(mounted.filter(name => !written.has(name))).toEqual([])
   })
 })
 

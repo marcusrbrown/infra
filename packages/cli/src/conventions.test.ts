@@ -2052,6 +2052,7 @@ describe('gateway deploy inputs: the store holds them, and no workflow passes on
     ['the push quartet', [...OPERATOR_PUSH_VAPID_VARS, OPERATOR_PUSH_VAPID_PRIVATE_KEY]],
     ['the announce pair', ANNOUNCE_INPUTS],
     ['the binder allowlist', ['GATEWAY_BINDER_ALLOWLIST']],
+    ['the GitHub token for runs', ['FRO_BOT_PAT']],
     ['the VPC bridge', ['GATEWAY_VPC_IP', 'DASHBOARD_VPC_IP']],
   ] as const
 

@@ -374,6 +374,12 @@
       "recovery": "re-entry",
       "uses": ["build:keeweb"]
     },
+    "FRO_BOT_PAT": {
+      "record": "gateway/deploy",
+      "requirement": "optional",
+      "recovery": "host-file",
+      "uses": ["deploy:gateway"]
+    },
     "GATEWAY_BINDER_ALLOWLIST": {
       "record": "gateway/deploy",
       "requirement": "optional",

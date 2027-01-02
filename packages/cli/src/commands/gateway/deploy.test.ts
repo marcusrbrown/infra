@@ -291,6 +291,23 @@ describe('gateway deploy', () => {
       expect(env.DISCORD_PRIVILEGED_INTENTS).toBe('')
     })
 
+    it('forwards FRO_BOT_PAT when set, and as an empty string when unset', () => {
+      setManagedEnv({
+        GATEWAY_HOST: 'gateway.example.com',
+        HOME: '/tmp/test-home',
+        PATH: '/usr/bin:/bin',
+        SSH_AUTH_SOCK: '/tmp/test-sock',
+      })
+      try {
+        process.env.FRO_BOT_PAT = 'decoy-fro-bot-pat'
+        expect(getGatewayDeployEnv(process.env).FRO_BOT_PAT).toBe('decoy-fro-bot-pat')
+        delete process.env.FRO_BOT_PAT
+        expect(getGatewayDeployEnv(process.env).FRO_BOT_PAT).toBe('')
+      } finally {
+        delete process.env.FRO_BOT_PAT
+      }
+    })
+
     // ── workspace mention-loop var parity ─────────────────────────────────────
 
     it('forwards WORKSPACE_OPENCODE_TOKEN when set', () => {

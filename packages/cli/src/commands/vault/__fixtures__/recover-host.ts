@@ -58,6 +58,7 @@ export function gatewayFixture(overrides: Record<string, string | undefined> = {
       '{"provider":{"anthropic":{"options":{"baseURL":"https://cliproxy.fro.bot/v1","apiKey":"$DECOY_KEY"}}},"note":"cost $$5 # not a comment"}',
     WORKSPACE_OPENCODE_READY_TIMEOUT_MS: '90000',
     DISCORD_PRIVILEGED_INTENTS: 'message_content',
+    FRO_BOT_PAT: 'decoy-fro-bot-pat-0008',
     GATEWAY_TRIGGER_ROLE_ID: '333333333333333333',
     GATEWAY_BINDER_ALLOWLIST: '444444444444444444\n555555555555555555',
     GATEWAY_WEBHOOK_SECRET: 'decoy-webhook-secret-0006',

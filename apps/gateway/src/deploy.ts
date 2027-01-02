@@ -143,6 +143,13 @@ export const COMPOSE_PROJECT_NAME = 'fro-bot'
 export const GATEWAY_NET_EXPECTED_SUBNET = '172.21.0.0/16'
 
 /**
+ * Caddy's fixed gateway-net address when the gateway has one. A dynamic Caddy that starts first after a reboot can take
+ * the gateway's address, and Docker then fails the gateway with "Address already in use" and does not retry. The
+ * second entry is used only when the operator bind address is the first.
+ */
+const CADDY_GATEWAY_NET_ADDRESSES = ['172.21.255.254', '172.21.255.253'] as const
+
+/**
  * The fully-qualified Docker network name for the gateway-net network.
  * Format: `<project>_<network-key>` where project = COMPOSE_PROJECT_NAME.
  */
@@ -1749,6 +1756,14 @@ ${envLines}`
       - '${operatorVpcIp}:${operatorBindPort}:${operatorBindPort}'`
       : ''
 
+  // A fixed address only beside the gateway's: with none reserved (announce only) there is nothing to take, and no
+  // declared subnet to pin one in.
+  const [caddyAddress, spareCaddyAddress] = CADDY_GATEWAY_NET_ADDRESSES
+  const caddyNetworks = gatewayNetworksSection
+    ? `      gateway-net:
+        ipv4_address: ${operatorBindHost?.trim() === caddyAddress ? spareCaddyAddress : caddyAddress}`
+    : '      - gateway-net'
+
   const caddySection = caddyEnabled
     ? `  caddy:
     image: ${CADDY_IMAGE}
@@ -1757,7 +1772,7 @@ ${envLines}`
       - '80:80'
       - '443:443'
     networks:
-      - gateway-net
+${caddyNetworks}
     volumes:
       - caddy_data:/data
       - caddy_config:/config

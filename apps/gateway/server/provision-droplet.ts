@@ -26,7 +26,7 @@ import {validateGatewayHost} from '../src/host'
 
 const DROPLET_NAME = 'gateway'
 const DROPLET_IMAGE = 'docker-20-04'
-const DROPLET_SIZE = 's-1vcpu-2gb'
+export const DROPLET_SIZE = 's-2vcpu-4gb'
 const DROPLET_REGION = 'nyc1'
 const REMOTE_USER = process.env.REMOTE_USER ?? 'root'
 

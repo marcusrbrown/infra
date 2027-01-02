@@ -159,11 +159,11 @@ export const COMPOSE_WAIT_TIMEOUT_SECONDS = '600'
  * Hard memory limit for the `workspace` service, in MiB. The compose `mem_limit` and
  * `memswap_limit` strings and the byte count checked after `up` all derive from this value.
  *
- * Sizing, in MiB as `free -m` reports them, from a measured run: with the workspace using 848
- * the host had 490 available. A limit of 1024 leaves about 314 available on the host with the
- * workspace at its limit, above the 256 floor.
+ * 2304 needs the 4 GB droplet (`DROPLET_SIZE` in `server/provision-droplet.ts`) and is meant for two runs at once: one
+ * real run peaked at 804 MiB in the workspace cgroup. It is an estimate, not a measurement, that the host then keeps
+ * roughly 500 to 700 MiB available with the workspace at its limit, above the 256 floor.
  */
-export const WORKSPACE_MEMORY_LIMIT_MIB = 1024
+export const WORKSPACE_MEMORY_LIMIT_MIB = 2304
 
 /** Compose `mem_limit` / `memswap_limit` value for the workspace service (e.g. `1024m`). */
 export const WORKSPACE_MEMORY_LIMIT_COMPOSE = `${WORKSPACE_MEMORY_LIMIT_MIB}m`
